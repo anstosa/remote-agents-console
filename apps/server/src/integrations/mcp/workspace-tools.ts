@@ -370,8 +370,8 @@ function registerFileOperations(ctx: RegistryContext): void {
   mutation({ name: 'execute_file_operation', title: 'Execute File operation', description: 'Execute one current prepared Files operation.', scopes: scopes('files:write'), schema: z.object({ preparation_id: developerIdentifier }).strict(), properties: { preparation_id: idJson }, required: ['preparation_id'], output: z.object({ operation_id: developerIdentifier, state: z.enum(['pending', 'running']) }).strict(), dataSchema: objectSchema({ operation_id: idJson, state: { enum: ['pending', 'running'] } }, ['operation_id', 'state']), execute: async (value, principal) => {
     const prepared = preparations.claim(value.preparation_id as string, principal, 'file');
     const destructive = prepared.input.kind === 'delete' || prepared.input.collision === 'replace';
-    // destructive execution always requires Davo's dangerous grant
-    if (destructive && (principal.authentication !== 'realtime' || !principal.scopes.includes('admin:dangerous'))) throw failure('forbidden', 'Destructive Files execution requires Davo approval');
+    // only prepare_confirmed_file_operation makes a destructive preparation executable, so its Davo cell is the grant
+    if (destructive && principal.authentication !== 'realtime') throw failure('forbidden', 'Destructive Files execution requires Davo approval');
     const owner = requiredOwner(deps, principal);
     const place = await requiredPlace(deps, prepared.input.place_id as string, principal);
     const collision = prepared.input.collision as 'fail' | 'keep_both' | 'replace';

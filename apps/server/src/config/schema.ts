@@ -13,7 +13,7 @@ import { agentKinds, type AdapterConfigs, type AdapterLaunchConfig, type AgentKi
 import { instanceIconPattern } from '../instance-icon-name.js';
 import { isIP } from 'node:net';
 import { defaultDavoContext, defaultDavoName } from '../integrations/realtime/settings.js';
-import { conductorOptInScopes, conductorScopes, conductorSpawnKinds, type ConductorSpawnKind, type IntegrationScope } from '../integrations/auth/types.js';
+import { conductorSpawnKinds, type ConductorSpawnKind } from '../integrations/auth/types.js';
 import { resolveReviewConfig, reviewConfigSchema, type ResolvedReviewConfig } from '../review-runs/config.js';
 import { agentModel } from '../launch/agent-choice.js';
 import { piEfforts } from '../transports/pi.js';
@@ -22,7 +22,7 @@ import { inheritedHomeEnvironment, resolveLaunchUserHome } from '../places/launc
 import { parseKeysConfig, type KeysConfig } from './keys.js';
 import { applicationButtonsSchema, countButtonDefinitions, projectButtonsSchema, type ButtonSlots } from './buttons.js';
 import { googleCalendarConfigSchema, type GoogleCalendarConfig } from '../google-calendar/contracts.js';
-import { mcpPermissionCapabilities, type McpCapabilityName, type McpPermissions } from '../integrations/mcp/permissions.js';
+import { mcpCallerDefault, mcpPermissionCapabilities, mcpToolCallers, type McpCapabilityName, type McpToolCells } from '../integrations/mcp/permissions.js';
 
 const loopback = new Set(['127.0.0.1', '::1']);
 // wildcard binds expose every interface; require an explicit address instead
@@ -87,10 +87,9 @@ const serverName = z.string().trim().min(1).max(80).refine(value => !value.inclu
 const adapterProgram = z.string().min(1).max(4096).startsWith('/', 'adapter program must be an absolute path').refine(value => !value.includes('\0'), 'NUL is forbidden');
 const adapterArgument = z.string().max(4096).refine(value => !value.includes('\0'), 'NUL is forbidden');
 // the Conductor runs a kind that can host it (ADR 0022), which must be enabled, on an Allowed model
-// and one of that kind's Efforts, in a directory Project; by default it gets every scope but
-// `admin:dangerous` and `github:read`, which the operator names, and spawns only Sandboxed Pi
-// workers unless the operator names other configured kinds
-function conductorConfig({ project, scopes, enabled: _enabled, ...conductor }: z.output<typeof conductorSchema>, projects: readonly Project[], adapters: AdapterConfigs): ConductorConfig {
+// and one of that kind's Efforts, in a directory Project, and spawns only Sandboxed Pi workers
+// unless the operator names other configured kinds
+function conductorConfig({ project, enabled: _enabled, ...conductor }: z.output<typeof conductorSchema>, projects: readonly Project[], adapters: AdapterConfigs): ConductorConfig {
   const structured = structuredAdapterFor(conductor.kind)!;
   // refused outright before anything the operator could fix for it (ADR 0022)
   if (structured.conductsUnderBridge !== true && process.env.RAC_HOST_TMUX_DIR !== undefined) throw new Error(`conductor: ${conductor.kind} cannot host the Conductor under the host bridge, where its confinement is unproven`);
@@ -105,7 +104,7 @@ function conductorConfig({ project, scopes, enabled: _enabled, ...conductor }: z
   if (named === undefined || named.available && named.mode !== 'directory') throw new Error(`conductor: ${project} must name a directory Project`);
   // Pi's host cwd and conversation store must use the same path as the console
   if (process.env.RAC_HOST_TMUX_DIR !== undefined && named.available && named.hostPath !== undefined && named.hostPath !== named.identity) throw new Error('conductor: Pi host bridge requires a same-path directory Project mount');
-  return { ...conductor, projectId: project, ...unavailable, scopes: scopes ?? conductorScopes.filter(scope => !conductorOptInScopes.includes(scope)) };
+  return { ...conductor, projectId: project, ...unavailable };
 }
 const adapterEnvName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u, 'invalid environment variable name');
 // reject whitespace-only update commands without normalizing meaningful bytes
@@ -146,30 +145,28 @@ const remoteServer = z.object({ url: z.string(), name: serverName.optional(), ic
 const davoName = z.string().trim().min(1).max(80).refine(value => !value.includes('\0'), 'NUL is forbidden');
 const davoContext = z.string().trim().max(16_000).refine(value => !value.includes('\0'), 'NUL is forbidden');
 const davoSettingsSchema = z.object({ enabled: z.boolean(), name: davoName, context: davoContext }).strict();
-// constrain authored policy to known supported lanes
-const mcpPermissionShape = Object.fromEntries(mcpPermissionCapabilities.map(capability => [
+// the operator's cells of the caller matrix: a boolean per caller per tool, never opening a 'never' cell
+const mcpToolCellsSchema = z.object(Object.fromEntries(mcpPermissionCapabilities.map(capability => [
   capability.name,
-  z.object({ [capability.mode]: z.boolean().optional() }).strict().optional()
-])) as unknown as Record<McpCapabilityName, z.ZodTypeAny>;
-const mcpPermissionsSchema = z.object(mcpPermissionShape).strict();
+  z.object(Object.fromEntries(mcpToolCallers.map(caller => [caller, z.boolean().optional()]))).strict().superRefine((cells, context) => {
+    for (const caller of mcpToolCallers) if (cells[caller] === true && mcpCallerDefault(capability.name, caller) === 'never') context.addIssue({ code: z.ZodIssueCode.custom, path: [caller], message: `${caller} may never call ${capability.name}` });
+  }).optional()
+])) as unknown as Record<McpCapabilityName, z.ZodTypeAny>).strict();
 // default every remote surface off
 const integrationFeatures = z.object({
   enabled: z.boolean().default(false),
-  mcp: z.object({ readEnabled: z.boolean().default(true), writeEnabled: z.boolean().default(false), dangerousEnabled: z.boolean().default(false), permissions: mcpPermissionsSchema.optional() }).strict().default({}),
-  realtime: z.object({ enabled: z.boolean().default(false), name: davoName.default(defaultDavoName), context: davoContext.default(defaultDavoContext), writeToolsEnabled: z.boolean().default(false), permissions: mcpPermissionsSchema.optional() }).strict().default({}),
+  realtime: z.object({ enabled: z.boolean().default(false), name: davoName.default(defaultDavoName), context: davoContext.default(defaultDavoContext) }).strict().default({}),
   // accept legacy input while runtime derives federation from configured remotes
   multiInstance: z.object({ enabled: z.boolean().default(false) }).strict().default({})
 }).strict().default({});
 // The Conductor (ADR 0018): one always-running Sandboxed Agent in a directory Project, with the
-// console's MCP tools its scopes allow, run by any kind that can host it (`conductorKinds`).
+// console's MCP tools its column of the caller matrix allows, run by any kind that can host it (`conductorKinds`).
 const conductorSchema = z.object({
   enabled: z.boolean().default(true),
   kind: z.enum(conductorKinds),
   project: z.string().min(1).max(80),
   model: agentModel,
   effort: z.enum(conductorEfforts).optional(),
-  scopes: z.array(z.enum(conductorScopes)).max(conductorScopes.length).optional(),
-  permissions: mcpPermissionsSchema.optional(),
   // the kinds its workers may be: only Pi's sandbox is the console's own (ADR 0018)
   spawnKinds: z.array(z.enum(conductorSpawnKinds)).min(1).max(conductorSpawnKinds.length).refine(kinds => new Set(kinds).size === kinds.length, 'each kind once').default(['pi']),
   maxWorkers: z.number().int().min(1).max(16).default(4),
@@ -203,6 +200,10 @@ export const sourceSchema = z.object({
   adapters: adaptersSchema.default({}),
   sandbox: sandboxLists.optional(),
   integrations: integrationFeatures,
+  // the caller matrix: which callers may use which console tools, only where the operator differs from the default
+  mcp: z.object({ tools: mcpToolCellsSchema.default({}) }).strict().default({}),
+  // whether ordinary structured Agents get the console tools their column allows
+  agents: z.object({ enabled: z.boolean().default(false) }).strict().default({}),
   conductor: conductorSchema.optional(),
   googleCalendar: googleCalendarConfigSchema.default({}),
   // how the Review tour and the opt-in Code review run (ADR 0010); every field is optional
@@ -240,13 +241,13 @@ export type IntegrationConfig = z.output<typeof integrationFeatures>;
 export type DavoSettings = z.output<typeof davoSettingsSchema>;
 export type ScreensaverConfig = z.output<typeof screensaverSchema>;
 /**
- * The Conductor as configured: its kind, directory Project, Allowed model and Effort, MCP scopes,
+ * The Conductor as configured: its kind, directory Project, Allowed model and Effort,
  * the kinds its workers may be, and limits; `unavailable` says why its Project cannot be used now,
  * which leaves it off.
  */
-export type ConductorConfig = { kind: ConductorKind; projectId: string; unavailable?: string; model: string; effort?: string; scopes: IntegrationScope[]; permissions?: McpPermissions; spawnKinds: ConductorSpawnKind[]; maxWorkers: number; maxSelfStartedTurnsPerHour: number; scriptDeadlineMinutes: number };
+export type ConductorConfig = { kind: ConductorKind; projectId: string; unavailable?: string; model: string; effort?: string; spawnKinds: ConductorSpawnKind[]; maxWorkers: number; maxSelfStartedTurnsPerHour: number; scriptDeadlineMinutes: number };
 // launchHome is runtime-only; null means account lookup failed, omission supports legacy callers
-export type ValidatedConfig = { listen: { host: string; port: number }; name: string; icon?: string; publicOrigin: URL; remoteServers: RemoteServer[]; trustedProxyIps: Set<string>; pollIntervalMs: number; defaultAgent?: AgentKind; launchHome?: string | null; scratchDirectory?: string; editor?: string; keys?: KeysConfig; adapters: AdapterConfigs; integrations?: IntegrationConfig; conductor?: ConductorConfig; googleCalendar?: GoogleCalendarConfig; review: ResolvedReviewConfig; replySuggestions: boolean; fileOpenAction: 'preview' | 'edit'; flyoutMarkers: boolean; dynamicWorktrees: boolean; usagePace: boolean; autoDeleteSentNotes: boolean; resourceMonitoring: boolean; screensaver?: ScreensaverConfig; buttons?: ButtonSlots; projects: Project[] };
+export type ValidatedConfig = { listen: { host: string; port: number }; name: string; icon?: string; publicOrigin: URL; remoteServers: RemoteServer[]; trustedProxyIps: Set<string>; pollIntervalMs: number; defaultAgent?: AgentKind; launchHome?: string | null; scratchDirectory?: string; editor?: string; keys?: KeysConfig; adapters: AdapterConfigs; integrations?: IntegrationConfig; mcpTools: McpToolCells; agentsEnabled: boolean; conductor?: ConductorConfig; googleCalendar?: GoogleCalendarConfig; review: ResolvedReviewConfig; replySuggestions: boolean; fileOpenAction: 'preview' | 'edit'; flyoutMarkers: boolean; dynamicWorktrees: boolean; usagePace: boolean; autoDeleteSentNotes: boolean; resourceMonitoring: boolean; screensaver?: ScreensaverConfig; buttons?: ButtonSlots; projects: Project[] };
 // how validation surfaces non-fatal facts: `warn` collects boot warnings (non-executable
 // programs, a crossed OMX/Codex program); `checkExecutables` runs the boot X_OK probe
 // and is skipped under the host bridge, where `program` is a host path the container
@@ -575,5 +576,5 @@ export async function validateConfig(input: unknown, options: ValidateConfigOpti
   }
   // retain disabled source configuration without exposing a running Conductor or its tools
   const conductor = parsed.conductor === undefined || parsed.conductor.enabled === false ? undefined : conductorConfig(parsed.conductor, projects, adapters);
-  return { listen: { host: parsed.listen.host, port: parsed.listen.port }, name: parsed.name, ...(parsed.icon === undefined ? {} : { icon: parsed.icon }), publicOrigin, remoteServers, trustedProxyIps: new Set(parsed.proxy.trustedSourceIps), pollIntervalMs: parsed.tmux.pollIntervalMs, ...(parsed.defaultAgent === undefined ? {} : { defaultAgent: parsed.defaultAgent }), launchHome: launchHome ?? null, ...(parsed.scratchDirectory === undefined ? {} : { scratchDirectory: resolve(parsed.scratchDirectory) }), ...(parsed.editor === undefined ? {} : { editor: parsed.editor }), ...(keys === undefined ? {} : { keys }), adapters, integrations: integrationConfigForRemotes(parsed.integrations, remoteServers), ...(conductor === undefined ? {} : { conductor }), googleCalendar: parsed.googleCalendar, review, replySuggestions: parsed.replySuggestions, fileOpenAction: parsed.fileOpenAction, flyoutMarkers: parsed.flyoutMarkers, dynamicWorktrees: parsed.dynamicWorktrees, usagePace: parsed.usagePace, autoDeleteSentNotes: parsed.autoDeleteSentNotes, resourceMonitoring: parsed.resourceMonitoring, screensaver: parsed.screensaver, buttons: parsed.buttons, projects };
+  return { listen: { host: parsed.listen.host, port: parsed.listen.port }, name: parsed.name, ...(parsed.icon === undefined ? {} : { icon: parsed.icon }), publicOrigin, remoteServers, trustedProxyIps: new Set(parsed.proxy.trustedSourceIps), pollIntervalMs: parsed.tmux.pollIntervalMs, ...(parsed.defaultAgent === undefined ? {} : { defaultAgent: parsed.defaultAgent }), launchHome: launchHome ?? null, ...(parsed.scratchDirectory === undefined ? {} : { scratchDirectory: resolve(parsed.scratchDirectory) }), ...(parsed.editor === undefined ? {} : { editor: parsed.editor }), ...(keys === undefined ? {} : { keys }), adapters, integrations: integrationConfigForRemotes(parsed.integrations, remoteServers), mcpTools: parsed.mcp.tools as McpToolCells, agentsEnabled: parsed.agents.enabled, ...(conductor === undefined ? {} : { conductor }), googleCalendar: parsed.googleCalendar, review, replySuggestions: parsed.replySuggestions, fileOpenAction: parsed.fileOpenAction, flyoutMarkers: parsed.flyoutMarkers, dynamicWorktrees: parsed.dynamicWorktrees, usagePace: parsed.usagePace, autoDeleteSentNotes: parsed.autoDeleteSentNotes, resourceMonitoring: parsed.resourceMonitoring, screensaver: parsed.screensaver, buttons: parsed.buttons, projects };
 }

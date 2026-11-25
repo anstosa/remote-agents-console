@@ -198,7 +198,8 @@ export function protectedPath(path: string[]): boolean {
 // distinguish saved-only and existing live settings
 export function appApply(path: string[]): SettingsApply {
   // do not invent readers for dormant accepted fields
-  if (path[0] === 'proxy') return 'saved-only';
+  // `agents.enabled` has no reader until structured Agents get the Agent principal
+  if (path[0] === 'proxy' || path[0] === 'agents') return 'saved-only';
   // preserve the established live paths
   if (path.length === 1 && (path[0] === 'name' || path[0] === 'defaultAgent') || path[0] === 'integrations' && path[1] === 'realtime' && ['enabled', 'name', 'context'].includes(path[2] ?? '')) return 'live';
   return 'rac-restart';

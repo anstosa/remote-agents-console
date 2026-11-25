@@ -21,13 +21,12 @@ async function fixture(input: { activity?: IntegrationToolActivity; audit?: (eve
   let reads = 0;
   const config: IntegrationConfig = {
     enabled: true,
-    mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false, ...(input.delegate ? { permissions: { delegate_request: { write: true } } } : {}) },
-    realtime: { enabled: true, name: 'Davo', context: '', writeToolsEnabled: true },
+    realtime: { enabled: true, name: 'Davo', context: '' },
     multiInstance: { enabled: false }
   };
   const orchestration = { listWorktrees: async () => { reads += 1; return { ok: true as const, version: 'v1' as const, value: [] }; } };
   const control = new IntegrationControlService(() => 'owner');
-  const credential = control.startVoiceLease('owner', 'voice_gateway_activity_123456789', ['status:read', 'files:write'])!;
+  const credential = control.startVoiceLease('owner', 'voice_gateway_activity_123456789')!;
   const delegate = developerTool({
     name: 'delegate_request', title: 'delegate_request', description: 'delegate_request', risk: 'write', audiences: ['realtime'], requiredScopes: ['files:write'], idempotency: 'domain_cursor',
     schema: z.object({}).strict(), inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
@@ -36,6 +35,7 @@ async function fixture(input: { activity?: IntegrationToolActivity; audit?: (eve
   });
   const gateway = new IntegrationGateway({
     config,
+    ...(input.delegate ? { tools: { delegate_request: { davo: true } } } : {}),
     instanceId: 'https://rac.example',
     orchestration: orchestration as never,
     policy: new IntegrationPolicyService(join(directory, 'policy.json')),
@@ -44,7 +44,7 @@ async function fixture(input: { activity?: IntegrationToolActivity; audit?: (eve
     ...(input.activity === undefined ? {} : { activity: input.activity }),
     ...(input.delegate ? { developerTools: () => [delegate] } : {})
   });
-  const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: credential.stableOwnerKey, stableOwnerKey: credential.stableOwnerKey, leaseKey: credential.leaseKey, audience: 'https://rac.example/mcp', scopes: ['status:read', 'files:write'] };
+  const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: credential.stableOwnerKey, stableOwnerKey: credential.stableOwnerKey, leaseKey: credential.leaseKey, audience: 'https://rac.example/mcp' };
   return { gateway, realtime, control, reads: () => reads };
 }
 

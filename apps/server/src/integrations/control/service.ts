@@ -1,12 +1,11 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
-import type { IntegrationPrincipal, InternalIntegrationScope } from '../auth/index.js';
+import type { IntegrationPrincipal } from '../auth/index.js';
 
 const defaultVoiceLeaseMs = 25_000;
 const maximumBearerRecords = 64;
-const defaultRealtimeScopes: InternalIntegrationScope[] = ['status:read', 'logs:read', 'files:read', 'github:read'];
 
 type VoiceLease = { browserSessionId: string; voiceSessionId: string; stableOwnerKey: string; leaseKey: string; startedAt: number; expiresAt: number };
-type BearerRecord = VoiceLease & { digest: Buffer; scopes: InternalIntegrationScope[] };
+type BearerRecord = VoiceLease & { digest: Buffer };
 
 export type RealtimeLeaseCredential = { bearer: string; stableOwnerKey: string; leaseKey: string; expiresAt: number };
 export type ExternalControlSnapshot = { voiceActive: boolean; startedAt?: string; expiresAt?: string };
@@ -31,13 +30,13 @@ export class IntegrationControlService {
   }
 
   // start voice mode and mint one exact per-lease MCP bearer
-  startVoiceLease(browserSessionId: string, voiceSessionId: string, scopes: readonly InternalIntegrationScope[] = defaultRealtimeScopes): RealtimeLeaseCredential | undefined {
+  startVoiceLease(browserSessionId: string, voiceSessionId: string): RealtimeLeaseCredential | undefined {
     const voice = this.start(browserSessionId, voiceSessionId);
     // refuse stale browser or stopped voice sessions
     if (voice === undefined) return undefined;
     const bearer = randomBytes(32).toString('base64url');
     const digest = bearerDigest(bearer);
-    this.bearers.set(digest.toString('base64url'), { ...voice, digest, scopes: [...new Set(scopes)] });
+    this.bearers.set(digest.toString('base64url'), { ...voice, digest });
     this.prune();
     return { bearer, stableOwnerKey: voice.stableOwnerKey, leaseKey: voice.leaseKey, expiresAt: voice.expiresAt };
   }
@@ -101,7 +100,7 @@ export class IntegrationControlService {
       this.voice = undefined;
       return undefined;
     }
-    return { authentication: 'realtime', subjectId: found.stableOwnerKey, stableOwnerKey: found.stableOwnerKey, leaseKey: found.leaseKey, audience: 'realtime', scopes: [...found.scopes], expiresAt: found.expiresAt };
+    return { authentication: 'realtime', subjectId: found.stableOwnerKey, stableOwnerKey: found.stableOwnerKey, leaseKey: found.leaseKey, audience: 'realtime', expiresAt: found.expiresAt };
   }
 
   // authorize one mutation against the current exact lease when supplied

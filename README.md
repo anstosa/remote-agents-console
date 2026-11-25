@@ -243,8 +243,9 @@ application accepts. See the [review contracts](apps/server/src/review-tour/cont
 
 Remote MCP and Realtime voice expose the same typed orchestration operations
 instead of introducing separate execution backends. The shared gateway validates
-tool arguments, exact scopes, deployment feature gates, mutation authorization,
-and idempotency request IDs, and produces redacted audit records. Integrations are
+tool arguments, one caller matrix deciding which caller may use which tool, OAuth
+scopes, mutation authorization, and idempotency request IDs, and produces
+redacted audit records. Integrations are
 optional and disabled by default; they do not expose an arbitrary shell or raw
 terminal-input tool.
 

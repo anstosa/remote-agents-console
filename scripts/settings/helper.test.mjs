@@ -1009,7 +1009,8 @@ function migratedAppBoot(port, fromHash, toHash, overrides = {}) {
   };
 }
 
-test("replacement proof records an attested app migration as effective", async () => {
+// each configuration-only migration the server attests
+for (const kind of ["push-to-buttons-v1", "caller-matrix-v1"]) test(`replacement proof records an attested ${kind} app migration as effective`, async () => {
   const current = fixture();
   const fromHash = sha256(readFileSync(current.app));
   const migrated = Buffer.from('{"name":"before","buttons":[]}\n');
@@ -1033,7 +1034,7 @@ test("replacement proof records an attested app migration as effective", async (
         // publish the migrated bytes with the replacement boot
         if (args.includes("restart")) {
           atomicWriteFile(current.app, migrated, 0o600);
-          atomicWriteFile(resolve(current.controlRoot, "boot.json"), `${JSON.stringify(migratedAppBoot(address.port, fromHash, toHash))}\n`, 0o600);
+          atomicWriteFile(resolve(current.controlRoot, "boot.json"), `${JSON.stringify(migratedAppBoot(address.port, fromHash, toHash, { sourceMigrations: { app: { kind, fromHash, toHash } } }))}\n`, 0o600);
         }
         return { code: 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
       }

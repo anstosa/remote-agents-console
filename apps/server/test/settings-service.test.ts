@@ -1063,7 +1063,7 @@ describe('settings save and validation', () => {
   it('saves voice and environment together before applying voice live', async () => {
     const davo = vi.fn();
     const current = await fixture({
-      app: { publicOrigin: 'https://agents.example.com', integrations: { realtime: { enabled: false, name: 'Davo', context: 'Before', writeToolsEnabled: false } } },
+      app: { publicOrigin: 'https://agents.example.com', integrations: { realtime: { enabled: false, name: 'Davo', context: 'Before' } } },
       live: { name: vi.fn(), defaultAgent: vi.fn(), davo }
     });
     await establishEffective(current);
@@ -1073,14 +1073,14 @@ describe('settings save and validation', () => {
         { op: 'set', path: ['integrations', 'realtime', 'enabled'], value: true },
         { op: 'set', path: ['integrations', 'realtime', 'name'], value: 'Riley' },
         { op: 'set', path: ['integrations', 'realtime', 'context'], value: 'After' },
-        { op: 'set', path: ['integrations', 'realtime', 'writeToolsEnabled'], value: true }
+        { op: 'set', path: ['mcp', 'tools', 'delegate_request'], value: { davo: true } }
       ] },
       { sourceId: 'env', revisionId: source(snapshot, 'env').revisionId, patches: [{ op: 'set', path: ['TZ'], value: 'America/Los_Angeles' }] }
     ] }, 'controller-session');
     const commits = current.transport.records.filter(record => record.request.kind === 'commit');
     expect(commits).toHaveLength(1);
     expect(commits[0]?.request.sources?.map(candidate => candidate.id)).toEqual(['app', 'env']);
-    expect(JSON.parse(await readFile(current.appPath, 'utf8')).integrations.realtime).toEqual({ enabled: true, name: 'Riley', context: 'After', writeToolsEnabled: true });
+    expect(JSON.parse(await readFile(current.appPath, 'utf8'))).toMatchObject({ integrations: { realtime: { enabled: true, name: 'Riley', context: 'After' } }, mcp: { tools: { delegate_request: { davo: true } } } });
     expect(await readFile(current.envPath, 'utf8')).toContain("TZ='America/Los_Angeles'");
     expect(davo).toHaveBeenCalledExactlyOnceWith({ enabled: true, name: 'Riley', context: 'After' });
     expect(result.status.pending).toBe(true);

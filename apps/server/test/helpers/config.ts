@@ -17,6 +17,8 @@ export function testConfig(overrides: Partial<ValidatedConfig> = {}): ValidatedC
     trustedProxyIps: new Set(['127.0.0.1']),
     pollIntervalMs: 500,
     adapters: {},
+    mcpTools: {},
+    agentsEnabled: false,
     replySuggestions: false,
     fileOpenAction: 'edit',
     flyoutMarkers: false,

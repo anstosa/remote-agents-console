@@ -19,13 +19,15 @@ import { validateToolSchema } from '../src/integrations/mcp/legacy-output.js';
 import { IntegrationPolicyService, IntegrationPolicyWriteError } from '../src/integrations/policy/service.js';
 import { IntegrationControlService } from '../src/integrations/control/index.js';
 import type { IntegrationConfig } from '../src/config/schema.js';
-import { mcpCallerDefault, type McpPermissions } from '../src/integrations/mcp/permissions.js';
+import { mcpCallerDefault, mcpPermissionCapabilities, type McpToolCells } from '../src/integrations/mcp/permissions.js';
 
 const principal: IntegrationPrincipal = { authentication: 'oauth', subjectId: 'user', clientId: 'chatgpt', audience: 'https://agents.example.com/mcp', scopes: ['status:read', 'prompts:write'] };
-const config: IntegrationConfig = { enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false }, realtime: { enabled: true, name: 'Davo', context: '', writeToolsEnabled: true }, multiInstance: { enabled: true } };
+const config: IntegrationConfig = { enabled: true, realtime: { enabled: true, name: 'Davo', context: '' }, multiInstance: { enabled: true } };
+// the fixture's caller matrix: ChatGPT may also make its ordinary writes, and Davo relay answers
+const fixtureCells: McpToolCells = { ...Object.fromEntries(mcpPermissionCapabilities.filter(tool => tool.callers.chatgpt === 'off' && tool.risk !== 'dangerous').map(tool => [tool.name, { chatgpt: true }])), relay_agent_question_answer: { davo: true } };
 
 // create one private policy-backed gateway fixture
-async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, gates: Partial<typeof config> = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, conductorPermissions?: McpPermissions) {
+async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, cells: McpToolCells = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, switches: Partial<typeof config> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'rac-gateway-'));
   let queued = 0;
   const stackActions: unknown[] = [];
@@ -48,8 +50,8 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
   const control = new IntegrationControlService(() => 'browser-session');
   control.startVoice('browser-session', 'voice-session-123456789');
   const gateway = new IntegrationGateway({
-    config: { ...config, ...gates },
-    ...(conductorPermissions === undefined ? {} : { conductorPermissions }),
+    config: { ...config, ...switches },
+    tools: { ...fixtureCells, ...cells },
     instanceId: 'https://agents.example.com',
     orchestration: orchestration as never,
     policy,
@@ -67,21 +69,24 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
 }
 
 describe('IntegrationGateway', () => {
-  // GitHub reads are the Conductor's alone, and only with the scope the operator names
-  it('offers the GitHub reads only to a Conductor holding github:read, scoped to its Places', async () => {
-    const { root, gateway, githubCalls, scopes } = await fixture();
+  // GitHub reads are the Conductor's alone, and only once the operator turns its cells on
+  it('offers the GitHub reads only to a Conductor whose cells allow them, scoped to its Places', async () => {
+    const github = ['get_github_overview', 'get_github_pull_request'];
+    const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, places: () => true };
+    const closed = await fixture();
     try {
-      const github = ['get_github_overview', 'get_github_pull_request'];
+      expect(closed.gateway.listTools(conductor).map(tool => tool.name).filter(name => github.includes(name))).toEqual([]);
+      await expect(closed.gateway.call(conductor, 'get_github_overview', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
+    } finally { await rm(closed.root, { recursive: true, force: true }); }
+    const { root, gateway, githubCalls, scopes } = await fixture(undefined, { get_github_overview: { conductor: true }, get_github_pull_request: { conductor: true } });
+    try {
       const listed = (who: IntegrationPrincipal) => gateway.listTools(who).map(tool => tool.name).filter(name => github.includes(name));
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read', 'logs:read'], places: () => true };
-      expect(listed(conductor)).toEqual([]);
-      await expect(gateway.call(conductor, 'get_github_overview', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'insufficient_scope' } } });
       // never to the operator's own integrations, whatever their scopes
-      const oauth = { ...principal, scopes: [...principal.scopes, 'github:read' as const] };
+      const oauth = { ...principal, scopes: [...principal.scopes!, 'github:read' as const] };
       expect(listed(oauth)).toEqual([]);
       await expect(gateway.call(oauth, 'get_github_overview', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
 
-      const reader = { ...conductor, scopes: [...conductor.scopes, 'github:read' as const] };
+      const reader = conductor;
       expect(gateway.listTools(reader).filter(tool => github.includes(tool.name)).map(tool => [tool.name, tool.annotations.readOnlyHint])).toEqual([['get_github_overview', true], ['get_github_pull_request', true]]);
       await expect(gateway.call(reader, 'get_github_overview', { lists: ['reviews'], waiting_only: true, limit: 5, refresh: 'cached' })).resolves.toMatchObject({ structuredContent: { ok: true } });
       await expect(gateway.call(reader, 'get_github_pull_request', { repository: 'octo/repo', number: 7, sections: ['discussion'], threads: 'all', include_outdated: true, max_body_chars: 300, max_entries: 4, max_thread_comments: 2, cursor: 'abc', refresh: 'now' })).resolves.toMatchObject({ structuredContent: { ok: true } });
@@ -104,7 +109,7 @@ describe('IntegrationGateway', () => {
   it('passes an optional Stack process name through to a stack action', async () => {
     const { root, gateway, stackActions } = await fixture();
     try {
-      const operator = { ...principal, scopes: [...principal.scopes, 'stack:operate' as const] };
+      const operator = { ...principal, scopes: [...principal.scopes!, 'stack:operate' as const] };
       await expect(gateway.call(operator, 'run_stack_action', { worktree_id: 'fern', action: 'restart', process: 'api', request_id: 'request-stack-1' })).resolves.toMatchObject({ structuredContent: { ok: true } });
       await expect(gateway.call(operator, 'run_stack_action', { worktree_id: 'fern', action: 'start', request_id: 'request-stack-2' })).resolves.toMatchObject({ structuredContent: { ok: true } });
       await expect(gateway.call(operator, 'run_stack_action', { worktree_id: 'fern', action: 'start', process: '', request_id: 'request-stack-3' })).resolves.toMatchObject({ structuredContent: { ok: false } });
@@ -153,7 +158,7 @@ describe('IntegrationGateway', () => {
     const { root, gateway, forwarded, scopes } = await fixture();
     try {
       const places = () => true;
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read'], places };
+      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, places };
       await expect(gateway.call(conductor, 'list_instances', { instance_id: 'https://peer.example.com' })).resolves.toMatchObject({ structuredContent: { error: { code: 'instance_unavailable' } } });
       expect(forwarded).toEqual([]);
       await expect(gateway.call(conductor, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { ok: true } });
@@ -164,14 +169,14 @@ describe('IntegrationGateway', () => {
   it('closes every mutation to the Conductor that is not on its list, so a tool added later stays closed', async () => {
     const { root, gateway } = await fixture();
     try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read', 'logs:read', 'prompts:write', 'agents:control', 'admin:dangerous'], places: () => true };
+      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, places: () => true };
       // a mutation the catalog has but the list does not name: neither listed nor callable
       const listed = gateway.listTools(conductor).map(tool => tool.name);
       expect(listed).toContain('queue_prompt');
       expect(listed).not.toContain('move_queued_prompt');
       await expect(gateway.call(conductor, 'move_queued_prompt', { agent_id: 'a', prompt_id: 'prompt-123456789', direction: 'earlier', request_id: 'request-move-1' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
       expect(mcpCallerDefault('some_future_tool', 'conductor')).toBe('never');
-      // the dangerous ones it may call are off by default (held to admin:dangerous by their scopes)
+      // the dangerous ones it may call are off by default
       expect(mcpCallerDefault('deactivate_agent', 'conductor')).toBe('off');
       for (const never of ['answer_agent_question', 'launch_worktree_agent', 'launch_scratch_agent']) expect(mcpCallerDefault(never, 'conductor')).toBe('never');
       // the Conductor's own tools are never offered to the operator's integrations
@@ -181,84 +186,52 @@ describe('IntegrationGateway', () => {
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 
-  it('gates Conductor mutations by its scopes and shared ceiling while deployment gates keep holding OAuth', async () => {
-    const { root, gateway, queued } = await fixture(undefined, { enabled: false, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false } });
+  // one rule for every caller: its switch, then its own cell; a Conductor holds no scopes
+  it('decides each caller by its switch and its own cell of the caller matrix', async () => {
+    const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, places: () => true };
+    const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, leaseKey: 'voice-lease' };
+    const { root, gateway, queued } = await fixture(undefined, { deactivate_agent: { conductor: true }, queue_prompt: { chatgpt: false }, list_worktrees: { davo: false } });
     try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read', 'prompts:write', 'agents:control', 'admin:dangerous'], places: () => true };
-      expect(gateway.listTools(conductor).map(tool => tool.name)).toEqual(expect.arrayContaining(['queue_prompt', 'deactivate_agent']));
+      expect(gateway.listTools(conductor).map(tool => tool.name)).toEqual(expect.arrayContaining(['queue_prompt', 'deactivate_agent', 'list_worktrees']));
       await expect(gateway.call(conductor, 'queue_prompt', { agent_id: 'a', prompt: 'Lint', request_id: 'request-gate-1' })).resolves.toMatchObject({ structuredContent: { ok: true } });
       await expect(gateway.call(conductor, 'deactivate_agent', { agent_id: 'a', request_id: 'request-gate-2' })).resolves.toMatchObject({ structuredContent: { ok: true } });
-      expect(queued()).toBe(1);
-      // without the scope, the dangerous tool is neither listed nor callable
-      const careful = { ...conductor, scopes: conductor.scopes.filter(scope => scope !== 'admin:dangerous') };
-      expect(gateway.listTools(careful).map(tool => tool.name)).not.toContain('deactivate_agent');
-      await expect(gateway.call(careful, 'deactivate_agent', { agent_id: 'a', request_id: 'request-gate-3' })).resolves.toMatchObject({ structuredContent: { error: { code: 'insufficient_scope' } } });
-    } finally { await rm(root, { recursive: true, force: true }); }
-    // an operator's OAuth client is still held to writeEnabled
-    const oauth = await fixture(undefined, { mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false } });
-    try {
-      expect(oauth.gateway.listTools(principal).map(tool => tool.name)).not.toContain('queue_prompt');
-      await expect(oauth.gateway.call(principal, 'queue_prompt', { agent_id: 'a', prompt: 'Lint', request_id: 'request-gate-4' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-    } finally { await rm(oauth.root, { recursive: true, force: true }); }
-  });
-
-  // intersect every principal with the configured ceiling
-  it('applies one shared per-tool ceiling before principal-specific authority', async () => {
-    const mcp = { ...config.mcp, permissions: { list_worktrees: { read: false }, queue_prompt: { write: false } } };
-    const { root, gateway } = await fixture(undefined, { mcp });
-    try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', audience: principal.audience, scopes: ['status:read', 'prompts:write'], places: () => true };
-      const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, scopes: ['status:read'], leaseKey: 'voice-lease' };
-      // the shared ceiling precedes oauth, realtime, and conductor exceptions
-      for (const caller of [principal, realtime, conductor]) {
-        expect(gateway.listTools(caller).map(tool => tool.name)).not.toContain('list_worktrees');
-        await expect(gateway.call(caller, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-      }
-      expect(gateway.listTools(conductor).map(tool => tool.name)).not.toContain('queue_prompt');
-      await expect(gateway.call(conductor, 'queue_prompt', { agent_id: 'agent-1', prompt: 'Never dispatch', request_id: 'request-ceiling-1' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-    } finally { await rm(root, { recursive: true, force: true }); }
-  });
-
-  // child reductions affect only their principal and cannot resurrect the shared ceiling
-  it('intersects independent Voice and Conductor preferences for listings and direct calls', async () => {
-    const gates = { realtime: { ...config.realtime, permissions: { list_worktrees: { read: false } } } };
-    const conductorPermissions = { queue_prompt: { write: false }, list_worktrees: { read: true } } satisfies McpPermissions;
-    const { root, gateway, queued } = await fixture(undefined, gates, [], undefined, conductorPermissions);
-    try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', audience: principal.audience, scopes: ['status:read', 'prompts:write'], places: () => true };
-      const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, scopes: ['status:read'], leaseKey: 'voice-lease' };
-      expect(gateway.listTools(principal).map(tool => tool.name)).toContain('list_worktrees');
-      expect(gateway.listTools(conductor).map(tool => tool.name)).toContain('list_worktrees');
+      // a cell turned off holds only its own caller, in listings and direct calls alike
+      expect(gateway.listTools(principal).map(tool => tool.name)).not.toContain('queue_prompt');
+      await expect(gateway.call(principal, 'queue_prompt', { agent_id: 'a', prompt: 'Lint', request_id: 'request-gate-3' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
       expect(gateway.listTools(realtime).map(tool => tool.name)).not.toContain('list_worktrees');
       await expect(gateway.call(realtime, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-      expect(gateway.listTools(conductor).map(tool => tool.name)).not.toContain('queue_prompt');
-      expect(gateway.listTools(principal).map(tool => tool.name)).toContain('queue_prompt');
-      await expect(gateway.call(conductor, 'queue_prompt', { agent_id: 'agent-1', prompt: 'Never dispatch', request_id: 'request-child-deny' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-      expect(queued()).toBe(0);
+      expect(gateway.listTools(principal).map(tool => tool.name)).toContain('list_worktrees');
+      expect(queued()).toBe(1);
+      // ChatGPT is still held to its token's scopes
+      const narrow = { ...principal, scopes: ['logs:read' as const] };
+      expect(gateway.listTools(narrow).map(tool => tool.name)).not.toContain('list_worktrees');
+      await expect(gateway.call(narrow, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'insufficient_scope' } } });
     } finally { await rm(root, { recursive: true, force: true }); }
-
-    const ceiling = { ...config.mcp, permissions: { list_worktrees: { read: false } } };
-    const masked = await fixture(undefined, { mcp: ceiling, realtime: { ...config.realtime, permissions: { list_worktrees: { read: true } } } }, [], undefined, { list_worktrees: { read: true } });
+    // the integrations' switch closes ChatGPT and Davo, never the Conductor; Davo's own switch closes only Davo
+    const off = await fixture(undefined, {}, [], undefined, { enabled: false });
+    const voiceOff = await fixture(undefined, {}, [], undefined, { realtime: { ...config.realtime, enabled: false } });
     try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', audience: principal.audience, scopes: ['status:read'], places: () => true };
-      const realtime: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, scopes: ['status:read'], leaseKey: 'voice-lease' };
-      for (const caller of [principal, conductor, realtime]) {
-        expect(masked.gateway.listTools(caller).map(tool => tool.name)).not.toContain('list_worktrees');
-        await expect(masked.gateway.call(caller, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-      }
-    } finally { await rm(masked.root, { recursive: true, force: true }); }
+      expect(off.gateway.listTools(principal)).toEqual([]);
+      expect(off.gateway.listTools(realtime)).toEqual([]);
+      expect(off.gateway.listTools(conductor).map(tool => tool.name)).toContain('queue_prompt');
+      expect(voiceOff.gateway.listTools(realtime)).toEqual([]);
+      expect(voiceOff.gateway.listTools(principal).map(tool => tool.name)).toContain('list_worktrees');
+    } finally {
+      await rm(off.root, { recursive: true, force: true });
+      await rm(voiceOff.root, { recursive: true, force: true });
+    }
   });
 
   // require explicit opt-in for branch-new davo capabilities
   it('keeps branch-new Davo tools off until explicitly permitted without widening their audience', async () => {
     const tool = internalTool('delegate_request', 'write');
-    const davo: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, scopes: ['files:write'], leaseKey: 'voice-lease' };
+    const davo: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'voice-1', audience: principal.audience, leaseKey: 'voice-lease' };
     const inherited = await fixture(undefined, {}, [tool]);
     try {
       expect(inherited.gateway.listTools(davo).map(item => item.name)).not.toContain('delegate_request');
       await expect(inherited.gateway.call(davo, 'delegate_request', { request_id: 'request-davo-off' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
     } finally { await rm(inherited.root, { recursive: true, force: true }); }
-    const optedIn = await fixture(undefined, { mcp: { ...config.mcp, permissions: { delegate_request: { write: true } } } }, [tool]);
+    const optedIn = await fixture(undefined, { delegate_request: { davo: true } }, [tool]);
     try {
       expect(optedIn.gateway.listTools(davo).map(item => item.name)).toContain('delegate_request');
       expect(optedIn.gateway.listTools(principal).map(item => item.name)).not.toContain('delegate_request');
@@ -270,7 +243,7 @@ describe('IntegrationGateway', () => {
     const tool = internalTool('future_tool', 'read');
     const { root, gateway } = await fixture(undefined, {}, [tool]);
     try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', audience: principal.audience, scopes: ['files:read'], places: () => true };
+      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', audience: principal.audience, places: () => true };
       expect(gateway.listTools(conductor).map(item => item.name)).not.toContain(tool.name);
       await expect(gateway.call(conductor, tool.name, {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
     } finally { await rm(root, { recursive: true, force: true }); }
@@ -360,7 +333,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
     });
     const instance = await fixture(undefined, {}, createAgentTools(operations));
     try {
-      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'agent-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read', 'files:read'], places: () => true };
+      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'agent-1', clientId: 'conductor', audience: principal.audience, places: () => true };
       const comparison = await instance.gateway.call(conductor, 'get_comparison', { agent_id: 'agent-1', mode: 'working' });
       expect(comparison.structuredContent).toMatchObject({ ok: true, data: { mode: 'working', base: 'HEAD', files: [{ path: 'src/a.ts', status: 'modified', additions: 2, deletions: 1 }], truncated: false } });
       const bases = await instance.gateway.call(conductor, 'list_merge_bases', { agent_id: 'agent-1' });
@@ -379,7 +352,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
     } });
     // exercise replay through a synthetic admitted-tool alias without exposing raw review mutation
     const tools = createAgentTools({ create_pull_request_review_draft: port }).map(tool => tool.name === 'create_pull_request_review_draft' ? { ...tool, name: 'delegate_request' } : tool);
-    const instance = await fixture(undefined, { mcp: { ...config.mcp, permissions: { delegate_request: { write: true } } } }, tools);
+    const instance = await fixture(undefined, { delegate_request: { davo: true } }, tools);
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'draft-session-123456789', ['github:write'])!;
       const davo = instance.control.authenticateRealtimeBearer(credential.bearer)!;
@@ -448,7 +421,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
     let effects = 0;
     const write = internalTool('delegate_request', 'write', async () => { effects += 1; throw new Error('/sensitive/path secret'); });
     const read = internalTool('get_agent_runtime', 'read', async () => { throw new Error('/sensitive/path secret'); });
-    const instance = await fixture(undefined, { mcp: { ...config.mcp, permissions: { delegate_request: { write: true } } } }, [write, read]);
+    const instance = await fixture(undefined, { delegate_request: { davo: true } }, [write, read]);
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'error-session-123456789', ['files:write', 'files:read'])!;
       const davo = instance.control.authenticateRealtimeBearer(credential.bearer)!;
@@ -468,7 +441,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
   it('reports unknown_outcome for an invalid mutation result without repeating its effect', async () => {
     let effects = 0;
     const tool = internalTool('delegate_request', 'write', async () => { effects += 1; return developerSuccess({ private: 'invalid result' }); });
-    const instance = await fixture(undefined, { mcp: { ...config.mcp, permissions: { delegate_request: { write: true } } } }, [tool]);
+    const instance = await fixture(undefined, { delegate_request: { davo: true } }, [tool]);
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'invalid-output-session-1234', ['files:write'])!;
       const davo = instance.control.authenticateRealtimeBearer(credential.bearer)!;
@@ -488,7 +461,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
     const instance = await fixture({ record: async event => {
       // fail only the post-effect audit receipt
       if (event.phase === 'outcome') throw new Error('audit unavailable');
-    } }, { mcp: { ...config.mcp, permissions: { bind_davo_target: { write: true } } } }, [tool]);
+    } }, { bind_davo_target: { davo: true } }, [tool]);
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'internal-id-session-123456789', ['files:write'])!;
       const davo = instance.control.authenticateRealtimeBearer(credential.bearer)!;
@@ -506,7 +479,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
   it('dispatches domain cursors without generic idempotency records', async () => {
     let calls = 0;
     const tool = internalTool('bind_davo_target', 'write', async () => { calls += 1; return developerSuccess({ accepted: true }); }, true);
-    const instance = await fixture(undefined, { mcp: { ...config.mcp, permissions: { bind_davo_target: { write: true } } } }, [tool]);
+    const instance = await fixture(undefined, { bind_davo_target: { davo: true } }, [tool]);
     instance.policy.claim = async () => { throw new Error('generic claim must not run'); };
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'domain-session-123456789', ['files:write'])!;
@@ -518,26 +491,5 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
       expect((await instance.gateway.call(davo, tool.name, {})).structuredContent.ok).toBe(false);
       expect(calls).toBe(2);
     } finally { await rm(instance.root, { recursive: true, force: true }); }
-  });
-  // enumerate independent read, write, dangerous and voice-write flags
-  it('preserves all sixteen Davo feature-gate combinations and Conductor asymmetry', async () => {
-    const tools = [internalTool('get_agent_runtime', 'read'), internalTool('spawn_agent', 'write'), internalTool('move_branch', 'dangerous')];
-    // each fixture uses its own private replay store and active lease
-    for (let flags = 0; flags < 16; flags += 1) {
-      const read = Boolean(flags & 1); const write = Boolean(flags & 2); const dangerous = Boolean(flags & 4); const voiceWrite = Boolean(flags & 8);
-      const instance = await fixture(undefined, { mcp: { readEnabled: read, writeEnabled: write, dangerousEnabled: dangerous }, realtime: { ...config.realtime, writeToolsEnabled: voiceWrite } }, tools);
-      try {
-        const davo: IntegrationPrincipal = { authentication: 'realtime', subjectId: 'owner', leaseKey: 'lease', audience: principal.audience, scopes: ['files:read', 'files:write', 'agents:control', 'admin:dangerous'] };
-        const names = instance.gateway.listTools(davo).map(tool => tool.name);
-        expect(names.includes('get_agent_runtime')).toBe(read);
-        expect(names.includes('spawn_agent')).toBe(false);
-        expect(names.includes('move_branch')).toBe(false);
-        const conductor: IntegrationPrincipal = { ...davo, authentication: 'conductor' };
-        const conductorNames = instance.gateway.listTools(conductor).map(tool => tool.name);
-        expect(conductorNames.includes('get_agent_runtime')).toBe(read);
-        expect(conductorNames.includes('spawn_agent')).toBe(true);
-        expect(conductorNames.includes('move_branch')).toBe(true);
-      } finally { await rm(instance.root, { recursive: true, force: true }); }
-    }
   });
 });

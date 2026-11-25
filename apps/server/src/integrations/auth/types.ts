@@ -25,11 +25,6 @@ export const internalIntegrationScopes = [
 
 export type InternalIntegrationScope = typeof internalIntegrationScopes[number];
 
-/** The Conductor's scopes (ADR 0018): the integrations' own, and three only it can hold. */
-export const conductorScopes = [...supportedIntegrationScopes, 'agents:spawn', 'notes:write', 'github:read', 'files:write'] as const;
-/** What a Conductor configured without `scopes` gets: everything but these, which the operator must name. */
-export const conductorOptInScopes: readonly IntegrationScope[] = ['admin:dangerous', 'github:read'];
-
 export type IntegrationScope = InternalIntegrationScope;
 // the kinds a Conductor's workers may be; only Pi's sandbox is the console's own (ADR 0018)
 export const conductorSpawnKinds = ['pi', 'claude', 'codex'] as const;
@@ -153,7 +148,8 @@ export type IntegrationPrincipal = {
   authentication: 'oauth' | 'realtime' | 'conductor';
   subjectId: string;
   audience: string;
-  scopes: IntegrationScope[];
+  /** an OAuth token's consented scopes; other callers are decided by the caller matrix alone */
+  scopes?: IntegrationScope[];
   clientId?: string;
   expiresAt?: number;
   stableOwnerKey?: string;

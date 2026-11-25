@@ -569,7 +569,7 @@ export class IntegrationAuthService {
 
   // copy only non-secret principal fields into audit context
   auditData(value: IntegrationPrincipal): IntegrationAuditData {
-    return { authentication: value.authentication, subjectId: value.subjectId, audience: value.audience, scopes: [...value.scopes], ...(value.clientId === undefined ? {} : { clientId: value.clientId }) };
+    return { authentication: value.authentication, subjectId: value.subjectId, audience: value.audience, scopes: [...value.scopes ?? []], ...(value.clientId === undefined ? {} : { clientId: value.clientId }) };
   }
 
   // issue one access token and rotating refresh token

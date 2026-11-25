@@ -8,7 +8,7 @@ import { digest, IntegrationPolicyWriteError, type IntegrationPolicyService } fr
 import { integrationTools, type IntegrationTool } from './catalog.js';
 import type { DeveloperResult, DeveloperTool } from './developer-tool.js';
 import type { FederationForwardContext } from '../federation/service.js';
-import { mcpCallerDefault, mcpPrincipalPermitted, type McpPermissions, type McpToolCaller } from './permissions.js';
+import { mcpToolAllowed, type McpToolCaller, type McpToolCells } from './permissions.js';
 
 export type ToolCallResult = { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean };
 export type IntegrationToolActivityOutcome = 'success' | 'error' | 'unknown';
@@ -16,7 +16,7 @@ export type IntegrationToolActivity = {
   start: (event: { correlationId: string; tool: string; leaseKey: string }) => Promise<string | undefined>;
   finish: (handle: string, event: { correlationId: string; tool: string; outcome: IntegrationToolActivityOutcome }) => Promise<void>;
 };
-export type IntegrationGatewayOptions = { config: IntegrationConfig; conductorPermissions?: McpPermissions; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
+export type IntegrationGatewayOptions = { config: IntegrationConfig; tools?: McpToolCells; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
 type MutationArguments = Record<string, unknown> & { request_id: string };
 // the manifest column each principal is decided by
 const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
@@ -28,7 +28,7 @@ export class IntegrationGateway {
 
   // list only tools enabled for this deployment and principal
   listTools(principal: IntegrationPrincipal): IntegrationTool[] {
-    return this.definitions(principal).filter(candidate => this.enabled(candidate, principal) && candidate.requiredScopes.every(scope => principal.scopes.includes(scope))).map(tool => ({ ...tool, annotations: { ...tool.annotations, ...(principal.authentication === 'conductor' && ['begin_file_upload', 'finalize_file_upload'].includes(tool.name) ? { destructiveHint: false } : {}), openWorldHint: tool.annotations.openWorldHint || principal.authentication !== 'conductor' && this.options.config.multiInstance.enabled } }));
+    return this.definitions(principal).filter(candidate => this.enabled(candidate, principal) && consented(candidate, principal)).map(tool => ({ ...tool, annotations: { ...tool.annotations, ...(principal.authentication === 'conductor' && ['begin_file_upload', 'finalize_file_upload'].includes(tool.name) ? { destructiveHint: false } : {}), openWorldHint: tool.annotations.openWorldHint || principal.authentication !== 'conductor' && this.options.config.multiInstance.enabled } }));
   }
 
   // select audience-specific contracts without widening the OAuth catalog
@@ -75,7 +75,7 @@ export class IntegrationGateway {
         principalHash: digest(principal.subjectId),
         clientId: principal.clientId ?? principal.authentication,
         tool: name,
-        scopes: [...principal.scopes],
+        scopes: [...principal.scopes ?? []],
         risk: definition?.risk ?? 'read',
         argumentsDigest,
         targetSummary: auditTarget(instanceId, parsed?.success ? parsed.data : rawRecord),
@@ -95,7 +95,7 @@ export class IntegrationGateway {
     if (activityUnavailable) result = errorResult('activity_unavailable', 'The operation was not run because its activity receipt could not be stored.', correlationId, true);
     else if (definition === undefined) result = errorResult('unknown_tool', 'The requested tool does not exist.', correlationId);
     else if (!this.enabled(definition, principal)) result = errorResult('tool_disabled', 'The requested tool is disabled.', correlationId);
-    else if (!definition.requiredScopes.every(scope => principal.scopes.includes(scope))) result = errorResult('insufficient_scope', 'The access token lacks a required scope.', correlationId);
+    else if (!consented(definition, principal)) result = errorResult('insufficient_scope', 'The access token lacks a required scope.', correlationId);
     else if (instanceId !== undefined && (typeof instanceId !== 'string' || instanceId.length === 0 || instanceId.length > 240 || instanceId.includes('\0'))) result = errorResult('invalid_request', 'The instance identifier is invalid.', correlationId);
     else if (parsed === undefined || !parsed.success) result = errorResult('invalid_request', 'The tool arguments are invalid.', correlationId);
     // the Conductor, and any principal held to Places, acts on its own console only
@@ -204,23 +204,13 @@ export class IntegrationGateway {
     return this.options.control.authorizeMutation(leaseKey);
   }
 
-  // the manifest decides who may call a tool at all; the ceiling, the principal's reduction and the
-  // deployment gates then hold it, and the scopes are checked beside this
+  // one rule for every caller: its switch is on and its cell of the caller matrix allows the tool;
+  // ChatGPT's OAuth scopes are checked beside this
   private enabled(definition: IntegrationTool, principal: IntegrationPrincipal): boolean {
-    const mode = definition.risk === 'read' ? 'read' : 'write';
-    const reduction = principal.authentication === 'conductor' ? this.options.conductorPermissions : principal.authentication === 'realtime' ? this.options.config.realtime.permissions : undefined;
-    if (mcpCallerDefault(definition.name, principalCaller[principal.authentication]) === 'never') return false;
-    if (!mcpPrincipalPermitted(this.options.config.mcp.permissions, reduction, definition.name, mode)) return false;
-    // the Conductor has its own parent gate (its configuration), independent of the integrations'
-    if (principal.authentication !== 'conductor' && !this.options.config.enabled) return false;
-    // Realtime mutation visibility also requires its own write-tools opt-in
-    if (principal.authentication === 'realtime' && (!this.options.config.realtime.enabled || definition.risk !== 'read' && !this.options.config.realtime.writeToolsEnabled)) return false;
-    // apply read-only deployment policy
-    if (definition.feature === 'read') return this.options.config.mcp.readEnabled;
-    if (principal.authentication === 'conductor') return true;
-    // apply ordinary write deployment policy
-    if (definition.feature === 'write') return this.options.config.mcp.writeEnabled;
-    return this.options.config.mcp.dangerousEnabled;
+    const caller = principalCaller[principal.authentication];
+    // the Conductor's switch is its configuration, without which it holds no principal
+    const on = caller === 'conductor' || this.options.config.enabled && (caller === 'chatgpt' || this.options.config.realtime.enabled);
+    return on && mcpToolAllowed(this.options.tools, definition.name, caller);
   }
 
   // validate actual output against the same contract advertised for this audience
@@ -391,4 +381,9 @@ function stableJson(value: unknown): string {
   // normalize plain objects recursively
   if (value !== null && typeof value === 'object') return `{${Object.entries(value as Record<string, unknown>).sort(([left], [right]) => left.localeCompare(right)).map(([key, entry]) => `${JSON.stringify(key)}:${stableJson(entry)}`).join(',')}}`;
   return JSON.stringify(value) ?? 'null';
+}
+
+// OAuth scopes are the operator's consent for one token, and limit only ChatGPT
+function consented(definition: IntegrationTool, principal: IntegrationPrincipal): boolean {
+  return principal.authentication !== 'oauth' || definition.requiredScopes.every(scope => principal.scopes?.includes(scope) === true);
 }

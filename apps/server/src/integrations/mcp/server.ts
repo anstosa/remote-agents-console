@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import type { IntegrationAuthService, IntegrationPrincipal, IntegrationScope, OAuthResult } from '../auth/index.js';
+import type { IntegrationAuthService, IntegrationPrincipal, OAuthResult } from '../auth/index.js';
 import type { IntegrationGateway } from './gateway.js';
 import { digest } from '../policy/service.js';
 
@@ -15,7 +15,6 @@ export type McpServerOptions = {
   publicOrigin: string;
   auth?: IntegrationAuthService;
   gateway: IntegrationGateway;
-  realtimeScopes: IntegrationScope[];
   conductor?: { prefix: string; authenticate(token: string): Promise<IntegrationPrincipal | undefined> };
 };
 type Authenticated = OAuthResult<IntegrationPrincipal> | { ok: false; conductor: true };
@@ -59,7 +58,7 @@ export function registerMcpServer(options: McpServerOptions): void {
     const token = conductorToken(request);
     const authenticated: Authenticated = token !== undefined
       ? await options.conductor!.authenticate(token).then(principal => principal === undefined ? { ok: false as const, conductor: true as const } : { ok: true as const, value: principal })
-      : await authenticate(request, options.auth, resource, options.realtimeScopes);
+      : await authenticate(request, options.auth, resource);
     // a Conductor token that is not (or no longer) its process's is refused without the OAuth challenge
     if (!authenticated.ok && 'conductor' in authenticated) return reply.code(401).send({ error: 'invalid_token', error_description: 'the Conductor token is not valid' });
     // challenge every other unauthenticated MCP request
@@ -77,7 +76,7 @@ export function registerMcpServer(options: McpServerOptions): void {
 }
 
 // authenticate OAuth or the isolated Realtime credential
-async function authenticate(request: FastifyRequest, auth: IntegrationAuthService | undefined, resource: string, realtimeScopes: IntegrationScope[]): Promise<OAuthResult<IntegrationPrincipal>> {
+async function authenticate(request: FastifyRequest, auth: IntegrationAuthService | undefined, resource: string): Promise<OAuthResult<IntegrationPrincipal>> {
   const token = bearer(request);
   // require one bearer credential
   if (token === undefined) return { ok: false, error: 'invalid_token', error_description: 'bearer access token is required', status: 401 };
@@ -86,8 +85,7 @@ async function authenticate(request: FastifyRequest, auth: IntegrationAuthServic
   // prefer ordinary OAuth principals
   if (oauth.ok) return oauth;
   const realtime = auth.authenticateRealtimeToken(token);
-  // restrict the static credential to configured Realtime scopes
-  if (realtime.ok) return { ok: true, value: { ...realtime.value, audience: resource, scopes: [...realtimeScopes] } };
+  if (realtime.ok) return { ok: true, value: { ...realtime.value, audience: resource } };
   return oauth;
 }
 

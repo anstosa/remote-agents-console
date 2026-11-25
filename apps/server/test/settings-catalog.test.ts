@@ -8,7 +8,7 @@ import { environment, envKey, partitionEnvironment, patchEnvironment, restoreMan
 import { applicationSettingsSchema, installationSettingsPresentationSchema, settingsSchema } from '../src/settings/schema.js';
 import { applicationHash } from '../src/settings/proof.js';
 import { installationSettingsSchema } from '../src/settings/validation.js';
-import { conductorOptInScopes, conductorScopes, conductorSpawnKinds } from '../src/integrations/auth/types.js';
+import { conductorSpawnKinds } from '../src/integrations/auth/types.js';
 
 describe('settings environment source model', () => {
   // preserve dotenv literal semantics without mutating process.env
@@ -203,6 +203,7 @@ describe('settings catalog classification', () => {
     expect(appApply(['defaultAgent'])).toBe('live');
     expect(appApply(['integrations', 'realtime', 'enabled'])).toBe('live');
     expect(appApply(['proxy', 'trustedSourceIps'])).toBe('saved-only');
+    expect(appApply(['agents', 'enabled'])).toBe('saved-only');
     expect(appApply(['remoteServers', '0', 'name'])).toBe('rac-restart');
     expect(appApply(['remoteServers', '0', 'icon'])).toBe('rac-restart');
     expect(appApply(['integrations', 'enabled'])).toBe('rac-restart');
@@ -232,8 +233,7 @@ describe('settings schema metadata', () => {
     expect(settingsSchema(z.literal('pi').optional())).toEqual({ type: 'enum', options: ['pi'], optional: true });
   });
 
-  // defaulted scopes describe runtime omission without granting dangerous access
-  it('describes Conductor home, model, effort and its complete fixed scope set', () => {
+  it('describes Conductor home, model, effort and worker kinds, and no scopes', () => {
     const conductor = applicationSettingsSchema().properties!.conductor!;
     expect(conductor.properties!.kind).toMatchObject({ type: 'enum', options: ['claude', 'pi'] });
     expect(conductor.properties!.kind!.description).toMatch(/ignoring your own Claude settings/u);
@@ -242,19 +242,19 @@ describe('settings schema metadata', () => {
     expect(conductor.properties!.model!.description).toMatch(/API/u);
     expect(conductor.properties!.enabled).toMatchObject({ type: 'boolean', optional: true, default: true });
     expect(conductor.properties!.effort).toMatchObject({ type: 'enum', optional: true, placeholder: 'Default' });
-    expect(conductor.properties!.scopes).toMatchObject({ type: 'array', optional: true, default: conductorScopes.filter(scope => !conductorOptInScopes.includes(scope)), items: { type: 'enum', options: [...conductorScopes] } });
-    expect(conductor.properties!.scopes!.description).toContain('additional limit');
+    expect(conductor.properties).not.toHaveProperty('scopes');
+    expect(conductor.properties).not.toHaveProperty('permissions');
     // only Pi's sandbox is the console's guarantee; the others are the operator's to configure
     expect(conductor.properties!.spawnKinds).toMatchObject({ type: 'array', default: ['pi'], items: { type: 'enum', options: [...conductorSpawnKinds] } });
     expect(conductor.properties!.spawnKinds!.description).toMatch(/Only Sandboxed Pi workers carry the console’s sandbox guarantee/u);
     expect(Object.hasOwn(conductor.properties!.effort!, 'default')).toBe(false);
     expect(conductor.default).toBeUndefined();
-    // presentation defaults must not become authored permissions or effort
+    // presentation defaults must not become an authored effort
     const input = { kind: 'pi', project: 'home', model: 'openai/gpt-6.1-sol' };
     const parsed = sourceSchema.parse({ publicOrigin: 'https://agents.example.com', conductor: input }).conductor;
     expect(parsed).not.toHaveProperty('scopes');
     expect(parsed).not.toHaveProperty('effort');
-    expect(sourceSchema.parse({ publicOrigin: 'https://agents.example.com', conductor: { ...input, scopes: [] } }).conductor?.scopes).toEqual([]);
+    expect(() => sourceSchema.parse({ publicOrigin: 'https://agents.example.com', conductor: { ...input, scopes: [] } })).toThrow(/scopes/u);
   });
 
   // describe every nested application configuration category from the runtime schema
@@ -271,7 +271,7 @@ describe('settings schema metadata', () => {
     expect(schema.properties?.adapters?.properties?.codex?.properties?.updates?.properties).toMatchObject({ current: { type: 'string' }, latest: { type: 'string' }, run: { type: 'string' } });
     expect(schema.properties?.projects).toMatchObject({ type: 'array', optional: true });
     expect(schema.properties?.projects?.items?.properties?.commands?.properties?.processes?.items?.type).toBe('union');
-    expect(schema.properties?.integrations?.properties?.realtime?.properties).toMatchObject({ enabled: expect.any(Object), name: expect.any(Object), context: expect.any(Object), writeToolsEnabled: expect.any(Object) });
+    expect(Object.keys(schema.properties?.integrations?.properties?.realtime?.properties ?? {})).toEqual(['enabled', 'name', 'context']);
     expect(applicationSettingsSchema().properties?.integrations?.properties?.multiInstance).toBeUndefined();
     expect(applicationSettingsSchema().properties?.remoteServers?.items?.properties).not.toHaveProperty('icon');
     expect(schema.properties?.keys).toMatchObject({ type: 'json', optional: true });
@@ -395,26 +395,25 @@ describe('settings schema metadata', () => {
   // keep acronym display copy separate from authored identities
   it('capitalizes MCP and OMX presentation labels without changing their canonical keys or enum values', () => {
     const schema = applicationSettingsSchema();
-    const mcp = schema.properties!.integrations!.properties!.mcp!;
+    const mcp = schema.properties!.mcp!;
     expect(mcp.label).toBe('MCP');
-    expect(mcp.description).toContain('maximum capabilities');
-    const permissions = mcp.properties!.permissions!;
-    expect(Object.keys(permissions.properties!)).toHaveLength(135);
-    expect(permissions.properties!.list_agents!.properties).toEqual({ read: expect.objectContaining({ label: 'Read', default: true }) });
-    expect(permissions.properties!.delegate_request!.properties).toEqual({ write: expect.objectContaining({ label: 'Write', default: false }) });
-    expect(permissions.properties!.list_agents!.properties).not.toHaveProperty('write');
-    expect(permissions.properties!.delegate_request!.properties).not.toHaveProperty('read');
-    // child surfaces inherit allowed MCP operations without authoring defaults
-    for (const child of [schema.properties!.integrations!.properties!.realtime!.properties!.permissions!, schema.properties!.conductor!.properties!.permissions!]) {
-      expect(Object.keys(child.properties!)).toHaveLength(135);
-      expect(child.properties!.list_agents!.properties).toEqual({ read: expect.objectContaining({ label: 'Read', default: true }) });
-      expect(child.properties!.delegate_request!.properties).toEqual({ write: expect.objectContaining({ label: 'Write', default: true }) });
-    }
+    expect(schema.properties!.integrations!.properties).not.toHaveProperty('mcp');
+    // one cell per caller per tool, each defaulting to the manifest
+    const tools = mcp.properties!.tools!;
+    expect(Object.keys(tools.properties!)).toHaveLength(135);
+    expect(tools.properties!.list_agents).toMatchObject({ label: 'List agents' });
+    expect(tools.properties!.run_stack_action!.properties).toEqual({
+      chatgpt: expect.objectContaining({ type: 'boolean', default: false }),
+      davo: expect.objectContaining({ type: 'boolean', default: false }),
+      conductor: expect.objectContaining({ type: 'boolean', default: true }),
+      agents: expect.objectContaining({ type: 'boolean', default: false })
+    });
+    expect(schema.properties!.agents!.properties!.enabled).toMatchObject({ type: 'boolean', default: false, label: 'Agents use console tools' });
     expect(schema.properties!.adapters!.properties!.omx!.label).toBe('OMX');
     expect(schema.properties!.defaultAgent!.options).toContain('omx');
     expect(schema.properties!.defaultAgent!.options).not.toContain('OMX');
     expect(schema.properties!.adapters!.properties).not.toHaveProperty('OMX');
-    expect(schema.properties!.integrations!.properties).not.toHaveProperty('MCP');
+    expect(schema.properties).not.toHaveProperty('MCP');
   });
 
   // retain review labels and required custom preset validation metadata

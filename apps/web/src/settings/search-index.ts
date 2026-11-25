@@ -63,6 +63,8 @@ const applicationDedicatedPaths = new Set([
   'proxy',
   'integrations.multiInstance',
   'integrations.mcp',
+  'mcp',
+  'agents',
   'integrations.realtime'
 ]);
 

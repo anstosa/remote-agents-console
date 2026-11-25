@@ -172,7 +172,7 @@ async function consoleWith(fake: ReturnType<typeof fakeAgent>, options: { report
   const project = testProject({ path: join(root, 'repo'), ...options.project });
   const home = join(root, 'home');
   const allowed = options.allowedModels ?? (options.conductor === undefined ? [] : [{ model: 'openai/gpt-5.6' }]);
-  const conductor: ConductorConfig | undefined = options.conductor === undefined ? undefined : { kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', scopes: ['status:read', 'logs:read', 'files:read', 'prompts:write', 'agents:control', 'stack:operate', 'review:write', 'agents:spawn', 'notes:write'], spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10, ...options.conductor };
+  const conductor: ConductorConfig | undefined = options.conductor === undefined ? undefined : { kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10, ...options.conductor };
   if (conductor !== undefined) await mkdir(home);
   const config = testConfig({ scratchDirectory: root, projects: [project, ...(conductor === undefined ? [] : [testProject({ id: 'home', label: 'Conductor', path: home, identity: home, mode: 'directory' })])], adapters: { pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, ...(options.allowedModels === undefined && conductor === undefined ? {} : { allowedModels: allowed }) } }, ...(conductor === undefined ? {} : { conductor }), ...options.config });
   const worktreeStore = new WorktreeLaunchStore({ file: join(root, 'worktrees.json') });
@@ -436,7 +436,7 @@ describe('a structured Agent over HTTP', () => {
     vi.stubEnv('RAC_REALTIME_MCP_TOKEN', '');
     await integrationFiles();
     const fake = fakeAgent();
-    const { app, headers } = await consoleWith(fake, { config: { integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: false } } } });
+    const { app, headers } = await consoleWith(fake, { config: { integrations: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: false } } } });
     const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
     fake.emit({ type: 'transcript', item: { id: 'm1', kind: 'message', role: 'user', text: 'Say hello' } });
     fake.emit({ type: 'transcript', item: { id: 't1', kind: 'tool', name: 'Read', summary: 'README.md', state: 'done', result: '3 lines' } });
@@ -2163,8 +2163,8 @@ describe('the Conductor', () => {
     expect(names).toEqual(expect.arrayContaining(['list_agents', 'get_agent_latest_response', 'list_worktrees']));
     // a script reads each result's data from `structuredContent`, which every tool declares
     expect(tools.body.result.tools[0].outputSchema).toMatchObject({ type: 'object', required: ['ok'] });
-    // its writes within its scopes though no integrations block enables writes, its dangerous tools
-    // only with admin:dangerous, and never another Agent's question nor an unsandboxed launch
+    // its writes though no integrations block enables writes, its dangerous tools only where the
+    // operator turns their cells on, and never another Agent's question nor an unsandboxed launch
     expect(names).toEqual(expect.arrayContaining(['queue_prompt', 'spawn_agent']));
     for (const never of ['answer_agent_question', 'launch_worktree_agent', 'launch_scratch_agent', 'deactivate_agent']) expect(names).not.toContain(never);
 
@@ -2331,10 +2331,10 @@ describe('the Conductor', () => {
     await app.close();
   });
 
-  it('reads within its scopes: tools it lacks a scope for are hidden and refused, and it reaches no other instance', async () => {
+  it('reads within its column: tools its cells turn off are hidden and refused, and it reaches no other instance', async () => {
     await integrationFiles();
     const fake = fakeAgent();
-    const { app, headers } = await consoleWith(fake, { conductor: { scopes: ['status:read'] }, config: { remoteServers: [{ url: new URL('https://peer.example.com') }], integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: true }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: true } } } });
+    const { app, headers } = await consoleWith(fake, { conductor: {}, config: { mcpTools: { get_agent_latest_response: { conductor: false } }, remoteServers: [{ url: new URL('https://peer.example.com') }], integrations: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: true } } } });
     await app.conductor.start();
     const token = fake.grants[0]!.token;
     const id = (await conductorOf(app, headers)).id;
@@ -2350,10 +2350,10 @@ describe('the Conductor', () => {
     await app.close();
   });
 
-  it('never calls another Agent\'s question or a launch, whatever its scopes', async () => {
+  it('never calls another Agent\'s question or a launch, whatever its cells say', async () => {
     await integrationFiles();
     const fake = fakeAgent();
-    const { app } = await consoleWith(fake, { conductor: { scopes: ['status:read', 'logs:read', 'files:read', 'prompts:write', 'agents:control', 'stack:operate', 'review:write', 'admin:dangerous'] }, config: { integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: true }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: false } } } });
+    const { app } = await consoleWith(fake, { conductor: {}, config: { mcpTools: { answer_agent_question: { conductor: true }, launch_worktree_agent: { conductor: true } } as never, integrations: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: false } } } });
     await app.conductor.start();
     const token = fake.grants[0]!.token;
     for (const [name, args] of [['answer_agent_question', { agent_id: 'a', question_id: 'q'.repeat(22), index: 0 }], ['launch_worktree_agent', { worktree_id: 'w' }], ['launch_scratch_agent', {}]] as const) {
@@ -2369,7 +2369,7 @@ describe('the Conductor', () => {
     const secret = Buffer.alloc(32, 9).toString('base64url');
     vi.stubEnv('RAC_SESSION_SECRET', secret);
     vi.stubEnv('RAC_REALTIME_MCP_TOKEN', '');
-    const { app } = await consoleWith(fake, { conductor: {}, config: { integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: false } } } });
+    const { app } = await consoleWith(fake, { conductor: {}, config: { integrations: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: false } } } });
     await app.conductor.start();
     const statuses: number[] = [];
     for (let call = 0; call < 121; call += 1) statuses.push((await mcp(app, fake.grants[0]!.token, 'tools/call', { name: 'list_agents', arguments: {} })).status);
@@ -2435,7 +2435,7 @@ describe('the Conductor', () => {
 
 
 describe('the Conductor\'s dispatches', () => {
-  const writable = { integrations: { enabled: false, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: false } } };
+  const writable = { integrations: { enabled: false, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: false } } };
   // a console whose Conductor is live, with MCP write tools enabled; `call` runs one of its tools
   // and answers the result's structured content
   async function conducting(fake: ReturnType<typeof fakeAgent>, options: { conductor?: Partial<ConductorConfig>; deps?: Record<string, unknown>; panes?: Partial<Pane>[]; adapters?: ValidatedConfig['adapters'] } = {}) {

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { agentToolNames, createAgentTools, type AgentToolPorts } from '../src/integrations/mcp/agent-tools.js';
 import { integrationTools } from '../src/integrations/mcp/catalog.js';
 import { createDavoTools } from '../src/integrations/mcp/davo-tools.js';
-import { mcpPermissionCapabilities, mcpPrincipalPermitted, mcpToolPermitted } from '../src/integrations/mcp/permissions.js';
+import { mcpPermissionCapabilities, mcpToolAllowed } from '../src/integrations/mcp/permissions.js';
 import { createWorkerTools, type DeveloperWorkerDependencies } from '../src/integrations/mcp/worker-tools.js';
 import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
 
@@ -32,31 +32,13 @@ describe('MCP capability permissions', () => {
     expect(new Set(tools.map(tool => tool.name))).toEqual(new Set(capabilities.keys()));
   });
 
-  // preserve the exact branch-baseline defaults
-  it('preserves the merge-base surface and defaults only branch-new Davo writes off', () => {
-    const disabled = mcpPermissionCapabilities.filter(capability => !capability.defaultEnabled).map(capability => capability.name);
-    expect(mcpPermissionCapabilities.filter(capability => capability.defaultEnabled)).toHaveLength(132);
-    expect(disabled).toEqual(['answer_davo_choice', 'bind_davo_target', 'delegate_request']);
-  });
-
-  // apply sparse overrides without granting unknown lanes
-  it('honors explicit supported flags while rejecting unknown names and opposite lanes', () => {
-    expect(mcpToolPermitted(undefined, 'list_agents', 'read')).toBe(true);
-    expect(mcpToolPermitted({ list_agents: { read: false } }, 'list_agents', 'read')).toBe(false);
-    expect(mcpToolPermitted(undefined, 'delegate_request', 'write')).toBe(false);
-    expect(mcpToolPermitted({ delegate_request: { write: true } }, 'delegate_request', 'write')).toBe(true);
-    expect(mcpToolPermitted({ list_agents: { write: true } }, 'list_agents', 'write')).toBe(false);
-    expect(mcpToolPermitted(undefined, 'future_tool', 'read')).toBe(false);
-  });
-
-  // child preferences can reduce but never widen the shared ceiling
-  it('intersects principal preferences without authoring inherited defaults', () => {
-    expect(mcpPrincipalPermitted(undefined, undefined, 'list_agents', 'read')).toBe(true);
-    expect(mcpPrincipalPermitted(undefined, { list_agents: { read: false } }, 'list_agents', 'read')).toBe(false);
-    expect(mcpPrincipalPermitted({ list_agents: { read: false } }, { list_agents: { read: true } }, 'list_agents', 'read')).toBe(false);
-    expect(mcpPrincipalPermitted({ delegate_request: { write: true } }, { delegate_request: { write: false } }, 'delegate_request', 'write')).toBe(false);
-    expect(mcpPrincipalPermitted({ delegate_request: { write: false } }, { delegate_request: { write: true } }, 'delegate_request', 'write')).toBe(false);
-    expect(mcpPrincipalPermitted(undefined, { list_agents: { write: true } }, 'list_agents', 'write')).toBe(false);
-    expect(mcpPrincipalPermitted(undefined, { future_tool: { read: true } } as never, 'future_tool', 'read')).toBe(false);
+  // a cell is the operator's choice where set, else the manifest's default, and never opens a locked one
+  it('reads one cell of the caller matrix', () => {
+    expect(mcpToolAllowed(undefined, 'list_agents', 'chatgpt')).toBe(true);
+    expect(mcpToolAllowed({ list_agents: { chatgpt: false } }, 'list_agents', 'chatgpt')).toBe(false);
+    expect(mcpToolAllowed(undefined, 'run_stack_action', 'agents')).toBe(false);
+    expect(mcpToolAllowed({ run_stack_action: { agents: true } }, 'run_stack_action', 'agents')).toBe(true);
+    expect(mcpToolAllowed({ spawn_agent: { agents: true } }, 'spawn_agent', 'agents')).toBe(false);
+    expect(mcpToolAllowed({ future_tool: { chatgpt: true } } as never, 'future_tool', 'chatgpt')).toBe(false);
   });
 });

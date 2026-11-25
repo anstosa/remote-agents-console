@@ -1,6 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import type { IntegrationControlService } from '../integrations/control/service.js';
-import type { IntegrationScope } from '../integrations/auth/index.js';
 import type { RealtimeService, RealtimeSessionContext } from '../integrations/realtime/service.js';
 import { buildLiveContext, pendingChoiceDescriptors } from './context.js';
 import { expiryForAnchor, localDateForInstant, retentionWindow } from './retention.js';
@@ -24,7 +23,6 @@ export type DavoRuntimeOptions = {
   apiKey?: string;
   mcpUrl: string;
   instanceId: string;
-  scopes: IntegrationScope[];
   allowedTools: () => string[];
   now?: () => number;
   fetch?: typeof fetch;
@@ -399,7 +397,7 @@ export class DavoRuntime {
       const closed = await this.calls.closeAll();
       // ambiguous provider cleanup blocks new authority
       if (!closed.ok) throw new Error(closed.code);
-      const credential = this.options.control.startVoiceLease(ownerId, input.voiceSessionId, this.options.scopes);
+      const credential = this.options.control.startVoiceLease(ownerId, input.voiceSessionId);
       // preserve controller and exact browser ownership
       if (credential === undefined) throw new Error('davo_voice_inactive');
       const allowedTools = this.options.allowedTools();

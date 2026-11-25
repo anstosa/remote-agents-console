@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { RemoteServer } from '../../config/schema.js';
-import { internalIntegrationScopes, supportedIntegrationScopes, type IntegrationPrincipal, type IntegrationScope, type PublicIntegrationScope } from '../auth/index.js';
+import { supportedIntegrationScopes, type IntegrationPrincipal, type PublicIntegrationScope } from '../auth/index.js';
 import type { ToolCallResult } from '../mcp/gateway.js';
 
 const delegationLifetimeMs = 15_000;
@@ -13,8 +13,9 @@ const maxPresenceBodyBytes = 4_096;
 const metadataLifetimeMs = 60_000;
 
 type OAuthAudience = { kind: 'oauth'; subject_id: string; client_id?: string; scopes: PublicIntegrationScope[]; control_lease_key?: string };
-type RealtimeAudience = { kind: 'realtime'; stable_owner_key: string; lease_key: string; lease_expires_at: number; scopes: IntegrationScope[] };
-export type FederationPayload = { version: 2; origin_instance_id: string; destination_instance_id: string; destination_epoch: string; nonce: string; issued_at: string; expires_at: string; audience: OAuthAudience | RealtimeAudience; name: string; arguments: Record<string, unknown> };
+type RealtimeAudience = { kind: 'realtime'; stable_owner_key: string; lease_key: string; lease_expires_at: number };
+// v3: the realtime audience carries no scopes; the receiver decides Davo by its own caller matrix
+export type FederationPayload = { version: 3; origin_instance_id: string; destination_instance_id: string; destination_epoch: string; nonce: string; issued_at: string; expires_at: string; audience: OAuthAudience | RealtimeAudience; name: string; arguments: Record<string, unknown> };
 export type FederationMetadataRequest = { version: 2; origin_instance_id: string; destination_instance_id: string; request_nonce: string; issued_at: string };
 export type FederationMetadataResponse = FederationMetadataRequest & { destination_epoch: string; expires_at: string };
 export type ControllerPresenceRequest = { version: 1; origin_instance_id: string; target_instance_id: string; target_epoch: string; request_nonce: string; owners: string[] };
@@ -44,7 +45,7 @@ export class FederationAdmissionService {
     return signBody(this.secret, { ...request, destination_epoch: this.destinationEpoch, issued_at: new Date(issuedAt).toISOString(), expires_at: new Date(issuedAt + 60_000).toISOString() }, issuedAt);
   }
 
-  // atomically verify and claim one v2 delegation before dispatch
+  // atomically verify and claim one v3 delegation before dispatch
   verifyDelegation(timestamp: unknown, requestSignature: unknown, value: unknown): FederationAdmissionSuccess | FederationAdmissionFailure {
     const payload = verifySignedBody(this.secret, timestamp, requestSignature, value, maxFederationBodyBytes, isFederationPayload, this.now());
     // reject malformed, unconfigured, or misdirected delegations
@@ -116,7 +117,7 @@ export function federationForwarder(remoteServers: RemoteServer[], secret: strin
     // recheck origin authority after asynchronous epoch discovery and immediately before signing
     if (context.authorize !== undefined && !context.authorize()) return undefined;
     const payload = delegation(originInstanceId, instanceId, metadata.destination_epoch, principal, name, args, context);
-    // reject audience or argument data that cannot form a v2 delegation
+    // reject audience or argument data that cannot form a v3 delegation
     if (payload === undefined) return undefined;
     const sent = await sendDelegation(server.url, secret, payload, fetcher);
     // return ordinary success or failure without a retry
@@ -139,7 +140,7 @@ function principalFromFederation(secret: string, payload: FederationPayload): In
   const stableOwnerKey = namespaceKey(secret, 'owner', payload.origin_instance_id, payload.destination_instance_id, payload.audience.stable_owner_key);
   const leaseKey = namespaceKey(secret, 'lease', payload.origin_instance_id, payload.destination_instance_id, payload.audience.lease_key);
   // namespace target artifacts while retaining only the opaque origin owner for presence
-  return { authentication: 'realtime', subjectId: stableOwnerKey, stableOwnerKey, leaseKey, expiresAt: common.expiresAt, audience: 'realtime', scopes: [...payload.audience.scopes], federated: { ...common, issuedAuthority: 'realtime-lease', originStableOwnerKey: payload.audience.stable_owner_key } };
+  return { authentication: 'realtime', subjectId: stableOwnerKey, stableOwnerKey, leaseKey, expiresAt: common.expiresAt, audience: 'realtime', federated: { ...common, issuedAuthority: 'realtime-lease', originStableOwnerKey: payload.audience.stable_owner_key } };
 }
 
 // verify a signed controller-presence response at a target
@@ -174,7 +175,7 @@ async function discoverEpoch(serverUrl: URL, secret: string, originInstanceId: s
   } catch { return undefined; }
 }
 
-// form one exact tagged v2 delegation
+// form one exact tagged v3 delegation
 function delegation(origin: string, destination: string, epoch: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext): FederationPayload | undefined {
   // reject unsafe names and non-record arguments
   if (!/^[a-z][a-z0-9_]{1,63}$/u.test(name) || args === null || Array.isArray(args)) return undefined;
@@ -184,19 +185,19 @@ function delegation(origin: string, destination: string, epoch: string, principa
   // retain only public scopes in OAuth delegations
   if (principal.authentication === 'oauth') {
     // reject internal scopes rather than silently shrinking them
-    if (!principal.scopes.every(scope => (supportedIntegrationScopes as readonly string[]).includes(scope))) return undefined;
-    audience = { kind: 'oauth', subject_id: principal.subjectId, ...(principal.clientId === undefined ? {} : { client_id: principal.clientId }), scopes: [...principal.scopes] as PublicIntegrationScope[], ...(context.controlLeaseKey === undefined ? {} : { control_lease_key: context.controlLeaseKey }) };
+    if (!(principal.scopes ?? []).every(scope => (supportedIntegrationScopes as readonly string[]).includes(scope))) return undefined;
+    audience = { kind: 'oauth', subject_id: principal.subjectId, ...(principal.clientId === undefined ? {} : { client_id: principal.clientId }), scopes: [...principal.scopes ?? []] as PublicIntegrationScope[], ...(context.controlLeaseKey === undefined ? {} : { control_lease_key: context.controlLeaseKey }) };
   } else if (principal.authentication === 'realtime') {
     const leaseExpiresAt = principal.expiresAt;
     // require server-derived stable owner, exact lease, and current lease expiry
-    if (principal.stableOwnerKey === undefined || principal.leaseKey === undefined || leaseExpiresAt === undefined || !Number.isSafeInteger(leaseExpiresAt) || leaseExpiresAt <= issuedAt || !principal.scopes.every(scope => (internalIntegrationScopes as readonly string[]).includes(scope))) return undefined;
+    if (principal.stableOwnerKey === undefined || principal.leaseKey === undefined || leaseExpiresAt === undefined || !Number.isSafeInteger(leaseExpiresAt) || leaseExpiresAt <= issuedAt) return undefined;
     expiresAt = Math.min(expiresAt, leaseExpiresAt);
-    audience = { kind: 'realtime', stable_owner_key: principal.stableOwnerKey, lease_key: principal.leaseKey, lease_expires_at: leaseExpiresAt, scopes: [...principal.scopes] };
+    audience = { kind: 'realtime', stable_owner_key: principal.stableOwnerKey, lease_key: principal.leaseKey, lease_expires_at: leaseExpiresAt };
   } else return undefined;
-  return { version: 2, origin_instance_id: origin, destination_instance_id: destination, destination_epoch: epoch, nonce: randomBytes(18).toString('base64url'), issued_at: new Date(issuedAt).toISOString(), expires_at: new Date(expiresAt).toISOString(), audience, name, arguments: args };
+  return { version: 3, origin_instance_id: origin, destination_instance_id: destination, destination_epoch: epoch, nonce: randomBytes(18).toString('base64url'), issued_at: new Date(issuedAt).toISOString(), expires_at: new Date(expiresAt).toISOString(), audience, name, arguments: args };
 }
 
-// send one signed v2 delegation
+// send one signed v3 delegation
 async function sendDelegation(serverUrl: URL, secret: string, payload: FederationPayload, fetcher: typeof fetch): Promise<{ result?: ToolCallResult; staleEpoch: boolean }> {
   const signed = signBody(secret, payload);
   try {
@@ -261,12 +262,12 @@ function isMetadataResponse(value: unknown): value is FederationMetadataResponse
   return c.version === 2 && validInstance(c.origin_instance_id) && validInstance(c.destination_instance_id) && validNonce(c.request_nonce) && validInstant(c.issued_at) && validKey(c.destination_epoch) && validInstant(c.expires_at);
 }
 
-// validate one exact v2 delegation
+// validate one exact v3 delegation
 function isFederationPayload(value: unknown): value is FederationPayload {
   // require the exact delegation keys before inspecting fields
   if (!exact(value, ['version', 'origin_instance_id', 'destination_instance_id', 'destination_epoch', 'nonce', 'issued_at', 'expires_at', 'audience', 'name', 'arguments'])) return false;
   const c = value as Record<string, unknown>;
-  return c.version === 2 && validInstance(c.origin_instance_id) && validInstance(c.destination_instance_id) && validKey(c.destination_epoch) && validNonce(c.nonce) && validInstant(c.issued_at) && validInstant(c.expires_at) && typeof c.name === 'string' && /^[a-z][a-z0-9_]{1,63}$/u.test(c.name) && c.arguments !== null && typeof c.arguments === 'object' && !Array.isArray(c.arguments) && isAudience(c.audience);
+  return c.version === 3 && validInstance(c.origin_instance_id) && validInstance(c.destination_instance_id) && validKey(c.destination_epoch) && validNonce(c.nonce) && validInstant(c.issued_at) && validInstant(c.expires_at) && typeof c.name === 'string' && /^[a-z][a-z0-9_]{1,63}$/u.test(c.name) && c.arguments !== null && typeof c.arguments === 'object' && !Array.isArray(c.arguments) && isAudience(c.audience);
 }
 
 // validate one tagged audience
@@ -277,7 +278,7 @@ function isAudience(value: unknown): value is OAuthAudience | RealtimeAudience {
   // preserve only public OAuth authority
   if (c.kind === 'oauth') return exact(c, ['kind', 'subject_id', 'scopes'], ['client_id', 'control_lease_key']) && validOpaque(c.subject_id) && (c.client_id === undefined || validOpaque(c.client_id)) && validScopes(c.scopes, supportedIntegrationScopes) && (c.control_lease_key === undefined || validKey(c.control_lease_key));
   // preserve only exact Realtime authority
-  if (c.kind === 'realtime') return exact(c, ['kind', 'stable_owner_key', 'lease_key', 'lease_expires_at', 'scopes']) && validKey(c.stable_owner_key) && validKey(c.lease_key) && Number.isSafeInteger(c.lease_expires_at) && Number(c.lease_expires_at) > 0 && validScopes(c.scopes, internalIntegrationScopes);
+  if (c.kind === 'realtime') return exact(c, ['kind', 'stable_owner_key', 'lease_key', 'lease_expires_at']) && validKey(c.stable_owner_key) && validKey(c.lease_key) && Number.isSafeInteger(c.lease_expires_at) && Number(c.lease_expires_at) > 0;
   return false;
 }
 

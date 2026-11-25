@@ -580,8 +580,8 @@ catalog for configured providers, independently of running agents, and choosing 
 model not already allowed also adds it to Pi's Allowed models in the same save.
 For Claude, Model offers Claude's Allowed models (Agents → Claude).
 Effort's **Default** uses the model's configured effort rather than
-an explicit override. Scopes are a fixed set of permission checkboxes: all are
-enabled by default except `admin:dangerous` and `github:read`, and clearing every box grants none.
+an explicit override. Which tools it may call is its column of the caller
+matrix on the MCP page.
 Worker kinds chooses which kinds of Agent it may spawn: Pi alone by default, the
 only kind that carries the console's sandbox guarantee.
 Project is the ID of its configured non-Git directory Project—its home folder
@@ -597,10 +597,10 @@ The Conductor is one always-running Pi or Claude Agent that can act on the conso
 }
 ```
 
-- `enabled` defaults to `true` for existing configurations. Set it to `false` to turn Conductor off while preserving its home, model and permissions.
+- `enabled` defaults to `true` for existing configurations. Set it to `false` to turn Conductor off while preserving its home, model and column of the caller matrix.
 - `kind` is `pi` or `claude` (see "A Claude Conductor" below). When enabled, that kind's adapter must be configured, and `model` must be one of its Allowed models (`adapters.<kind>.allowedModels`); `effort` is optional and must be one the kind takes. Changing kind starts a new Conversation: none carries over between kinds.
 - `project` names a directory Project (a folder that is not a git checkout). It is the Conductor's working folder and the only place its commands may write, and its `AGENTS.md` is your standing guidance to it. Its tab sorts first. If that folder is missing, the console still starts: the Conductor stays off and you get one push saying why.
-- `scopes` chooses what it may call, from `status:read`, `logs:read`, `files:read`, `prompts:write`, `agents:control`, `stack:operate`, `review:write`, `agents:spawn`, `notes:write`, `github:read` and `admin:dangerous` (`agents:spawn`, `notes:write` and `github:read` are the Conductor's own). The default is every scope but `admin:dangerous` and `github:read`, which you name to grant. Its tool list shows only what its scopes allow; `deactivate_agent`, `start_new_task` and `switch_pull_request` need `admin:dangerous`. It never gets `answer_agent_question`, `move_queued_prompt` or the `launch_*` tools, whatever its scopes: one Agent never consents for you, and those launches are unsandboxed. A tool added to the console later stays closed to it until it is listed for it.
+- What it may call is its column of the caller matrix (`mcp.tools`, the MCP settings page). By default it gets the console tools except the dangerous ones (`deactivate_agent`, `start_new_task`, `switch_branch`, `switch_pull_request`, `move_branch`, `move_pull_request`) and the GitHub reads (`get_github_overview`, `get_github_pull_request`), which you turn on there. It never gets `answer_agent_question`, `move_queued_prompt` or the `launch_*` tools, whatever the matrix says: one Agent never consents for you, and those launches are unsandboxed. A tool added to the console later stays closed to it until its manifest entry opens it.
 - `spawnKinds` (default `["pi"]`) names the kinds its workers may be: `pi`, `claude` and `codex`, each one configured under `adapters`. **Only Pi workers carry the console's sandbox guarantee.** A Claude or Codex worker runs under your own configuration of that agent, which the console neither sandboxes nor checks (ADR 0018): before you add one, make sure its permissions and sandbox settings restrict a worker as you want, since text the Conductor reads can steer what it asks a worker to do.
 - `maxWorkers` (default 4) caps the workers it has starting or live at once, of every kind.
 - `maxSelfStartedTurnsPerHour` (default 30) caps the Turns it did not get from you: reports, Watch events and Schedule Runs aimed at it. The excess waits in its queue, behind any prompt of yours, and you get one push that it is throttled.
@@ -610,45 +610,34 @@ The Conductor is one always-running Pi or Claude Agent that can act on the conso
 
 **Its MCP access.** At each start of its process the console mints a token, keeps only its hash, and hands it to the RAC Pi extension over Pi's RPC channel; the extension registers the console's `/mcp` (at your `publicOrigin`) with it. The token never enters a command's environment, never reaches the model and is redacted from Raw events. Commands cannot reach the endpoint anyway: the console's `publicOrigin` host and listener address are denied domains for every Pi's commands. The token stops working when the process exits or is restarted. A Claude Conductor gets its token the same way, over Claude's control protocol, and only after the console has read Claude's effective settings back and confirmed its sandbox (see below).
 
-- `/mcp` is served whenever a Conductor is configured, though the OAuth and voice parts remain off without `integrations.enabled`. Its `scopes`, optional `conductor.permissions` restrictions, and the shared `integrations.mcp.permissions` ceiling decide which capabilities it may call. `integrations.mcp.writeEnabled` and `dangerousEnabled` gate only OAuth and voice clients, while `integrations.mcp.readEnabled` (on by default) still gates Conductor reads.
+- `/mcp` is served whenever a Conductor is configured, though the OAuth and voice parts remain off without `integrations.enabled`. Its column of the caller matrix alone decides which tools it may call.
 - It acts without Davo's voice mode, has its own rate limit (120 calls a minute, counted per MCP call, so one script cannot hammer the console), and never reaches another console through federation. Every call is in the integration audit log.
 - It acts only within its scope: every configured Project, and any other Place while its Workspace exists. Worktrees and Agents elsewhere are not listed, and a call on one answers not found.
 - Its commands share every Pi's network allowlist (`sandbox` and `adapters.pi.sandbox`; for a Claude Conductor, `sandbox` and `adapters.claude.sandbox`). Since it can read across your Projects, keep that list to what you would let it send data to. The denied console hosts are names and the listener address; a wildcard you allow that resolves to the same proxy can still reach `/mcp`, where only the token admits a caller.
 - A Pi Conductor uses code mode to batch and filter console calls (a Claude Conductor calls the `mcp__rac__*` tools directly): a script calls them as `tools.mcp__rac__<tool>(args)`, and each result carries its data in `structuredContent`. Scripts get no `models` (no direct provider calls outside the Allowed models).
 
-**Shared capability permissions.** The MCP, Conductor, and Voice settings pages use
-the same grouped Read and Write controls. MCP is the maximum allowed access;
-Conductor and Voice can independently turn off capabilities within that ceiling.
-Their optional per-tool overrides are stored in `conductor.permissions` and
-`integrations.realtime.permissions`, using the same supported tool names and
-read/write lanes as `integrations.mcp.permissions`.
-
-An omitted child flag inherits MCP. A child `false` restricts that surface, while
-`true` never overrides an MCP denial. Lowering MCP masks existing child preferences
-without deleting them; restoring MCP still respects an explicit child `false`.
-Parent-disabled controls are unchecked and unavailable on both child pages.
-Turning off every Voice capability still allows audio chat with an empty MCP catalog.
+**The caller matrix.** Each tool's manifest gives every caller (ChatGPT, Davo, the Conductor and Agents) a default of on, off or never, and `mcp.tools` records only the cells you change, as `{ "<tool>": { "<caller>": true | false } }`; configuration cannot open a never cell. A caller's switch (ChatGPT's `integrations.enabled`, Davo's `integrations.realtime.enabled`, the `conductor` block, and `agents.enabled`, off by default) turns its whole column on or off. Turning off every Davo cell still allows audio chat with an empty MCP catalog.
 While talking to Davo, finish a complete request with **over**. Pauses do not send
 the request: Davo collects the speech until that final cue, then acts or replies.
 Muting or closing listening discards unfinished speech. Request and operation IDs
 are generated and tracked by RAC; the operator is never asked to provide them.
-Changes apply after saving and restarting RAC. Existing scopes, feature gates,
-audience restrictions, leases, and approval checks remain independent limits;
-these settings do not grant Voice raw execution or replace Conductor's sandbox.
+Changes apply after saving and restarting RAC. Davo's voice lease and approval
+checks remain independent of the matrix, which grants Voice no raw execution and
+does not replace Conductor's sandbox.
 
 **What it does with them.**
 
-- **`prompts:write` lets it drive your Claude and Codex Agents**, which run under their own sandboxing, not the console's (ADR 0018). The Conductor reads other Agents' answers, logs and files, so text it reads could steer what it prompts them to do, and through them what they do; a review it starts launches Claude or Codex reviewers likewise. For a hard line, leave `prompts:write` (and `review:write`) out of `scopes`.
+- **Prompting lets it drive your Claude and Codex Agents**, which run under their own sandboxing, not the console's (ADR 0018). The Conductor reads other Agents' answers, logs and files, so text it reads could steer what it prompts them to do, and through them what they do; a review it starts launches Claude or Codex reviewers likewise. For a hard line, turn its `queue_prompt` and review cells off in the caller matrix.
 - `queue_prompt` sends a prompt to another Agent and returns its `prompt_id`. The prompt shows a "from Conductor" chip in that Agent's queue and history. When the Turn it started ends, the console queues a report back to the Conductor: the target, how it ended (completed, failed, interrupted, the Agent's process exited, the prompt never went out, or the Agent is gone), the answer up to 8 KiB, and how to read the rest. Reports survive a deploy. A report is not a dispatch, so it reports nothing itself. It may list, edit and remove only the prompts it queued (one it removes is not reported), and cancel only a Turn it dispatched.
 - Questions from Agents it dispatched to still come to you. No `finished` push comes for a Turn the Conductor dispatched, or for a Turn of its own it started from a report, event or Run, unless that ends in a question.
 - `spawn_agent` launches a worker in a Worktree within its scope, of a kind in `spawnKinds` (Pi unless it asks for another), optionally on an Allowed model of that kind. A Pi worker is Sandboxed; a Claude or Codex worker opens in a new window of the Worktree's Workspace, under your configuration of that agent, is answered once it is ready for a prompt (one that is not, such as Claude asking to trust the folder, is closed), and its questions come to you. Workers get no console tools, so spawning is one level deep, and their header shows the Conductor as their origin. `close_agent` closes only its own workers; their queue becomes Notes.
 - `create_worktree` creates a Worktree in a configured Project, as the Add dialog does: a new branch (from origin's default, fetched first, unless it names a `base`), an existing local or remote branch, or an open pull request that is not from a fork, optionally recording the Issue a branch is for. It is pinned and the Project's setup command runs before the tool answers, but nothing opens in it: the Conductor spawns its workers there. It refuses a fork's pull request before fetching it, because nothing guards a fork's code once it is checked out: a Stack started there, or a Claude or Codex worker, would run it unsandboxed. It needs `agents:control`.
 - It may start, stop and restart a stack or one Stack process (never build or migrate), read a Stack process's log (`get_process_log`), and start a review, which is reported back ready or failed.
-- With `notes:write` it may create Notes in its scope. It may edit, delete and schedule only its own, which are marked "Conductor"; once you save one, it is yours. A Schedule it sets is aimed at itself.
+- It may create Notes in its scope. It may edit, delete and schedule only its own, which are marked "Conductor"; once you save one, it is yours. A Schedule it sets is aimed at itself.
 - A Schedule may target the Conductor (the target picker offers it while one runs). A Run queues the Note's text to it as a labelled "scheduled run" and is recorded `delivered`; it launches no Agent.
 - In its transcript, reports and Runs are labelled rows, and another Agent's answer inside a report is shown as plain text in a box marked untrusted.
 
-**GitHub.** With `github:read` it reads your GitHub queue from the console's GitHub cache, the same data the Overview and GitHub panel show:
+**GitHub.** With its GitHub cells turned on in the caller matrix, it reads your GitHub queue from the console's GitHub cache, the same data the Overview and GitHub panel show:
 
 - `get_github_overview`: your open pull requests, pull requests asking for your review and Issues assigned to you, with the reasons the panel shows a row may need you (someone else spoke last on a current unresolved review thread, failed checks, conflicts, changes requested on the current head, your review requested or re-requested), whether each is new to you, and the Worktrees holding each item (else its Project's main worktree). `lists`, `waiting_only`, `repository` and `limit` (20 a list by default, at most 50) narrow it.
 - `get_github_pull_request`: one pull request's summary (state, head, mergeability, checks, linked Issues, Worktrees), each check, and its reviewers by default; `sections: ["discussion"]` adds its description, review threads (unresolved ones by default), review summaries and comments, a page of entries at a time with bounded text and a `cursor` for the next page. Comment text is shown to it as untrusted.

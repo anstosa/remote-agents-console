@@ -5,12 +5,12 @@ Remote Agents exposes one typed orchestration gateway through two clients:
 - a remote MCP endpoint at `https://your-public-origin.example/mcp` for ChatGPT
 - a browser Realtime voice dialog opened from the purple **Davo** button in the server row
 
-Both paths use the same tool catalog, feature flags, exact scopes, voice-mode
-mutation gate, idempotency store, and redacted audit log. A configured Conductor
-is a third caller of the same endpoint, with its own token, scopes and rate limit
-and no voice-mode gate; see "The Conductor" in `setup.md`. They do not expose the raw
-terminal or an arbitrary shell. Integration prompts beginning with `!` are
-rejected rather than entering the console's local shell mode.
+Both paths use the same tool catalog, caller matrix, voice-mode mutation gate,
+idempotency store, and redacted audit log. A configured Conductor is a third
+caller of the same endpoint, with its own token, column of the matrix and rate
+limit and no voice-mode gate; see "The Conductor" in `setup.md`. They do not
+expose the raw terminal or an arbitrary shell. Integration prompts beginning
+with `!` are rejected rather than entering the console's local shell mode.
 
 The Conductor is Pi or Claude (`conductor.kind`). A Claude Conductor runs on
 settings the console writes, ignoring your own Claude settings, hooks, plugins,
@@ -19,29 +19,40 @@ plus `adapters.claude.sandbox`.
 
 ## Configuration
 
-Add the integration gates to the server JSON configuration:
+Turn the integrations on in the server JSON configuration, and allow any tool
+whose default you want to change in `mcp.tools`:
 
 ```json
 {
   "integrations": {
     "enabled": true,
-    "mcp": {
-      "readEnabled": true,
-      "writeEnabled": true,
-      "dangerousEnabled": false
-    },
     "realtime": {
       "enabled": true,
       "name": "Davo",
-      "context": "The caller is Ansel. Always speak with a masculine, broad Australian accent and a relaxed bogan tradie cadence.",
-      "writeToolsEnabled": true
+      "context": "The caller is Ansel. Always speak with a masculine, broad Australian accent and a relaxed bogan tradie cadence."
+    }
+  },
+  "mcp": {
+    "tools": {
+      "queue_prompt": { "chatgpt": true },
+      "delegate_request": { "davo": true }
     }
   }
 }
 ```
 
-Every integration is disabled by default. Keep `dangerousEnabled` false until
-the deployment's operational policies have been reviewed.
+Every integration is disabled by default. `integrations.enabled` is ChatGPT's
+switch (and Davo's with `integrations.realtime.enabled`). Which tools each caller
+may then use is the caller matrix: each tool's manifest gives every caller a
+default, on, off, or never, and `mcp.tools` records only the cells you change.
+By default ChatGPT and Davo get reads only, and no caller gets a dangerous tool.
+A never cell cannot be opened by configuration. The MCP settings page edits the
+matrix as one table.
+
+Configurations from before the matrix (`integrations.mcp`, `writeToolsEnabled`,
+the permission tables and `conductor.scopes`) are rewritten at boot into the
+cells that keep every caller's tools exactly as they were, with a
+`.pre-caller-matrix.bak` copy of the original.
 
 Provide writable private state paths to the server process:
 
@@ -73,7 +84,8 @@ tool forwarding.
    `https://your-public-origin.example/mcp`.
 3. Complete the Remote Agents OAuth consent page in the same browser where the
    console is signed in.
-4. Grant only the scopes needed for that connection.
+4. Grant only the scopes needed for that connection. The scopes further limit
+   that token within ChatGPT's column of the matrix.
 
 The server publishes OAuth protected-resource and authorization-server
 metadata, supports dynamic public-client registration, requires authorization
@@ -126,10 +138,10 @@ redacted for credential-shaped values before it reaches an integration client.
 
 Every tool accepts an optional `instance_id`. Omitting it targets the connected
 server. A configured remote instance is reached through a signed, timestamped
-federation request; the original OAuth bearer is never forwarded. Delegated
-scopes and the originating active-voice authorization are rechecked by the
-target gateway, which applies its own feature flags, idempotency, and audit
-policy.
+federation request; the original OAuth bearer is never forwarded. The caller's
+kind, an OAuth token's delegated scopes, and the originating active-voice
+authorization are rechecked by the target gateway, which applies its own caller
+matrix, idempotency, and audit policy.
 
 Federation is enabled automatically when an instance has at least one entry in
 `remoteServers`, and disabled when its remote-server list is empty. There is no

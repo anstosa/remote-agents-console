@@ -24,6 +24,7 @@ import {
   type ResolvedFacts,
 } from './worktrees-to-projects.js';
 import { needsPushToButtonsMigration, planPushToButtonsMigration } from './push-to-buttons.js';
+import { needsCallerMatrixMigration, planCallerMatrixMigration } from './caller-matrix.js';
 
 const execute = promisify(execFile);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
@@ -67,11 +68,13 @@ export type MigrationReport = {
   backups: string[];
   warnings: string[];
   buttons?: { defaults: boolean; projects: number };
+  /** the caller-matrix cells written in place of the old scopes, gates and permission tables */
+  callerMatrix?: { cells: number };
   sourceMigration?: ConfigSourceMigration;
 };
 
-// attest only the configuration-only buttons transition
-export type ConfigSourceMigration = { kind: 'push-to-buttons-v1'; fromHash: string; toHash: string };
+// attest only a configuration-only transition, named by its first stage
+export type ConfigSourceMigration = { kind: 'push-to-buttons-v1' | 'caller-matrix-v1'; fromHash: string; toHash: string };
 type ConfigSnapshot = { content: string; dev: number; ino: number };
 type CreatedBackup = { path: string; dev: number; ino: number };
 
@@ -159,7 +162,7 @@ async function planStore(store: Store, plan: MigrationPlan, warnings: string[], 
 }
 
 /** Resolve the raw config (or a caller-supplied one), every fact, the plan, and each store's rewrite. */
-async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; planned: PlannedStore[]; errors: string[]; buttonStage: { defaults: boolean; projects: number }; projectsLegacy: boolean }> {
+async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; planned: PlannedStore[]; errors: string[]; buttonStage: { defaults: boolean; projects: number }; matrixStage?: { cells: number }; projectsLegacy: boolean }> {
   let raw: unknown;
   if (deps.raw !== undefined) raw = deps.raw;
   else {
@@ -173,7 +176,8 @@ async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; plan
     : { newConfig: raw as Record<string, unknown>, keyMaps: { notes: {}, savedPrompts: {}, queued: {}, history: {}, reviewTours: {}, worktrees: {} }, pins: {}, labels: {}, projectsCreated: [], warnings: [], errors: [] };
   // compose push migration after worktrees become projects, then validate only the final candidate
   const buttonPlan = planPushToButtonsMigration(projectPlan.newConfig);
-  const plan: MigrationPlan = { ...projectPlan, newConfig: buttonPlan.newConfig, errors: [...projectPlan.errors, ...buttonPlan.errors] };
+  const matrixStage = needsCallerMatrixMigration(buttonPlan.newConfig) ? planCallerMatrixMigration(buttonPlan.newConfig) : undefined;
+  const plan: MigrationPlan = { ...projectPlan, newConfig: matrixStage?.newConfig ?? buttonPlan.newConfig, errors: [...projectPlan.errors, ...buttonPlan.errors, ...matrixStage?.errors ?? []] };
   const errors = [...plan.errors];
   const planned: PlannedStore[] = [];
   // button-only migration never reads or rewrites unrelated data stores
@@ -183,7 +187,7 @@ async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; plan
       if (result !== undefined) planned.push(result);
     }
   }
-  return { plan, planned, errors, buttonStage: { defaults: buttonPlan.materializedDefaults, projects: buttonPlan.migratedProjects }, projectsLegacy };
+  return { plan, planned, errors, buttonStage: { defaults: buttonPlan.materializedDefaults, projects: buttonPlan.migratedProjects }, ...(matrixStage === undefined ? {} : { matrixStage: { cells: matrixStage.cells } }), projectsLegacy };
 }
 
 // the nearest existing ancestor directory of a target, which a recursive mkdir + rename
@@ -252,11 +256,11 @@ async function writeConfig(deps: MigrationDeps, config: Record<string, unknown>,
   }
 }
 
-function buildReport(plan: MigrationPlan, planned: PlannedStore[], backups: string[], buttonStage: { defaults: boolean; projects: number }): MigrationReport {
+function buildReport(plan: MigrationPlan, planned: PlannedStore[], backups: string[], buttonStage: { defaults: boolean; projects: number }, matrixStage?: { cells: number }): MigrationReport {
   const counts: Record<string, number> = {};
   for (const entry of planned) if (entry.changed) counts[entry.store.key] = entry.count;
   const buttons = buttonStage.defaults || buttonStage.projects > 0 ? { buttons: buttonStage } : {};
-  return { projects: plan.projectsCreated, ...(plan.codexProgram === undefined ? {} : { codexProgram: plan.codexProgram }), counts, backups, warnings: plan.warnings, ...buttons };
+  return { projects: plan.projectsCreated, ...(plan.codexProgram === undefined ? {} : { codexProgram: plan.codexProgram }), counts, backups, warnings: plan.warnings, ...buttons, ...(matrixStage === undefined ? {} : { callerMatrix: matrixStage }) };
 }
 
 /**
@@ -272,7 +276,8 @@ export async function runMigration(deps: MigrationDeps): Promise<MigrationReport
   catch { throw new MigrationError([`${deps.configPath} is not valid JSON`]); }
   // plan from the same bytes whose hash and backup will be retained
   const original: ConfigSnapshot = { content, dev: identity.dev, ino: identity.ino };
-  const { plan, planned, errors, buttonStage, projectsLegacy } = await prepare({ ...deps, raw });
+  const { plan, planned, errors, buttonStage, matrixStage, projectsLegacy } = await prepare({ ...deps, raw });
+  const buttonsChanged = buttonStage.defaults || buttonStage.projects > 0;
   // schema validation of the output; a validation failure is a migration error
   if (errors.length === 0) {
     try { await validateConfig(plan.newConfig, { checkExecutables: false }); }
@@ -284,10 +289,13 @@ export async function runMigration(deps: MigrationDeps): Promise<MigrationReport
   if (unwritable.length > 0) throw new MigrationError([...unwritable, 'fix: mount it rw under Docker; or move the config somewhere writable and point RAC_CONFIG at it; or run `pnpm config:migrate` as a user who can write it']);
   // backups first (config included), then data files, then the config last
   const backups: string[] = [];
-  const configBackup = await backup(deps.configWritePath ?? deps.configPath, content, projectsLegacy ? 'projects' : 'buttons');
-  // report paths without exposing backup contents
+  const configStage = projectsLegacy ? 'projects' : buttonsChanged ? 'buttons' : 'caller-matrix';
+  const configBackup = await backup(deps.configWritePath ?? deps.configPath, content, configStage);
+  // report paths without exposing backup contents, and say when an older backup kept this run's bytes from being saved
+  const kept = (file: string, stage = 'projects') => plan.warnings.push(`${file}.pre-${stage}.bak already exists and was kept; these original bytes were not backed up`);
   if (configBackup !== undefined) backups.push(configBackup.path);
-  for (const entry of planned) if (entry.changed && entry.originalText !== undefined) { const created = await backup(entry.store.file, entry.originalText); if (created !== undefined) backups.push(created.path); }
+  else kept(deps.configWritePath ?? deps.configPath, configStage);
+  for (const entry of planned) if (entry.changed && entry.originalText !== undefined) { const created = await backup(entry.store.file, entry.originalText); if (created !== undefined) backups.push(created.path); else kept(entry.store.file); }
   for (const entry of planned) if (entry.changed) await writeAtomic(entry.store.file, JSON.stringify(entry.value));
   let published: string;
   try { published = await writeConfig(deps, plan.newConfig, original); }
@@ -300,9 +308,9 @@ export async function runMigration(deps: MigrationDeps): Promise<MigrationReport
     }
     throw error;
   }
-  const report = buildReport(plan, planned, backups, buttonStage);
+  const report = buildReport(plan, planned, backups, buttonStage, matrixStage);
   // combined projects/data migrations are outside the app-only proof contract
-  if (!projectsLegacy && (buttonStage.defaults || buttonStage.projects > 0)) report.sourceMigration = { kind: 'push-to-buttons-v1', fromHash: contentHash(content), toHash: contentHash(published) };
+  if (!projectsLegacy && (buttonsChanged || matrixStage !== undefined)) report.sourceMigration = { kind: buttonsChanged ? 'push-to-buttons-v1' : 'caller-matrix-v1', fromHash: contentHash(content), toHash: contentHash(published) };
   return report;
 }
 
@@ -311,16 +319,16 @@ export type MigrationDryRun = { report: MigrationReport; errors: string[]; newCo
 
 /** Plan the migration and, off the bridge/Compose, validate the output — but write nothing. */
 export async function dryRunMigration(deps: MigrationDeps): Promise<MigrationDryRun> {
-  const { plan, planned, errors, buttonStage, projectsLegacy } = await prepare(deps);
+  const { plan, planned, errors, buttonStage, matrixStage, projectsLegacy } = await prepare(deps);
   // validate the output against the schema except under Compose, where programs are container paths
   if (errors.length === 0 && (deps.compose !== true || !projectsLegacy)) {
     try { await validateConfig(plan.newConfig, { checkExecutables: false }); }
     catch (error) { errors.push((error as Error).message); }
   }
-  return { report: buildReport(plan, planned, [], buttonStage), errors, newConfig: plan.newConfig };
+  return { report: buildReport(plan, planned, [], buttonStage, matrixStage), errors, newConfig: plan.newConfig };
 }
 
 // run either independent stage through one atomic runner
 export function isLegacyConfig(raw: unknown): boolean {
-  return isProjectsLegacyConfig(raw) || needsPushToButtonsMigration(raw);
+  return isProjectsLegacyConfig(raw) || needsPushToButtonsMigration(raw) || needsCallerMatrixMigration(raw);
 }

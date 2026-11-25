@@ -68,12 +68,12 @@ describe('server administration', () => {
   it('persists Davo settings without changing other integration configuration', async () => {
     root = await mkdtemp(join(tmpdir(), 'rac-server-admin-'));
     const configPath = join(root, 'config.json');
-    await writeFile(configPath, JSON.stringify({ name: 'Framework', integrations: { enabled: true, mcp: { writeEnabled: true }, realtime: { enabled: true, writeToolsEnabled: true }, multiInstance: { enabled: true } } }));
+    await writeFile(configPath, JSON.stringify({ name: 'Framework', integrations: { enabled: true, realtime: { enabled: true }, multiInstance: { enabled: true } }, mcp: { tools: { queue_prompt: { chatgpt: true } } } }));
     const service = new ServerAdminService(config, { configWritePath: configPath, statusDirectory: root });
     const settings = { enabled: false, name: 'Riley', context: 'Direct and dry.' };
 
     expect(await service.setDavoSettings(settings)).toEqual(settings);
-    expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual({ name: 'Framework', integrations: { enabled: true, mcp: { writeEnabled: true }, realtime: { enabled: false, writeToolsEnabled: true, name: 'Riley', context: 'Direct and dry.' }, multiInstance: { enabled: true } } });
+    expect(JSON.parse(await readFile(configPath, 'utf8'))).toEqual({ name: 'Framework', integrations: { enabled: true, realtime: { enabled: false, name: 'Riley', context: 'Direct and dry.' }, multiInstance: { enabled: true } }, mcp: { tools: { queue_prompt: { chatgpt: true } } } });
   });
 
   it('reads the deployed checkout revision without fetching upstream', async () => {

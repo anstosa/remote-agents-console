@@ -435,7 +435,9 @@ describe('configuration safety', () => {
     expect(config.autoDeleteSentNotes).toBe(false);
     expect(config.resourceMonitoring).toBe(false);
     expect(config.screensaver).toEqual({ enabled: false, idleMinutes: 0 });
-    expect(config.integrations).toEqual({ enabled: false, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false }, realtime: { enabled: false, name: 'Davo', context: defaultDavoContext, writeToolsEnabled: false }, multiInstance: { enabled: false } });
+    expect(config.integrations).toEqual({ enabled: false, realtime: { enabled: false, name: 'Davo', context: defaultDavoContext }, multiInstance: { enabled: false } });
+    expect(config.mcpTools).toEqual({});
+    expect(config.agentsEnabled).toBe(false);
   });
   // preserve explicit opt-in and opt-out values
   it.each([true, false])('preserves explicit reply suggestions enablement: %s', async replySuggestions => {
@@ -495,29 +497,31 @@ describe('configuration safety', () => {
     expect(both.listen).toEqual({ host: '172.19.0.1', port: 8788 });
     expect(() => applyListenOverrides(scratch, { RAC_LISTEN_PORT: 'abc' })).toThrow('integer');
   });
-  it('accepts explicit integration feature gates', async () => {
-    const config = await validateConfig({ ...scratch, integrations: { enabled: true, mcp: { writeEnabled: true }, realtime: { enabled: true, name: 'Riley', context: 'Dry and direct.', writeToolsEnabled: true }, multiInstance: { enabled: true } } });
-    expect(config.integrations).toMatchObject({ enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false }, realtime: { enabled: true, name: 'Riley', context: 'Dry and direct.', writeToolsEnabled: true }, multiInstance: { enabled: false } });
+  it('accepts explicit integration switches', async () => {
+    const config = await validateConfig({ ...scratch, integrations: { enabled: true, realtime: { enabled: true, name: 'Riley', context: 'Dry and direct.' }, multiInstance: { enabled: true } }, agents: { enabled: true } });
+    expect(config.integrations).toMatchObject({ enabled: true, realtime: { enabled: true, name: 'Riley', context: 'Dry and direct.' }, multiInstance: { enabled: false } });
+    expect(config.agentsEnabled).toBe(true);
     await expect(validateConfig({ ...scratch, integrations: { realtime: { name: '   ' } } })).rejects.toThrow();
     await expect(validateConfig({ ...scratch, integrations: { realtime: { context: 'x'.repeat(16_001) } } })).rejects.toThrow();
   });
 
-  // preserve sparse inheritance while rejecting unsupported policy keys
-  it('accepts only known MCP capability lanes without authoring inherited defaults', async () => {
-    const configured = await validateConfig({ ...scratch, integrations: { mcp: { permissions: { list_agents: { read: false }, delegate_request: { write: true } } } } });
-    expect(configured.integrations?.mcp.permissions).toEqual({ list_agents: { read: false }, delegate_request: { write: true } });
-    expect((await validateConfig(scratch)).integrations?.mcp).not.toHaveProperty('permissions');
-    await expect(validateConfig({ ...scratch, integrations: { mcp: { permissions: { list_agents: { write: true } } } } })).rejects.toThrow();
-    await expect(validateConfig({ ...scratch, integrations: { mcp: { permissions: { unknown_tool: { read: true } } } } })).rejects.toThrow();
+  // the caller matrix holds only the operator's departures from the manifest
+  it('accepts caller-matrix cells and refuses opening a cell the manifest locks', async () => {
+    const configured = await validateConfig({ ...scratch, mcp: { tools: { run_stack_action: { agents: true, chatgpt: true }, list_agents: { davo: false }, spawn_agent: { davo: false } } } });
+    expect(configured.mcpTools).toEqual({ run_stack_action: { agents: true, chatgpt: true }, list_agents: { davo: false }, spawn_agent: { davo: false } });
+    await expect(validateConfig({ ...scratch, mcp: { tools: { spawn_agent: { agents: true } } } })).rejects.toThrow(/agents may never call spawn_agent/u);
+    await expect(validateConfig({ ...scratch, mcp: { tools: { unknown_tool: { chatgpt: true } } } })).rejects.toThrow();
+    await expect(validateConfig({ ...scratch, mcp: { tools: { list_agents: { operator: true } } } })).rejects.toThrow();
+    await expect(validateConfig({ ...scratch, mcp: { tools: { list_agents: { chatgpt: 'yes' } } } })).rejects.toThrow();
   });
 
-  // reuse the exact strict capability shape for voice reductions
-  it('accepts sparse Voice permissions and rejects unsupported lanes or tools', async () => {
-    const configured = await validateConfig({ ...scratch, integrations: { realtime: { permissions: { list_agents: { read: false }, delegate_request: { write: true } } } } });
-    expect(configured.integrations?.realtime.permissions).toEqual({ list_agents: { read: false }, delegate_request: { write: true } });
-    expect((await validateConfig(scratch)).integrations?.realtime).not.toHaveProperty('permissions');
-    await expect(validateConfig({ ...scratch, integrations: { realtime: { permissions: { list_agents: { write: false } } } } })).rejects.toThrow();
-    await expect(validateConfig({ ...scratch, integrations: { realtime: { permissions: { unknown_tool: { read: false } } } } })).rejects.toThrow();
+  // the keys the matrix replaced are migrated at boot, never read
+  it.each([
+    { integrations: { mcp: { writeEnabled: true } } },
+    { integrations: { realtime: { writeToolsEnabled: true } } },
+    { integrations: { realtime: { permissions: {} } } }
+  ])('refuses a replaced permission key: %j', async source => {
+    await expect(validateConfig({ ...scratch, ...source })).rejects.toThrow();
   });
   it('derives multi-instance federation only from configured remote servers', async () => {
     const none = await validateConfig({ ...scratch, integrations: { multiInstance: { enabled: true } } });
@@ -868,32 +872,20 @@ describe('Conductor configuration', () => {
     return { publicOrigin: 'https://agents.example.com', adapters, projects: [{ id: 'home', path: home }, { id: 'code', path: await gitRepo() }], conductor };
   };
 
-  it('runs Pi in a directory Project on an Allowed model, with every scope but admin:dangerous and github:read by default', async () => {
+  it('runs Pi in a directory Project on an Allowed model', async () => {
     const config = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openrouter/z/glm' }));
-    expect(config.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openrouter/z/glm', scopes: ['status:read', 'logs:read', 'files:read', 'prompts:write', 'agents:control', 'stack:operate', 'review:write', 'agents:spawn', 'notes:write', 'files:write'], spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10 });
-    const chosen = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', effort: 'high', scopes: ['status:read'], spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 }, { ...pi, claude: { program: '/bin/echo' } }));
-    expect(chosen.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', effort: 'high', scopes: ['status:read'], spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 });
-    // GitHub reads are the operator's to grant by name
-    expect((await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', scopes: ['status:read', 'github:read'] }))).conductor?.scopes).toEqual(['status:read', 'github:read']);
+    expect(config.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openrouter/z/glm', spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10 });
+    const chosen = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', effort: 'high', spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 }, { ...pi, claude: { program: '/bin/echo' } }));
+    expect(chosen.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', effort: 'high', spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 });
     expect((await validateConfig({ publicOrigin: 'https://agents.example.com' })).conductor).toBeUndefined();
-  });
-
-  // retain sparse per-capability Conductor preferences beside legacy scopes
-  it('accepts strict Conductor permission reductions without materializing defaults', async () => {
-    const reduced = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', permissions: { list_agents: { read: false }, queue_prompt: { write: true } } }));
-    expect(reduced.conductor?.permissions).toEqual({ list_agents: { read: false }, queue_prompt: { write: true } });
-    const inherited = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6' }));
-    expect(inherited.conductor).not.toHaveProperty('permissions');
-    await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', permissions: { list_agents: { write: false } } }))).rejects.toThrow();
-    await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', permissions: { unknown_tool: { read: false } } }))).rejects.toThrow();
   });
 
   // disabling keeps authored settings while withholding every runtime capability
   it('keeps an explicitly disabled Conductor off without requiring an available adapter or home', async () => {
-    const source = await configured({ enabled: false, kind: 'pi', project: 'home', model: 'openai/gpt-5.6', scopes: ['status:read'] }, {});
+    const source = await configured({ enabled: false, kind: 'pi', project: 'home', model: 'openai/gpt-5.6', maxWorkers: 2 }, {});
     const config = await validateConfig(source);
     expect(config.conductor).toBeUndefined();
-    expect(source.conductor).toEqual({ enabled: false, kind: 'pi', project: 'home', model: 'openai/gpt-5.6', scopes: ['status:read'] });
+    expect(source.conductor).toEqual({ enabled: false, kind: 'pi', project: 'home', model: 'openai/gpt-5.6', maxWorkers: 2 });
   });
 
   it('runs Claude on one of its own Allowed models and Efforts, whatever transport the operator\'s Claude launches use', async () => {
@@ -915,12 +907,12 @@ describe('Conductor configuration', () => {
     await expect(validateConfig(piSource, { checkExecutables: false })).rejects.toThrow(/adapters\.pi must be configured and launchable \(Pi host bridge/u);
   });
 
-  it('refuses a kind that cannot host it, a model that is not Allowed, a repository or unknown Project, an unknown scope, and Pi left unconfigured', async () => {
+  it('refuses a kind that cannot host it, a model that is not Allowed, a repository or unknown Project, a replaced scope list, and Pi left unconfigured', async () => {
     await expect(validateConfig(await configured({ kind: 'codex', project: 'home', model: 'openai/gpt-5.6' }, { ...pi, codex: { program: '/bin/echo' } }))).rejects.toThrow(/Expected 'claude' \| 'pi', received 'codex'/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-4' }))).rejects.toThrow(/Allowed model/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'code', model: 'openai/gpt-5.6' }))).rejects.toThrow(/directory Project/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'nowhere', model: 'openai/gpt-5.6' }))).rejects.toThrow(/directory Project/u);
-    await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', scopes: ['everything'] }))).rejects.toThrow();
+    await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', scopes: ['status:read'] }))).rejects.toThrow();
     await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6' }, {}))).rejects.toThrow(/adapters\.pi/u);
     // worker kinds: each once, at least one, and only configured ones
     await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', spawnKinds: ['codex'] }))).rejects.toThrow(/adapters\.codex is not configured/u);

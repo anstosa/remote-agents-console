@@ -56,6 +56,14 @@ exports[`console tool callers > offers each caller the same tools: defaults 1`] 
 }
 `;
 
+exports[`console tool callers > offers each caller the same tools: every ceiling cell flipped 1`] = `
+{
+  "chatgpt": "",
+  "conductor": "",
+  "davo": "+answer_davo_choice +bind_davo_target +delegate_request",
+}
+`;
+
 exports[`console tool callers > offers each caller the same tools: every gate and scope 1`] = `
 {
   "chatgpt": "answer_agent_question cancel_agent deactivate_agent get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status launch_scratch_agent launch_worktree_agent list_agents list_instances list_prompt_history list_queued_prompts list_worktrees move_queued_prompt preview_file queue_prompt remove_queued_prompt run_stack_action start_new_task start_review summarize_agent_response summarize_attention_items summarize_workspace switch_pull_request update_queued_prompt",
@@ -175,7 +183,7 @@ exports[`console tool manifest > declares each tool's risk and default per calle
   "move_queued_prompt write chatgpt:off davo:never conductor:never agents:never",
   "new_conversation write chatgpt:never davo:never conductor:on agents:never",
   "prepare_branch_removal dangerous chatgpt:never davo:never conductor:never agents:never",
-  "prepare_confirmed_file_operation dangerous chatgpt:never davo:never conductor:never agents:never",
+  "prepare_confirmed_file_operation dangerous chatgpt:never davo:off conductor:never agents:never",
   "prepare_file_operation write chatgpt:never davo:never conductor:on agents:never",
   "prepare_worktree_prune dangerous chatgpt:never davo:never conductor:never agents:never",
   "prepare_worktree_removal dangerous chatgpt:never davo:never conductor:never agents:never",

@@ -183,8 +183,8 @@ export function createDavoBridge(options: DavoBridgeOptions) {
       if (!canWrite('delegate_request')) return developerFailure('davo_permission_denied', 'Delegation is disabled.');
       const state = await store.read();
       const original = state.messages.find(message => message.id === input.turn.messageId && message.kind === 'user');
-      // capture exact retained original and issuance-time scopes
-      if (original === undefined || !input.principal.scopes.includes('status:read') || !input.principal.scopes.includes('prompts:write')) return developerFailure('davo_generation_changed', 'This audio request is no longer eligible.');
+      // the delegate_request cell, rechecked above, is what admits this turn
+      if (original === undefined) return developerFailure('davo_generation_changed', 'This audio request is no longer eligible.');
       const requestId = `davo-${original.id}`;
       const criteria = input.criteria.map((statement, index) => ({ id: `criterion-${index + 1}`, statement }));
       const operationId = `${requestId}-original`;

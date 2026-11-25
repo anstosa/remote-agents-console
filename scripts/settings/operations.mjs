@@ -47,7 +47,8 @@ import { collectRecoveryResources } from "./recovery-resources.mjs";
 // retain helper-only effective source proof data
 const EFFECTIVE_SOURCES = Symbol("effectiveSources");
 const HASH_PATTERN = /^[0-9a-f]{64}$/u;
-const APP_SOURCE_MIGRATION = "push-to-buttons-v1";
+// the configuration-only migrations the server attests, by their first stage
+const APP_SOURCE_MIGRATIONS = new Set(["push-to-buttons-v1", "caller-matrix-v1"]);
 
 // dispatch one claimed operation
 export async function processOperation(descriptor, request, options = {}) {
@@ -1105,7 +1106,7 @@ function validAppSourceMigration(descriptor, migration, requested, hashes) {
     descriptor.sources.app?.kind !== "json" ||
     !isRecord(migration) ||
     Object.keys(migration).some((key) => !["kind", "fromHash", "toHash"].includes(key)) ||
-    migration.kind !== APP_SOURCE_MIGRATION ||
+    !APP_SOURCE_MIGRATIONS.has(migration.kind) ||
     !HASH_PATTERN.test(migration.fromHash ?? "") ||
     !HASH_PATTERN.test(migration.toHash ?? "") ||
     migration.fromHash === migration.toHash ||

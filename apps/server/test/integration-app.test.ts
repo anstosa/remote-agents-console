@@ -33,7 +33,9 @@ describe('application integration surfaces', () => {
       trustedProxyIps: new Set(['127.0.0.1']),
       pollIntervalMs: 500,
       adapters: {},
-      integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false }, realtime: { enabled: false, name: 'Davo', context: '', writeToolsEnabled: false }, multiInstance: { enabled: true } },
+      integrations: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: true } },
+      mcpTools: {},
+      agentsEnabled: false,
       projects: []
     };
     const auth = new AuthService('$argon2id$unused', secret);
@@ -80,7 +82,9 @@ describe('application integration surfaces', () => {
       trustedProxyIps: new Set(['127.0.0.1']),
       pollIntervalMs: 500,
       adapters: {},
-      integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false, permissions: { bind_davo_target: { write: true }, delegate_request: { write: true }, answer_davo_choice: { write: true } } }, realtime: { enabled: true, name: 'Davo', context: '', writeToolsEnabled: true, permissions: { list_notes: { read: false }, delegate_request: { write: false } } }, multiInstance: { enabled: false } },
+      integrations: { enabled: true, realtime: { enabled: true, name: 'Davo', context: '' }, multiInstance: { enabled: false } },
+      mcpTools: { bind_davo_target: { davo: true }, answer_davo_choice: { davo: true }, relay_agent_question_answer: { davo: true }, list_notes: { davo: false } },
+      agentsEnabled: false,
       projects: []
     };
     const auth = new AuthService('$argon2id$unused', secret);
@@ -101,7 +105,7 @@ describe('application integration surfaces', () => {
       const approved = await app.inject({ method: 'POST', url: '/oauth/authorize', headers: { host: 'agents.example.com', cookie: `__Host-rac=${signed}`, origin: 'https://agents.example.com' }, payload: { ...consent, csrf: 'browser-csrf' } });
       expect(approved.statusCode).toBe(302);
       const status = await app.inject({ method: 'GET', url: '/api/integrations/status', headers: { host: 'agents.example.com', cookie: `__Host-rac=${signed}` } });
-      expect(status.json()).toMatchObject({ enabled: true, control: { voiceActive: false }, realtime: { enabled: true, available: true, writeToolsEnabled: true } });
+      expect(status.json()).toMatchObject({ enabled: true, control: { voiceActive: false }, realtime: { enabled: true, available: true } });
       const voiceSessionId = 'voice-session-123456789';
       // authentication alone cannot start voice mode or acquire control
       const inactiveRealtime = await app.inject({ method: 'POST', url: '/api/realtime/session', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: `__Host-rac=${signed}`, 'x-csrf-token': 'browser-csrf' }, payload: { voiceSessionId } });

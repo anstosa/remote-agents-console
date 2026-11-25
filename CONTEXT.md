@@ -125,6 +125,10 @@ _Avoid_: Exchange, round, message pair
 The one Agent that acts on the console itself, through the console's MCP server: it sends prompts to other Agents and hears back when their Turns end, spawns new Agents, keeps Notes of its own, and reacts to what it Watches. It lives in a directory Project the operator chooses, is always running, and is always Sandboxed; the Agents it spawns are Sandboxed Pi Agents unless the operator also lets it spawn Claude or Codex Agents. A role any kind could fill once the console can arm and confirm that kind's sandbox: Pi or Claude so far. No other Agent can act on the console.
 _Avoid_: Foreman, Overseer, Supervisor (a process that keeps processes alive), orchestrator, Steward
 
+**Caller matrix**:
+Which caller may use which of the console's tools: a cell per tool for each caller (ChatGPT, Davo, the Conductor, and ordinary Agents), on or off, or never where the tool's manifest locks it. The manifest gives every cell its default; the operator's configuration records only the cells that differ, and can never open a never cell. A caller also has one switch, which turns its whole column on or off. OAuth scopes are consent for one ChatGPT token, a further limit inside ChatGPT's column, and nothing else.
+_Avoid_: Scopes (for internal callers), permissions table, ceiling, deployment gates
+
 **Worker**:
 An Agent the Conductor spawned, with no access to the console of its own: a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
 _Avoid_: Child, sub-agent

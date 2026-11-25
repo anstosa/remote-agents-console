@@ -9,7 +9,7 @@ afterEach(() => { vi.useRealTimers(); });
 
 // build one valid delegation for admission tests
 function payload(epoch: string, nonce = 'n'.repeat(22), now = Date.now()): FederationPayload {
-  return { version: 2, origin_instance_id: origin, destination_instance_id: destination, destination_epoch: epoch, nonce, issued_at: new Date(now).toISOString(), expires_at: new Date(now + 15_000).toISOString(), audience: { kind: 'oauth', subject_id: 'user', client_id: 'chatgpt', scopes: ['status:read'] }, name: 'list_agents', arguments: {} };
+  return { version: 3, origin_instance_id: origin, destination_instance_id: destination, destination_epoch: epoch, nonce, issued_at: new Date(now).toISOString(), expires_at: new Date(now + 15_000).toISOString(), audience: { kind: 'oauth', subject_id: 'user', client_id: 'chatgpt', scopes: ['status:read'] }, name: 'list_agents', arguments: {} };
 }
 
 describe('integration federation', () => {
@@ -39,10 +39,18 @@ describe('integration federation', () => {
     const result = await forward(destination, { authentication: 'oauth', subjectId: 'user', clientId: 'chatgpt', audience: `${origin}/mcp`, scopes: ['status:read'] }, 'list_agents', {}, { authorize: () => { authorityChecks += 1; return true; } });
     await expect(forward(destination, { authentication: 'oauth', subjectId: 'user', clientId: 'chatgpt', audience: `${origin}/mcp`, scopes: ['status:read'] }, 'list_agents', {}, { authorize: () => { authorityChecks += 1; return true; } })).resolves.toBeDefined();
     expect(result?.structuredContent).toEqual({ ok: true });
-    expect(admitted).toMatchObject({ version: 2, audience: { kind: 'oauth', subject_id: 'user', client_id: 'chatgpt', scopes: ['status:read'] }, name: 'list_agents' });
+    expect(admitted).toMatchObject({ version: 3, audience: { kind: 'oauth', subject_id: 'user', client_id: 'chatgpt', scopes: ['status:read'] }, name: 'list_agents' });
     expect(JSON.stringify(admitted)).not.toContain('authorization');
     expect(authorityChecks).toBe(2);
     expect(metadataCalls).toBe(1);
+  });
+
+  it('refuses a v2 delegation from a peer that still sends realtime scopes', () => {
+    const target = new FederationAdmissionService(secret, destination, new Set([origin]));
+    const now = Date.now();
+    const old = { ...payload(target.destinationEpoch, 'v'.repeat(22), now), version: 2, audience: { kind: 'realtime', stable_owner_key: 'o'.repeat(43), lease_key: 'l'.repeat(43), lease_expires_at: now + 15_000, scopes: ['status:read'] } };
+    const signed = signFederationBody(secret, old);
+    expect(target.verifyDelegation(signed.timestamp, signed.signature, old)).toMatchObject({ ok: false, reason: 'invalid' });
   });
 
   it('namespaces verified Realtime owners and leases by origin and target', () => {
@@ -51,7 +59,7 @@ describe('integration federation', () => {
     const rawOwner = 'o'.repeat(43);
     const rawLease = 'l'.repeat(43);
     const issuedAt = Date.now();
-    const create = (source: string, nonce: string): FederationPayload => ({ ...payload(target.destinationEpoch, nonce, issuedAt), origin_instance_id: source, audience: { kind: 'realtime', stable_owner_key: rawOwner, lease_key: rawLease, lease_expires_at: issuedAt + 15_000, scopes: ['status:read'] } });
+    const create = (source: string, nonce: string): FederationPayload => ({ ...payload(target.destinationEpoch, nonce, issuedAt), origin_instance_id: source, audience: { kind: 'realtime', stable_owner_key: rawOwner, lease_key: rawLease, lease_expires_at: issuedAt + 15_000 } });
     const first = create(origin, 'a'.repeat(22));
     const second = create(otherOrigin, 'b'.repeat(22));
     const signedFirst = signFederationBody(secret, first);
@@ -91,7 +99,7 @@ describe('integration federation', () => {
       return new Response(JSON.stringify({ content: [{ type: 'text', text: '{}' }], structuredContent: { ok: true } }), { status: 200 });
     };
     const forward = federationForwarder([{ name: 'Peer', url: new URL(destination) }], secret, origin, fetcher as typeof fetch);
-    await expect(forward(destination, { authentication: 'realtime', subjectId: 'voice', stableOwnerKey: 'o'.repeat(43), leaseKey: 'l'.repeat(43), expiresAt: leaseExpiresAt, audience: 'realtime', scopes: ['status:read'] }, 'list_agents', {}, { authorize: () => true })).resolves.toBeDefined();
+    await expect(forward(destination, { authentication: 'realtime', subjectId: 'voice', stableOwnerKey: 'o'.repeat(43), leaseKey: 'l'.repeat(43), expiresAt: leaseExpiresAt, audience: 'realtime' }, 'list_agents', {}, { authorize: () => true })).resolves.toBeDefined();
     expect(admitted).toMatchObject({ kind: 'realtime', lease_expires_at: leaseExpiresAt });
     expect(reconstructedExpiresAt).toBe(leaseExpiresAt);
   });
@@ -101,7 +109,7 @@ describe('integration federation', () => {
     const leaseExpiresAt = issuedAt + 4_000;
     let now = issuedAt + 3_999;
     const target = new FederationAdmissionService(secret, destination, new Set([origin]), () => now);
-    const realtime = (nonce: string, expiresAt: number): FederationPayload => ({ ...payload(target.destinationEpoch, nonce, issuedAt), expires_at: new Date(expiresAt).toISOString(), audience: { kind: 'realtime', stable_owner_key: 'o'.repeat(43), lease_key: 'l'.repeat(43), lease_expires_at: leaseExpiresAt, scopes: ['status:read'] } });
+    const realtime = (nonce: string, expiresAt: number): FederationPayload => ({ ...payload(target.destinationEpoch, nonce, issuedAt), expires_at: new Date(expiresAt).toISOString(), audience: { kind: 'realtime', stable_owner_key: 'o'.repeat(43), lease_key: 'l'.repeat(43), lease_expires_at: leaseExpiresAt } });
     const inside = realtime('a'.repeat(22), leaseExpiresAt);
     const signedInside = signFederationBody(secret, inside, issuedAt);
     expect(target.verifyDelegation(signedInside.timestamp, signedInside.signature, inside)).toMatchObject({ ok: true, principal: { expiresAt: leaseExpiresAt, federated: { expiresAt: leaseExpiresAt } } });
@@ -190,7 +198,7 @@ describe('integration federation', () => {
     };
     let authorityChecks = 0;
     const forward = federationForwarder([{ name: 'Peer', url: new URL(destination) }], secret, origin, fetcher as typeof fetch);
-    const principal = { authentication: 'realtime' as const, subjectId: 'voice', stableOwnerKey: 'o'.repeat(43), leaseKey: 'l'.repeat(43), expiresAt: leaseExpiresAt, audience: 'realtime', scopes: ['status:read' as const] };
+    const principal = { authentication: 'realtime' as const, subjectId: 'voice', stableOwnerKey: 'o'.repeat(43), leaseKey: 'l'.repeat(43), expiresAt: leaseExpiresAt, audience: 'realtime' };
     await expect(forward(destination, principal, 'list_agents', {}, { authorize: () => { authorityChecks += 1; return Date.now() < leaseExpiresAt; } })).resolves.toBeUndefined();
     expect({ authorityChecks, metadataCalls, delegationCalls }).toEqual({ authorityChecks: 2, metadataCalls: 2, delegationCalls: 1 });
   });
