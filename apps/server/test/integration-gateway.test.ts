@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { developerTool, developerSuccess, type DeveloperTool } from '../src/integrations/mcp/developer-tool.js';
 import { createAgentTools } from '../src/integrations/mcp/agent-tools.js';
+import { createAgentOperations } from '../src/integrations/mcp/agent-operations.js';
 import { createReviewDraftPort } from '../src/integrations/mcp/review-draft.js';
 import { registerMcpServer } from '../src/integrations/mcp/server.js';
 import type { FederationForwardContext } from '../src/integrations/federation/service.js';
@@ -341,6 +342,31 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
       expect(instance.forwarded).toEqual([]);
       expect((await instance.gateway.call(principal, 'list_instances', { instance_id: 'https://peer.example.com' })).structuredContent).toMatchObject({ ok: true });
       expect(instance.forwarded).toHaveLength(1);
+    } finally { await rm(instance.root, { recursive: true, force: true }); }
+  });
+  // paged comparison reads must project into the advertised files/options keys, not the shared page's items
+  it('publishes comparison files and merge-base options through the strict output contract', async () => {
+    const agent = { id: 'agent-1', transport: 'structured', home: '/repo', title: '', kind: 'codex', attention: 'finished', worktreeId: 'worktree-1' };
+    const worktree = { id: 'worktree-1', identity: '/repo', path: '/repo' };
+    const sha = 'a'.repeat(40);
+    const operations = createAgentOperations({
+      structuredAgents: {} as never,
+      comparison: {
+        patch: async () => ({ ok: true, kind: 'working', patch: { base: 'HEAD', gitBase: sha, fingerprint: 'f'.repeat(16), truncated: false, files: [{ change: { code: ' M', path: 'src/a.ts', additions: 2, deletions: 1 }, kind: 'text' }] } }),
+        mergeBases: async () => ({ current: { ref: 'main', sha }, options: [{ ref: 'origin/main', label: 'origin/main', sha }] })
+      } as never,
+      resolveAgent: async () => ({ agent, worktree }) as never,
+      processGeneration: async () => 1,
+      capabilities: () => ({ attachments: false, steer: false, compact: false, resume: false, restart: false }),
+      createdAt: () => undefined
+    });
+    const instance = await fixture(undefined, {}, createAgentTools(operations));
+    try {
+      const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'agent-1', clientId: 'conductor', audience: principal.audience, scopes: ['status:read', 'files:read'], places: () => true };
+      const comparison = await instance.gateway.call(conductor, 'get_comparison', { agent_id: 'agent-1', mode: 'working' });
+      expect(comparison.structuredContent).toMatchObject({ ok: true, data: { mode: 'working', base: 'HEAD', files: [{ path: 'src/a.ts', status: 'modified', additions: 2, deletions: 1 }], truncated: false } });
+      const bases = await instance.gateway.call(conductor, 'list_merge_bases', { agent_id: 'agent-1' });
+      expect(bases.structuredContent).toMatchObject({ ok: true, data: { current: { ref: 'main', sha }, options: [{ ref: 'origin/main', sha }], truncated: false } });
     } finally { await rm(instance.root, { recursive: true, force: true }); }
   });
   // real review-draft projection must preserve ambiguous GitHub effects through durable replay

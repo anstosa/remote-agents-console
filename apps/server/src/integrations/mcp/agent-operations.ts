@@ -398,7 +398,7 @@ export function createAgentOperations(deps: AgentOperationDependencies): AgentTo
       const rows = page(comparisonRows(captured.patch.files), input.cursor, input.limit);
       if (rows === undefined) return developerFailure('invalid_request', 'The comparison cursor is invalid.');
       const mode = captured.kind === 'pr' ? 'pull_request' : captured.kind;
-      return developerSuccess({ mode, base: captured.patch.base, ...(mode === 'commit' ? { head: input.commit } : {}), ...rows, truncated: rows.truncated || captured.patch.truncated });
+      return developerSuccess({ mode, base: captured.patch.base, ...(mode === 'commit' ? { head: input.commit } : {}), files: rows.items, ...(rows.next_cursor === undefined ? {} : { next_cursor: rows.next_cursor }), truncated: rows.truncated || captured.patch.truncated });
     },
     list_comparison_commits: async (input, principal) => {
       const resolved = await deps.resolveAgent(principal, input.agent_id as string, 'read');
@@ -427,7 +427,7 @@ export function createAgentOperations(deps: AgentOperationDependencies): AgentTo
       if (choices === undefined) return developerFailure('not_found', 'Merge-base options are unavailable.');
       const options = page(choices.options, input.cursor, input.limit);
       if (options === undefined) return developerFailure('invalid_request', 'The merge-base cursor is invalid.');
-      return developerSuccess({ ...(choices.current === undefined ? {} : { current: choices.current }), ...options });
+      return developerSuccess({ ...(choices.current === undefined ? {} : { current: choices.current }), options: options.items, ...(options.next_cursor === undefined ? {} : { next_cursor: options.next_cursor }), truncated: options.truncated });
     },
     set_merge_base: async (input, principal) => {
       const resolved = await deps.resolveAgent(principal, input.agent_id as string, 'mutate');

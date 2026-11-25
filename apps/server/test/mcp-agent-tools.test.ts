@@ -265,6 +265,30 @@ describe('MCP agent operations', () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it('returns comparison and merge-base pages that satisfy their advertised output schemas', async () => {
+    const sha = 'a'.repeat(40);
+    const operations = createAgentOperations({
+      structuredAgents: {} as never,
+      comparison: {
+        patch: async () => ({ ok: true, kind: 'commit', patch: { base: 'parent', gitBase: sha, fingerprint: 'f'.repeat(16), truncated: true, files: [{ change: { code: 'A', path: 'new.ts', additions: 3 }, kind: 'text' }, { change: { code: 'M', path: 'old.ts' }, kind: 'text' }] } }),
+        mergeBases: async () => ({ options: [{ ref: 'origin/main', label: 'origin/main', sha }, { ref: 'main', label: 'main', sha }] })
+      } as never,
+      resolveAgent: async () => ({ agent: { id: 'agent-c' }, worktree: { id: 'worktree-1' } }) as never,
+      processGeneration: async () => 1,
+      capabilities: () => ({ attachments: false, steer: false, compact: false, resume: false, restart: false }),
+      createdAt: () => undefined
+    });
+    const comparison = await operations.get_comparison!({ agent_id: 'agent-c', mode: 'commit', commit: sha, limit: 1 }, conductor);
+    if (!comparison.ok) throw new Error('comparison failed');
+    expect(comparison.value).toMatchObject({ mode: 'commit', head: sha, files: [{ path: 'new.ts', status: 'added' }], truncated: true });
+    expect(comparison.value.next_cursor).toEqual(expect.any(String));
+    expect(tool('get_comparison').output.safeParse(comparison.value).success).toBe(true);
+    const bases = await operations.list_merge_bases!({ agent_id: 'agent-c' }, conductor);
+    if (!bases.ok) throw new Error('merge bases failed');
+    expect(bases.value).toMatchObject({ options: [{ ref: 'origin/main' }, { ref: 'main' }], truncated: false });
+    expect(tool('list_merge_bases').output.safeParse(bases.value).success).toBe(true);
+  });
+
   it('refuses sensitive comparison files before reading Git', async () => {
     const file = vi.fn();
     const operations = createAgentOperations({
