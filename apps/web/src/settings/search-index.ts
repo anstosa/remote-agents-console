@@ -62,7 +62,7 @@ const applicationDedicatedPaths = new Set([
   'googleCalendar',
   'proxy',
   'integrations.multiInstance',
-  'integrations.mcp',
+  'integrations.enabled',
   'mcp',
   'agents',
   'integrations.realtime'
@@ -233,35 +233,18 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
   if (source?.schema === undefined || source.value === undefined) return;
   const baseSchema = source.schema;
 
-  // index one grouped permission surface without exposing technical leaf controls
-  const addPermissionGroups = (pageId: 'mcp' | 'voice' | 'conductor', surface: string, root: string[], schema: SettingsSchema | undefined): void => {
-    const permissions = schema?.properties ?? {};
-    // match the rendered grouped operations and their tool-name aliases
-    for (const group of mcpPermissionGroups) {
-      // unsupported server operations have no searchable checkbox
-      for (const mode of ['read', 'write'] as const) {
-        const members = group[mode].filter(name => permissions[name]?.properties?.[mode] !== undefined);
-        // omit unavailable operations instead of inventing controls
-        if (members.length === 0) continue;
-        index.add(pageId, `${mode === 'read' ? 'Read' : 'Write'} ${group.title}`, [...root.slice(0, -1), 'capabilities', group.name, mode], [surface, group.title], [group.description, ...members, ...members.map(name => permissions[name]?.label)]);
-      }
-    }
-  };
-
   // whole-source mode hides the icon selector while retaining its artwork section
   if (!options.rawSourceIds.has(source.id)) index.add('app', 'Server icon', ['icon'], [], ['server instance artwork']);
 
-  const mcp = baseSchema.properties?.integrations?.properties?.mcp;
-  // index friendly groups while keeping tool names as searchable operation aliases
-  if (mcp !== undefined) {
-    const configured = childValue(childValue(source.value, 'integrations'), 'mcp');
-    // retain legacy deployment controls on their original source paths
-    for (const [key, schema] of Object.entries(mcp.properties ?? {})) {
-      // grouped controls replace the old technical permission tree
-      if (key === 'permissions') continue;
-      visitSchema(index, 'mcp', schema, childValue(configured, key), ['integrations', 'mcp', key], ['MCP'], { forceAbsentChildren: true });
+  const tools = baseSchema.properties?.mcp?.properties?.tools;
+  // index the matrix's capability groups, with their tools' names and titles as aliases, and its switches
+  if (tools !== undefined) {
+    for (const group of mcpPermissionGroups) {
+      const members = [...group.read, ...group.write].filter(name => tools.properties?.[name] !== undefined);
+      if (members.length > 0) index.add('mcp', group.title, ['mcp', 'groups', group.name], ['MCP'], [group.description, ...members, ...members.map(name => tools.properties?.[name]?.label)]);
     }
-    addPermissionGroups('mcp', 'MCP', ['integrations', 'mcp', 'permissions'], mcp.properties?.permissions);
+    index.add('mcp', 'ChatGPT and other OAuth clients', ['integrations', 'enabled'], ['MCP'], ['integrations oauth chatgpt enable']);
+    index.add('mcp', 'Agents use console tools', ['agents', 'enabled'], ['MCP'], [baseSchema.properties?.agents?.properties?.enabled?.description, 'agents console tools enable']);
   }
 
   const realtime = baseSchema.properties?.integrations?.properties?.realtime;
@@ -277,10 +260,9 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
     }
     for (const [key, schema] of Object.entries(realtime.properties ?? {})) {
       // keep basic voice fields in their purpose-built controls
-      if (key === 'enabled' || key === 'name' || key === 'context' || key === 'permissions') continue;
+      if (key === 'enabled' || key === 'name' || key === 'context') continue;
       visitSchema(index, 'voice', schema, childValue(childValue(childValue(source.value, 'integrations'), 'realtime'), key), [...voicePath, key], []);
     }
-    addPermissionGroups('voice', 'Voice', [...voicePath, 'permissions'], realtime.properties?.permissions);
   }
 
   const googleCalendar = baseSchema.properties?.googleCalendar;
@@ -328,12 +310,7 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
   const conductor = baseSchema.properties?.conductor;
   // keep omitted Conductor fields searchable without creating configuration
   if (conductor !== undefined && !options.rawSourceIds.has(source.id)) {
-    visitSchema(index, 'conductor', conductor, childValue(source.value, 'conductor'), ['conductor'], [], {
-      forceAbsentChildren: true,
-      // omit the grouped permission tree
-      skip: path => path.length === 2 && path[0] === 'conductor' && path[1] === 'permissions'
-    });
-    addPermissionGroups('conductor', 'Conductor', ['conductor', 'permissions'], conductor.properties?.permissions);
+    visitSchema(index, 'conductor', conductor, childValue(source.value, 'conductor'), ['conductor'], [], { forceAbsentChildren: true });
   }
 
   const projects = baseSchema.properties?.projects;

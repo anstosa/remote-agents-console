@@ -1,7 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { applicationSettingsSchema } from '../../server/src/settings/schema.js';
 import { mcpPermissionGroups } from '../../server/src/integrations/mcp/permission-groups.js';
-import { mcpPermissionCapabilities } from '../../server/src/integrations/mcp/permissions.js';
+import { mcpPermissionCapabilities, mcpToolCallers, type McpToolCaller } from '../../server/src/integrations/mcp/permissions.js';
 import { applyPatch } from '../../server/src/settings/patches.js';
 import type { SettingsPatch } from '../src/settings/contracts.js';
 import { mockAccountSocket } from './account-fixture.js';
@@ -9,9 +9,10 @@ import { mockAccountSocket } from './account-fixture.js';
 type Transaction = { changes: Array<{ sourceId: string; patches?: SettingsPatch[] }> };
 type SetupOptions = {
   writable?: boolean;
-  permissions?: unknown;
-  voicePermissions?: unknown;
-  conductorPermissions?: unknown;
+  tools?: unknown;
+  integrations?: boolean;
+  davo?: boolean;
+  agents?: boolean;
   conductor?: 'enabled' | 'disabled' | 'absent';
   invalidPath?: string[];
   observerFirst?: boolean;
@@ -25,15 +26,13 @@ async function setup(page: Page, options: SetupOptions = {}) {
     enabled: options.conductor !== 'disabled',
     kind: 'pi',
     project: 'fixture',
-    model: 'fixture/model',
-    ...(options.conductorPermissions === undefined ? {} : { permissions: options.conductorPermissions })
+    model: 'fixture/model'
   };
   const value = {
     name: 'Fixture',
-    integrations: {
-      mcp: options.permissions === undefined ? {} : { permissions: options.permissions },
-      realtime: { enabled: false, ...(options.voicePermissions === undefined ? {} : { permissions: options.voicePermissions }) }
-    },
+    integrations: { enabled: options.integrations ?? true, realtime: { enabled: options.davo ?? true } },
+    agents: { enabled: options.agents ?? true },
+    ...(options.tools === undefined ? {} : { mcp: { tools: options.tools } }),
     ...(conductor === undefined ? {} : { conductor })
   };
   const source = { id: 'app', label: 'Application config', format: 'json', exists: true, writable: options.writable ?? true, protected: false, tracked: false, revisionId: 'app-r1', apply: 'rac-restart', value: value as unknown, content: JSON.stringify(value), schema: applicationSettingsSchema() };
@@ -98,293 +97,205 @@ async function setup(page: Page, options: SetupOptions = {}) {
   return { settings, source, validations, saves, reads: () => ({ settings: settingsReads, session: sessionReads }) };
 }
 
-// locate one exact permission independently of its human-readable title
-const permission = (settings: Locator, name: string, mode: 'read' | 'write', surface: 'mcp' | 'conductor' | 'voice' = 'mcp') => settings.locator(`[data-permission-surface="${surface}"] [data-mcp-group="${name}"]`).getByRole('checkbox', { name: new RegExp(`^${mode === 'read' ? 'Read' : 'Write'} `) });
+const labels: Record<McpToolCaller, string> = { chatgpt: 'ChatGPT', davo: 'Davo', conductor: 'Conductor', agents: 'Agents' };
+const manifest = new Map(mcpPermissionCapabilities.map(capability => [capability.name as string, capability]));
+// one caller's checkbox on a capability group's row, or on one tool's row once its group is open
+const groupCell = (settings: Locator, group: string, caller: McpToolCaller) => settings.locator(`[data-mcp-group="${group}"] td[data-caller="${caller}"]`).getByRole('checkbox');
+const toolCell = (settings: Locator, tool: string, caller: McpToolCaller) => settings.locator(`[data-mcp-tool="${tool}"] td[data-caller="${caller}"]`).getByRole('checkbox');
+const patchesOf = (saves: Transaction[]) => saves.flatMap(save => save.changes.flatMap(change => change.patches ?? []));
 
-// navigate through the same source list used by the production settings center
-async function openSurface(settings: Locator, surface: 'MCP' | 'Conductor' | 'Voice') {
-  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: new RegExp(`^${surface}(?:\\s|$)`, 'u') }).click();
-  await expect(settings.getByRole('heading', { name: surface, level: 2 })).toBeVisible();
-}
-
-// preserve the exact historical ceiling without staging a configuration change
-test('shows every capability and pre-branch defaults without dirtying settings', async ({ page }) => {
+// every group shows each caller's defaults from the manifest, and a column with no open cell is locked
+test('shows each capability group with every caller\'s defaults without dirtying settings', async ({ page }) => {
   const { settings, validations, saves } = await setup(page);
-  await expect(settings.locator('[data-mcp-group]')).toHaveCount(12);
+  await expect(settings.locator('[data-mcp-group]')).toHaveCount(mcpPermissionGroups.length);
   await expect(settings.locator('[data-mcp-tool]')).toHaveCount(0);
-  await expect(settings.locator('.settings-mcp > p')).toHaveCount(0);
-  await expect(settings.getByRole('table', { name: 'MCP capabilities' }).locator('caption')).toHaveCount(0);
-  await expect(settings.getByRole('table', { name: 'MCP capabilities' }).getByRole('checkbox')).toHaveCount(24);
-  // compare grouped operations to their unchanged underlying defaults
+  await expect(settings.getByRole('table', { name: 'Console tools by caller' }).getByRole('columnheader')).toHaveText(['Capability', 'ChatGPT', 'Davo', 'Conductor', 'Agents']);
   for (const group of mcpPermissionGroups) {
-    // every supported read and write operation keeps its historical grants
-    for (const mode of ['read', 'write'] as const) {
-      const control = permission(settings, group.name, mode);
-      const members = group[mode];
-      // unavailable operations remain visibly disabled
-      if (members.length === 0) { await expect(control).toBeDisabled(); await expect(control).not.toBeChecked(); continue; }
-      const defaults = members.map(name => mcpPermissionCapabilities.find(capability => capability.name === name)!.defaultEnabled);
+    for (const caller of mcpToolCallers) {
+      const cells = [...group.read, ...group.write].map(name => manifest.get(name)!.callers[caller]).filter(cell => cell !== 'never');
+      const control = groupCell(settings, group.name, caller);
+      if (cells.length === 0) { await expect(control).toBeDisabled(); continue; }
       await expect(control).toBeEnabled();
-      await expect(control).toBeChecked({ checked: defaults.every(Boolean) });
+      await expect(control).toHaveAttribute('aria-checked', cells.every(cell => cell === 'on') ? 'true' : cells.some(cell => cell === 'on') ? 'mixed' : 'false');
     }
   }
-  await expect(settings).toContainText('MCP, Conductor, and Voice');
-  await expect(settings).not.toContainText('Checked permissions are an additional limit');
-  await expect(settings).not.toContainText('Defaults preserve the MCP capabilities');
   await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
   expect(validations).toEqual([]);
   expect(saves).toEqual([]);
 });
 
-// save explicit grants and revocations without serializing inherited defaults
-test('persists only toggled read and write permissions through the shared save flow', async ({ page }) => {
+// a group opens to its tools, each with its risk, and a locked cell says why
+test('expands a group to its tools with their risk and locked cells', async ({ page }) => {
+  const { settings } = await setup(page);
+  const stack = settings.locator('[data-mcp-group="stack"]');
+  await stack.getByRole('button', { name: 'Stack' }).click();
+  await expect(stack.getByRole('button', { name: 'Stack' })).toHaveAttribute('aria-expanded', 'true');
+  const action = settings.locator('[data-mcp-tool="run_stack_action"]');
+  await expect(action).toContainText('run_stack_action');
+  await expect(action).toContainText('Operational');
+  await expect(toolCell(settings, 'run_stack_action', 'conductor')).toBeChecked();
+  await expect(toolCell(settings, 'run_stack_action', 'agents')).not.toBeChecked();
+  await expect(toolCell(settings, 'run_stack_action', 'davo')).toBeDisabled();
+  await expect(toolCell(settings, 'run_stack_action', 'davo')).toHaveAttribute('title', 'Never offered to Davo.');
+  await expect(toolCell(settings, 'run_stack_action', 'davo')).toHaveAccessibleDescription('Never offered to Davo.');
+  await stack.getByRole('button', { name: 'Stack' }).click();
+  await expect(settings.locator('[data-mcp-tool]')).toHaveCount(0);
+});
+
+// a cell is written only where it differs from the default, and a tool's record goes once it matches again
+test('writes only the cells that differ from the default', async ({ page }) => {
   const { settings, source, saves } = await setup(page);
-  await permission(settings, 'agents', 'read').uncheck();
-  await permission(settings, 'agents', 'write').uncheck();
-  await permission(settings, 'davo', 'write').check();
-  await expect(settings.getByRole('navigation').getByRole('button', { name: /^MCP(?:\s|$)/u }).locator('[aria-label="Unsaved changes"]')).toHaveCount(1);
+  await settings.locator('[data-mcp-group="stack"]').getByRole('button', { name: 'Stack' }).click();
+  await toolCell(settings, 'run_stack_action', 'agents').check();
+  await toolCell(settings, 'get_stack_status', 'chatgpt').uncheck();
+  await toolCell(settings, 'get_stack_log', 'agents').check();
+  await toolCell(settings, 'get_stack_log', 'agents').uncheck();
   await settings.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => saves.length).toBe(1);
-  const patches = saves[0]!.changes.flatMap(change => change.patches ?? []);
-  const agents = mcpPermissionGroups.find(group => group.name === 'agents')!;
-  const davo = mcpPermissionGroups.find(group => group.name === 'davo')!;
-  const expected = [
-    ...agents.read.map(name => ({ path: ['integrations', 'mcp', 'permissions', name, 'read'], value: false })),
-    ...agents.write.map(name => ({ path: ['integrations', 'mcp', 'permissions', name, 'write'], value: false })),
-    ...davo.write.map(name => ({ path: ['integrations', 'mcp', 'permissions', name, 'write'], value: true }))
-  ];
-  expect(patches).toHaveLength(expected.length);
-  expect(patches.map(patch => ({ path: patch.path, value: patch.value }))).toEqual(expected);
-  expect(source.value).toMatchObject({ integrations: { mcp: { permissions: { list_agents: { read: false }, queue_prompt: { write: false }, delegate_request: { write: true } } } } });
-  await expect(permission(settings, 'davo', 'write')).toBeChecked();
-  await expect(permission(settings, 'agents', 'read')).not.toBeChecked();
+  expect(source.value).toMatchObject({ mcp: { tools: { run_stack_action: { agents: true }, get_stack_status: { chatgpt: false } } } });
+  expect((source.value as { mcp: { tools: Record<string, unknown> } }).mcp.tools).not.toHaveProperty('get_stack_log');
+  expect(patchesOf(saves).every(patch => patch.path.length === 3 && patch.path[0] === 'mcp' && patch.path[1] === 'tools')).toBe(true);
+});
+
+// one caller's cell leaves the other callers' cells on the same tool alone
+test('keeps another caller\'s cell when one caller returns to its default', async ({ page }) => {
+  const { settings, source, saves } = await setup(page, { tools: { list_agents: { chatgpt: false, conductor: false } } });
+  await settings.locator('[data-mcp-group="agents"]').getByRole('button', { name: 'Agents' }).click();
+  await toolCell(settings, 'list_agents', 'chatgpt').check();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect((source.value as { mcp: { tools: Record<string, unknown> } }).mcp.tools.list_agents).toEqual({ conductor: false });
+});
+
+// a cell turned on and back off leaves no empty `mcp` behind
+test('stages nothing once every cell is back at its default', async ({ page }) => {
+  const { settings } = await setup(page);
+  await settings.locator('[data-mcp-group="stack"]').getByRole('button', { name: 'Stack' }).click();
+  await toolCell(settings, 'run_stack_action', 'agents').check();
+  await expect(settings.getByRole('button', { name: 'Save changes' })).toBeVisible();
+  await toolCell(settings, 'run_stack_action', 'agents').uncheck();
   await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
 });
 
-// preserve authored overrides while inheriting unrelated defaults
-test('renders partial overrides and keeps read-only sources immutable', async ({ page }) => {
-  const { settings, saves } = await setup(page, { writable: false, permissions: { list_agents: { read: false }, delegate_request: { write: true } } });
-  expect(await permission(settings, 'agents', 'read').evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
-  expect(await permission(settings, 'davo', 'write').evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
+// a group checkbox sets every open tool in it for that caller, and shows a partial group as mixed
+test('sets a whole group for one caller and shows partial groups as mixed', async ({ page }) => {
+  const { settings, source, saves } = await setup(page, { tools: { list_notes: { agents: true } } });
+  const notes = groupCell(settings, 'notes', 'agents');
+  await expect(notes).toHaveAttribute('aria-checked', 'mixed');
+  await notes.check();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  const open = [...mcpPermissionGroups.find(group => group.name === 'notes')!.read, ...mcpPermissionGroups.find(group => group.name === 'notes')!.write].filter(name => manifest.get(name)!.callers.agents === 'off');
+  expect(open.sort()).toEqual(['create_note', 'delete_note', 'list_notes', 'update_note']);
+  for (const name of open) expect((source.value as { mcp: { tools: Record<string, unknown> } }).mcp.tools[name]).toEqual({ agents: true });
+  await expect(notes).toHaveAttribute('aria-checked', 'true');
+});
+
+// "Only reads" allows every read the caller may make, including reads that default off, and denies every write
+test('allows only reads in one column', async ({ page }) => {
+  const { settings, source, saves } = await setup(page);
+  await settings.getByRole('button', { name: 'Allow only reads for Conductor' }).click();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  const tools = (source.value as { mcp: { tools: Record<string, Record<string, boolean>> } }).mcp.tools;
+  expect(tools.queue_prompt).toEqual({ conductor: false });
+  expect(tools.get_github_overview).toEqual({ conductor: true });
+  expect(tools).not.toHaveProperty('list_agents');
+  for (const [name, cells] of Object.entries(tools)) expect(Object.keys(cells)).toEqual(['conductor'], name);
+  await expect(groupCell(settings, 'github', 'conductor')).toHaveAttribute('aria-checked', 'true');
+});
+
+// a caller whose switch is off keeps its column, greyed, with a way to its switch
+test('greys a switched-off caller and links to its switch', async ({ page }) => {
+  const { settings } = await setup(page, { agents: false, conductor: 'disabled' });
+  await expect(settings.getByRole('columnheader', { name: 'Agents', exact: true })).toHaveClass('settings-mcp-off');
+  await expect(groupCell(settings, 'stack', 'agents')).toBeDisabled();
+  await expect(groupCell(settings, 'stack', 'agents')).toHaveAccessibleDescription('Agents is off.');
+  await expect(settings.getByRole('button', { name: 'Allow only reads for Agents' })).toHaveCount(0);
+  await settings.getByRole('button', { name: 'Turn on Agents' }).click();
+  await expect(settings.getByRole('switch', { name: 'Agents use console tools' })).toBeFocused();
+  await settings.getByRole('switch', { name: 'Agents use console tools' }).check();
+  await expect(groupCell(settings, 'stack', 'agents')).toBeEnabled();
+  await settings.getByRole('button', { name: 'Turn on Conductor' }).click();
+  await expect(settings.getByRole('heading', { name: 'Conductor', level: 2 })).toBeVisible();
+  await expect(settings.locator('[data-settings-search-highlight="true"]').getByRole('switch', { name: 'Conductor enabled' })).toBeVisible();
+});
+
+// Davo needs integrations on as well, so its link reaches whichever switch is off
+test('links a switched-off Davo to the integrations switch, then to Voice', async ({ page }) => {
+  const { settings } = await setup(page, { integrations: false, davo: true });
+  for (const caller of ['chatgpt', 'davo'] as const) await expect(groupCell(settings, 'stack', caller)).toBeDisabled();
+  await expect(settings.getByRole('columnheader', { name: 'Davo', exact: true })).toHaveClass('settings-mcp-off');
+  await settings.getByRole('button', { name: 'Turn on Davo' }).click();
+  await expect(settings.getByRole('switch', { name: 'ChatGPT and other OAuth clients' })).toBeFocused();
+  await settings.getByRole('button', { name: 'Turn on ChatGPT' }).click();
+  await expect(settings.getByRole('switch', { name: 'ChatGPT and other OAuth clients' })).toBeFocused();
+  await settings.getByRole('switch', { name: 'ChatGPT and other OAuth clients' }).check();
+  await expect(groupCell(settings, 'stack', 'davo')).toBeEnabled();
+});
+
+test('opens Voice from a switched-off Davo while integrations are on', async ({ page }) => {
+  const { settings } = await setup(page, { davo: false });
+  await settings.getByRole('button', { name: 'Turn on Davo' }).click();
+  await expect(settings.getByRole('heading', { name: 'Voice', level: 2 })).toBeVisible();
+  await expect(settings.locator('[data-settings-search-highlight="true"]').getByRole('switch')).toBeVisible();
+});
+
+// keep read-only sources immutable
+test('keeps read-only sources immutable', async ({ page }) => {
+  const { settings, saves } = await setup(page, { writable: false, tools: { list_agents: { chatgpt: false } } });
+  await expect(groupCell(settings, 'agents', 'chatgpt')).toHaveAttribute('aria-checked', 'mixed');
   await expect(settings.getByRole('table').locator('input:enabled')).toHaveCount(0);
-  for (const surface of ['Conductor', 'Voice'] as const) {
-    await openSurface(settings, surface);
-    await expect(settings.getByRole('table', { name: `${surface} capabilities` }).locator('input:enabled')).toHaveCount(0);
-  }
+  for (const name of ['ChatGPT and other OAuth clients', 'Agents use console tools']) await expect(settings.getByRole('switch', { name })).toBeDisabled();
   expect(saves).toEqual([]);
 });
 
-// route validation feedback to the checkbox and the MCP page marker
-test('shows permission validation errors without saving invalid changes', async ({ page }) => {
-  const { settings, saves } = await setup(page, { invalidPath: ['integrations', 'mcp', 'permissions', 'list_agents', 'read'] });
-  await permission(settings, 'agents', 'read').uncheck();
+// route validation feedback to the cell and the MCP page marker
+test('shows cell validation errors without saving invalid changes', async ({ page }) => {
+  const { settings, saves } = await setup(page, { invalidPath: ['mcp', 'tools', 'list_agents', 'chatgpt'] });
+  await groupCell(settings, 'agents', 'chatgpt').click();
   await settings.getByRole('button', { name: 'Save changes' }).click();
   await expect(settings.getByRole('alert').filter({ hasText: 'Permission fixture issue.' })).toBeVisible();
   await expect(settings.getByRole('navigation').getByRole('button', { name: /^MCP(?:\s|$)/u })).toHaveAttribute('data-has-issues', 'true');
   expect(saves).toEqual([]);
 });
 
-// use the existing settings search instead of duplicating a capability catalog
-test('routes capability search to MCP and omits duplicate application controls', async ({ page }) => {
+// a tool's name finds its capability group on the MCP page
+test('routes tool search to its group on the MCP page', async ({ page }) => {
   const { settings } = await setup(page);
   const search = settings.getByRole('searchbox', { name: 'Search settings', exact: true });
   await search.fill('list_agents');
   const results = page.getByRole('listbox', { name: 'Settings search results', exact: true });
-  const readResult = results.getByRole('option').filter({ hasText: 'Read' });
-  await expect(readResult).toHaveCount(3);
-  await readResult.filter({ hasText: 'MCP' }).click();
+  await results.getByRole('option').filter({ hasText: 'MCP' }).first().click();
   await expect(settings.getByRole('heading', { name: 'MCP', level: 2 })).toBeVisible();
-  await expect(settings.locator('[data-settings-path="integrations.mcp.capabilities.agents.read"]')).toBeFocused();
-  await expect(settings.locator('[data-settings-path="integrations.mcp.capabilities.agents.read"]')).toHaveAttribute('data-settings-search-highlight', 'true');
-  await search.fill('');
-  await settings.getByRole('navigation').getByRole('button', { name: 'Application', exact: true }).click();
-  await expect(settings.locator('[data-settings-path="integrations.mcp"]')).toHaveCount(0);
+  await expect(settings.locator('[data-mcp-group="agents"]')).toBeFocused();
+});
+
+// the matrix is the only permission table: Conductor and Voice have none
+test('shows no permission table on the Conductor and Voice pages', async ({ page }) => {
+  const { settings } = await setup(page);
+  for (const surface of ['Conductor', 'Voice'] as const) {
+    await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: new RegExp(`^${surface}(?:\\s|$)`, 'u') }).click();
+    await expect(settings.getByRole('heading', { name: surface, level: 2 })).toBeVisible();
+    await expect(settings.locator('.settings-mcp-table')).toHaveCount(0);
+    await expect(settings).not.toContainText('scope');
+  }
 });
 
 // retain the shared source lock instead of allowing raw and structured edits together
-test('disables capability editing while the application raw editor owns the source', async ({ page }) => {
+test('disables the matrix while the application raw editor owns the source', async ({ page }) => {
   const { settings } = await setup(page);
-  const nav = settings.getByRole('navigation');
-  await nav.getByRole('button', { name: 'Application', exact: true }).click();
+  await settings.getByRole('navigation').getByRole('button', { name: 'Application', exact: true }).click();
   await settings.getByRole('button', { name: 'Edit base file' }).click();
-  for (const surface of ['MCP', 'Conductor', 'Voice'] as const) {
-    await openSurface(settings, surface);
-    await expect(settings.getByRole('table', { name: `${surface} capabilities` }).locator('input:enabled')).toHaveCount(0);
-  }
-});
-
-// recover a stale observer snapshot without granting authority on the client
-test('refreshes read-only capability metadata after proving the controller reconnected', async ({ page }) => {
-  const { settings, saves, reads } = await setup(page, { observerFirst: true });
-  await expect(permission(settings, 'agents', 'read')).toBeEnabled();
-  await expect.poll(() => reads().settings).toBe(2);
-  expect(reads().session).toBe(2);
-  expect(saves).toEqual([]);
-  await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
+  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'MCP', exact: true }).click();
+  await expect(settings.getByRole('table', { name: 'Console tools by caller' }).locator('input:enabled')).toHaveCount(0);
 });
 
 // a displaced browser cannot promote its cached observer catalog
-test('keeps capabilities locked when controller revalidation is denied', async ({ page }) => {
+test('keeps the matrix locked when controller revalidation is denied', async ({ page }) => {
   const { settings, saves, reads } = await setup(page, { observerFirst: true, reconnectDenied: true });
   await expect.poll(() => reads().session).toBe(2);
-  await expect(permission(settings, 'agents', 'read')).toBeDisabled();
+  await expect(groupCell(settings, 'agents', 'chatgpt')).toBeDisabled();
   expect(reads().settings).toBe(1);
-  expect(saves).toEqual([]);
-});
-
-// express note access as one read and one write permission
-test('groups note listing and contents under Read and note edits under Write', async ({ page }) => {
-  const { settings, saves } = await setup(page);
-  const notes = settings.locator('[data-mcp-group="notes"]');
-  await expect(notes).toHaveCount(1);
-  const read = notes.getByRole('checkbox', { name: 'Read Notes', exact: true });
-  const write = notes.getByRole('checkbox', { name: 'Write Notes', exact: true });
-  await expect(read).toBeEnabled();
-  await expect(write).toBeEnabled();
-  await read.uncheck();
-  await write.uncheck();
-  await settings.getByRole('button', { name: 'Save changes' }).click();
-  await expect.poll(() => saves.length).toBe(1);
-  const patches = saves[0]!.changes.flatMap(change => change.patches ?? []);
-  expect(patches).toEqual(expect.arrayContaining([
-    expect.objectContaining({ path: ['integrations', 'mcp', 'permissions', 'list_notes', 'read'], value: false }),
-    expect.objectContaining({ path: ['integrations', 'mcp', 'permissions', 'get_note', 'read'], value: false }),
-    expect.objectContaining({ path: ['integrations', 'mcp', 'permissions', 'update_note', 'write'], value: false }),
-    expect.objectContaining({ path: ['integrations', 'mcp', 'permissions', 'delete_note', 'write'], value: false })
-  ]));
-});
-
-// preserve per-tool overrides until an explicit grouped operation changes them
-test('shows mixed note permissions without rewriting them and changes only the selected group', async ({ page }) => {
-  const { settings, source, saves } = await setup(page, { permissions: { get_note: { read: false }, update_note: { write: false } } });
-  const read = permission(settings, 'notes', 'read');
-  const write = permission(settings, 'notes', 'write');
-  expect(await read.evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
-  expect(await write.evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
-  await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
-  await permission(settings, 'files', 'read').uncheck();
-  await settings.getByRole('button', { name: 'Save changes' }).click();
-  await expect.poll(() => saves.length).toBe(1);
-  const files = mcpPermissionGroups.find(group => group.name === 'files')!;
-  expect(saves[0]!.changes.flatMap(change => change.patches ?? []).map(patch => patch.path.at(-2))).toEqual([...files.read]);
-  expect(source.value).toMatchObject({ integrations: { mcp: { permissions: { get_note: { read: false }, update_note: { write: false } } } } });
-  expect(await read.evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
-  expect(await write.evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(true);
-  await write.check();
-  await settings.getByRole('button', { name: 'Save changes' }).click();
-  await expect.poll(() => saves.length).toBe(2);
-  const notes = mcpPermissionGroups.find(group => group.name === 'notes')!;
-  expect(saves[1]!.changes.flatMap(change => change.patches ?? []).map(patch => ({ path: patch.path, value: patch.value }))).toEqual(notes.write.map(name => ({ path: ['integrations', 'mcp', 'permissions', name, 'write'], value: true })));
-  expect(await write.evaluate(input => (input as HTMLInputElement).indeterminate)).toBe(false);
-  await expect(write).toBeChecked();
-});
-
-// render a real line break instead of relying on incidental text wrapping
-test('renders read and write descriptions on separate lines', async ({ page }) => {
-  const { settings } = await setup(page);
-  const description = settings.locator('[data-mcp-group="notes"] small');
-  await expect(description).toHaveCSS('white-space', 'pre-line');
-  const lines = await description.evaluate(element => {
-    const text = element.firstChild!;
-    const value = text.textContent!;
-    const writeStart = value.indexOf('Write ');
-    const readRange = document.createRange();
-    readRange.setStart(text, 0);
-    readRange.setEnd(text, 4);
-    const writeRange = document.createRange();
-    writeRange.setStart(text, writeStart);
-    writeRange.setEnd(text, writeStart + 5);
-    return { explicitBreak: value.includes('\nWrite '), readTop: readRange.getBoundingClientRect().top, readLeft: readRange.getBoundingClientRect().left, writeTop: writeRange.getBoundingClientRect().top, writeLeft: writeRange.getBoundingClientRect().left };
-  });
-  expect(lines.explicitBreak).toBe(true);
-  expect(lines.writeTop).toBeGreaterThan(lines.readTop);
-  expect(Math.abs(lines.writeLeft - lines.readLeft)).toBeLessThan(1);
-});
-
-// reuse the same friendly capability model without materializing inherited child defaults
-test('shows the same grouped permissions for MCP, Conductor, and Voice without dirtying settings', async ({ page }) => {
-  const { settings, validations, saves } = await setup(page);
-  for (const surface of ['MCP', 'Conductor', 'Voice'] as const) {
-    await openSurface(settings, surface);
-    await expect(settings.getByRole('table', { name: `${surface} capabilities` }).locator('[data-mcp-group]')).toHaveCount(12);
-    await expect(settings.getByRole('table', { name: `${surface} capabilities` }).locator('input')).toHaveCount(24);
-  }
-  await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
-  expect(validations).toEqual([]);
-  expect(saves).toEqual([]);
-});
-
-// apply staged parent changes immediately while retaining an explicit child reduction
-test('masks child permissions with the live MCP draft and preserves child denials when restored', async ({ page }) => {
-  const { settings } = await setup(page);
-  await openSurface(settings, 'Conductor');
-  await permission(settings, 'notes', 'read', 'conductor').uncheck();
-  await openSurface(settings, 'MCP');
-  await permission(settings, 'notes', 'read').uncheck();
-  await openSurface(settings, 'Conductor');
-  await expect(permission(settings, 'notes', 'read', 'conductor')).toBeDisabled();
-  await expect(permission(settings, 'notes', 'read', 'conductor')).not.toBeChecked();
-  await expect(permission(settings, 'notes', 'read', 'conductor')).toHaveAttribute('title', 'Disabled in MCP.');
-  await openSurface(settings, 'MCP');
-  await permission(settings, 'notes', 'read').check();
-  await openSurface(settings, 'Conductor');
-  await expect(permission(settings, 'notes', 'read', 'conductor')).toBeEnabled();
-  await expect(permission(settings, 'notes', 'read', 'conductor')).not.toBeChecked();
-});
-
-// aggregate only the currently eligible subset and never grant a parent-denied leaf
-test('handles partially enabled MCP groups without resurrecting denied child leaves', async ({ page }) => {
-  const { settings, saves } = await setup(page, { permissions: { get_note: { read: false } } });
-  await openSurface(settings, 'Voice');
-  const read = permission(settings, 'notes', 'read', 'voice');
-  await expect(read).toBeEnabled();
-  await expect(read).toBeChecked();
-  await read.uncheck();
-  await read.check();
-  await expect(settings.getByRole('navigation').getByRole('button', { name: /^Voice(?:\s|$)/u }).locator('[aria-label="Unsaved changes"]')).toHaveCount(1);
-  await settings.getByRole('button', { name: 'Save changes' }).click();
-  await expect.poll(() => saves.length).toBe(1);
-  const patches = saves[0]!.changes.flatMap(change => change.patches ?? []);
-  expect(patches).toEqual(expect.arrayContaining([
-    expect.objectContaining({ path: ['integrations', 'realtime', 'permissions', 'get_note', 'read'], value: false }),
-    expect.objectContaining({ path: ['integrations', 'realtime', 'permissions', 'list_notes', 'read'], value: true })
-  ]));
-  expect(patches).not.toEqual(expect.arrayContaining([
-    expect.objectContaining({ path: ['integrations', 'realtime', 'permissions', 'get_note', 'read'], value: true })
-  ]));
-});
-
-// retain an authored child preference behind the ceiling until the parent is restored
-test('shows latent child grants as disabled until MCP allows them again', async ({ page }) => {
-  const notes = mcpPermissionGroups.find(group => group.name === 'notes')!;
-  const parentPermissions = Object.fromEntries(notes.read.map(name => [name, { read: false }]));
-  const childPermissions = Object.fromEntries(notes.read.map(name => [name, { read: true }]));
-  const { settings } = await setup(page, { permissions: parentPermissions, voicePermissions: childPermissions });
-  await openSurface(settings, 'Voice');
-  await expect(permission(settings, 'notes', 'read', 'voice')).toBeDisabled();
-  await expect(permission(settings, 'notes', 'read', 'voice')).not.toBeChecked();
-  await openSurface(settings, 'MCP');
-  await permission(settings, 'notes', 'read').check();
-  await openSurface(settings, 'Voice');
-  await expect(permission(settings, 'notes', 'read', 'voice')).toBeEnabled();
-  await expect(permission(settings, 'notes', 'read', 'voice')).toBeChecked();
-});
-
-// require an existing enabled Conductor before accepting principal-specific reductions
-test('locks the Conductor permission grid while Conductor is absent or disabled', async ({ page }) => {
-  const { settings, saves } = await setup(page, { conductor: 'absent' });
-  await openSurface(settings, 'Conductor');
-  await expect(settings.getByRole('table', { name: 'Conductor capabilities' }).locator('input:enabled')).toHaveCount(0);
-  expect(saves).toEqual([]);
-});
-
-// route child validation issues to their owning page and exact grouped checkbox
-test('routes Voice permission issues through the shared grouped control', async ({ page }) => {
-  const { settings, saves } = await setup(page, { invalidPath: ['integrations', 'realtime', 'permissions', 'list_agents', 'read'] });
-  await openSurface(settings, 'Voice');
-  await permission(settings, 'agents', 'read', 'voice').uncheck();
-  await settings.getByRole('button', { name: 'Save changes' }).click();
-  await expect(settings.getByRole('alert').filter({ hasText: 'Permission fixture issue.' })).toBeVisible();
-  await expect(settings.getByRole('navigation').getByRole('button', { name: /^Voice(?:\s|$)/u })).toHaveAttribute('data-has-issues', 'true');
   expect(saves).toEqual([]);
 });

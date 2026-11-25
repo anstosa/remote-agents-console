@@ -131,7 +131,7 @@ const settingsPageHeaderExpectations: SettingsPageHeaderExpectation[] = [
     eyebrow: "Settings",
     description: "Manage this browser’s name and identity.",
   },
-  { id: "voice", title: "Voice", eyebrow: "Settings", description: "Configure the voice assistant and reduce its access below the MCP capability ceiling." },
+  { id: "voice", title: "Voice", eyebrow: "Settings", description: "Configure the voice assistant. Choose which console tools it may use on the MCP page." },
   {
     id: "keyboard",
     title: "Keyboard shortcuts",
@@ -160,7 +160,7 @@ const settingsPageHeaderExpectations: SettingsPageHeaderExpectation[] = [
     description: "Configure repositories, worktrees, and project-specific commands.",
   },
   { id: "reviews", title: "Reviews", eyebrow: "Settings" },
-  { id: "mcp", title: "MCP", eyebrow: "Settings", description: "Set the maximum capabilities available to MCP, Conductor, and Voice." },
+  { id: "mcp", title: "MCP", eyebrow: "Settings", description: "Choose which callers may use each console tool: ChatGPT, Davo, Conductor and Agents." },
   { id: "tmux", title: "TMUX", eyebrow: "Settings" },
   { id: "storage", title: "Storage", eyebrow: "Settings" },
   {
@@ -615,7 +615,7 @@ async function setupSettings(
             enabled: voiceEnabled,
             name: "Davo",
             context: "Speak plainly.",
-            writeToolsEnabled: false,
+            chimeEnabled: false,
           },
         },
         projects: [
@@ -740,9 +740,9 @@ async function setupSettings(
                   enabled: { type: "boolean", label: "Enable voice" },
                   name: { type: "string", label: "Voice name" },
                   context: { type: "string", label: "Voice context" },
-                  writeToolsEnabled: {
+                  chimeEnabled: {
                     type: "boolean",
-                    label: "Write tools enabled",
+                    label: "Chime enabled",
                   },
                 },
               },
@@ -2339,8 +2339,6 @@ for (const scenario of [
     await selectSettingsSection(settings, "mcp", "MCP");
     const mcp = settings.getByRole("region", { name: "MCP settings content", exact: true });
     await expect(mcp.getByRole("heading", { name: "MCP", exact: true, level: 2 })).toBeVisible();
-    await mcp.getByText("Deployment gates", { exact: true }).click();
-    await expect(mcp.locator('[data-settings-path="integrations.mcp.endpoint"]').getByRole("textbox")).toBeEditable();
     await selectSettingsSection(settings, "app", "Application");
 
     const addRemote = application.getByRole("button", {
@@ -11135,10 +11133,8 @@ test("edits advanced voice settings once through the voice tab", async ({
     settings.locator('[data-settings-path^="integrations.realtime"]'),
   ).toHaveCount(0);
   await nav.getByRole("button", { name: "Voice", exact: true }).click();
-  // reveal the preserved legacy gate before editing it
-  await settings.getByText("Existing write restriction", { exact: true }).click();
   const advanced = settings.locator(
-    '[data-settings-path="integrations.realtime.writeToolsEnabled"]',
+    '[data-settings-path="integrations.realtime.chimeEnabled"]',
   );
   await expect(advanced).toHaveCount(1);
   await advanced.getByRole("switch").check();
@@ -11151,7 +11147,7 @@ test("edits advanced voice settings once through the voice tab", async ({
     save.body.changes.find((change) => change.sourceId === "app")?.patches,
   ).toContainEqual({
     op: "set",
-    path: ["integrations", "realtime", "writeToolsEnabled"],
+    path: ["integrations", "realtime", "chimeEnabled"],
     value: true,
   });
   expect(state.voiceSaves).toEqual([]);
@@ -11959,10 +11955,8 @@ test("retains unified voice and advanced drafts on validation and commit failure
   await selectSettingsSection(settings, "voice", "Voice");
   await settings.getByRole("switch", { name: "Enable Davo" }).check();
   await settings.getByLabel("Davo name").fill("Riley");
-  // reveal the legacy gate before staging its draft
-  await settings.getByText("Existing write restriction", { exact: true }).click();
   await settings
-    .locator('[data-settings-path="integrations.realtime.writeToolsEnabled"]')
+    .locator('[data-settings-path="integrations.realtime.chimeEnabled"]')
     .getByRole("switch")
     .check();
   state.validationValid = false;
@@ -11997,7 +11991,7 @@ test("retains unified voice and advanced drafts on validation and commit failure
   await expect(settings.getByLabel("Davo name")).toHaveValue("Riley");
   await expect(
     settings
-      .locator('[data-settings-path="integrations.realtime.writeToolsEnabled"]')
+      .locator('[data-settings-path="integrations.realtime.chimeEnabled"]')
       .getByRole("switch"),
   ).toBeChecked();
   expect(state.voiceSaves).toHaveLength(0);
@@ -12008,11 +12002,9 @@ test("retains unified voice and advanced drafts on validation and commit failure
   await expect(
     settings.getByRole("switch", { name: "Enable Davo" }),
   ).not.toBeChecked();
-  // discard remounts the optional legacy disclosure in its closed state
-  await settings.getByText("Existing write restriction", { exact: true }).click();
   await expect(
     settings
-      .locator('[data-settings-path="integrations.realtime.writeToolsEnabled"]')
+      .locator('[data-settings-path="integrations.realtime.chimeEnabled"]')
       .getByRole("switch"),
   ).not.toBeChecked();
 });
@@ -12111,14 +12103,12 @@ test("blocks basic and advanced voice editing while application removal is stage
     .getByRole("button", { name: "Remove source", exact: true })
     .click();
   await selectSettingsSection(settings, "voice", "Voice");
-  // inspect the disabled legacy gate inside its disclosure
-  await settings.getByText("Existing write restriction", { exact: true }).click();
   await expect(
     settings.getByRole("switch", { name: "Enable Davo" }),
   ).toBeDisabled();
   await expect(
     settings
-      .locator('[data-settings-path="integrations.realtime.writeToolsEnabled"]')
+      .locator('[data-settings-path="integrations.realtime.chimeEnabled"]')
       .getByRole("switch"),
   ).toBeDisabled();
   await expect(
@@ -12194,14 +12184,12 @@ test("blocks voice edits until invalid application JSON is repaired", async ({
   ).toBeDisabled();
   await expect(application.locator(".settings-raw-mode")).toHaveCount(0);
   await selectSettingsSection(settings, "voice", "Voice");
-  // inspect the disabled legacy gate inside its disclosure
-  await settings.getByText("Existing write restriction", { exact: true }).click();
   await expect(
     settings.getByRole("switch", { name: "Enable Davo" }),
   ).toBeDisabled();
   await expect(
     settings
-      .locator('[data-settings-path="integrations.realtime.writeToolsEnabled"]')
+      .locator('[data-settings-path="integrations.realtime.chimeEnabled"]')
       .getByRole("switch"),
   ).toBeDisabled();
   await expect(
@@ -12687,23 +12675,13 @@ test("renders MCP and OMX labels while preserving their lowercase application va
     authoritative.properties!.adapters!;
   application.schema.properties!.integrations =
     authoritative.properties!.integrations!;
-  const currentIntegrations = application.value.integrations as Record<
-    string,
-    unknown
-  >;
+  application.schema.properties!.mcp = authoritative.properties!.mcp!;
   application.value = {
     ...application.value,
     adapters: {
       omx: { program: "/opt/tools/omx", setup: "mcp seed" },
     },
-    integrations: {
-      ...currentIntegrations,
-      mcp: {
-        readEnabled: true,
-        writeEnabled: false,
-        dangerousEnabled: false,
-      },
-    },
+    mcp: { tools: {} },
   };
   application.content = `${JSON.stringify(application.value)}\n`;
   await settings
@@ -12714,11 +12692,8 @@ test("renders MCP and OMX labels while preserving their lowercase application va
   await expect(
     settings.getByRole("heading", { name: "MCP", exact: true, level: 2 }),
   ).toBeVisible();
-  await settings.getByText("Deployment gates", { exact: true }).click();
   await expect(
-    settings.locator(
-      '[data-settings-path="integrations.mcp.readEnabled"]',
-    ),
+    settings.getByRole("table", { name: "Console tools by caller", exact: true }),
   ).toBeVisible();
 
   await selectSettingsSection(settings, "agents", "Agents");
@@ -13074,10 +13049,8 @@ for (const width of [1440, 390]) {
       .getByRole("button", { name: "Refresh files", exact: true })
       .click();
     await selectSettingsSection(settings, "voice", "Voice");
-    // include the optional legacy gate in the expanded layout check
-    await settings.getByText("Existing write restriction", { exact: true }).click();
     const writeTools = settings.locator(
-      '[data-settings-path="integrations.realtime.writeToolsEnabled"]',
+      '[data-settings-path="integrations.realtime.chimeEnabled"]',
     );
     // keep the existing disabled-voice availability before checking enabled layout
     await expect(writeTools.getByRole("switch")).toBeVisible();
@@ -13131,7 +13104,7 @@ for (const width of [1440, 390]) {
       name: "Search settings",
       exact: true,
     });
-    await search.fill("Write tools");
+    await search.fill("Chime");
     const writeToolsResult = page
       .getByRole("listbox", {
         name: "Settings search results",
@@ -13141,7 +13114,7 @@ for (const width of [1440, 390]) {
       .filter({
         has: page
           .locator(".settings-search-result-title strong")
-          .filter({ hasText: /^Write tools enabled$/u }),
+          .filter({ hasText: /^Chime enabled$/u }),
       })
       .filter({ has: page.getByText("Field", { exact: true }) });
     await expect(writeToolsResult).toHaveCount(1);

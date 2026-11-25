@@ -34,7 +34,8 @@ import { iconSourceLabel, iconSourceName, isInstanceIconName, newIconRevision } 
 import { composeOptionSettings, environmentDescription, knownEnvironmentKeys, labels as sourceLabels, protectedSettingIdentity } from '../../../server/src/settings/catalog.js';
 import { buildSettingsSearchIndex, type SettingsSearchResult } from './search-index.js';
 import { SettingsSearch, SettingsSearchPath, useSettingsSearchNavigation, type SettingsSearchDestination } from './search.js';
-import { mcpPermissionGroups, type McpPermissionGroup } from '../../../server/src/integrations/mcp/permission-groups.js';
+import { mcpPermissionGroups } from '../../../server/src/integrations/mcp/permission-groups.js';
+import { mcpCallerDefault, mcpPermissionCapabilities, mcpToolAllowed, type McpToolCaller, type McpToolCells } from '../../../server/src/integrations/mcp/permissions.js';
 import './settings.css';
 
 type Draft = SettingsDraft;
@@ -83,7 +84,7 @@ const pendingSourceFormats = { app: 'json', env: 'env', installation: 'installat
 // reuse the authoritative labels before the installation catalog arrives
 const pendingSourceNavigation: Pick<SettingsSource, 'id' | 'label' | 'format' | 'path'>[] = Object.entries(pendingSourceFormats).map(([id, format]) => ({ id, label: sourceLabels[id] ?? id, format }));
 // keep dedicated and automatically derived controls out of the application field tree
-const dedicatedApplicationPaths = new Set(['name', 'defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
+const dedicatedApplicationPaths = new Set(['name', 'defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
 // keep dedicated source selectors with their application and tmux consumers
 const dedicatedInstallationPaths = new Set(['version', 'sources']);
 
@@ -1039,60 +1040,113 @@ function ConductorModelField({ source, schema, value, issues, disabled, onPatch 
 }
 
 type ApplicationSectionEditorProps = Omit<Parameters<typeof SchemaField>[0], 'schema' | 'value' | 'path'> & { schema: SettingsSchema };
-type CapabilityEditorProps = Pick<ApplicationSectionEditorProps, 'source' | 'issues' | 'disabled' | 'onPatch'> & {
-  surface: 'MCP' | 'Conductor' | 'Voice';
-  root: string[];
-  schema: SettingsSchema;
-  ceiling?: { root: string[]; schema: SettingsSchema };
-};
+// the caller matrix's columns: each caller's switch, and why a locked cell stays locked
+const callerColumns: ReadonlyArray<{ caller: McpToolCaller; label: string; never: string }> = [
+  { caller: 'chatgpt', label: 'ChatGPT', never: 'Never offered to OAuth clients.' },
+  { caller: 'davo', label: 'Davo', never: 'Never offered to Davo.' },
+  { caller: 'conductor', label: 'Conductor', never: 'Never offered to Conductor.' },
+  { caller: 'agents', label: 'Agents', never: 'Agents reach only their own Worktree’s Stack, status, pull request, Notes and buttons.' }
+];
+const manifest = new Map(mcpPermissionCapabilities.map(capability => [capability.name as string, capability]));
+const riskLabels = { read: 'Read', write: 'Write', operational: 'Operational', dangerous: 'Dangerous' } as const;
 
-// render one shared grouped capability set under an optional mcp ceiling
-function CapabilityEditor({ surface, root, schema, ceiling, source, issues, disabled, onPatch }: CapabilityEditorProps) {
-  const permissions = schema.properties ?? {};
-  const ceilingPermissions = ceiling?.schema.properties ?? {};
-  // resolve one authored flag against the schema's inherited default
-  const allowed = (permissionRoot: string[], permissionSchema: Record<string, SettingsSchema>, name: string, mode: 'read' | 'write', inherited: boolean): boolean => {
-    const authored = valueAt(source.value, [...permissionRoot, name, mode]);
-    const fallback = permissionSchema[name]?.properties?.[mode]?.default;
-    return typeof authored === 'boolean' ? authored : typeof fallback === 'boolean' ? fallback : inherited;
-  };
-  // expose only operations supported by this server's authoritative schema
-  const capabilities = mcpPermissionGroups.map(group => ({
-    ...group,
-    read: group.read.filter(name => permissions[name]?.properties?.read !== undefined),
-    write: group.write.filter(name => permissions[name]?.properties?.write !== undefined)
-  })).filter(group => group.read.length > 0 || group.write.length > 0);
-  // stage every member of one capability operation and no other permissions
-  const cell = (group: McpPermissionGroup, mode: 'read' | 'write') => {
-    const members = group[mode];
-    const path = [...root.slice(0, -1), 'capabilities', group.name, mode];
-    // a child can edit only operations that its live mcp ceiling permits
-    const eligible = ceiling === undefined ? members : members.filter(name => ceilingPermissions[name]?.properties?.[mode] !== undefined && allowed(ceiling.root, ceilingPermissions, name, mode, false));
-    const states = eligible.map(name => allowed(root, permissions, name, mode, ceiling === undefined ? false : true));
-    const checked = states.length > 0 && states.every(Boolean);
-    const mixed = states.some(Boolean) && !checked;
-    const label = `${mode === 'read' ? 'Read' : 'Write'} ${group.title}`;
-    const unavailable = members.length > 0 && eligible.length === 0;
-    return <td data-settings-path={path.join('.')} data-settings-search-path={JSON.stringify(path)}><label className="settings-mcp-cell"><input type="checkbox" aria-label={label} aria-checked={mixed ? 'mixed' : checked} checked={checked} ref={input => { /* preserve partial overrides without authoring them */ if (input !== null) input.indeterminate = mixed; }} disabled={disabled || members.length === 0 || unavailable} title={unavailable ? 'Disabled in MCP.' : members.length === 0 ? `This capability has no ${mode} operation.` : mixed ? 'Some operations are allowed. Change this checkbox to set them all.' : undefined} onChange={event => {
-      const value = event.currentTarget.checked;
-      // enabling touches only currently eligible leaves; disabling also records future reductions
-      for (const name of value ? eligible : members) onPatch(source, { op: 'set', path: [...root, name, mode], value });
-    }} /></label>{members.map(name => <FieldIssues key={name} issues={issues} sourceId={source.id} path={[...root, name, mode]} />)}</td>;
-  };
-  return <section className="settings-mcp" data-permission-surface={surface.toLowerCase()} data-settings-path={root.slice(0, -1).join('.')} aria-label={`${surface} permissions`}>
-    <table className="settings-mcp-table" aria-label={`${surface} capabilities`}><thead><tr><th scope="col">Capability</th><th scope="col">Read</th><th scope="col">Write</th></tr></thead><tbody>{capabilities.map(group => <tr key={group.name} data-mcp-group={group.name} data-settings-path={[...root.slice(0, -1), 'capabilities', group.name].join('.')}><th scope="row"><strong>{group.title}</strong><small>{group.description}</small></th>{cell(group, 'read')}{cell(group, 'write')}</tr>)}</tbody></table>
-    {capabilities.length === 0 && <p role="note">{surface} capability settings are unavailable in this configuration.</p>}
-    <FieldIssues issues={issues} sourceId={source.id} path={root} />
-  </section>;
+type CallerMatrixEditorProps = Pick<ApplicationSectionEditorProps, 'source' | 'issues' | 'disabled' | 'onPatch'> & { onOpenPage: (id: string, path: string[]) => void };
+
+// one switch on the MCP page, in the Conductor toggle's style
+function CallerSwitch({ source, path, label, description, issues, disabled, onPatch }: Pick<ApplicationSectionEditorProps, 'source' | 'issues' | 'disabled' | 'onPatch'> & { path: string[]; label: string; description: string }) {
+  const on = valueAt(source.value, path) === true;
+  return <div className="settings-field settings-field-boolean" data-settings-path={path.join('.')} data-settings-search-path={JSON.stringify(path)}>
+    <div className="settings-field-summary"><span className="settings-field-copy"><strong>{label}</strong><small>{description}</small></span><span className="settings-field-actions"><label className="client-settings-toggle"><input aria-label={label} type="checkbox" role="switch" checked={on} disabled={disabled} onChange={event => { /* stage only the requested switch state */ onPatch(source, { op: 'set', path, value: event.currentTarget.checked }); }} /><span className="client-settings-switch-state">{on ? 'On' : 'Off'}</span><span className="client-settings-switch-track" aria-hidden="true" /></label></span></div>
+    <FieldIssues issues={issues} sourceId={source.id} path={path} />
+  </div>;
 }
 
-// aggregate existing tool permissions without rewriting individual defaults or overrides
-function McpEditor({ source, schema, issues, disabled, onPatch, ...fields }: ApplicationSectionEditorProps) {
-  const permissionSchema = schema.properties?.permissions;
-  const gates = Object.entries(schema.properties ?? {}).filter(([key]) => key !== 'permissions');
-  return <section data-settings-path="integrations.mcp" data-settings-search-path={JSON.stringify(['integrations', 'mcp'])} aria-label="MCP permissions">
-    {permissionSchema !== undefined && <CapabilityEditor surface="MCP" root={['integrations', 'mcp', 'permissions']} schema={permissionSchema} source={source} issues={issues} disabled={disabled} onPatch={onPatch} />}
-    <details className="settings-mcp-gates"><summary>Deployment gates</summary><p className="settings-field-guidance">These existing gates remain separate from capability permissions. Conductor also keeps its existing scope-based restrictions.</p>{gates.map(([key, property]) => <SchemaField {...fields} key={key} source={source} schema={property} value={valueAt(source.value, ['integrations', 'mcp', key])} path={['integrations', 'mcp', key]} issues={issues} disabled={disabled} onPatch={onPatch} />)}</details>
+// the caller matrix: capability groups expandable to their tools, one column per caller
+function CallerMatrixEditor({ source, issues, disabled, onPatch, onOpenPage }: CallerMatrixEditorProps) {
+  const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
+  const reasonId = useId();
+  const integrationsOn = valueAt(source.value, ['integrations', 'enabled']) === true;
+  const conductor = valueAt(source.value, ['conductor']);
+  // the gateway's caller switches (IntegrationGateway.enabled), evaluated on the draft
+  const switchedOn: Record<McpToolCaller, boolean> = {
+    chatgpt: integrationsOn,
+    davo: integrationsOn && valueAt(source.value, ['integrations', 'realtime', 'enabled']) === true,
+    conductor: conductor !== null && typeof conductor === 'object' && (conductor as Record<string, unknown>).enabled !== false,
+    agents: valueAt(source.value, ['agents', 'enabled']) === true
+  };
+  // focus a switch on this page, or open the page that holds it
+  const openSwitch = (caller: McpToolCaller) => {
+    if (caller === 'conductor') return onOpenPage('conductor', ['conductor', 'enabled']);
+    if (caller === 'davo' && integrationsOn) return onOpenPage('voice', ['integrations', 'realtime', 'enabled']);
+    document.querySelector<HTMLInputElement>(`[data-settings-path="${caller === 'agents' ? 'agents.enabled' : 'integrations.enabled'}"] input`)?.focus();
+  };
+  const cells = valueAt(source.value, ['mcp', 'tools']) as McpToolCells | undefined;
+  const allowed = (name: string, caller: McpToolCaller): boolean => mcpToolAllowed(cells, name, caller);
+  const open = (name: string, caller: McpToolCaller): boolean => mcpCallerDefault(name, caller) !== 'never';
+  // write cells only where they differ from the default, dropping emptied records and an emptied map
+  const setCells = (caller: McpToolCaller, values: ReadonlyArray<readonly [name: string, value: boolean]>) => {
+    const current = (cells ?? {}) as Record<string, Record<string, boolean> | undefined>;
+    const next: Record<string, Record<string, boolean>> = Object.fromEntries(Object.entries(current).filter((entry): entry is [string, Record<string, boolean>] => entry[1] !== undefined));
+    const changed: string[] = [];
+    for (const [name, value] of values) {
+      const record = { ...next[name] };
+      if (value === (mcpCallerDefault(name, caller) === 'on')) delete record[caller]; else record[caller] = value;
+      if (JSON.stringify(record) === JSON.stringify(current[name] ?? {})) continue;
+      changed.push(name);
+      if (Object.keys(record).length > 0) next[name] = record; else delete next[name];
+    }
+    if (changed.length === 0) return;
+    if (Object.keys(next).length === 0) {
+      const mcp = valueAt(source.value, ['mcp']);
+      const onlyTools = mcp !== null && typeof mcp === 'object' && Object.keys(mcp).every(key => key === 'tools');
+      onPatch(source, { op: 'remove', path: onlyTools ? ['mcp'] : ['mcp', 'tools'] });
+      return;
+    }
+    for (const name of changed) {
+      if (next[name] !== undefined) onPatch(source, { op: 'set', path: ['mcp', 'tools', name], value: next[name] });
+      else if (current[name] !== undefined) onPatch(source, { op: 'remove', path: ['mcp', 'tools', name] });
+    }
+  };
+  const checkbox = (label: string, names: string[], caller: McpToolCaller, path: string[], showIssues: boolean) => {
+    const editable = names.filter(name => open(name, caller));
+    const states = editable.map(name => allowed(name, caller));
+    const checked = states.length > 0 && states.every(Boolean);
+    const mixed = states.some(Boolean) && !checked;
+    const column = callerColumns.find(candidate => candidate.caller === caller)!;
+    const locked = editable.length === 0;
+    const reason = locked ? `${reasonId}-${caller}-never` : !switchedOn[caller] ? `${reasonId}-${caller}-off` : undefined;
+    return <td data-caller={caller} data-settings-path={path.join('.')} className={switchedOn[caller] ? undefined : 'settings-mcp-off'}><label className="settings-mcp-cell"><input type="checkbox" aria-label={`${column.label}: ${label}`} aria-describedby={reason} aria-checked={mixed ? 'mixed' : checked} checked={checked} ref={input => { /* show partial groups without authoring them */ if (input !== null) input.indeterminate = mixed; }} disabled={disabled || locked || !switchedOn[caller]} title={locked ? column.never : !switchedOn[caller] ? `${column.label} is off.` : mixed ? 'Some tools are allowed. Change this checkbox to set them all.' : undefined} onChange={event => {
+      const value = event.currentTarget.checked;
+      setCells(caller, editable.map(name => [name, value] as const));
+    }} /></label>{showIssues && names.map(name => <FieldIssues key={name} issues={issues} sourceId={source.id} path={['mcp', 'tools', name, caller]} />)}</td>;
+  };
+  // allow every read the caller may make and deny every write
+  const onlyReads = (caller: McpToolCaller) => {
+    setCells(caller, mcpPermissionCapabilities.filter(capability => open(capability.name, caller)).map(capability => [capability.name, capability.mode === 'read'] as const));
+  };
+  const agentsSwitch = source.schema?.properties?.agents?.properties?.enabled;
+  return <section className="settings-mcp" data-settings-path="mcp" data-settings-search-path={JSON.stringify(['mcp'])} aria-label="Console tools">
+    <CallerSwitch source={source} path={['integrations', 'enabled']} label="ChatGPT and other OAuth clients" description="Let OAuth clients connect to this console’s MCP endpoint. Each token is also held to the scopes its owner consented to. Davo and federated servers also need this on." issues={issues} disabled={disabled} onPatch={onPatch} />
+    <CallerSwitch source={source} path={['agents', 'enabled']} label={agentsSwitch?.label ?? 'Agents use console tools'} description={agentsSwitch?.description ?? ''} issues={issues} disabled={disabled} onPatch={onPatch} />
+    <div hidden>{callerColumns.map(({ caller, label, never }) => <Fragment key={caller}><span id={`${reasonId}-${caller}-never`}>{never}</span><span id={`${reasonId}-${caller}-off`}>{label} is off.</span></Fragment>)}</div>
+    <table className="settings-mcp-table" aria-label="Console tools by caller"><thead>
+      <tr><th scope="col">Capability</th>{callerColumns.map(({ caller, label }) => <th key={caller} scope="col" data-caller={caller} className={switchedOn[caller] ? undefined : 'settings-mcp-off'}>{label}</th>)}</tr>
+      <tr><th scope="row"><small>Bulk</small></th>{callerColumns.map(({ caller, label }) => <td key={caller} data-caller={caller}>{switchedOn[caller]
+        ? <button type="button" className="settings-mcp-bulk" aria-label={`Allow only reads for ${label}`} disabled={disabled} onClick={() => { /* allow this column's reads and deny its writes */ onlyReads(caller); }}>Only reads</button>
+        : <button type="button" className="settings-mcp-switch-link" aria-label={`Turn on ${label}`} onClick={() => { /* reach the switch that turns this caller on */ openSwitch(caller); }}>Off: turn on</button>}</td>)}</tr>
+    </thead><tbody>{mcpPermissionGroups.flatMap(group => {
+      const names = [...group.read, ...group.write] as string[];
+      const isOpen = expanded.has(group.name);
+      const toggle = () => setExpanded(current => { const next = new Set(current); if (!next.delete(group.name)) next.add(group.name); return next; });
+      return [
+        <tr key={group.name} data-mcp-group={group.name} data-settings-path={`mcp.groups.${group.name}`} data-settings-search-path={JSON.stringify(['mcp', 'groups', group.name])}><th scope="row"><button type="button" className="settings-mcp-expand" aria-expanded={isOpen} onClick={toggle}><strong>{group.title}</strong></button><small>{group.description}</small></th>{callerColumns.map(({ caller }) => <Fragment key={caller}>{checkbox(group.title, names, caller, ['mcp', 'groups', group.name, caller], !isOpen)}</Fragment>)}</tr>,
+        ...isOpen ? names.map(name => {
+          const capability = manifest.get(name)!;
+          return <tr key={name} data-mcp-tool={name} className="settings-mcp-tool"><th scope="row"><strong>{capability.title}</strong><code>{name}</code><small data-risk={capability.risk}>{riskLabels[capability.risk]}</small></th>{callerColumns.map(({ caller }) => <Fragment key={caller}>{checkbox(capability.title, [name], caller, ['mcp', 'tools', name, caller], true)}</Fragment>)}</tr>;
+        }) : []
+      ];
+    })}</tbody></table>
+    <FieldIssues issues={issues} sourceId={source.id} path={['mcp', 'tools']} />
   </section>;
 }
 
@@ -1121,10 +1175,7 @@ function ConductorEditor({ source, schema, issues, disabled, onPatch, ...fields 
   const record = configured !== null && typeof configured === 'object' && !Array.isArray(configured) ? configured as Record<string, unknown> : undefined;
   const enabled = record !== undefined && record.enabled !== false;
   const kind = typeof record?.kind === 'string' ? record.kind : 'pi';
-  const properties = Object.entries(schema.properties ?? {}).filter(([key]) => key !== 'enabled' && key !== 'permissions' && key !== 'scopes');
-  const permissionSchema = schema.properties?.permissions;
-  const mcpPermissionSchema = source.schema?.properties?.integrations?.properties?.mcp?.properties?.permissions;
-  const scopes = schema.properties?.scopes;
+  const properties = Object.entries(schema.properties ?? {}).filter(([key]) => key !== 'enabled');
 
   // preserve existing fields when toggling an authored configuration
   const toggleEnabled = (next: boolean) => {
@@ -1144,13 +1195,11 @@ function ConductorEditor({ source, schema, issues, disabled, onPatch, ...fields 
       <FieldIssues issues={issues} sourceId={source.id} path={['conductor', 'enabled']} />
     </div>
     {schema.description && <p className="settings-preference-description">{schema.description}</p>}
-    {permissionSchema !== undefined && mcpPermissionSchema !== undefined && <CapabilityEditor surface="Conductor" root={['conductor', 'permissions']} schema={permissionSchema} ceiling={{ root: ['integrations', 'mcp', 'permissions'], schema: mcpPermissionSchema }} source={source} issues={issues} disabled={disabled || !enabled} onPatch={onPatch} />}
     <div className="settings-object-fields">{properties.map(([key, property]) => key === 'model'
       ? kind === 'pi'
         ? <ConductorModelField key={key} source={source} schema={property} value={record?.[key]} issues={issues} disabled={disabled || !enabled} onPatch={onPatch} />
         : <ConductorAllowedModelField key={key} source={source} schema={property} kind={kind} value={record?.[key]} issues={issues} disabled={disabled || !enabled} onPatch={onPatch} />
       : <SchemaField {...fields} key={key} source={source} schema={property} value={record?.[key]} path={['conductor', key]} issues={issues} disabled={disabled || !enabled} onPatch={onPatch} />)}</div>
-    {scopes !== undefined && <details className="settings-mcp-gates"><summary>Existing scope restrictions</summary><SchemaField {...fields} source={source} schema={scopes} value={record?.scopes} path={['conductor', 'scopes']} issues={issues} disabled={disabled || !enabled} onPatch={onPatch} /></details>}
     <FieldIssues issues={issues} sourceId={source.id} path={['conductor']} />
   </section>;
 }
@@ -1750,8 +1799,8 @@ function settingsIssuePageIds(issues: SettingsIssue[]): Set<string> {
       if (page !== undefined) pages.add(page);
       // realtime fields belong to Voice rather than general integrations
       if (section === 'integrations' && key === 'realtime') pages.add('voice');
-      // capability validation belongs to the shared MCP page
-      if (section === 'integrations' && key === 'mcp') pages.add('mcp');
+      // the caller matrix and its switches belong to the MCP page
+      if (section === 'mcp' || section === 'agents' || section === 'integrations' && key === 'enabled') pages.add('mcp');
     }
     // dotenv fields retain their original source and dedicated editor
     if (sourceId === 'env' && section !== undefined) {
@@ -2449,7 +2498,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // reject only explicitly authored empty model policies
   const emptyAgentModelKind = Object.entries(agentAdapters).find(([, entry]) => entry !== null && typeof entry === 'object' && Object.hasOwn(entry, 'allowedModels') && Array.isArray((entry as Record<string, unknown>).allowedModels) && ((entry as Record<string, unknown>).allowedModels as unknown[]).length === 0)?.[0];
   const voiceSchema = voiceSource?.schema?.properties?.integrations?.properties?.realtime;
-  const voiceFields = Object.entries(voiceSchema?.properties ?? {}).filter(([key]) => key !== 'permissions' && key !== 'writeToolsEnabled' && !dedicatedApplicationPaths.has(`integrations.realtime.${key}`));
+  const voiceFields = Object.entries(voiceSchema?.properties ?? {}).filter(([key]) => !dedicatedApplicationPaths.has(`integrations.realtime.${key}`));
   const voiceFileDraft = voiceSource === undefined || !changedSourceIds.has(voiceSource.id) ? undefined : drafts[voiceSource.id];
   // share the application source lock across every structured policy editor
   const applicationFieldsDisabled = loading || saving || !runtime.canMutate || voiceSource === undefined || voiceSource.value === undefined || !voiceSource.writable || voiceFileDraft?.content !== undefined || voiceFileDraft?.remove === true;
@@ -2477,12 +2526,8 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // retain blank voice names locally until the operator corrects them
   const voiceNameInvalid = changes.some(change => change.sourceId === 'app' && change.patches?.some(patch => patch.op === 'set' && patch.path.join('.') === 'integrations.realtime.name' && typeof patch.value === 'string' && !patch.value));
   const voiceEditor = <VoiceEditor source={voiceSource} voice={voice} draft={voiceFileDraft} disabled={loading || saving || !runtime.canMutate || voiceSource === undefined || voiceSource.value === undefined || !voiceSource.writable || voiceFileDraft?.content !== undefined || voiceFileDraft?.remove === true} disclosures={disclosures} issues={issues} onPatch={patch} onReveal={reveal} onRemask={remask} />;
-  const voicePermissions = voiceSchema?.properties?.permissions;
-  const sharedMcpPermissions = voiceSource?.schema?.properties?.integrations?.properties?.mcp?.properties?.permissions;
-  const voicePermissionEditor = voiceSource !== undefined && voicePermissions !== undefined && sharedMcpPermissions !== undefined && <CapabilityEditor surface="Voice" root={['integrations', 'realtime', 'permissions']} schema={voicePermissions} ceiling={{ root: ['integrations', 'mcp', 'permissions'], schema: sharedMcpPermissions }} source={voiceSource} issues={issues} disabled={applicationFieldsDisabled || rawSourceIds.has('app')} onPatch={patch} />;
-  const voiceWriteGate = voiceSchema?.properties?.writeToolsEnabled;
   // keep source-backed voice controls below context and before credentials
-  const voiceFieldsEditor = voiceSource !== undefined && <div className="settings-voice-fields">{voiceFileDraft?.content !== undefined && <p role="note">Finish or discard the Application whole-source draft before editing these fields.</p>}{voicePermissionEditor}{voiceFields.map(([key, schema]) => <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, ['integrations', 'realtime', key])} path={['integrations', 'realtime', key]} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={disabled || voiceSource.value === undefined || !voiceSource.writable || voiceFileDraft?.content !== undefined || voiceFileDraft?.remove === true} onPatch={patch} onReveal={reveal} onRemask={remask} onHideCollection={hideCollection} navigationDisabled={loading || saving} />)}{voiceWriteGate !== undefined && <details className="settings-mcp-gates"><summary>Existing write restriction</summary><SchemaField source={voiceSource} schema={voiceWriteGate} value={valueAt(voiceSource.value, ['integrations', 'realtime', 'writeToolsEnabled'])} path={['integrations', 'realtime', 'writeToolsEnabled']} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={disabled || voiceSource.value === undefined || !voiceSource.writable || voiceFileDraft?.content !== undefined || voiceFileDraft?.remove === true} onPatch={patch} onReveal={reveal} onRemask={remask} onHideCollection={hideCollection} navigationDisabled={loading || saving} /></details>}</div>;
+  const voiceFieldsEditor = voiceSource !== undefined && <div className="settings-voice-fields">{voiceFileDraft?.content !== undefined && <p role="note">Finish or discard the Application whole-source draft before editing these fields.</p>}{voiceFields.map(([key, schema]) => <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, ['integrations', 'realtime', key])} path={['integrations', 'realtime', key]} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={disabled || voiceSource.value === undefined || !voiceSource.writable || voiceFileDraft?.content !== undefined || voiceFileDraft?.remove === true} onPatch={patch} onReveal={reveal} onRemask={remask} onHideCollection={hideCollection} navigationDisabled={loading || saving} />)}</div>;
   const environmentSource = sources.find(source => source.id === 'env');
   const environmentDraft = drafts.env;
   // keep setup keys available while voice is disabled without competing with raw file drafts
@@ -2680,9 +2725,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
           </>}
   </div>;
 
-  const configuredMcp = valueAt(voiceSource?.value, ['integrations', 'mcp']);
-  // retain authored deployment controls when an older catalog omits presentation metadata
-  const mcpSchema = voiceSource?.schema?.properties?.integrations?.properties?.mcp ?? (configuredMcp === undefined ? undefined : inferSchema(configuredMcp));
+  const mcpSchema = voiceSource?.schema?.properties?.mcp;
   const mcpEditor = <div className="settings-mcp-editor">
     {voiceSource === undefined ? <p role="note">Load the Application configuration before editing MCP permissions.</p>
       : voiceSource.value === undefined ? <p role="note">Repair the Application whole source before editing MCP permissions.</p>
@@ -2692,7 +2735,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
             {voiceFileDraft?.content !== undefined && <p role="note">Finish or discard the Application whole-source draft before editing MCP permissions.</p>}
             {rawSourceIds.has('app') && voiceFileDraft?.content === undefined && <p role="note">Switch Application back to the structured editor before editing MCP permissions.</p>}
             {voiceFileDraft?.remove === true && <p role="note">Discard the Application source removal before editing MCP permissions.</p>}
-            <McpEditor key={`mcp:${catalogEditorEpoch}`} source={voiceSource} schema={mcpSchema} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={applicationFieldsDisabled || rawSourceIds.has('app')} navigationDisabled={loading || saving} onPatch={patch} onReveal={reveal} onRemask={remask} onHideCollection={hideCollection} />
+            <CallerMatrixEditor key={`mcp:${catalogEditorEpoch}`} source={voiceSource} issues={issues} disabled={applicationFieldsDisabled || rawSourceIds.has('app')} onPatch={patch} onOpenPage={(id, path) => { /* reveal the caller's switch on its page as a search result would */ selectSearchResult({ id: `${id}:${path.join('.')}`, pageId: id, label: path.join('.'), kind: 'field', breadcrumbs: [], path }); }} />
           </>}
   </div>;
 
@@ -2744,8 +2787,8 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
     { id: 'files', group: 'Application', label: 'Files', keywords: 'default file action open preview edit editor', content: renderApplicationPreferences('files') },
     { id: 'projects', group: 'Application', label: 'Projects', keywords: 'projects repositories directories dynamic worktrees launcher paths overrides commands tasks button overrides', content: projectsEditor },
     { id: 'reviews', group: 'Application', label: 'Reviews', keywords: 'review tours code review presets prompts model effort codex claude headless interactive', content: reviewsEditor },
-    { id: 'mcp', group: 'Application', label: 'MCP', keywords: 'mcp capabilities permissions read write tools conductor davo access', content: mcpEditor },
-    { id: 'conductor', group: 'Application', label: 'Conductor', keywords: 'conductor orchestration workers pi model effort scopes permissions home project AGENTS.md', content: conductorEditor },
+    { id: 'mcp', group: 'Application', label: 'MCP', keywords: 'mcp capabilities permissions read write tools callers matrix chatgpt oauth conductor davo agents access', content: mcpEditor },
+    { id: 'conductor', group: 'Application', label: 'Conductor', keywords: 'conductor orchestration workers pi model effort home project AGENTS.md', content: conductorEditor },
     { id: 'tmux', group: 'Application', label: 'TMUX', keywords: `tmux polling pollIntervalMs wrapper executable connection discovery socket ${[...tmuxEnvironmentKeys].join(' ')} ${sources.find(source => source.id === 'wrapper')?.path ?? ''}`, content: <TmuxSettings sources={sources} installationKind={snapshot?.installationKind} drafts={drafts} disclosures={disclosures} issues={issues} disabled={loading || saving || !runtime.canMutate} navigationDisabled={loading || saving} onPatch={patch} onContent={setContent} onRemove={removeSource} onReveal={reveal} onRemask={remask} onHideCollection={hideCollection} /> },
     { id: 'storage', group: 'Application', label: 'Storage', keywords: `storage data .data files paths directories scratchDirectory scratch notes prompts history worktrees integrations previews ${[...storageEnvironmentKeys].join(' ')}`, content: storageEditor },
     // group external services without changing their backing sources

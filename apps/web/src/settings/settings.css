@@ -555,12 +555,12 @@ button.settings-installation-file-link:disabled { background: transparent; color
 .settings-center-page .settings-header-save { border-color: var(--mauve); background: var(--mauve); color: var(--crust); }
 .settings-center-page .settings-header-save:not(:disabled):hover { border-color: var(--lavender); background: var(--lavender); color: var(--crust); }
 
-/* keep capability labels flexible beside two stable permission columns */
+/* keep capability labels flexible beside one stable column per caller */
 .settings-mcp-table { width: 100%; table-layout: fixed; border-collapse: collapse; font: 500 .7rem/1.5 var(--font-mono); }
 .settings-mcp-table th, .settings-mcp-table td { border-bottom: 1px solid var(--surface-1); padding: .65rem .3rem; vertical-align: top; }
 .settings-mcp-table thead th { color: var(--subtext-0); text-align: center; }
 .settings-mcp-table th:first-child { width: auto; text-align: left; }
-.settings-mcp-table th:not(:first-child), .settings-mcp-table td { width: 3.2rem; }
+.settings-mcp-table th:not(:first-child), .settings-mcp-table td { width: 4.6rem; }
 .settings-mcp-table tbody th { font-weight: 500; overflow-wrap: anywhere; }
 .settings-mcp-table strong, .settings-mcp-table code, .settings-mcp-table small { display: block; }
 .settings-mcp-table code, .settings-mcp-table small { color: var(--subtext-0); font-size: .62rem; }
@@ -568,7 +568,17 @@ button.settings-installation-file-link:disabled { background: transparent; color
 .settings-mcp-cell { display: grid; place-items: center; min-height: 2rem; cursor: pointer; }
 .settings-mcp-cell input { width: 1rem; height: 1rem; accent-color: var(--mauve); }
 .settings-mcp-cell:has(input:disabled) { cursor: default; opacity: .45; }
-.settings-mcp-gates { margin-top: 1.2rem; }
+/* a switched-off caller's column stays visible, greyed, with a link to its switch */
+.settings-mcp-table .settings-mcp-off { opacity: .55; }
+.settings-mcp-table .settings-mcp-off .settings-mcp-cell:has(input:disabled) { opacity: 1; }
+.settings-mcp-switch-link, .settings-mcp-bulk { display: block; margin: .25rem auto 0; padding: .1rem .3rem; border: 1px solid var(--surface-1); border-radius: var(--control-radius); background: none; color: var(--subtext-0); font: inherit; font-size: .6rem; cursor: pointer; }
+.settings-mcp-bulk:disabled { cursor: default; opacity: .45; }
+.settings-mcp-expand { padding: 0; border: none; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.settings-mcp-expand::before { content: '▸ '; }
+.settings-mcp-expand[aria-expanded="true"]::before { content: '▾ '; }
+.settings-mcp-tool th { padding-left: 1.2rem; }
+.settings-mcp-tool [data-risk="dangerous"] { color: var(--red); }
+.settings-mcp > .settings-field { margin-bottom: .75rem; }
 
 /* keep read and write descriptions on separate lines within each capability */
 .settings-mcp-table small { white-space: pre-line; }

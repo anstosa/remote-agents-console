@@ -9,7 +9,7 @@ type PageHeaderCopy = {
 // keep page headings neutral and describe each page's purpose
 const pageHeaders: Readonly<Record<string, PageHeaderCopy>> = {
   browser: { eyebrow: 'Settings', description: 'Manage this browser’s name and identity.' },
-  voice: { eyebrow: 'Settings', description: 'Configure the voice assistant and reduce its access below the MCP capability ceiling.' },
+  voice: { eyebrow: 'Settings', description: 'Configure the voice assistant. Choose which console tools it may use on the MCP page.' },
   'google-calendar': { eyebrow: 'Settings', description: 'Capture supported agent work in a dedicated Google Calendar.' },
   keyboard: { eyebrow: 'Settings', description: 'Configure keyboard shortcuts.' },
   interface: { eyebrow: 'Settings', description: 'Customize appearance, flyout markers, and buttons.' },
@@ -17,8 +17,8 @@ const pageHeaders: Readonly<Record<string, PageHeaderCopy>> = {
   files: { eyebrow: 'Settings', description: 'Choose what happens when you click a file.' },
   app: { eyebrow: 'Settings', description: 'Configure network access, integrations, and remote servers.' },
   agents: { eyebrow: 'Settings', description: 'Choose the default adapter and configure programs, credentials, and agent behavior.' },
-  mcp: { eyebrow: 'Settings', description: 'Set the maximum capabilities available to MCP, Conductor, and Voice.' },
-  conductor: { eyebrow: 'Settings', description: 'Configure Conductor and reduce its access below the MCP capability ceiling.' },
+  mcp: { eyebrow: 'Settings', description: 'Choose which callers may use each console tool: ChatGPT, Davo, Conductor and Agents.' },
+  conductor: { eyebrow: 'Settings', description: 'Configure Conductor. Choose which console tools it may use on the MCP page.' },
   projects: { eyebrow: 'Settings', description: 'Configure repositories, worktrees, and project-specific commands.' },
   reviews: { eyebrow: 'Settings', description: 'Configure Review tours and optional AI code-review presets.' },
   tmux: { eyebrow: 'Settings', description: 'Configure terminal discovery, polling, and the host tmux wrapper.' },

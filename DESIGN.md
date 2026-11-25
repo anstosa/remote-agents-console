@@ -93,11 +93,10 @@ Application has one page title and a top-right Edit base file action, matching
 Docker's compact base-file placement without an inline editor-mode banner.
 Multi-instance federation follows the configured remote-server list automatically;
 do not expose a separate toggle or search result for the derived feature.
-MCP, Conductor, and Voice share one grouped Read/Write permission-table design.
-MCP sets the ceiling; child pages show denied operations as unchecked and disabled.
-Staged parent changes update child availability without rewriting child preferences.
-Keep legacy authority gates subordinate to the shared controls, preserving their
-runtime restrictions and the existing save/restart boundary.
+MCP has the one permission table, the caller matrix: capability groups that open
+to their tools, one column per caller. A cell the manifest locks is disabled with
+its reason; a switched-off caller's column is greyed with a link to its switch.
+Conductor and Voice draw no permission table of their own.
 
 ## Components
 Use one feature-local resource metric chart for CPU, memory, and each disk.

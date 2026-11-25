@@ -55,16 +55,10 @@ const applicationValue = {
   },
   integrations: {
     enabled: false,
-    mcp: {
-      readEnabled: true,
-      writeEnabled: false,
-      dangerousEnabled: false,
-    },
     realtime: {
       enabled: false,
       name: "Davo",
       context: "",
-      writeToolsEnabled: false,
     },
     multiInstance: { enabled: false },
   },

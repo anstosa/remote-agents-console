@@ -23,8 +23,8 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
   const settingsStatus = { pending: false, targets: [], effective: 'known', restartAvailable: true };
   const appSource = {
     id: 'app', label: 'Application config', path: '/fixture/config/config.json', format: 'json', exists: true, writable: true, protected: false, tracked: false, revisionId: `app-voice-r${settingsRevision}`, apply: 'rac-restart',
-    value: { integrations: { realtime: { enabled: davo.enabled, name: davo.name, context: davo.context, writeToolsEnabled: false } } },
-    schema: { type: 'object', label: 'Application config', properties: { integrations: { type: 'object', properties: { realtime: { type: 'object', label: 'Voice configuration', properties: { enabled: { type: 'boolean', label: 'Enable voice' }, name: { type: 'string', label: 'Voice name' }, context: { type: 'string', label: 'Voice context' }, writeToolsEnabled: { type: 'boolean', label: 'Write tools enabled' } } } } } } }
+    value: { integrations: { realtime: { enabled: davo.enabled, name: davo.name, context: davo.context } } },
+    schema: { type: 'object', label: 'Application config', properties: { integrations: { type: 'object', properties: { realtime: { type: 'object', label: 'Voice configuration', properties: { enabled: { type: 'boolean', label: 'Enable voice' }, name: { type: 'string', label: 'Voice name' }, context: { type: 'string', label: 'Voice context' } } } } } } }
   };
   await page.addInitScript(() => {
     class MockWebSocket {
@@ -58,15 +58,12 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
       const enabled = voicePatches.find(patch => patch.path[2] === 'enabled')?.value;
       const name = voicePatches.find(patch => patch.path[2] === 'name')?.value;
       const context = voicePatches.find(patch => patch.path[2] === 'context')?.value;
-      const writeToolsEnabled = voicePatches.find(patch => patch.path[2] === 'writeToolsEnabled')?.value;
       // apply only well-typed fixture values
       if (typeof enabled === 'boolean') appSource.value.integrations.realtime.enabled = enabled;
       // apply only well-typed fixture values
       if (typeof name === 'string') appSource.value.integrations.realtime.name = name;
       // apply only well-typed fixture values
       if (typeof context === 'string') appSource.value.integrations.realtime.context = context;
-      // apply only well-typed fixture values
-      if (typeof writeToolsEnabled === 'boolean') appSource.value.integrations.realtime.writeToolsEnabled = writeToolsEnabled;
       // publish current basic voice metadata only after the global commit
       if (voicePatches.some(patch => patch.path[2] === 'enabled' || patch.path[2] === 'name' || patch.path[2] === 'context')) {
         davo = { ...davo, enabled: appSource.value.integrations.realtime.enabled, name: appSource.value.integrations.realtime.name, context: appSource.value.integrations.realtime.context };
@@ -553,7 +550,7 @@ test('keeps an unavailable persisted adapter read-only without default controls'
   await expect(claude).toContainText('Not executable');
 });
 
-test('stages Davo and advanced voice fields until the global settings save', async ({ page }) => {
+test('stages Davo fields until the global settings save', async ({ page }) => {
   const updates: Array<{ enabled: boolean; name: string; context: string }> = [];
   const saves: SettingsSave[] = [];
   const settingsPage = await openSettings(page, {}, { onDavo: settings => { updates.push(settings); }, onSettingsSave: save => { saves.push(save); } });
@@ -586,9 +583,6 @@ test('stages Davo and advanced voice fields until the global settings save', asy
   await expect(settingsPage.getByLabel('Davo name')).toHaveValue('Riley');
   await expect(settingsPage.getByRole('switch', { name: 'Enable Riley' })).toBeChecked();
   await expect(context).toHaveValue('Speak plainly and keep the tone dry.');
-  // expose the legacy write gate before editing it
-  await settingsPage.locator('details.settings-mcp-gates').getByText('Existing write restriction', { exact: true }).click();
-  await settingsPage.getByRole('switch', { name: 'Write tools enabled', exact: true }).check();
   await expect(settingsPage.getByRole('button', { name: 'Save', exact: true })).toHaveCount(0);
   expect(updates).toEqual([]);
   expect(saves).toEqual([]);
@@ -601,10 +595,9 @@ test('stages Davo and advanced voice fields until the global settings save', asy
   expect(saves[0]?.changes[0]?.patches).toEqual(expect.arrayContaining([
     { op: 'set', path: ['integrations', 'realtime', 'enabled'], value: true },
     { op: 'set', path: ['integrations', 'realtime', 'name'], value: 'Riley' },
-    { op: 'set', path: ['integrations', 'realtime', 'context'], value: 'Speak plainly and keep the tone dry.' },
-    { op: 'set', path: ['integrations', 'realtime', 'writeToolsEnabled'], value: true }
+    { op: 'set', path: ['integrations', 'realtime', 'context'], value: 'Speak plainly and keep the tone dry.' }
   ]));
-  expect(saves[0]?.changes[0]?.patches).toHaveLength(4);
+  expect(saves[0]?.changes[0]?.patches).toHaveLength(3);
   await expect(page.getByRole('status').getByText('Saved', { exact: true })).toBeVisible();
   await expect(settingsPage).toBeVisible();
   await settingsPage.getByRole('button', { name: 'Close settings' }).click();

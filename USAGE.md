@@ -191,6 +191,17 @@ shows the published name. Save changes persists it to config, and a RAC restart
 applies it to navigation. The override affects only this console's display of the
 remote, never the remote server's own published identity.
 
+**Settings → MCP** is the one table of who may use the console's tools. Each
+row is a capability (Notes, Files, Agents, Stack and so on); open one to see its
+tools and each tool's risk. The columns are the callers: ChatGPT, Davo, the
+Conductor, and your Agents. Check or clear a cell to allow or deny that caller
+the tool; a group's cell sets every tool in it and shows mixed when only some are
+allowed. A disabled cell is one the console never offers that caller, and its
+tooltip says why. A caller that is switched off keeps its column, greyed, with a
+link to the switch; ChatGPT's and the Agents' switches are at the top of the page.
+Each column's **Only reads** allows that caller's reads and turns its writes off.
+Only the cells you change are saved; save and restart RAC to apply them.
+
 **Settings → Interface → Resource monitoring** is a server setting, off by
 default. Save and restart RAC to apply it to every browser connected to this
 server. Existing browser preferences are not carried over. The server flyout

@@ -1,6 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { applicationSettingsSchema } from '../../server/src/settings/schema.js';
-import { conductorOptInScopes, conductorScopes } from '../../server/src/integrations/auth/types.js';
 import { mockAccountSocket } from './account-fixture.js';
 import { applyPatch } from '../../server/src/settings/patches.js';
 import type { SettingsPatch } from '../src/settings/contracts.js';
@@ -10,7 +9,6 @@ type CatalogModel = { id: string; name?: string; provider?: string };
 type ConductorFixtureOptions = {
   writable?: boolean;
   effort?: string;
-  scopes?: string[];
   model?: string;
   allowedModels?: AllowedModel[];
   enabled?: boolean;
@@ -56,7 +54,6 @@ async function setupConductorSettings(page: Page, options: ConductorFixtureOptio
     model: options.model ?? 'openai/gpt-5.1-codex',
     ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
-    ...(options.scopes === undefined ? {} : { scopes: options.scopes }),
     maxWorkers: 4,
     maxSelfStartedTurnsPerHour: 30,
     scriptDeadlineMinutes: 10
@@ -91,7 +88,7 @@ async function setupConductorSettings(page: Page, options: ConductorFixtureOptio
       validationRequests.push(request.postDataJSON());
       // allow only explicit successful persistence fixtures
       if (options.saveSuccessfully) return route.fulfill({ json: { valid: true, issues: [], warnings: [] } });
-      return route.fulfill({ json: { valid: false, issues: [{ sourceId: 'app', path: ['conductor', 'scopes'], code: 'fixture', message: 'Fixture validation issue.' }], warnings: [] } });
+      return route.fulfill({ json: { valid: false, issues: [{ sourceId: 'app', path: ['conductor', 'maxWorkers'], code: 'fixture', message: 'Fixture validation issue.' }], warnings: [] } });
     }
     // apply save patches only to this in-memory fixture
     if (path === '/api/settings' && request.method() === 'PATCH') {
@@ -134,10 +131,10 @@ test('uses the full API model catalog and fixed controls without dirtying on dis
   await nav.getByRole('button', { name: 'Application', exact: true }).click();
   await expect(settings.locator('[data-settings-path="conductor"]')).toHaveCount(0);
   const search = settings.getByRole('searchbox', { name: 'Search settings', exact: true });
-  await search.fill('Scopes');
-  const scopeResult = page.getByRole('listbox', { name: 'Settings search results', exact: true }).getByRole('option').filter({ has: page.locator('.settings-search-result-title strong').filter({ hasText: /^Existing scopes$/u }) });
-  await expect(scopeResult).toHaveCount(1);
-  await scopeResult.click();
+  await search.fill('Worker kinds');
+  const kindsResult = page.getByRole('listbox', { name: 'Settings search results', exact: true }).getByRole('option').filter({ has: page.locator('.settings-search-result-title strong').filter({ hasText: /^Worker kinds$/u }) });
+  await expect(kindsResult).toHaveCount(1);
+  await kindsResult.click();
   await expect(settings).toContainText('configured directory Project');
   await expect(settings.getByRole('switch', { name: 'Conductor enabled', exact: true })).toBeChecked();
   await expect(settings.getByRole('button', { name: /Remove Conductor|Remove section/u })).toHaveCount(0);
@@ -160,20 +157,13 @@ test('uses the full API model catalog and fixed controls without dirtying on dis
   const effort = settings.getByRole('combobox', { name: 'Effort', exact: true });
   await expect(effort).toHaveAttribute('data-value', '');
   await expect(effort.locator('.settings-select-current-label')).toHaveText('Default');
-  const scopeGroup = settings.getByRole('group', { name: 'Existing scopes', exact: true });
-  const canonicalScopes = conductorScopes.filter(scope => !conductorOptInScopes.includes(scope));
-  await expect(scopeGroup.getByRole('checkbox')).toHaveCount(conductorScopes.length);
-  await expect(settings.locator('[data-settings-path="conductor.scopes"] .settings-field-copy small')).toHaveText('These legacy scope restrictions remain an additional limit on Conductor capabilities.');
-  // verify the absent presentation default without staging it
-  for (const scope of canonicalScopes) await expect(scopeGroup.getByRole('checkbox', { name: scope, exact: true })).toBeChecked();
-  // opt-in permissions remain unchecked until explicitly granted
-  for (const scope of conductorOptInScopes) await expect(scopeGroup.getByRole('checkbox', { name: scope, exact: true })).not.toBeChecked();
-  await expect(settings.getByRole('button', { name: /(?:Add|Move|Remove).*Scopes/u })).toHaveCount(0);
-  // author an explicit empty list rather than restoring omission
-  for (const scope of canonicalScopes) await scopeGroup.getByRole('checkbox', { name: scope, exact: true }).uncheck();
+  // the caller matrix on the MCP page is the Conductor's only permission control
+  await expect(settings.locator('[data-settings-path="conductor.scopes"]')).toHaveCount(0);
+  await expect(settings.locator('.settings-mcp-table')).toHaveCount(0);
+  await settings.locator('[data-settings-path="conductor.maxWorkers"] input').fill('3');
   await settings.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => validationRequests.length).toBe(1);
-  expect(validationRequests[0]!.changes.flatMap(change => change.patches ?? []).find(patch => patch.path.join('.') === 'conductor.scopes')).toMatchObject({ op: 'set', value: [] });
+  expect(validationRequests[0]!.changes.flatMap(change => change.patches ?? []).find(patch => patch.path.join('.') === 'conductor.maxWorkers')).toMatchObject({ op: 'set', value: 3 });
   expect(saves).toEqual([]);
 });
 
@@ -264,11 +254,10 @@ test('honors raw and read-only locks', async ({ page }) => {
 });
 
 test('disables every Conductor control in read-only catalogs', async ({ page }) => {
-  const { settings } = await setupConductorSettings(page, { writable: false, scopes: [] });
+  const { settings } = await setupConductorSettings(page, { writable: false });
   await openConductor(settings);
   await expect(settings.getByRole('switch', { name: 'Conductor enabled', exact: true })).toBeDisabled();
   await expect(settings.getByRole('combobox', { name: 'Model', exact: true })).toBeDisabled();
-  await expect(settings.getByRole('group', { name: 'Scopes', exact: true }).locator('input:checked')).toHaveCount(0);
   await expect(settings.getByRole('combobox', { name: 'Effort', exact: true })).toBeDisabled();
   await expect(settings.getByRole('note').filter({ hasText: 'Conductor settings are read-only' })).toBeVisible();
 });
@@ -287,21 +276,15 @@ test('says only Pi workers carry the console\'s sandbox guarantee, and stages Cl
   expect(validationRequests[0]!.changes.flatMap(change => change.patches ?? []).find(patch => patch.path.join('.') === 'conductor.spawnKinds')).toMatchObject({ op: 'set', value: ['pi', 'claude'] });
 });
 
-test('keeps effort and scopes permanent', async ({ page }) => {
-  const { settings, validationRequests } = await setupConductorSettings(page, { effort: 'high', scopes: ['legacy:unknown', 'status:read'] });
+test('keeps effort permanent', async ({ page }) => {
+  const { settings, validationRequests } = await setupConductorSettings(page, { effort: 'high' });
   await openConductor(settings);
   const effort = settings.getByRole('combobox', { name: 'Effort', exact: true });
   await chooseOption(effort, '');
-  // open the legacy limit independently of the current capability controls
-  await settings.getByText('Existing scope restrictions', { exact: true }).click();
-  const group = settings.getByRole('group', { name: 'Existing scopes', exact: true });
-  expect(await group.getByRole('checkbox').evaluateAll(inputs => inputs.map(input => input.parentElement?.querySelector('span')?.textContent))).toEqual([...conductorScopes, 'legacy:unknown (unsupported)']);
-  await group.getByRole('checkbox', { name: 'logs:read', exact: true }).check();
   await settings.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => validationRequests.length).toBe(1);
   const patches = validationRequests[0]!.changes.flatMap(change => change.patches ?? []);
   expect(patches.find(patch => patch.path.join('.') === 'conductor.effort')).toMatchObject({ op: 'remove' });
-  expect(patches.find(patch => patch.path.join('.') === 'conductor.scopes')?.value).toEqual(['status:read', 'logs:read', 'legacy:unknown']);
   await expect(settings.getByRole('button', { name: 'Remove Effort' })).toHaveCount(0);
 });
 

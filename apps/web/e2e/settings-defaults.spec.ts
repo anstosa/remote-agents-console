@@ -217,11 +217,11 @@ const appSchema = {
             enabled: { type: "boolean", label: "Enable voice", default: false },
             name: { type: "string", label: "Voice name", default: "Davo" },
             context: { type: "string", label: "Voice context", default: "" },
-            writeToolsEnabled: {
+            chimeEnabled: {
               type: "boolean",
-              label: "Write tools enabled",
+              label: "Chime enabled",
               description:
-                "Allows voice requests to use configured write tools.",
+                "Plays a chime when voice starts.",
               optional: true,
               default: false,
             },
@@ -553,20 +553,18 @@ for (const width of [320, 390, 1440]) {
     await expect(body).not.toContainText(/\b(?:restart|recreate)\b/iu);
 
     await selectSection(settings, "voice", "Voice");
-    // reveal the preserved legacy gate before checking its default
-    await settings.getByText("Existing write restriction", { exact: true }).click();
     const writeTools = settings.locator(
-      '[data-settings-path="integrations.realtime.writeToolsEnabled"]',
+      '[data-settings-path="integrations.realtime.chimeEnabled"]',
     );
-    await expectRightAlignedSwitch(writeTools, "Write tools enabled");
+    await expectRightAlignedSwitch(writeTools, "Chime enabled");
     await expect(writeTools).not.toContainText("Application configuration");
     await expect(writeTools).toContainText(
-      "Allows voice requests to use configured write tools.",
+      "Plays a chime when voice starts.",
     );
     await expect(writeTools.getByRole("switch")).not.toBeChecked();
     await expect(
       writeTools.getByRole("button", {
-        name: /^(?:Add|Remove) Write tools enabled$/u,
+        name: /^(?:Add|Remove) Chime enabled$/u,
       }),
     ).toHaveCount(0);
     await expect(body).not.toContainText(/\b(?:restart|recreate)\b/iu);

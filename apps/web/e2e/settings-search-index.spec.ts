@@ -3,6 +3,7 @@ import type { SettingsSchema, SettingsSource } from '../src/settings/contracts.j
 import { agentEnvironmentKeysForAdapter, agentEnvironmentOwnerForKey } from '../src/settings/environment-fields.js';
 import { buildSettingsSearchIndex, type SettingsSearchPage, type SettingsSearchResult } from '../src/settings/search-index.js';
 import { applicationSettingsSchema } from '../../server/src/settings/schema.js';
+import { mcpPermissionGroups } from '../../server/src/integrations/mcp/permission-groups.js';
 
 // create one complete source descriptor around focused metadata
 const source = (id: string, format: SettingsSource['format'], schema?: SettingsSchema, value?: unknown, fields?: SettingsSource['fields']): SettingsSource => ({
@@ -213,20 +214,13 @@ test('capitalizes MCP and OMX search labels and breadcrumbs without indexing the
         program: '/private/tools/omx',
         setup: 'mcp omx'
       }
-    },
-    integrations: {
-      mcp: {
-        readEnabled: true,
-        writeEnabled: false,
-        dangerousEnabled: false
-      }
     }
   });
   const results = build([application]);
-  const readEnabled = fieldAt(results, 'mcp', ['integrations', 'mcp', 'readEnabled']);
+  const notes = fieldAt(results, 'mcp', ['mcp', 'groups', 'notes']);
   const program = fieldAt(results, 'agents', ['adapters', 'omx', 'program']);
 
-  expect(readEnabled?.breadcrumbs).toContain('MCP');
+  expect(notes?.breadcrumbs).toContain('MCP');
   expect(program?.label).toBe('Program');
   expect(program?.breadcrumbs).toContain('OMX');
   const serialized = JSON.stringify(results);
@@ -275,19 +269,12 @@ for (const enabled of [false, true]) {
                 enabled: { type: 'boolean', label: 'Enable multi instance' }
               }
             },
-            mcp: {
-              type: 'object',
-              label: 'Mcp',
-              properties: {
-                endpoint: { type: 'string', label: 'Mcp endpoint' }
-              }
-            },
             realtime: {
               type: 'object',
               label: 'Voice configuration',
               properties: {
                 enabled: { type: 'boolean', label: 'Enable voice' },
-                writeToolsEnabled: { type: 'boolean', label: 'Write tools' }
+                accent: { type: 'string', label: 'Accent' }
               }
             }
           }
@@ -307,8 +294,7 @@ for (const enabled of [false, true]) {
     }, {
       integrations: {
         multiInstance: { enabled },
-        mcp: { endpoint: 'https://mcp.example.test' },
-        realtime: { enabled: false, writeToolsEnabled: false }
+        realtime: { enabled: false, accent: 'plain' }
       },
       remoteServers: enabled ? [{ url: 'https://remote.example.test' }] : []
     });
@@ -317,9 +303,8 @@ for (const enabled of [false, true]) {
 
     expect(legacyResults).toEqual([]);
     expect(JSON.stringify(results)).not.toContain('Legacy federation setting from generated metadata.');
-    expect(fieldAt(results, 'mcp', ['integrations', 'mcp', 'endpoint'])?.label).toBe('Mcp endpoint');
     expect(fieldAt(results, 'app', ['remoteServers'])).toBeDefined();
-    expect(fieldAt(results, 'voice', ['integrations', 'realtime', 'writeToolsEnabled'])?.label).toBe('Write tools');
+    expect(fieldAt(results, 'voice', ['integrations', 'realtime', 'accent'])?.label).toBe('Accent');
   });
 }
 
@@ -893,22 +878,16 @@ test('omits hidden voice and tunnel setup fields until their forms are visible',
   expect(fieldAt(visible, 'cloudflare', ['cloudflare', 'hostname'])).toBeDefined();
 });
 
-// search friendly capability operations while retaining technical tool aliases
-test('indexes grouped principal operations instead of individual tool permission controls', () => {
+// search capability groups, with their tools' names as aliases, and the matrix's switches
+test('indexes the caller matrix by capability group instead of individual cells', () => {
   const results = build([source('app', 'json', applicationSettingsSchema(), {})]);
-  const read = fieldAt(results, 'mcp', ['integrations', 'mcp', 'capabilities', 'notes', 'read']);
-  const write = fieldAt(results, 'mcp', ['integrations', 'mcp', 'capabilities', 'notes', 'write']);
-  expect(read?.label).toBe('Read Notes');
-  expect(read?.keywords).toContain('get_note');
-  expect(read?.keywords).toContain('list_notes');
-  expect(write?.label).toBe('Write Notes');
-  expect(write?.keywords).toContain('update_note');
-  expect(write?.keywords).toContain('delete_note');
-  expect(fieldAt(results, 'mcp', ['integrations', 'mcp', 'permissions', 'get_note', 'read'])).toBeUndefined();
-  expect(results.filter(result => result.kind === 'field' && result.pageId === 'mcp' && result.path?.[2] === 'capabilities')).toHaveLength(22);
-  expect(fieldAt(results, 'voice', ['integrations', 'realtime', 'capabilities', 'notes', 'read'])?.label).toBe('Read Notes');
-  expect(fieldAt(results, 'conductor', ['conductor', 'capabilities', 'notes', 'write'])?.label).toBe('Write Notes');
-  expect(fieldAt(results, 'voice', ['integrations', 'realtime', 'permissions', 'get_note', 'read'])).toBeUndefined();
-  expect(fieldAt(results, 'conductor', ['conductor', 'permissions', 'get_note', 'read'])).toBeUndefined();
-  expect(results.filter(result => result.kind === 'field' && result.path?.includes('capabilities'))).toHaveLength(66);
+  const notes = fieldAt(results, 'mcp', ['mcp', 'groups', 'notes']);
+  expect(notes?.label).toBe('Notes');
+  expect(notes?.keywords).toContain('get_note');
+  expect(notes?.keywords).toContain('update_note');
+  expect(results.filter(result => result.kind === 'field' && result.pageId === 'mcp' && result.path?.[1] === 'groups')).toHaveLength(mcpPermissionGroups.length);
+  expect(results.filter(result => result.kind === 'field' && result.path?.[0] === 'mcp' && result.path?.[1] === 'tools')).toEqual([]);
+  expect(fieldAt(results, 'mcp', ['agents', 'enabled'])?.label).toBe('Agents use console tools');
+  expect(fieldAt(results, 'mcp', ['integrations', 'enabled'])?.label).toBe('ChatGPT and other OAuth clients');
+  expect(results.filter(result => result.kind === 'field' && (result.pageId === 'voice' || result.pageId === 'conductor') && /permissions|capabilities|scopes/u.test(result.path?.join('.') ?? ''))).toEqual([]);
 });
