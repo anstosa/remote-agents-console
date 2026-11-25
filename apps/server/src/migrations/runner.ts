@@ -68,8 +68,8 @@ export type MigrationReport = {
   backups: string[];
   warnings: string[];
   buttons?: { defaults: boolean; projects: number };
-  /** the caller-matrix cells written in place of the old scopes, gates and permission tables */
-  callerMatrix?: { cells: number };
+  /** the caller-matrix cells written in place of the old scopes, gates and permission tables, and the shell buttons given `runBy: [davo]` */
+  callerMatrix?: { cells: number; runBy: number };
   sourceMigration?: ConfigSourceMigration;
 };
 
@@ -162,7 +162,7 @@ async function planStore(store: Store, plan: MigrationPlan, warnings: string[], 
 }
 
 /** Resolve the raw config (or a caller-supplied one), every fact, the plan, and each store's rewrite. */
-async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; planned: PlannedStore[]; errors: string[]; buttonStage: { defaults: boolean; projects: number }; matrixStage?: { cells: number }; projectsLegacy: boolean }> {
+async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; planned: PlannedStore[]; errors: string[]; buttonStage: { defaults: boolean; projects: number }; matrixStage?: MigrationReport['callerMatrix']; projectsLegacy: boolean }> {
   let raw: unknown;
   if (deps.raw !== undefined) raw = deps.raw;
   else {
@@ -187,7 +187,7 @@ async function prepare(deps: MigrationDeps): Promise<{ plan: MigrationPlan; plan
       if (result !== undefined) planned.push(result);
     }
   }
-  return { plan, planned, errors, buttonStage: { defaults: buttonPlan.materializedDefaults, projects: buttonPlan.migratedProjects }, ...(matrixStage === undefined ? {} : { matrixStage: { cells: matrixStage.cells } }), projectsLegacy };
+  return { plan, planned, errors, buttonStage: { defaults: buttonPlan.materializedDefaults, projects: buttonPlan.migratedProjects }, ...(matrixStage === undefined ? {} : { matrixStage: { cells: matrixStage.cells, runBy: matrixStage.runBy } }), projectsLegacy };
 }
 
 // the nearest existing ancestor directory of a target, which a recursive mkdir + rename
@@ -256,7 +256,7 @@ async function writeConfig(deps: MigrationDeps, config: Record<string, unknown>,
   }
 }
 
-function buildReport(plan: MigrationPlan, planned: PlannedStore[], backups: string[], buttonStage: { defaults: boolean; projects: number }, matrixStage?: { cells: number }): MigrationReport {
+function buildReport(plan: MigrationPlan, planned: PlannedStore[], backups: string[], buttonStage: { defaults: boolean; projects: number }, matrixStage?: MigrationReport['callerMatrix']): MigrationReport {
   const counts: Record<string, number> = {};
   for (const entry of planned) if (entry.changed) counts[entry.store.key] = entry.count;
   const buttons = buttonStage.defaults || buttonStage.projects > 0 ? { buttons: buttonStage } : {};

@@ -1363,6 +1363,7 @@ function SchemaField({ source, schema: providedSchema, value, path, draft, discl
   const buttonItem = source.id === 'app' && isConfiguredButtonPath(path);
   const buttonField = source.id === 'app' && isConfiguredButtonPath(path.slice(0, -1));
   const buttonIcon = buttonField && path.at(-1) === 'icon';
+  const buttonRunBy = source.id === 'app' && isConfiguredButtonPath(path.slice(0, -2)) && path.at(-1) === 'runBy';
   const conductorField = source.id === 'app' && path[0] === 'conductor';
   const conductorEffort = conductorField && path.length === 2 && path[1] === 'effort';
   const enumArray = schema.type === 'array' && schema.items?.type === 'enum' && (schema.items.options?.length ?? 0) > 0;
@@ -1459,7 +1460,7 @@ function SchemaField({ source, schema: providedSchema, value, path, draft, discl
     if (buttonItem) control = <SettingsButtonFields value={record}>{control}</SettingsButtonFields>;
   // render finite permissions as fixed checkboxes
   } else if (enumArray) {
-    control = <EnumChecklist label={label} options={schema.items?.options ?? []} value={value} fallback={schema.default} disabled={disabled} onChange={next => { /* preserve explicit empty selections */ stagePatch(source, { op: 'set', path, value: next }); }} {...(conductorField && path[1] === 'spawnKinds' ? { describe: (option: string) => conductorSpawnKindChoices[option] ?? { label: option } } : {})} />;
+    control = <EnumChecklist label={label} options={schema.items?.options ?? []} value={value} fallback={schema.default} disabled={disabled} onChange={next => { /* preserve explicit empty selections */ stagePatch(source, { op: 'set', path, value: next }); }} {...(conductorField && path[1] === 'spawnKinds' ? { describe: (option: string) => conductorSpawnKindChoices[option] ?? { label: option } } : buttonRunBy ? { describe: (option: string) => ({ label: callerColumns.find(column => column.caller === option)?.label ?? option }) } : {})} />;
   // render open-ended arrays with explicit insert, remove, and move operations
   } else if (schema.type === 'array') {
     const array = Array.isArray(effectiveValue) ? effectiveValue : [];

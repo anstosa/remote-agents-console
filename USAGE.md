@@ -205,15 +205,24 @@ Only the cells you change are saved; save and restart RAC to apply them.
 The Agents column is for your structured Claude Agents (Transcript) while
 **Agents use console tools** is on: each one may check and start, stop or
 restart its own Worktree's Stack, read its process logs, see its Worktree, pull
-request and review status, and read its Project's Notes and keep Notes of its
-own, as far as its cells allow. It calls them as `mcp__rac__<tool>` beside
-`ask_user`, with no token and no permission prompt, at most 120 calls a minute,
-and reaches no other Worktree: a call naming one answers not found. A Note an
-Agent wrote shows an Agent chip until you save it. A cell you turn off refuses
-the Agent's next call once RAC restarts; the Agent keeps running but still
-lists the tool until it is next launched. Pi Agents, terminal Agents and Codex
-do not get these tools yet, and configured buttons wait for the buttons' own
-"who else may run this" setting.
+request and review status, read its Project's Notes and keep Notes of its own,
+and run the shell buttons that name Agents, as far as its cells allow. It calls
+them as `mcp__rac__<tool>` beside `ask_user`, with no token and no permission
+prompt, at most 120 calls a minute, and reaches no other Worktree: a call naming
+one answers not found. A Note an Agent wrote shows an Agent chip until you save
+it. A cell you turn off refuses the Agent's next call once RAC restarts; the
+Agent keeps running but still lists the tool until it is next launched. Pi
+Agents, terminal Agents and Codex do not get these tools yet.
+
+A shell button runs only when you press it unless you name who else may run it.
+Its **Who else may run this** checkboxes (`runBy` on its `shellCommand` action:
+any of `davo`, `conductor`, `agents`; empty by default) let those callers run it
+too, where their column allows **Invoke configured action**. The command runs
+unsandboxed on the host, at its Workspace, as when you press it; an Agent can
+run it only at its own Worktree. Prompt buttons have no such field: Davo and the
+Conductor may run any of them, and Agents none. Upgrading a config that still has
+the old MCP permission settings writes `runBy: [davo]` on each shell button that
+names no one; Davo can press them only once you allow its Invoke cell.
 
 **Settings → Interface → Resource monitoring** is a server setting, off by
 default. Save and restart RAC to apply it to every browser connected to this

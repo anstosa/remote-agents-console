@@ -9,6 +9,9 @@ import { HostFilesService } from '../src/host-files/service.js';
 import { HostFilesTokenService } from '../src/host-files/tokens.js';
 import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
 import { Watches } from '../src/watches/service.js';
+import { ConfiguredButtonCatalog } from '../src/button-actions/catalog.js';
+import { defaultButtons, type ButtonRunner, type ConfiguredButton } from '../src/config/buttons.js';
+import type { McpToolCells } from '../src/integrations/mcp/permissions.js';
 
 const directories: string[] = [];
 
@@ -30,10 +33,9 @@ describe('workspace MCP contracts', () => {
       'resolve_configured_action', 'invoke_configured_action', 'watch_pull_request', 'get_watch_events', 'ack_watch_events'
     ])));
     expect(names.has('watch_command')).toBe(false);
+    // one projection for every caller; runBy decides which buttons each may run
     const invoke = tools.filter(tool => tool.name === 'invoke_configured_action');
-    expect(invoke).toHaveLength(2);
-    expect(invoke.find(tool => tool.audiences.includes('conductor'))?.requiredScopes).toEqual(['prompts:write']);
-    expect(invoke.find(tool => tool.audiences.includes('realtime'))?.requiredScopes).toEqual(['actions:invoke']);
+    expect(invoke.map(tool => tool.audiences)).toEqual([['conductor', 'realtime', 'agent']]);
     expect(tools.find(tool => tool.name === 'prepare_confirmed_file_operation')?.annotations.destructiveHint).toBe(false);
     expect(tools.find(tool => tool.name === 'upload_file_chunk')?.annotations).toMatchObject({ destructiveHint: false, idempotentHint: true });
     expect(tools.find(tool => tool.name === 'ack_watch_events')?.annotations).toMatchObject({ destructiveHint: true, idempotentHint: true });
@@ -410,5 +412,74 @@ describe('Davo Watch pull feed', () => {
     expect(await watches.acknowledgeDavo('owner-a', id, ended.page_token!)).toEqual(removed);
     expect(submit).not.toHaveBeenCalled();
     await watches.close();
+  });
+});
+
+describe('configured actions by caller', () => {
+  const shell = (text: string, runBy?: ButtonRunner[]): ConfiguredButton => ({ text, color: 'green', style: 'outline', action: { shellCommand: `echo ${text}`, ...(runBy === undefined ? {} : { runBy }) } });
+  const prompt: ConfiguredButton = { text: 'Review', color: 'mauve', style: 'solid', action: { agentPrompt: 'review this' } };
+  const conductor = { authentication: 'conductor' as const, subjectId: 'conductor-agent', audience: 'conductor' };
+  const davo = { authentication: 'realtime' as const, subjectId: 'davo', audience: 'realtime', stableOwnerKey: 'owner', leaseKey: 'lease' };
+
+  // one catalog with a Conductor shell button, a Davo-only one, an operator-only one and a prompt
+  function harness(cells: McpToolCells = { invoke_configured_action: { davo: true } }) {
+    const catalog = new ConfiguredButtonCatalog({ buttons: { ...structuredClone(defaultButtons), pullRequest: [], leftNav: [shell('Pull latest', ['conductor']), shell('Deploy', ['davo']), shell('Wipe'), prompt] }, projects: [] });
+    const started: unknown[] = [];
+    const tools = createWorkspaceTools({
+      now: () => 1_000,
+      resolvePlace: async () => ({ id: 'place-a', projectId: 'project-a', label: 'Place', home: '/place' }),
+      resolveAgent: async (agentId: string) => ({ agentId, placeId: 'place-a' }),
+      canInvokeActionTarget: async () => true,
+      owner: () => ({ namespace: 'conductor', principalOwnerKey: 'conductor-agent' }),
+      buttonCatalog: catalog,
+      tools: cells,
+      buttons: {
+        startOwned: async (_owner: unknown, input: { actionId: string }) => { started.push(input.actionId); return { id: 'operation-12345678', state: 'complete', exitCode: 0 }; },
+        statusOwned: async () => ({ id: 'operation-12345678', state: 'complete', exitCode: 0 })
+      }
+    } as unknown as WorkspaceToolsDependencies);
+    const tool = (name: string) => tools.find(candidate => candidate.name === name)!;
+    const labels = async (principal: object) => ((await tool('list_configured_actions').execute({ place_id: 'place-a' }, principal as never)) as { value: { items: { label: string }[] } }).value.items.map(item => item.label);
+    const id = (label: string) => catalog.value.application.leftNav.find(action => action.text === label)!.id;
+    const run = async (principal: object, label: string) => {
+      const resolved = await tool('resolve_configured_action').execute({ action_id: id(label), revision: catalog.value.revision, place_id: 'place-a', ...(label === 'Review' ? { target_agent_id: 'worker-a' } : {}) }, principal as never);
+      if (!resolved.ok) return resolved;
+      return await tool('invoke_configured_action').execute({ request_id: `request-${label.replace(' ', '-')}`, invocation_id: (resolved.value as { invocation_id: string }).invocation_id }, principal as never);
+    };
+    return { tools, tool, labels, run, started, id, catalog };
+  }
+
+  it('lists only the buttons a caller may run', async () => {
+    const { labels } = harness();
+    expect(await labels(conductor)).toEqual(['Pull latest', 'Review']);
+    expect(await labels(davo)).toEqual(['Deploy', 'Review']);
+  });
+
+  it('lets the Conductor run a shell button that names it and read its result', async () => {
+    const { run, tool, started, id } = harness();
+    await expect(run(conductor, 'Pull latest')).resolves.toMatchObject({ ok: true, value: { operation_id: 'operation-12345678', state: 'complete', exit_code: 0 } });
+    await expect(tool('get_configured_action_status').execute({ operation_id: 'operation-12345678' }, conductor)).resolves.toMatchObject({ ok: true, value: { state: 'complete', exit_code: 0 } });
+    expect(started).toEqual([id('Pull latest')]);
+  });
+
+  it('refuses a shell button the caller is not named on, and still runs prompts', async () => {
+    const { run, started, id, tool, catalog } = harness();
+    await expect(run(conductor, 'Wipe')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await expect(run(conductor, 'Deploy')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await expect(run(davo, 'Pull latest')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await expect(run(conductor, 'Review')).resolves.toMatchObject({ ok: true });
+    // a prompt never launches an Agent for its caller
+    await expect(tool('resolve_configured_action').execute({ action_id: id('Review'), revision: catalog.value.revision, place_id: 'place-a' }, davo)).resolves.toMatchObject({ ok: false, error: { code: 'invalid_request' } });
+    await expect(run(davo, 'Deploy')).resolves.toMatchObject({ ok: true });
+    expect(started).toEqual([id('Review'), id('Deploy')]);
+  });
+
+  it('shows and runs nothing for a caller whose cell keeps it from pressing buttons', async () => {
+    const { labels, run, started } = harness({ invoke_configured_action: { conductor: false } });
+    expect(await labels(conductor)).toEqual([]);
+    expect(await labels(davo)).toEqual([]);
+    await expect(run(conductor, 'Pull latest')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    await expect(run(conductor, 'Review')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(started).toEqual([]);
   });
 });

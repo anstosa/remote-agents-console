@@ -5605,6 +5605,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       canInvokeActionTarget: async (target, principal) => principal.authentication !== 'conductor' || await developerAgent(principal, target.agentId, 'mutate') !== undefined,
       buttons: buttonActions,
       buttonCatalog,
+      tools: config.mcpTools,
       watches
     });
     developerTools = [...createAgentTools(agentPorts), ...workspaceTools, ...createWorkerTools({ config, structured: structuredAgents, resolvePlace: developerPlace, close: id => prompts.close(id), createWorktree: (projectId, input, open, issue) => createWorktree(projectId, input, open, issue) }), ...davoToolDefinitions];

@@ -135,7 +135,7 @@ const legacyOptInScopes = ['admin:dangerous', 'github:read'];
 type Lane = Partial<Record<'read' | 'write', boolean>>;
 type LegacyPolicy = { readEnabled: boolean; writeEnabled: boolean; dangerousEnabled: boolean; ceiling: Record<string, Lane>; davo: Record<string, Lane>; writeToolsEnabled: boolean; conductor: Record<string, Lane>; conductorScopes: readonly string[] };
 
-export type CallerMatrixPlan = { newConfig: Json; cells: number; errors: string[] };
+export type CallerMatrixPlan = { newConfig: Json; cells: number; runBy: number; errors: string[] };
 
 // the keys the matrix replaced, wherever one is still written
 export function needsCallerMatrixMigration(raw: unknown): boolean {
@@ -183,14 +183,29 @@ function lanes(value: unknown, path: string, errors: string[]): Record<string, L
   return out;
 }
 
+// Davo's projection of invoke_configured_action ran any shell button, though no Davo cell let it
+// be called; each shell button that names no runner is opened to Davo, which takes effect only
+// once the operator allows Davo's cell. Malformed lists are left for validation
+function runByDavo(buttons: unknown): { buttons: unknown; count: number } {
+  if (!isObject(buttons)) return { buttons, count: 0 };
+  let count = 0;
+  const list = (value: unknown) => Array.isArray(value) ? value.map(button => {
+    if (!isObject(button) || !isObject(button.action) || !Object.hasOwn(button.action, 'shellCommand') || Object.hasOwn(button.action, 'runBy')) return button;
+    count += 1;
+    return { ...button, action: { ...button.action, runBy: ['davo'] } };
+  }) : value;
+  const out = Object.fromEntries(Object.entries(buttons).map(([slot, value]) => [slot, slot === 'splits' && isObject(value) ? Object.fromEntries(Object.entries(value).map(([split, entries]) => [split, list(entries)])) : list(value)]));
+  return { buttons: out, count };
+}
+
 // copy a record without the given keys, preserving order
 const without = (record: Json, keys: readonly string[]): Json => Object.fromEntries(Object.entries(record).filter(([key]) => !keys.includes(key)));
 
 // replace scopes, gates and permission tables with the cells where each caller's tools differ from the manifest's default
 export function planCallerMatrixMigration(raw: unknown): CallerMatrixPlan {
   const errors: string[] = [];
-  if (!isObject(raw)) return { newConfig: {}, cells: 0, errors: ['configuration is not a JSON object'] };
-  if (!needsCallerMatrixMigration(raw)) return { newConfig: raw, cells: 0, errors };
+  if (!isObject(raw)) return { newConfig: {}, cells: 0, runBy: 0, errors: ['configuration is not a JSON object'] };
+  if (!needsCallerMatrixMigration(raw)) return { newConfig: raw, cells: 0, runBy: 0, errors };
   if (Object.hasOwn(raw, 'mcp')) errors.push('configuration declares both `mcp` and the permission settings it replaces; migrate one representation only');
   const integrations = isObject(raw.integrations) ? raw.integrations : {};
   const mcp = integrations.mcp === undefined ? {} : isObject(integrations.mcp) ? integrations.mcp : (errors.push('integrations.mcp must be an object'), {});
@@ -222,9 +237,14 @@ export function planCallerMatrixMigration(raw: unknown): CallerMatrixPlan {
       cells += 1;
     }
   }
+  let runBy = 0;
+  // backfill one button tree, counting the shell buttons it gave Davo
+  const davo = (buttons: unknown) => { const result = runByDavo(buttons); runBy += result.count; return result.buttons; };
   const out: Json = {};
   // retain source order, placing the matrix where the integrations were
   for (const [key, value] of Object.entries(raw)) {
+    if (key === 'buttons') { out.buttons = davo(value); continue; }
+    if (key === 'projects' && Array.isArray(value)) { out.projects = value.map(project => isObject(project) && Object.hasOwn(project, 'buttons') ? { ...project, buttons: davo(project.buttons) } : project); continue; }
     if (key === 'integrations' && isObject(value)) {
       const rest = without(value, ['mcp']);
       out.integrations = isObject(rest.realtime) ? { ...rest, realtime: without(rest.realtime, ['permissions', 'writeToolsEnabled']) } : rest;
@@ -233,5 +253,5 @@ export function planCallerMatrixMigration(raw: unknown): CallerMatrixPlan {
     else out[key] = value;
   }
   if (cells > 0 && !Object.hasOwn(out, 'mcp')) out.mcp = { tools };
-  return { newConfig: out, cells, errors };
+  return { newConfig: out, cells, runBy, errors };
 }

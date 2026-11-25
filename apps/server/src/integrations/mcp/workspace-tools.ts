@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
-import type { IntegrationPrincipal, IntegrationScope } from '../auth/index.js';
+import { principalCaller, type IntegrationPrincipal, type IntegrationScope } from '../auth/index.js';
 import { noteTextAuthority, redactIntegrationText } from '../text.js';
 import type { GithubService } from '../../github/service.js';
 import { githubRepository, type GithubRepository } from '../../github/github.js';
@@ -12,7 +12,7 @@ import { mcpFileLimits, type McpFileRef, type McpFileTransferService } from '../
 import type { WorktreeNote, WorktreeNoteService } from '../../notes/service.js';
 
 import type { Schedule, ScheduleTarget } from '../../schedule/types.js';
-import type { ConfiguredButtonCatalog } from '../../button-actions/catalog.js';
+import type { ButtonPresentation, ConfiguredButtonCatalog } from '../../button-actions/catalog.js';
 import type { ButtonActionService, ButtonOperation } from '../../button-actions/service.js';
 import { buttonSlotNames, type ButtonSlot } from '../../config/buttons.js';
 import { agentKinds } from '../../adapters/types.js';
@@ -24,6 +24,7 @@ import { worktreePlace } from '../../places/places.js';
 import type { DavoWatchOwner, Watches } from '../../watches/service.js';
 import { developerFailure, developerIdSchema, developerIdentifier, developerPageProperties, developerPageShape, developerRequestId, developerRequestSchema, developerSuccess, developerTool, type DeveloperResult, type DeveloperTool } from './developer-tool.js';
 import { legacyOutput } from './legacy-output.js';
+import { mcpToolAllowed, type McpToolCaller, type McpToolCells } from './permissions.js';
 
 type WorkspacePlace = HostFilesPlace & { projectId: string; label: string };
 type AgentTarget = { agentId: string; worktreeId: string; projectId: string };
@@ -58,6 +59,8 @@ export type WorkspaceToolsDependencies = {
   runNoteNow: (place: WorkspacePlace, note: WorktreeNote, target: ScheduleTarget, principal: IntegrationPrincipal) => Promise<{ runId: string; state: 'launched' | 'running' | 'skipped' | 'failed' } | 'forbidden'>;
   buttons: ButtonActionService;
   buttonCatalog: ConfiguredButtonCatalog;
+  /** the operator's caller-matrix cells, for whether a caller may press buttons at all */
+  tools: McpToolCells | undefined;
   canInvokeActionTarget: (target: AgentTarget, principal: IntegrationPrincipal) => Promise<boolean>;
   watches: Watches;
   now?: () => number;
@@ -105,12 +108,12 @@ export function createWorkspaceTools(deps: WorkspaceToolsDependencies): Develope
   const add = (tool: DeveloperTool): void => { tools.push(tool); };
 
   // register a read tool with paired strict input/output schemas
-  const read = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: 'read', schema: input.schema, inputSchema: input.inputSchema, output: input.output, dataSchema: input.dataSchema, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
+  const read = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime' | 'agent')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: 'read', schema: input.schema, inputSchema: input.inputSchema, output: input.output, dataSchema: input.dataSchema, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
   // register a mutation with the common request identity
-  const mutation = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; risk?: 'write' | 'operational' | 'dangerous'; audiences?: ('conductor' | 'realtime')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodObject<any>; properties: Record<string, unknown>; required: string[]; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; idempotency?: 'generic' | 'domain_cursor'; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: input.risk ?? 'write', schema: input.schema.extend(request).strict(), inputSchema: objectSchema({ ...input.properties, request_id: developerRequestSchema }, [...input.required, 'request_id']), output: input.output, dataSchema: input.dataSchema, idempotency: input.idempotency, destructive: input.destructive, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
+  const mutation = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; risk?: 'write' | 'operational' | 'dangerous'; audiences?: ('conductor' | 'realtime' | 'agent')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodObject<any>; properties: Record<string, unknown>; required: string[]; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; idempotency?: 'generic' | 'domain_cursor'; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: input.risk ?? 'write', schema: input.schema.extend(request).strict(), inputSchema: objectSchema({ ...input.properties, request_id: developerRequestSchema }, [...input.required, 'request_id']), output: input.output, dataSchema: input.dataSchema, idempotency: input.idempotency, destructive: input.destructive, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
 
   // register a domain cursor without allocating generic replay state
-  const cursor = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime')[]; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: 'operational', schema: input.schema, inputSchema: input.inputSchema, output: input.output, dataSchema: input.dataSchema, idempotency: 'domain_cursor', destructive: input.destructive, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
+  const cursor = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime' | 'agent')[]; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }): void => add(developerTool({ ...input, audiences: input.audiences ?? ['conductor', 'realtime'], requiredScopes: input.scopes, risk: 'operational', schema: input.schema, inputSchema: input.inputSchema, output: input.output, dataSchema: input.dataSchema, idempotency: 'domain_cursor', destructive: input.destructive, openWorld: input.openWorld, execute: async (value, principal) => await safely(async () => developerSuccess(await input.execute(value, principal))) }));
 
   registerDestinations({ read, mutation, cursor, deps, preparations, pages });
   registerGithub({ read, mutation, cursor, deps, preparations, pages });
@@ -545,11 +548,14 @@ function registerNotes(ctx: RegistryContext): void {
   } });
 }
 
+// every caller that may press buttons; which ones each may run is mayRun's
+const buttonCallers: ('conductor' | 'realtime' | 'agent')[] = ['conductor', 'realtime', 'agent'];
+
 // register trusted catalog locators without exposing configured definitions
 function registerActions(ctx: RegistryContext): void {
   const { read, mutation, deps, pages } = ctx;
   const invocations = actionInvocations(deps.now ?? Date.now);
-  read({ name: 'list_configured_actions', title: 'List configured actions', description: 'List trusted server action IDs and revisions only.', scopes: scopes('status:read'), schema: z.object({ place_id: developerIdentifier, target_agent_id: developerIdentifier.optional(), ...developerPageShape }).strict(), inputSchema: objectSchema({ place_id: idJson, target_agent_id: idJson, ...developerPageProperties }, ['place_id']), ...actionPageOutput, execute: async (value, principal) => {
+  read({ name: 'list_configured_actions', title: 'List configured actions', description: 'List trusted server action IDs and revisions only.', scopes: scopes('status:read'), audiences: buttonCallers, schema: z.object({ place_id: developerIdentifier, target_agent_id: developerIdentifier.optional(), ...developerPageShape }).strict(), inputSchema: objectSchema({ place_id: idJson, target_agent_id: idJson, ...developerPageProperties }, ['place_id']), ...actionPageOutput, execute: async (value, principal) => {
     const place = await requiredPlace(deps, value.place_id as string, principal);
     // selected targets must remain scoped before any catalog projection
     if (value.target_agent_id !== undefined) {
@@ -558,7 +564,7 @@ function registerActions(ctx: RegistryContext): void {
       if (!await deps.canInvokeActionTarget(target, principal)) throw failure('forbidden', 'Configured action target unavailable');
     }
     const slots = deps.buttonCatalog.value.projects[place.projectId] ?? deps.buttonCatalog.value.application;
-    const actions = buttonSlotNames.flatMap(slot => slots[slot].map(action => ({ action_id: action.id, revision: deps.buttonCatalog.value.revision, label: action.text.slice(0, 240), kind: action.actionKind, available: principal.authentication !== 'conductor' || action.actionKind === 'prompt' })));
+    const actions = buttonSlotNames.flatMap(slot => slots[slot].filter(action => mayRun(deps, action, principal)).map(action => ({ action_id: action.id, revision: deps.buttonCatalog.value.revision, label: action.text.slice(0, 240), kind: action.actionKind })));
     const limit = (value.limit as number | undefined) ?? 50;
     const binding = { place_id: value.place_id, target_agent_id: value.target_agent_id, revision: deps.buttonCatalog.value.revision };
     const offset = pages.offset(value.cursor, principal, 'list_configured_actions', binding);
@@ -566,31 +572,27 @@ function registerActions(ctx: RegistryContext): void {
     const nextCursor = page.nextOffset === undefined ? undefined : pages.create(principal, 'list_configured_actions', binding, page.nextOffset);
     return { items: page.items, ...(nextCursor === undefined ? {} : { next_cursor: nextCursor }), truncated: page.truncated };
   } });
-  read({ name: 'resolve_configured_action', title: 'Resolve configured action', description: 'Resolve one trusted locator into a short-lived invocation capability.', scopes: scopes('status:read'), schema: z.object({ action_id: developerIdentifier, revision: z.string().min(1).max(240), place_id: developerIdentifier, target_agent_id: developerIdentifier.optional(), selected_file_tokens: z.array(opaque).max(32).optional() }).strict(), inputSchema: objectSchema({ action_id: idJson, revision: stringJson(1, 240), place_id: idJson, target_agent_id: idJson, selected_file_tokens: { type: 'array', maxItems: 32, items: opaqueJson } }, ['action_id', 'revision', 'place_id']), output: z.object({ invocation_id: developerIdentifier, expires_at: z.string().datetime({ offset: true }), kind: z.enum(['prompt', 'shell']), target_summary: z.string().min(1).max(400) }).strict(), dataSchema: objectSchema({ invocation_id: idJson, expires_at: { type: 'string', format: 'date-time' }, kind: { enum: ['prompt', 'shell'] }, target_summary: stringJson(1, 400) }, ['invocation_id', 'expires_at', 'kind', 'target_summary']), execute: async (value, principal) => {
+  read({ name: 'resolve_configured_action', title: 'Resolve configured action', description: 'Resolve one trusted locator into a short-lived invocation capability.', scopes: scopes('status:read'), audiences: buttonCallers, schema: z.object({ action_id: developerIdentifier, revision: z.string().min(1).max(240), place_id: developerIdentifier, target_agent_id: developerIdentifier.optional(), selected_file_tokens: z.array(opaque).max(32).optional() }).strict(), inputSchema: objectSchema({ action_id: idJson, revision: stringJson(1, 240), place_id: idJson, target_agent_id: idJson, selected_file_tokens: { type: 'array', maxItems: 32, items: opaqueJson } }, ['action_id', 'revision', 'place_id']), output: z.object({ invocation_id: developerIdentifier, expires_at: z.string().datetime({ offset: true }), kind: z.enum(['prompt', 'shell']), target_summary: z.string().min(1).max(400) }).strict(), dataSchema: objectSchema({ invocation_id: idJson, expires_at: { type: 'string', format: 'date-time' }, kind: { enum: ['prompt', 'shell'] }, target_summary: stringJson(1, 400) }, ['invocation_id', 'expires_at', 'kind', 'target_summary']), execute: async (value, principal) => {
     const place = await requiredPlace(deps, value.place_id as string, principal);
     const found = findAction(deps.buttonCatalog, place.projectId, value.action_id as string, value.revision as string);
-    if (found === undefined) throw failure('not_found', 'Configured action unavailable');
-    // Conductor never resolves a shell action
-    if (principal.authentication === 'conductor' && found.kind === 'shell') throw failure('forbidden', 'Conductor cannot invoke shell actions');
+    // a button this caller may not run is as absent as an unknown one
+    if (found === undefined || !mayRun(deps, found, principal)) throw failure('not_found', 'Configured action unavailable');
     let target: AgentTarget | undefined;
     if (value.target_agent_id !== undefined) target = await requiredAgent(deps, value.target_agent_id as string, principal);
     // enforce self or owned-worker policy after scope resolution
     if (target !== undefined && !await deps.canInvokeActionTarget(target, principal)) throw failure('forbidden', 'Configured action target unavailable');
-    // Conductor prompts require an existing exact target and never use launch fallback
-    if (principal.authentication === 'conductor' && target === undefined) throw failure('invalid_request', 'Conductor actions require an existing target Agent');
+    // a prompt from any caller needs an existing exact target and never launches an Agent
+    if (found.actionKind === 'prompt' && target === undefined) throw failure('invalid_request', 'Prompt actions require an existing target Agent');
     const selected = (value.selected_file_tokens as string[] | undefined) ?? [];
     // Files shell actions accept exactly one current directory capability
     if (found.slot === 'split:files' && selected.length !== 1) throw failure('invalid_request', 'Files action requires one selected directory');
     if (found.slot !== 'split:files' && selected.length > 0) throw failure('invalid_request', 'Selected Files are unsupported for this action');
     const expiresAt = (deps.now ?? Date.now)() + 5 * 60_000;
-    const id = invocations.create({ owner: stableOwner(principal), leaseKey: principal.leaseKey, placeId: place.id, actionId: value.action_id as string, revision: value.revision as string, slot: found.slot, kind: found.kind, ...(target === undefined ? {} : { agentId: target.agentId }), ...(selected[0] === undefined ? {} : { filesDirectoryToken: selected[0] }), expiresAt });
-    return { invocation_id: id, expires_at: new Date(expiresAt).toISOString(), kind: found.kind, target_summary: target === undefined ? place.label.slice(0, 400) : `Agent ${target.agentId} in ${place.label}`.slice(0, 400) };
+    const id = invocations.create({ owner: stableOwner(principal), leaseKey: principal.leaseKey, placeId: place.id, projectId: place.projectId, actionId: value.action_id as string, revision: value.revision as string, slot: found.slot, ...(target === undefined ? {} : { agentId: target.agentId }), ...(selected[0] === undefined ? {} : { filesDirectoryToken: selected[0] }), expiresAt });
+    return { invocation_id: id, expires_at: new Date(expiresAt).toISOString(), kind: found.actionKind, target_summary: target === undefined ? place.label.slice(0, 400) : `Agent ${target.agentId} in ${place.label}`.slice(0, 400) };
   } });
-  // register the Conductor's prompt-only projection
-  mutation({ name: 'invoke_configured_action', title: 'Invoke configured action', description: 'Invoke one trusted prompt action without launch fallback.', scopes: scopes('prompts:write'), audiences: ['conductor'], risk: 'operational', openWorld: true, schema: z.object({ invocation_id: developerIdentifier }).strict(), properties: { invocation_id: idJson }, required: ['invocation_id'], output: actionOperationSchema(), dataSchema: actionOperationJson(), execute: async (value, principal) => await invokeAction(deps, invocations, value, principal, true) });
-  // register Davo's configured operator projection
-  mutation({ name: 'invoke_configured_action', title: 'Invoke configured action', description: 'Invoke one trusted configured operator action.', scopes: scopes('actions:invoke'), audiences: ['realtime'], risk: 'operational', openWorld: true, schema: z.object({ invocation_id: developerIdentifier }).strict(), properties: { invocation_id: idJson }, required: ['invocation_id'], output: actionOperationSchema(), dataSchema: actionOperationJson(), execute: async (value, principal) => await invokeAction(deps, invocations, value, principal, false) });
-  read({ name: 'get_configured_action_status', title: 'Get configured action status', description: 'Read one same-owner configured action operation.', scopes: scopes('status:read'), schema: z.object({ operation_id: developerIdentifier }).strict(), inputSchema: objectSchema({ operation_id: idJson }, ['operation_id']), output: actionOperationSchema(), dataSchema: actionOperationJson(), execute: async (value, principal) => actionOperationView(await deps.buttons.statusOwned({ key: actionServiceOwner(principal), filesOwner: requiredOwner(deps, principal) }, value.operation_id as string)) });
+  mutation({ name: 'invoke_configured_action', title: 'Invoke configured action', description: 'Invoke one trusted configured action this caller may run.', scopes: scopes('prompts:write'), audiences: buttonCallers, risk: 'operational', openWorld: true, schema: z.object({ invocation_id: developerIdentifier }).strict(), properties: { invocation_id: idJson }, required: ['invocation_id'], output: actionOperationSchema(), dataSchema: actionOperationJson(), execute: async (value, principal) => await invokeAction(deps, invocations, value, principal) });
+  read({ name: 'get_configured_action_status', title: 'Get configured action status', description: 'Read one same-owner configured action operation.', scopes: scopes('status:read'), audiences: buttonCallers, schema: z.object({ operation_id: developerIdentifier }).strict(), inputSchema: objectSchema({ operation_id: idJson }, ['operation_id']), output: actionOperationSchema(), dataSchema: actionOperationJson(), execute: async (value, principal) => actionOperationView(await deps.buttons.statusOwned(actionOwner(deps, principal), value.operation_id as string)) });
 }
 
 // register first-class Davo non-command Watches and their signed pull feed
@@ -624,9 +626,9 @@ function registerWatchFeed(ctx: RegistryContext): void {
   cursor({ name: 'ack_watch_events', title: 'Acknowledge Watch events', description: 'Atomically acknowledge one signed exact current event prefix.', scopes: scopes('status:read'), audiences: ['realtime'], destructive: true, schema: z.object({ watch_id: developerIdentifier, page_token: opaque }).strict(), inputSchema: objectSchema({ watch_id: idJson, page_token: opaqueJson }, ['watch_id', 'page_token']), output: z.object({ watch_id: developerIdentifier, acknowledged_through: z.number().int().positive(), ended: z.boolean(), removed: z.boolean() }).strict(), dataSchema: objectSchema({ watch_id: idJson, acknowledged_through: { type: 'integer', minimum: 1 }, ended: { type: 'boolean' }, removed: { type: 'boolean' } }, ['watch_id', 'acknowledged_through', 'ended', 'removed']), execute: async (value, principal) => await deps.watches.acknowledgeDavo(requiredDavoWatchOwner(deps, principal).principalOwnerKey, value.watch_id as string, value.page_token as string) });
 }
 
-type ReadRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
-type MutationRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; risk?: 'write' | 'operational' | 'dangerous'; audiences?: ('conductor' | 'realtime')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodObject<any>; properties: Record<string, unknown>; required: string[]; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; idempotency?: 'generic' | 'domain_cursor'; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
-type CursorRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime')[]; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
+type ReadRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime' | 'agent')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
+type MutationRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; risk?: 'write' | 'operational' | 'dangerous'; audiences?: ('conductor' | 'realtime' | 'agent')[]; contractVersion?: 'v1' | 'v2'; schema: z.ZodObject<any>; properties: Record<string, unknown>; required: string[]; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; idempotency?: 'generic' | 'domain_cursor'; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
+type CursorRegistration = (input: { name: string; title: string; description: string; scopes: IntegrationScope[]; audiences?: ('conductor' | 'realtime' | 'agent')[]; schema: z.ZodType<Record<string, unknown>>; inputSchema: Record<string, unknown>; output: z.ZodTypeAny; dataSchema: Record<string, unknown>; destructive?: boolean; openWorld?: boolean; execute: (value: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<unknown> }) => void;
 type RegistryContext = { read: ReadRegistration; mutation: MutationRegistration; cursor: CursorRegistration; deps: WorkspaceToolsDependencies; preparations: PreparationStore; pages: PageCursorStore };
 type PublicFailure = Error & { code: string; retryable: boolean; publicFailure: true };
 const promptAttachmentBytesLimit = 25 * 1024 * 1024;
@@ -782,20 +784,22 @@ function actionInvocations(now: () => number): { create(value: Omit<ActionInvoca
   };
 }
 
-type ActionInvocation = { id: string; owner: string; leaseKey?: string; placeId: string; actionId: string; revision: string; slot: ButtonSlot; kind: 'prompt' | 'shell'; agentId?: string; filesDirectoryToken?: string; expiresAt: number };
+type ActionInvocation = { id: string; owner: string; leaseKey?: string; placeId: string; projectId: string; actionId: string; revision: string; slot: ButtonSlot; agentId?: string; filesDirectoryToken?: string; expiresAt: number };
 
 // invoke one freshly re-resolved configured locator
-async function invokeAction(deps: WorkspaceToolsDependencies, invocations: ReturnType<typeof actionInvocations>, value: Record<string, unknown>, principal: IntegrationPrincipal, promptOnly: boolean): Promise<ReturnType<typeof actionOperationView>> {
+async function invokeAction(deps: WorkspaceToolsDependencies, invocations: ReturnType<typeof actionInvocations>, value: Record<string, unknown>, principal: IntegrationPrincipal): Promise<ReturnType<typeof actionOperationView>> {
   const invocation = invocations.get(value.invocation_id as string, principal);
   // active Davo invocations remain exact-lease-bound
   if (principal.authentication === 'realtime' && invocation.leaseKey !== principal.leaseKey) throw failure('lease_expired', 'Action invocation lease changed');
-  if (promptOnly && invocation.kind !== 'prompt') throw failure('forbidden', 'Conductor cannot invoke shell actions');
-  const operation = await deps.buttons.startOwned({ key: actionServiceOwner(principal), filesOwner: requiredOwner(deps, principal) }, { requestId: value.request_id as string, actionId: invocation.actionId, configRevision: invocation.revision, placeId: invocation.placeId, slot: invocation.slot, ...(invocation.agentId === undefined ? {} : { agentId: invocation.agentId }), ...(invocation.filesDirectoryToken === undefined ? {} : { filesDirectoryToken: invocation.filesDirectoryToken }) });
+  // recheck who may run it, so the check at resolve is not the only one standing before a host command
+  const action = findAction(deps.buttonCatalog, invocation.projectId, invocation.actionId, invocation.revision);
+  if (action === undefined || !mayRun(deps, action, principal)) throw failure('not_found', 'Configured action unavailable');
+  const operation = await deps.buttons.startOwned(actionOwner(deps, principal), { requestId: value.request_id as string, actionId: invocation.actionId, configRevision: invocation.revision, placeId: invocation.placeId, slot: invocation.slot, ...(invocation.agentId === undefined ? {} : { agentId: invocation.agentId }), ...(invocation.filesDirectoryToken === undefined ? {} : { filesDirectoryToken: invocation.filesDirectoryToken }) });
   return actionOperationView(operation);
 }
 
 // find one trusted action locator and its non-secret projection
-function findAction(catalog: ConfiguredButtonCatalog, projectId: string, actionId: string, revision: string): { slot: ButtonSlot; kind: 'prompt' | 'shell' } | undefined {
+function findAction(catalog: ConfiguredButtonCatalog, projectId: string, actionId: string, revision: string): (ButtonPresentation & { slot: ButtonSlot }) | undefined {
   // reject stale catalog revisions before scanning
   if (revision !== catalog.value.revision) return undefined;
   const slots = catalog.value.projects[projectId] ?? catalog.value.application;
@@ -803,9 +807,17 @@ function findAction(catalog: ConfiguredButtonCatalog, projectId: string, actionI
   for (const slot of buttonSlotNames) {
     const action = slots[slot].find(candidate => candidate.id === actionId);
     // return no executable definition bytes
-    if (action !== undefined) return { slot, kind: action.actionKind };
+    if (action !== undefined) return { ...action, slot };
   }
   return undefined;
+}
+
+// whether a caller other than the operator may run a button: only where its cell lets it press
+// buttons at all, and then a prompt unless it is an Agent, or a shell button that names it
+function mayRun(deps: WorkspaceToolsDependencies, action: ButtonPresentation, principal: IntegrationPrincipal): boolean {
+  const caller: McpToolCaller = principalCaller[principal.authentication];
+  if (!mcpToolAllowed(deps.tools, 'invoke_configured_action', caller)) return false;
+  return action.actionKind === 'prompt' ? caller !== 'agents' : caller !== 'chatgpt' && deps.buttonCatalog.runBy(action.id).includes(caller);
 }
 
 // project one action engine snapshot
@@ -1048,6 +1060,11 @@ function stableOwner(principal: IntegrationPrincipal): string { return `${princi
 // separate action owners by principal namespace
 function actionServiceOwner(principal: IntegrationPrincipal): string { return `mcp:${stableOwner(principal)}`; }
 
+// an Agent holds no Files capability, so a Files shell button refuses its directory token
+function actionOwner(deps: WorkspaceToolsDependencies, principal: IntegrationPrincipal): { key: string; filesOwner?: HostFilesOwnerContext } {
+  return principal.authentication === 'agent' ? { key: actionServiceOwner(principal) } : { key: actionServiceOwner(principal), filesOwner: requiredOwner(deps, principal) };
+}
+
 // construct a typed public failure
 function failure(code: string, message: string, retryable = false): PublicFailure {
   const error = new Error(message) as PublicFailure;
@@ -1203,8 +1220,8 @@ function exactScheduleTargetPageOutput(): { output: z.ZodTypeAny; dataSchema: Re
 
 // define the exact trusted configured-action page
 function exactActionPageOutput(): { output: z.ZodTypeAny; dataSchema: Record<string, unknown> } {
-  const item = z.object({ action_id: developerIdentifier, revision: z.string().min(1).max(240), label: z.string().min(1).max(240), kind: z.enum(['prompt', 'shell']), available: z.boolean() }).strict();
-  const itemJson = objectSchema({ action_id: idJson, revision: stringJson(1, 240), label: stringJson(1, 240), kind: { enum: ['prompt', 'shell'] }, available: { type: 'boolean' } }, ['action_id', 'revision', 'label', 'kind', 'available']);
+  const item = z.object({ action_id: developerIdentifier, revision: z.string().min(1).max(240), label: z.string().min(1).max(240), kind: z.enum(['prompt', 'shell']) }).strict();
+  const itemJson = objectSchema({ action_id: idJson, revision: stringJson(1, 240), label: stringJson(1, 240), kind: { enum: ['prompt', 'shell'] } }, ['action_id', 'revision', 'label', 'kind']);
   return { output: z.object({ items: z.array(item).max(100), next_cursor: z.string().min(1).max(400).optional(), truncated: z.boolean() }).strict(), dataSchema: objectSchema({ items: { type: 'array', maxItems: 100, items: itemJson }, next_cursor: stringJson(1, 400), truncated: { type: 'boolean' } }, ['items', 'truncated']) };
 }
 

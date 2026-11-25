@@ -129,6 +129,9 @@ _Avoid_: Foreman, Overseer, Supervisor (a process that keeps processes alive), o
 Which caller may use which of the console's tools: a cell per tool for each caller (ChatGPT, Davo, the Conductor, and ordinary Agents), on or off, or never where the tool's manifest locks it. The manifest gives every cell its default; the operator's configuration records only the cells that differ, and can never open a never cell. A caller also has one switch, which turns its whole column on or off. OAuth scopes are consent for one ChatGPT token, a further limit inside ChatGPT's column, and nothing else.
 _Avoid_: Scopes (for internal callers), permissions table, ceiling, deployment gates
 
+**Run by**:
+The callers besides the operator a shell button lets run it (`runBy`): any of Davo, the Conductor and Agents, none by default. A caller still needs its caller-matrix cell for invoking configured actions; the command runs on the host as when the operator presses it. Prompt buttons have none: Davo and the Conductor may run any of them, Agents none.
+
 **Worker**:
 An Agent the Conductor spawned, with no console token of its own (a structured Claude worker may use the Agents column's tools on its own Place, as any ordinary Agent may): a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
 _Avoid_: Child, sub-agent

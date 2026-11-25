@@ -28,7 +28,16 @@ describe('configured button schema', () => {
     expect(parsed.pullRequest[0]!.icon).toBe(pushButtonIcon);
   });
 
+  it('lets a shell button name who besides the operator may run it, and no one by default', () => {
+    const parsed = applicationButtonsSchema.parse({ tabLead: [{ ...shellButton('Pull'), action: { shellCommand: 'git pull', runBy: ['conductor', 'agents'] } }, shellButton('Wipe')] });
+    expect(parsed.tabLead[0]!.action).toEqual({ shellCommand: 'git pull', runBy: ['conductor', 'agents'] });
+    expect(parsed.tabLead[1]!.action).toEqual({ shellCommand: "printf '%s' Wipe" });
+  });
+
   it.each([
+    { agentPrompt: 'do x', runBy: ['conductor'] },
+    { shellCommand: 'echo x', runBy: ['chatgpt'] },
+    { shellCommand: 'echo x', runBy: ['davo', 'davo'] },
     { shellCommand: 'echo x', agentPrompt: 'do x' },
     {},
     { shellCommand: 'echo x', extra: true },

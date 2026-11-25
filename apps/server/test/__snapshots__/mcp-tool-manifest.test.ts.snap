@@ -156,7 +156,7 @@ exports[`console tool manifest > declares each tool's risk and default per calle
   "get_transcript_item read chatgpt:never davo:on conductor:on agents:never",
   "get_watch_events read chatgpt:never davo:on conductor:never agents:never",
   "get_worktree_status read chatgpt:on davo:on conductor:on agents:off",
-  "invoke_configured_action operational chatgpt:never davo:never conductor:on agents:off",
+  "invoke_configured_action operational chatgpt:never davo:off conductor:on agents:off",
   "launch_agent operational chatgpt:never davo:never conductor:never agents:never",
   "launch_scratch_agent operational chatgpt:off davo:never conductor:never agents:never",
   "launch_worktree_agent operational chatgpt:off davo:never conductor:never agents:never",

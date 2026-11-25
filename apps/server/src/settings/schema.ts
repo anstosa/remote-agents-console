@@ -170,7 +170,7 @@ function describeButtonList(list: SettingsSchema): void {
   for (const variant of action.variants) {
     const shell = variant.properties?.shellCommand;
     const prompt = variant.properties?.agentPrompt;
-    if (shell !== undefined) Object.assign(variant, { label: 'Shell command' }, { properties: { ...variant.properties, shellCommand: { ...shell, label: 'Shell command', editor: 'shell' as const } } });
+    if (shell !== undefined) Object.assign(variant, { label: 'Shell command' }, { properties: { ...variant.properties, shellCommand: { ...shell, label: 'Shell command', editor: 'shell' as const }, runBy: { ...variant.properties!.runBy!, label: 'Who else may run this', description: 'You can always press it. A caller checked here may run it too, where the caller matrix lets that caller invoke configured actions. The command runs unsandboxed on the host, as when you press it.' } } });
     if (prompt !== undefined) Object.assign(variant, { label: 'Agent prompt' }, { properties: { ...variant.properties, agentPrompt: { ...prompt, label: 'Agent prompt', description: 'Codex and OMX stay loading until the prompt finishes. Claude stays loading until the prompt is submitted.', multiline: true } } });
   }
 }

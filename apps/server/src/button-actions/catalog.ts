@@ -1,5 +1,5 @@
 import { createHmac, randomBytes } from 'node:crypto';
-import { buttonSlotNames, buttonsForSlot, defaultButtons, effectiveButtons, type ButtonSlot, type ConfiguredButton } from '../config/buttons.js';
+import { buttonSlotNames, buttonsForSlot, defaultButtons, effectiveButtons, type ButtonRunner, type ButtonSlot, type ConfiguredButton } from '../config/buttons.js';
 import type { ValidatedConfig } from '../config/schema.js';
 
 export type ButtonPresentation = Pick<ConfiguredButton, 'text' | 'icon' | 'color' | 'style'> & { id: string; actionKind: 'shell' | 'prompt' };
@@ -42,5 +42,11 @@ export class ConfiguredButtonCatalog {
     if (!list.some(button => button.id === actionId)) return undefined;
     const definition = this.definitions.get(actionId);
     return definition === undefined ? undefined : structuredClone(definition);
+  }
+
+  // the callers besides the operator a shell button names; a prompt button names none
+  runBy(actionId: string): readonly ButtonRunner[] {
+    const action = this.definitions.get(actionId)?.action;
+    return action !== undefined && 'shellCommand' in action ? action.runBy ?? [] : [];
   }
 }

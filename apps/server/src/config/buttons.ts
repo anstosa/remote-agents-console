@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { McpToolCaller } from '../integrations/mcp/permissions.js';
 
 export const buttonColors = [
   'rosewater', 'flamingo', 'pink', 'mauve', 'red', 'maroon', 'peach',
@@ -8,7 +9,11 @@ export const buttonColors = [
 export const buttonSplitNames = ['agent', 'terminal', 'note', 'browser', 'files', 'code', 'review', 'stack', 'github', 'settings'] as const;
 export const buttonSlotNames = ['tabLead', 'leftNav', 'rightNav', 'navMenu', 'pullRequest', 'reviewRequest', 'issue', ...buttonSplitNames.map(name => `split:${name}` as const)] as const;
 
+// the callers besides the operator a shell button may let run it, by their caller-matrix column
+export const buttonRunners = ['davo', 'conductor', 'agents'] as const satisfies readonly Exclude<McpToolCaller, 'chatgpt'>[];
+
 export type ButtonColor = typeof buttonColors[number];
+export type ButtonRunner = typeof buttonRunners[number];
 export type ButtonSplit = typeof buttonSplitNames[number];
 export type ButtonSlot = typeof buttonSlotNames[number];
 type DirectButtonSlot = Exclude<ButtonSlot, `split:${string}`>;
@@ -17,7 +22,7 @@ export type ConfiguredButton = {
   icon?: string;
   color: ButtonColor;
   style: 'outline' | 'solid';
-  action: { shellCommand: string } | { agentPrompt: string };
+  action: { shellCommand: string; runBy?: ButtonRunner[] } | { agentPrompt: string };
 };
 export type ButtonSlots = {
   tabLead: ConfiguredButton[];
@@ -50,7 +55,7 @@ export const defaultButtons: ButtonSlots = {
 const preservedAction = z.string().max(32_000).refine(value => Buffer.byteLength(value, 'utf8') <= 32_000, 'action must be at most 32000 UTF-8 bytes').refine(value => !value.includes('\0'), 'NUL is forbidden').refine(value => value.trim().length > 0, 'action cannot be blank');
 const buttonIcon = z.string().max(4_096).refine(value => !/[\u0000-\u001f\u007f<>]/u.test(value), 'icon must be SVG path data without markup or control characters').refine(value => !/(?:^[a-z][a-z0-9+.-]*:|:\/\/)/iu.test(value.trim()), 'icon must be SVG path data, not a URL');
 const buttonAction = z.union([
-  z.object({ shellCommand: preservedAction }).strict(),
+  z.object({ shellCommand: preservedAction, runBy: z.array(z.enum(buttonRunners)).refine(runners => new Set(runners).size === runners.length, 'each caller once').optional() }).strict(),
   z.object({ agentPrompt: preservedAction }).strict()
 ]);
 const configuredButtonSchema = z.object({

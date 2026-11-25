@@ -2,13 +2,13 @@ import { randomBytes } from 'node:crypto';
 import type { IntegrationConfig } from '../../config/schema.js';
 import type { OrchestrationResult, OrchestrationService } from '../../orchestration/index.js';
 import type { IntegrationAuditService } from '../audit/service.js';
-import type { ConductorSpawnKind, IntegrationPrincipal } from '../auth/index.js';
+import { principalCaller, type ConductorSpawnKind, type IntegrationPrincipal } from '../auth/index.js';
 import type { IntegrationControlService } from '../control/index.js';
 import { digest, IntegrationPolicyWriteError, type IntegrationPolicyService } from '../policy/service.js';
 import { integrationTools, type IntegrationTool } from './catalog.js';
 import type { DeveloperResult, DeveloperTool } from './developer-tool.js';
 import type { FederationForwardContext } from '../federation/service.js';
-import { mcpToolAllowed, type McpToolCaller, type McpToolCells } from './permissions.js';
+import { mcpToolAllowed, type McpToolCells } from './permissions.js';
 
 export type ToolCallResult = { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean };
 export type IntegrationToolActivityOutcome = 'success' | 'error' | 'unknown';
@@ -18,8 +18,6 @@ export type IntegrationToolActivity = {
 };
 export type IntegrationGatewayOptions = { config: IntegrationConfig; tools?: McpToolCells; agentsEnabled?: boolean; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
 type MutationArguments = Record<string, unknown> & { request_id: string };
-// the manifest column each principal is decided by
-const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor', agent: 'agents' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
 
 // route all transports through one policy boundary
 export class IntegrationGateway {
@@ -37,8 +35,8 @@ export class IntegrationGateway {
     // internal extensions replace a legacy name only for their declared audience; whether that
     // audience may call it at all is the manifest's
     for (const tool of this.options.developerTools?.() ?? []) {
-      // never advertise an internal contract to an OAuth caller; Agents have none of their own yet
-      if (principal.authentication !== 'oauth' && principal.authentication !== 'agent' && tool.audiences.includes(principal.authentication)) definitions.set(tool.name, tool);
+      // never advertise an internal contract to an OAuth caller; an Agent gets only those that name it
+      if (principal.authentication !== 'oauth' && tool.audiences.includes(principal.authentication)) definitions.set(tool.name, tool);
     }
     return [...definitions.values()];
   }

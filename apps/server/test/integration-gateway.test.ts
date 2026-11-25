@@ -15,6 +15,9 @@ import { IntegrationAuditService } from '../src/integrations/audit/service.js';
 import type { AuditEvent } from '../src/integrations/audit/service.js';
 import type { IntegrationPrincipal } from '../src/integrations/auth/index.js';
 import { IntegrationGateway } from '../src/integrations/mcp/gateway.js';
+import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
+import { ConfiguredButtonCatalog } from '../src/button-actions/catalog.js';
+import { defaultButtons } from '../src/config/buttons.js';
 import { validateToolSchema } from '../src/integrations/mcp/legacy-output.js';
 import { IntegrationPolicyService, IntegrationPolicyWriteError } from '../src/integrations/policy/service.js';
 import { IntegrationControlService } from '../src/integrations/control/index.js';
@@ -132,6 +135,54 @@ describe('IntegrationGateway', () => {
       await expect(gateway.call(agent, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
       await expect(gateway.call(agent, 'get_stack_status', { worktree_id: 'fern', instance_id: 'https://peer.example.com' })).resolves.toMatchObject({ structuredContent: { error: { code: 'instance_unavailable' } } });
       expect(forwarded).toEqual([]);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  // the cell decides whether the Conductor presses buttons at all, runBy which shell buttons
+  it('lets the Conductor run a shell button that names it and read its result', async () => {
+    const conductor: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'conductor-1', clientId: 'conductor', audience: principal.audience, places: () => true };
+    const catalog = new ConfiguredButtonCatalog({ buttons: { ...structuredClone(defaultButtons), pullRequest: [], leftNav: [{ text: 'Pull latest', color: 'green', style: 'outline', action: { shellCommand: 'git pull', runBy: ['conductor'] } }] }, projects: [] });
+    const pull = catalog.value.application.leftNav[0]!;
+    const operation = { id: 'operation-12345678', state: 'complete', exitCode: 0 };
+    const call = async (cells: McpToolCells) => {
+      const tools = createWorkspaceTools({ now: Date.now, resolvePlace: async () => ({ id: 'place-a', projectId: 'project-a', label: 'Place', home: '/place' }), owner: () => ({ namespace: 'conductor', principalOwnerKey: 'conductor-1' }), buttonCatalog: catalog, tools: cells, buttons: { startOwned: async () => operation, statusOwned: async () => operation } } as unknown as WorkspaceToolsDependencies);
+      const { root, gateway } = await fixture(undefined, cells, tools);
+      try {
+        const listed = await gateway.call(conductor, 'list_configured_actions', { place_id: 'place-a' });
+        const resolved = await gateway.call(conductor, 'resolve_configured_action', { action_id: pull.id, revision: catalog.value.revision, place_id: 'place-a' });
+        const invocation = (resolved.structuredContent as { data?: { invocation_id?: string } }).data?.invocation_id ?? 'invocation-unavailable';
+        const invoked = await gateway.call(conductor, 'invoke_configured_action', { request_id: 'request-pull-latest', invocation_id: invocation });
+        const status = await gateway.call(conductor, 'get_configured_action_status', { operation_id: operation.id });
+        return { listed: listed.structuredContent, resolved: resolved.structuredContent, invoked: invoked.structuredContent, status: status.structuredContent };
+      } finally { await rm(root, { recursive: true, force: true }); }
+    };
+    expect(await call({})).toMatchObject({ listed: { ok: true, data: { items: [{ label: 'Pull latest', kind: 'shell' }] } }, invoked: { ok: true, data: { state: 'complete', exit_code: 0 } }, status: { ok: true, data: { operation_id: operation.id, exit_code: 0 } } });
+    expect(await call({ invoke_configured_action: { conductor: false } })).toMatchObject({ listed: { ok: true, data: { items: [] } }, resolved: { ok: false, error: { code: 'not_found' } } });
+  });
+
+  // an Agent presses only shell buttons that name Agents, never a prompt, and only at its own Place
+  it('lets an Agent run only the shell buttons that name Agents, at its own Place', async () => {
+    const agent: IntegrationPrincipal = { authentication: 'agent', subjectId: 'agent-1', clientId: 'agent', audience: principal.audience, places: place => place.id === 'fern' };
+    const shell = (text: string, runBy: ('davo' | 'conductor' | 'agents')[]) => ({ text, color: 'green' as const, style: 'outline' as const, action: { shellCommand: `echo ${text}`, runBy } });
+    const catalog = new ConfiguredButtonCatalog({ buttons: { ...structuredClone(defaultButtons), leftNav: [shell('Pull latest', ['agents']), shell('Deploy', ['conductor'])] }, projects: [] });
+    const id = (text: string) => [...catalog.value.application.leftNav, ...catalog.value.application.pullRequest].find(action => action.text === text)!.id;
+    const started: string[] = [];
+    const operation = { id: 'operation-12345678', state: 'complete', exitCode: 0 };
+    const places = { fern: { id: 'fern', projectId: 'project-a', label: 'Fern', home: '/fern' }, oak: { id: 'oak', projectId: 'project-a', label: 'Oak', home: '/oak' } } as Record<string, { id: string; projectId: string; label: string; home: string }>;
+    const tools = createWorkspaceTools({ now: Date.now, resolvePlace: async (placeId: string, who: IntegrationPrincipal) => places[placeId] === undefined || who.places?.(places[placeId]!) === false ? undefined : places[placeId], resolveAgent: async (agentId: string) => ({ agentId, worktreeId: 'fern', projectId: 'project-a' }), canInvokeActionTarget: async () => true, owner: () => undefined, buttonCatalog: catalog, tools: { invoke_configured_action: { agents: true }, list_configured_actions: { agents: true }, resolve_configured_action: { agents: true }, get_configured_action_status: { agents: true } }, buttons: { startOwned: async (_owner: unknown, input: { actionId: string }) => { started.push(input.actionId); return operation; }, statusOwned: async () => operation } } as unknown as WorkspaceToolsDependencies);
+    const cells: McpToolCells = { invoke_configured_action: { agents: true }, list_configured_actions: { agents: true }, resolve_configured_action: { agents: true }, get_configured_action_status: { agents: true } };
+    const { root, gateway } = await fixture(undefined, cells, tools, undefined, {}, true);
+    try {
+      expect(gateway.listTools(agent).map(tool => tool.name).sort()).toEqual(['get_configured_action_status', 'invoke_configured_action', 'list_configured_actions', 'resolve_configured_action']);
+      await expect(gateway.call(agent, 'list_configured_actions', { place_id: 'fern' })).resolves.toMatchObject({ structuredContent: { ok: true, data: { items: [{ label: 'Pull latest', kind: 'shell' }] } } });
+      const resolve = async (text: string, place = 'fern') => (await gateway.call(agent, 'resolve_configured_action', { action_id: id(text), revision: catalog.value.revision, place_id: place, ...(text === 'Commit/Push' ? { target_agent_id: 'agent-1' } : {}) })).structuredContent as { ok: boolean; data?: { invocation_id: string }; error?: { code: string } };
+      const pull = await resolve('Pull latest');
+      await expect(gateway.call(agent, 'invoke_configured_action', { request_id: 'request-agent-pull', invocation_id: pull.data!.invocation_id })).resolves.toMatchObject({ structuredContent: { ok: true, data: { state: 'complete', exit_code: 0 } } });
+      // a shell button that does not name Agents, a prompt, and another Place are all refused
+      expect(await resolve('Deploy')).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      expect(await resolve('Commit/Push')).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      expect(await resolve('Pull latest', 'oak')).toMatchObject({ ok: false, error: { code: 'not_found' } });
+      expect(started).toEqual([id('Pull latest')]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

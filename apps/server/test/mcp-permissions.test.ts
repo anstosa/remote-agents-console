@@ -25,7 +25,7 @@ describe('MCP capability permissions', () => {
   it('covers every runtime projection with one matching fail-closed lane', () => {
     const capabilities = new Map(mcpPermissionCapabilities.map(capability => [capability.name, capability]));
     const tools = descriptors();
-    expect(tools).toHaveLength(152);
+    expect(tools).toHaveLength(151);
     expect(capabilities.size).toBe(135);
     // every audience projection must retain the same configurable lane
     for (const tool of tools) expect(capabilities.get(tool.name)?.mode).toBe(tool.risk === 'read' ? 'read' : 'write');

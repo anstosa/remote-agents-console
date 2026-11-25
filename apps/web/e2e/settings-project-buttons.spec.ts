@@ -411,6 +411,43 @@ test("shows application buttons in project slots and opens copied overrides for 
   expect(pageErrors).toEqual([]);
 });
 
+// name who besides the operator may run a shell button, warning that it runs on the host
+test("lets a shell button name who else may run it", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const { consoleErrors, pageErrors, project, saves, settings } =
+    await setupProjectButtons(page);
+  const entry = project.locator(
+    '[data-settings-collection-path="projects.0.buttons.leftNav"] [data-settings-collection-entry="array"]',
+  );
+  await entry.getByRole("button", { name: /^Edit Button \d+$/u }).click();
+  const runners = entry.getByRole("group", {
+    name: "Who else may run this",
+    exact: true,
+  });
+  await expect(runners.getByRole("checkbox")).toHaveCount(3);
+  for (const label of ["Davo", "Conductor", "Agents"])
+    await expect(
+      runners.getByRole("checkbox", { name: label, exact: true }),
+    ).not.toBeChecked();
+  await expect(entry).toContainText("runs unsandboxed on the host");
+  await runners.getByRole("checkbox", { name: "Conductor", exact: true }).check();
+  await settings
+    .getByRole("button", { name: "Save changes", exact: true })
+    .click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect(
+    saves[0]!.changes.find((change) => change.sourceId === "app")!.patches,
+  ).toEqual([
+    {
+      op: "set",
+      path: ["projects", "0", "buttons", "leftNav", "0", "action", "runBy"],
+      value: ["conductor"],
+    },
+  ]);
+  expect(consoleErrors).toEqual([]);
+  expect(pageErrors).toEqual([]);
+});
+
 // copy nested application actions and restore inheritance after removal
 test("supports nested overrides and restores inherited rows when project overrides are removed", async ({
   page,

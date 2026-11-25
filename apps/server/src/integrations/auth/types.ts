@@ -1,3 +1,5 @@
+import type { McpToolCaller } from '../mcp/permissions.js';
+
 export const supportedIntegrationScopes = [
   'status:read',
   'logs:read',
@@ -19,8 +21,7 @@ export const internalIntegrationScopes = [
   'github:read',
   'github:write',
   'notes:write',
-  'agents:spawn',
-  'actions:invoke'
+  'agents:spawn'
 ] as const;
 
 export type InternalIntegrationScope = typeof internalIntegrationScopes[number];
@@ -158,6 +159,9 @@ export type IntegrationPrincipal = {
   federated?: { originInstanceId: string; destinationInstanceId: string; issuedAt: number; expiresAt: number; issuedAuthority: 'read' | 'oauth-control' | 'realtime-lease'; originStableOwnerKey?: string };
   places?: (worktree: { id: string; projectId: string }) => boolean;
 };
+
+// the caller-matrix column each principal is decided by
+export const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor', agent: 'agents' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
 
 export type IntegrationAuditData = {
   authentication: IntegrationPrincipal['authentication'];

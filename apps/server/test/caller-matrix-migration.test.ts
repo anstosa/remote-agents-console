@@ -25,7 +25,7 @@ const origin = 'https://agents.example.com';
 describe('caller matrix migration planner', () => {
   it('removes the old keys and writes nothing when every caller keeps its default tools', () => {
     const plan = planCallerMatrixMigration({ publicOrigin: origin, integrations: { enabled: true, mcp: { readEnabled: true, writeEnabled: false, dangerousEnabled: false }, realtime: { enabled: true, name: 'Davo', writeToolsEnabled: false } } });
-    expect(plan).toEqual({ newConfig: { publicOrigin: origin, integrations: { enabled: true, realtime: { enabled: true, name: 'Davo' } } }, cells: 0, errors: [] });
+    expect(plan).toEqual({ newConfig: { publicOrigin: origin, integrations: { enabled: true, realtime: { enabled: true, name: 'Davo' } } }, cells: 0, runBy: 0, errors: [] });
     expect(needsCallerMatrixMigration(plan.newConfig)).toBe(false);
   });
 
@@ -56,6 +56,24 @@ describe('caller matrix migration planner', () => {
     expect(tools.bind_davo_target).toBeUndefined();
   });
 
+  it('lets Davo keep running every existing shell button', () => {
+    const pull = { text: 'Pull', color: 'green', style: 'outline', action: { shellCommand: 'git pull' } };
+    const named = { text: 'Named', color: 'green', style: 'outline', action: { shellCommand: 'make', runBy: ['conductor'] } };
+    const ask = { text: 'Ask', color: 'mauve', style: 'solid', action: { agentPrompt: 'explain' } };
+    const plan = planCallerMatrixMigration({ buttons: { leftNav: [pull, ask, named], splits: { files: [pull] } }, projects: [{ id: 'atlas', path: '/srv/atlas', buttons: { issue: [pull] } }, { id: 'plain', path: '/srv/plain' }], integrations: { mcp: {} } });
+    const davoPull = { ...pull, action: { shellCommand: 'git pull', runBy: ['davo'] } };
+    expect(plan.errors).toEqual([]);
+    expect(plan.runBy).toBe(3);
+    expect(plan.newConfig.buttons).toEqual({ leftNav: [davoPull, ask, named], splits: { files: [davoPull] } });
+    expect(plan.newConfig.projects).toEqual([{ id: 'atlas', path: '/srv/atlas', buttons: { issue: [davoPull] } }, { id: 'plain', path: '/srv/plain' }]);
+  });
+
+  it('leaves shell buttons alone in a config the stage does not migrate', () => {
+    const raw = { buttons: { leftNav: [{ text: 'Pull', color: 'green', style: 'outline', action: { shellCommand: 'git pull' } }] } };
+    expect(planCallerMatrixMigration(raw)).toEqual({ newConfig: raw, cells: 0, runBy: 0, errors: [] });
+    expect(isLegacyConfig(raw)).toBe(false);
+  });
+
   it('reports values the old schema refused and a config that already has the matrix', () => {
     expect(planCallerMatrixMigration({ integrations: { mcp: { writeEnabled: 'yes', permissions: { no_such_tool: { read: true }, list_agents: { write: true } } } }, conductor: { scopes: ['root'] } }).errors).toEqual([
       'conductor.scopes must list known scopes',
@@ -68,7 +86,7 @@ describe('caller matrix migration planner', () => {
 
 describe('caller matrix migration at boot', () => {
   it('rewrites the config once, keeps its own backup and attests the transition', async () => {
-    const configPath = await fixture({ publicOrigin: origin, buttons: defaultButtons, integrations: { enabled: true, mcp: { writeEnabled: true } } });
+    const configPath = await fixture({ publicOrigin: origin, buttons: { ...defaultButtons, tabLead: [{ text: 'Pull', color: 'green', style: 'outline', action: { shellCommand: 'git pull' } }] }, integrations: { enabled: true, mcp: { writeEnabled: true } } });
     await writeFile(`${configPath}.pre-buttons.bak`, 'earlier migration backup');
     const original = await readFile(configPath, 'utf8');
     let transition: unknown;
@@ -78,7 +96,9 @@ describe('caller matrix migration at boot', () => {
     expect(transition).toEqual({ kind: 'caller-matrix-v1', fromHash: contentHash(original), toHash: contentHash(migrated) });
     expect(await readFile(`${configPath}.pre-caller-matrix.bak`, 'utf8')).toBe(original);
     expect(lines.join('')).toMatch(/MCP scopes, gates and permission tables migrated to mcp\.tools \(\d+ cells\)/u);
+    expect(lines.join('')).toContain('runBy: [davo] written on 1 shell button');
     expect(config.mcpTools.queue_prompt).toEqual({ chatgpt: true });
+    expect(config.buttons?.tabLead[0]?.action).toEqual({ shellCommand: 'git pull', runBy: ['davo'] });
     expect(isLegacyConfig(JSON.parse(migrated))).toBe(false);
   });
 
