@@ -7,7 +7,7 @@ import { claudeReviewRuns } from './claude-review-runs.js';
 import { claudeQuestionTextAnswer, claudeQuestionTextEntry, reportedClaudeQuestion } from './claude-questions.js';
 import { claudeFolderTrustQuestion } from './claude-folder-trust.js';
 import { responseUrlEnvironment } from './response-urls.js';
-import { claudeAskUserServer, claudeClient, claudeEfforts } from '../transports/claude.js';
+import { claudeClient, claudeEfforts, claudeMcpServers } from '../transports/claude.js';
 import type { Adapter, ReplacedFlagValue, StructuredAdapter, TmuxKey } from './types.js';
 
 // The packaged CLI entry a `node …` invocation of Claude Code runs.
@@ -151,12 +151,11 @@ export const claudeStructuredAdapter = {
   // own, has only the tools it needs, and runs on settings the console writes whole
   launch: ({ cwd, nonce = '', responseOrigin, resume, role, sandbox, stateDirectory = claudeConfigDir() }) => {
     const conductor = role === 'conductor';
-    const server = claudeAskUserServer(role);
     return {
       args: [
         '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages', '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio',
         ...(conductor ? ['--setting-sources', '', '--strict-mcp-config', '--tools', conductorTools] : []),
-        '--mcp-config', JSON.stringify({ mcpServers: { [server]: { type: 'sdk', name: server } } }),
+        '--mcp-config', JSON.stringify({ mcpServers: Object.fromEntries(claudeMcpServers(role).map(server => [server, { type: 'sdk', name: server }])) }),
         '--settings', conductor ? claudeConductorSettings({ cwd, stateDirectory, ...(sandbox === undefined ? {} : { sandbox }) }) : claudeStructuredSettings,
         ...(resume === undefined ? [] : ['--resume', resume])
       ],

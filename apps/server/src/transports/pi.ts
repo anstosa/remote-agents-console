@@ -571,6 +571,7 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     // keeps it out of the Conversation; Pi answers `handled` even when the command refused or failed,
     // so only the extension's confirmation, which Pi writes before its answer, says it was taken
     async consoleAccess(access) {
+      if (access === undefined) return false;
       consoleTaken = false;
       const response = await request({ type: 'prompt', message: `/${piConsoleCommand} ${JSON.stringify(access)}` });
       return response.success === true && consoleTaken;

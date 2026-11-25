@@ -214,8 +214,9 @@ gets a token of its own when it launches, which stops working when the Agent
 closes. An unsandboxed Pi Agent's own commands could read that token, which
 lets them do only what its column allows on its Worktree. A Note an Agent wrote
 shows an Agent chip until you save it. A cell you turn off refuses the Agent's
-next call once RAC restarts; the Agent keeps running but still lists the tool
-until it is next launched. An Agent launched while the switch was off, or
+next call once RAC restarts; the Agent keeps running, and a Claude Agent then
+lists its tools afresh while a Pi Agent still lists the tool until it is next
+launched. An Agent launched while the switch was off, or
 running when RAC restarted with it off, gets the tools at its next launch.
 Terminal Agents and Codex do not get these tools yet.
 

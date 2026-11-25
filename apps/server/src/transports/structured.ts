@@ -126,10 +126,11 @@ export interface StructuredConnection {
   /**
    * Give the Agent the console's MCP endpoint and its token over the protocol itself, to be held
    * by the Agent's process and kept out of its commands (ADR 0018), with what an ordinary Agent is
-   * told of the tools (its own identifiers); false when it was not taken. A client that cannot do
-   * this cannot host the Conductor.
+   * told of the tools (its own identifiers); false when it was not taken. A Conductor whose kind
+   * serves the console's tools itself is given nothing, only the go-ahead to serve its `tools` once
+   * it confirms its sandbox again. A client that cannot do this cannot host the Conductor.
    */
-  consoleAccess?(access: { url: string; token: string; instructions?: string }): Promise<boolean>;
+  consoleAccess?(access?: { url: string; token: string; instructions?: string }): Promise<boolean>;
   close(): void;
 }
 /** A line-oriented connection to an Agent process; lines carry no terminator. */
@@ -151,11 +152,12 @@ export interface LineChannel {
  */
 export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools };
 /**
- * The console's tools an ordinary Agent may call, as the console decides them for that Agent: what
- * the Agent is told of them (its own identifiers), the MCP descriptors of those it may call now,
- * and a call's MCP result, which says when it was refused. A client whose protocol carries MCP
- * serves them to its Agent beside `ask_user`; a kind that takes them by token (`toolsByToken`)
- * gets none, its `instructions` going with its token (`consoleAccess`).
+ * The console's tools an Agent may call, as the console decides them for that Agent: what the
+ * Agent is told of them (its own identifiers), the MCP descriptors of those it may call now, and a
+ * call's MCP result, which says when it was refused. A client whose protocol carries MCP serves
+ * them to its Agent beside `ask_user`, a Conductor's only once its sandbox is confirmed (or at once
+ * when reattached, since only a live Conductor is reattached to); a kind that takes them by token
+ * (`toolsByToken`) gets none, its `instructions` going with its token (`consoleAccess`).
  */
 export type ConsoleTools = { instructions: string; list(): Json[]; call(name: string, args: unknown): Promise<Json> };
 /** A protocol client: it speaks one protocol over a channel and reports what it sees as events. */

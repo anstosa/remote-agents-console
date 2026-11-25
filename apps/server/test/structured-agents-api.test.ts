@@ -71,7 +71,8 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
   const attaches: HolderRef[] = [];
   // what each reattach was told of its Agent: its folder, Conversation and role
   const attachedAt: Array<Parameters<StructuredProcesses['attach']>[3]> = [];
-  const grants: Array<{ url: string; token: string; instructions?: string }> = [];
+  // what each client was given: the endpoint and token, or nothing for a Conductor that serves the tools itself
+  const grants: Array<{ url: string; token: string; instructions?: string } | undefined> = [];
   let reporting = reports;
   // `own` is the process's own events, as `emit` was when it started
   const connection = (own = emit): StructuredConnection => ({
@@ -2175,6 +2176,72 @@ describe('the Conductor', () => {
     expect(refused.status).toBe(401);
     expect(refused.headers['www-authenticate']).toBeUndefined();
     await app.close();
+  });
+  it('as Claude, is given the console\'s tools over its protocol with no token minted, and keeps them across a restart', async () => {
+    await integrationFiles();
+    const fake = fakeAgent();
+    const pi = { program: '/pinned/pi', args: [], env: {}, launchable: true, allowedModels: [{ model: 'openai/gpt-5.6' }] };
+    const claude = { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true, allowedModels: [{ model: 'claude-sonnet-5-5' }] };
+    const { app, headers, root, restart } = await consoleWith(fake, { conductor: { kind: 'claude', model: 'claude-sonnet-5-5' }, config: { adapters: { pi, claude } } });
+    await app.conductor.start();
+    expect(fake.launches).toEqual([expect.objectContaining({ kind: 'claude', role: 'conductor', sandboxed: true })]);
+    expect(await conductorOf(app, headers)).toMatchObject({ kind: 'claude', structured: { lifecycle: 'live', role: 'conductor' } });
+    // its client confirms its sandbox before serving them, and is given no endpoint or token
+    expect(fake.grants).toEqual([undefined]);
+    expect(await readFile(join(root, 'structured-agents.json'), 'utf8')).not.toContain('"access"');
+    const tools = fake.launches[0]!.tools!;
+    const names = tools.list().map(tool => tool.name);
+    expect(names).toEqual(expect.arrayContaining(['list_agents', 'queue_prompt', 'spawn_agent']));
+    for (const never of ['answer_agent_question', 'launch_worktree_agent']) expect(names).not.toContain(never);
+    expect(tools.instructions).toContain('untrusted');
+    const listed = async (given: typeof tools) => (await given.call('list_agents', {})).structuredContent as { ok: boolean; data: Array<{ id: string }> };
+    const id = (await conductorOf(app, headers)).id as string;
+    expect((await listed(tools)).data).toEqual([expect.objectContaining({ id })]);
+
+    // a restarted console gives the reattached client the Conductor's tools again
+    const next = fakeAgent();
+    const deployed = await restart(next);
+    await deployed.reattached;
+    expect(next.launches).toEqual([]);
+    expect((await listed(next.attachedAt[0]!.tools!)).ok).toBe(true);
+    await deployed.app.close();
+  });
+  const claudeConducting = (fake: ReturnType<typeof fakeAgent>) => consoleWith(fake, {
+    conductor: { kind: 'claude', model: 'claude-sonnet-5-5' },
+    config: { adapters: { pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, allowedModels: [{ model: 'openai/gpt-5.6' }] }, claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true, allowedModels: [{ model: 'claude-sonnet-5-5' }] } } }
+  });
+  it('as Claude, fails its launch when its client cannot be given the console\'s tools', async () => {
+    const fake = fakeAgent({ refusesAccess: true });
+    const { app, headers } = await claudeConducting(fake);
+    await app.conductor.start();
+    // each try asked without a token
+    expect(fake.grants.length).toBeGreaterThan(0);
+    expect(fake.grants.every(grant => grant === undefined)).toBe(true);
+    expect(await conductorOf(app, headers)).toMatchObject({ structured: { lifecycle: 'exited', reason: expect.stringContaining('could not be given the console\'s tools') } });
+    expect(fake.closed()).toBe(true);
+    await app.close();
+  });
+  it('as Claude, starts again when an older console gave it a token over /mcp, and is then served over its protocol', async () => {
+    const fake = fakeAgent();
+    const { app, headers, root, restart } = await claudeConducting(fake);
+    await app.conductor.start();
+    const id = (await conductorOf(app, headers)).id as string;
+    // as an older console left its record: live, with its token's hash
+    const file = join(root, 'structured-agents.json');
+    const stored = JSON.parse(await readFile(file, 'utf8')) as { agents?: Array<Record<string, unknown>> } | Array<Record<string, unknown>>;
+    const records = Array.isArray(stored) ? stored : stored.agents!;
+    records.find(record => record.id === id)!.access = 'old-token-hash';
+    await writeFile(file, JSON.stringify(stored));
+
+    const next = fakeAgent();
+    const deployed = await restart(next);
+    await deployed.reattached;
+    expect(next.attaches).toEqual([]);
+    expect(next.launches).toEqual([expect.objectContaining({ id, kind: 'claude', role: 'conductor', tools: expect.anything() })]);
+    expect(next.grants).toEqual([undefined]);
+    expect(await readFile(file, 'utf8')).not.toContain('old-token-hash');
+    expect(await conductorOf(deployed.app, deployed.headers)).toMatchObject({ id, structured: { lifecycle: 'live' } });
+    await deployed.app.close();
   });
   it('stays off with one push when its Project is unavailable', async () => {
     const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);

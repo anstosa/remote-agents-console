@@ -515,8 +515,9 @@ export interface StructuredAdapter {
    */
   readonly hostsConductor?: true;
   /**
-   * Its protocol cannot carry the console's tools, so an ordinary Agent of it that may use them
-   * takes a console token, as the Conductor does (`consoleAccess`), and calls `/mcp`.
+   * Its protocol cannot carry the console's tools, so its Conductor, and an ordinary Agent of it
+   * that may use them, takes a console token (`consoleAccess`) and calls `/mcp`. Any other kind's
+   * client serves them itself (`ClientContext.tools`), its Conductor's too, with no token.
    */
   readonly toolsByToken?: true;
   /**

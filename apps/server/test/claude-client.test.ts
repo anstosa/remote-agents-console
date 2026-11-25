@@ -68,7 +68,6 @@ const confinedSettings = () => ({
 });
 const answer = (subtype: string, response: Record<string, unknown>) => ({ type: 'control_response', response: { subtype: 'success', request_id: subtype, response } });
 const refused = (subtype: string) => ({ type: 'control_response', response: { subtype: 'error', request_id: subtype, error: `Unknown subtype: ${subtype}` } });
-const access = { url: 'http://172.19.0.1:8787/mcp', token: 'rac-conductor.secret' };
 // a client that has reported in, its launch's handshake played; a Conductor's settings confirmed
 const launched = async (context?: Partial<ClientContext>) => {
   const client = claudeOverChannel(context);
@@ -126,38 +125,63 @@ describe('the Claude client', () => {
     expect(of('conversation')).toEqual([{ type: 'conversation', id: session, name: 'rac-probe' }]);
   });
 
-  it('as the Conductor, initialises with its role prompt and serves ask_user as the operator\'s server, since rac names the console\'s', async () => {
-    const { sent, claude, replies } = claudeOverChannel({ role: 'conductor' });
-    expect(sent[0]).toMatchObject({ type: 'control_request', request: { subtype: 'initialize', sdkMcpServers: ['operator'], appendSystemPrompt: expect.stringContaining('You are the Conductor of a Remote Agent Console') } });
+  // the console's tools as a test gives them to a client, and their MCP traffic on the `rac` server
+  const stackStatus = { name: 'get_stack_status', description: 'Get stack status.', inputSchema: { type: 'object' } };
+  const consoleTools = (calls: Array<[string, unknown]> = []) => ({
+    instructions: 'Use canonical identifiers.',
+    list: () => [stackStatus],
+    call: async (name: string, args: unknown) => { calls.push([name, args]); return { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true } }; }
+  });
+  const rpc = (client: ReturnType<typeof claudeOverChannel>, id: string, server: string, message: Record<string, unknown>) => client.claude({ type: 'control_request', request_id: id, request: { subtype: 'mcp_message', server_name: server, message: { jsonrpc: '2.0', ...message } } });
+  const mcpReply = (client: ReturnType<typeof claudeOverChannel>, id: string) => client.replies().find(reply => reply.request_id === id)?.response?.mcp_response;
+  const listChanged = { subtype: 'mcp_message', server_name: 'rac', message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } };
+
+  it('as the Conductor, initialises with its role prompt, ask_user on the operator\'s server and the console\'s tools on rac, which offers nothing before its sandbox is confirmed', async () => {
+    const calls: Array<[string, unknown]> = [];
+    const client = claudeOverChannel({ role: 'conductor', tools: consoleTools(calls) });
+    const { sent } = client;
+    expect(sent[0]).toMatchObject({ type: 'control_request', request: { subtype: 'initialize', sdkMcpServers: ['operator', 'rac'], appendSystemPrompt: expect.stringContaining('You are the Conductor of a Remote Agent Console') } });
     // it calls the console's tools directly: it has no code mode, and its shell cannot reach the console
     expect(sent[0].request.appendSystemPrompt).not.toMatch(/code mode/iu);
     expect(sent[0].request.appendSystemPrompt).toContain('Your shell cannot reach the console.');
-    const list = (id: string, server: string) => claude({ type: 'control_request', request_id: id, request: { subtype: 'mcp_message', server_name: server, message: { method: 'tools/list', jsonrpc: '2.0', id: 1 } } });
-    list('m1', 'operator');
-    expect(replies().at(-1).response.mcp_response.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['ask_user']);
-    list('m2', 'rac');
-    expect(replies().at(-1)).toMatchObject({ subtype: 'error', request_id: 'm2' });
+    rpc(client, 'm1', 'operator', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'm1').result.tools.map((tool: { name: string }) => tool.name)).toEqual(['ask_user']);
+    rpc(client, 'm2', 'rac', { method: 'initialize', id: 2, params: { protocolVersion: '2025-11-25' } });
+    expect(mcpReply(client, 'm2').result).toMatchObject({ serverInfo: { name: 'rac' }, capabilities: { tools: { listChanged: true } }, instructions: 'Use canonical identifiers.' });
+    rpc(client, 'm3', 'rac', { method: 'tools/list', id: 3 });
+    expect(mcpReply(client, 'm3').result.tools).toEqual([]);
+    rpc(client, 'm4', 'rac', { method: 'tools/call', id: 4, params: { name: 'get_stack_status', arguments: {} } });
+    await vi.waitFor(() => expect(mcpReply(client, 'm4')).toMatchObject({ id: 4, result: { isError: true } }));
+    expect(calls).toEqual([]);
+    // ask_user is not on rac, nor are the console's tools on the operator's server
+    rpc(client, 'm5', 'operator', { method: 'tools/call', id: 5, params: { name: 'get_stack_status', arguments: {} } });
+    expect(mcpReply(client, 'm5')).toMatchObject({ error: { code: -32602 } });
     // any other Agent is told nothing of the role
     expect(claudeOverChannel().sent[0].request).not.toHaveProperty('appendSystemPrompt');
   });
 
-  it('as the Conductor, reports its sandbox engaged once the CLI confirms it runs on the console\'s settings, then takes the console\'s access over the protocol', async () => {
-    const { connection, sent, events, claude, of } = await launched({ role: 'conductor' });
+  it('as the Conductor, reports its sandbox engaged once the CLI confirms it runs on the console\'s settings, then serves the console\'s tools once it confirms again', async () => {
+    const calls: Array<[string, unknown]> = [];
+    const client = await launched({ role: 'conductor', tools: consoleTools(calls) });
+    const { connection, sent, claude, of } = client;
     expect(of('report')).toEqual([{ type: 'report', report: { loaded: true, sandbox: { engaged: true }, version: '2.1.319', nonce: 'nonce-1' } }]);
-    const granted = connection.consoleAccess!(access);
-    // the settings are read afresh before the token goes
+    const granted = connection.consoleAccess!();
+    // the settings are read afresh before the tools are served
     await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('get_settings'));
+    rpc(client, 'l0', 'rac', { method: 'tools/list', id: 0 });
+    expect(mcpReply(client, 'l0').result.tools).toEqual([]);
     claude(answer('get_settings', confinedSettings()));
-    await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('mcp_set_servers'));
-    // the set replaces the CLI's, so the operator's SDK server is named again with the console's
-    expect(sent.at(-1).request.servers).toEqual({
-      operator: { type: 'sdk', name: 'operator' },
-      rac: { type: 'http', url: 'http://172.19.0.1:8787/mcp', headers: { Authorization: 'Bearer rac-conductor.secret' } }
-    });
-    claude(answer('mcp_set_servers', { added: ['rac'], removed: [], errors: {} }));
+    // the CLI listed rac at its start, so it is told the list changed, and lists it again
+    await vi.waitFor(() => expect(sent.at(-1).request).toEqual(listChanged));
+    claude(answer('mcp_message', {}));
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([stackStatus]);
     expect(await granted).toBe(true);
-    // the token is in no event
-    expect(JSON.stringify(events)).not.toContain('secret');
+    rpc(client, 'c1', 'rac', { method: 'tools/call', id: 2, params: { name: 'get_stack_status', arguments: { worktree_id: 'fern' } } });
+    await vi.waitFor(() => expect(mcpReply(client, 'c1')).toEqual({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true } } }));
+    expect(calls).toEqual([['get_stack_status', { worktree_id: 'fern' }]]);
+    // no server is set: the launch declared both
+    expect(sent.some(line => line.request?.subtype === 'mcp_set_servers')).toBe(false);
   });
 
   const settings = confinedSettings();
@@ -173,57 +197,80 @@ describe('the Claude client', () => {
     ['lets file tools write outside its folders', says({ ...settings, applied: { outsideFileToolReadsBlocked: true, outsideFileToolWritesBlocked: false } }), 'file tools are not kept'],
     // an older or changed Claude
     ['does not answer get_settings', refused('get_settings'), 'Claude did not say which settings it runs under']
-  ])('as the Conductor, refuses the console\'s access to a CLI that %s, and reports its sandbox not engaged', async (_, reply, reason) => {
-    const { connection, sent, claude, play, of } = claudeOverChannel({ role: 'conductor' });
+  ])('as the Conductor, refuses the console\'s tools to a CLI that %s, and reports its sandbox not engaged', async (_, reply, reason) => {
+    const client = claudeOverChannel({ role: 'conductor', tools: consoleTools() });
+    const { connection, sent, claude, play, of } = client;
     play(fixture('launch.jsonl'));
     await vi.waitFor(() => expect(sent.at(-1)?.request?.subtype).toBe('get_settings'));
     claude(reply);
     await vi.waitFor(() => expect(of('report')).toHaveLength(1));
     expect(of('report')[0]!.report.sandbox).toEqual({ engaged: false, reason: expect.stringContaining(reason) });
-    const granted = connection.consoleAccess!(access);
+    const granted = connection.consoleAccess!();
     await vi.waitFor(() => expect(sent.filter(line => line.request?.subtype === 'get_settings')).toHaveLength(2));
     claude(reply);
     expect(await granted).toBe(false);
-    expect(sent.some(line => line.request?.subtype === 'mcp_set_servers')).toBe(false);
-    expect(JSON.stringify(sent)).not.toContain('secret');
+    expect(sent.some(line => line.request?.subtype === 'mcp_message')).toBe(false);
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([]);
   });
 
   it.each([
-    ['did not add the console\'s server', answer('mcp_set_servers', { added: [], removed: [], errors: {} })],
-    ['could not reach it', answer('mcp_set_servers', { added: ['rac'], removed: [], errors: { rac: 'ECONNREFUSED: Unable to connect.' } })],
-    ['dropped the operator\'s server', answer('mcp_set_servers', { added: ['rac'], removed: ['operator'], errors: {} })],
-    ['added another server too', answer('mcp_set_servers', { added: ['operator', 'rac'], removed: [], errors: {} })],
-    // an older or changed Claude
-    ['does not answer mcp_set_servers', refused('mcp_set_servers')]
-  ])('as the Conductor, is not given the console\'s access when the CLI %s', async (_, reply) => {
-    const { connection, sent, claude } = await launched({ role: 'conductor' });
-    const granted = connection.consoleAccess!(access);
+    ['refuses the notification', refused('mcp_message'), false],
+    ['does not list the tools again', answer('mcp_message', {}), true]
+  ])('as the Conductor, is not given the console\'s tools when the CLI %s', async (_, reply, timesOut) => {
+    const client = await launched({ role: 'conductor', tools: consoleTools() });
+    const { connection, sent, claude } = client;
+    if (timesOut) vi.useFakeTimers();
+    const granted = connection.consoleAccess!();
     await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('get_settings'));
     claude(answer('get_settings', confinedSettings()));
-    await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('mcp_set_servers'));
+    await vi.waitFor(() => expect(sent.at(-1).request).toEqual(listChanged));
     claude(reply);
+    // only `rac` listed again counts
+    rpc(client, 'o1', 'operator', { method: 'tools/list', id: 0 });
+    if (timesOut) await vi.advanceTimersByTimeAsync(30_000);
     expect(await granted).toBe(false);
+    // and offers none
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([]);
   });
 
-  it('gives the console\'s access once, and only to a Conductor', async () => {
-    const { connection, sent, claude } = await launched({ role: 'conductor' });
-    const first = connection.consoleAccess!(access);
+  it('confirms the console\'s tools once, and only for a Conductor', async () => {
+    const client = await launched({ role: 'conductor', tools: consoleTools() });
+    const { connection, sent, claude } = client;
+    // a token is never its to take
+    expect(await connection.consoleAccess!({ url: 'http://172.19.0.1:8787/mcp', token: 'rac-conductor.secret' })).toBe(false);
+    const first = connection.consoleAccess!();
     await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('get_settings'));
     // asked again while the first is under way, or after, it is refused without a request
     const asked = sent.length;
-    expect(await connection.consoleAccess!({ ...access, token: 'rac-conductor.other' })).toBe(false);
+    expect(await connection.consoleAccess!()).toBe(false);
     expect(sent).toHaveLength(asked);
     claude(answer('get_settings', confinedSettings()));
-    await vi.waitFor(() => expect(sent.at(-1).request.subtype).toBe('mcp_set_servers'));
-    claude(answer('mcp_set_servers', { added: ['rac'], removed: [], errors: {} }));
+    await vi.waitFor(() => expect(sent.at(-1).request).toEqual(listChanged));
+    claude(answer('mcp_message', {}));
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
     expect(await first).toBe(true);
-    expect(await connection.consoleAccess!({ ...access, token: 'rac-conductor.other' })).toBe(false);
-    expect(JSON.stringify(sent)).not.toContain('rac-conductor.other');
+    expect(await connection.consoleAccess!()).toBe(false);
 
-    const worker = await launched();
+    const worker = await launched({ tools: consoleTools() });
     const before = worker.sent.length;
-    expect(await worker.connection.consoleAccess!(access)).toBe(false);
+    expect(await worker.connection.consoleAccess!()).toBe(false);
     expect(worker.sent).toHaveLength(before);
+  });
+
+  // a restarted console reattaches only to a Conductor that was live, so one confirmed already
+  it('as a reattached Conductor, serves the console\'s tools at once and has the CLI list them afresh', async () => {
+    const calls: Array<[string, unknown]> = [];
+    const client = claudeOverChannel({ role: 'conductor', tools: consoleTools(calls), attached: { dropped: 0, conversation: session } });
+    client.play(fixture('initialize-again.jsonl'));
+    await vi.waitFor(() => expect(client.sent.some(line => JSON.stringify(line.request) === JSON.stringify(listChanged))).toBe(true));
+    expect(client.sent.some(line => line.request?.subtype === 'get_settings')).toBe(false);
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([stackStatus]);
+    rpc(client, 'c1', 'rac', { method: 'tools/call', id: 2, params: { name: 'get_stack_status', arguments: {} } });
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    client.connection.close();
   });
 
   it('reports every nonce a SessionStart hook printed, so another hook\'s cannot hide the launch\'s', async () => {
@@ -647,11 +694,6 @@ describe('the Claude client', () => {
     expect(calls).toEqual([['get_stack_status', { worktree_id: 'fern' }], ['boom', {}]]);
     expect(logged).toHaveBeenCalledTimes(1);
     logged.mockRestore();
-
-    // the Conductor's operator server serves ask_user alone, whatever it is given
-    const conductor = claudeOverChannel({ role: 'conductor', tools });
-    conductor.claude({ type: 'control_request', request_id: 'l2', request: { subtype: 'mcp_message', server_name: 'operator', message: { method: 'tools/list', jsonrpc: '2.0', id: 1 } } });
-    expect(conductor.replies().at(-1).response.mcp_response.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['ask_user']);
   });
 
   // `can_use_tool` as probe 6 recorded it, with `--permission-prompt-tool stdio`

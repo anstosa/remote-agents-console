@@ -447,9 +447,15 @@ export class StructuredAgents {
    */
   useAgentTools(options: AgentToolsOptions): void { this.agentTools = options; }
   private agentTools?: AgentToolsOptions;
+  /** The console's tools for the Conductor, where its kind serves them over its protocol; one that takes them by token reaches `/mcp`. */
+  useConductorTools(tools: (conductor: { id: string }) => ConsoleTools): void { this.conductorTools = tools; }
+  private conductorTools?: (conductor: { id: string }) => ConsoleTools;
   private toolsFor(record: StructuredRecord): { tools?: ConsoleTools } {
-    return record.role === 'conductor' || this.agentTools === undefined ? {} : { tools: this.agentTools.tools({ id: record.id, placeId: record.placeId }) };
+    if (record.role === 'conductor') return this.byToken(record) || this.conductorTools === undefined ? {} : { tools: this.conductorTools({ id: record.id }) };
+    return this.agentTools === undefined ? {} : { tools: this.agentTools.tools({ id: record.id, placeId: record.placeId }) };
   }
+  // its kind cannot carry the console's tools over its protocol, so it reaches `/mcp` with a token
+  private byToken(record: StructuredRecord): boolean { return structuredAdapterFor(record.kind)?.toolsByToken === true; }
 
   /** The Places a resume relaunches an Agent at, by id. */
   usePlaces(place: (placeId: string) => Promise<Place | undefined>): void { this.place = place; }
@@ -619,7 +625,7 @@ export class StructuredAgents {
     live.nonce = randomBytes(16).toString('base64url');
     delete live.refusal;
     const tools = this.toolsFor(record);
-    if (record.role === 'conductor' || tools.tools !== undefined && structuredAdapterFor(record.kind)?.toolsByToken === true) {
+    if (this.byToken(record) && (record.role === 'conductor' || tools.tools !== undefined)) {
       live.access = `${consoleTokenPrefix}${randomBytes(32).toString('base64url')}`;
       record.access = tokenHash(live.access);
     } else delete record.access;
@@ -675,6 +681,8 @@ export class StructuredAgents {
       }
       // rotate a bridged sandbox before attach when this console cannot prove it is current
       if (await this.rotateStaleSandbox(record, live)) return;
+      // a Conductor an older console gave a token over `/mcp` starts again, to be served over its protocol
+      if (record.role === 'conductor' && record.access !== undefined && !this.byToken(record)) { await this.replaceProcess(record, live, 'The console now serves its tools over its protocol'); return; }
       const generation = live.generation += 1;
       // a deploy may have raised the minimum: an older process restarts once idle
       const minimum = structuredAdapterFor(record.kind)?.pinned()?.version;
@@ -711,6 +719,13 @@ export class StructuredAgents {
     const current = await this.processes.sandboxGeneration?.(record.kind).catch(() => undefined);
     // only the exact current generation may keep running across a deploy
     if (current !== undefined && holder.sandboxGeneration === current) return false;
+    await this.replaceProcess(record, live, 'Its sandbox policy changed');
+    return true;
+  }
+
+  // stop a process this console must not keep before it can retain access, then relaunch the same Agent
+  private async replaceProcess(record: StructuredRecord, live: Live, why: string): Promise<void> {
+    const holder = record.holder!;
     // invalidate console access before waiting for the old host process to stop
     delete record.access;
     await this.save();
@@ -722,18 +737,17 @@ export class StructuredAgents {
     } catch (error) {
       // retain the holder authority for an operator retry while keeping its console access revoked
       record.lifecycle = 'failed';
-      record.reason = `Its sandbox policy changed, but its old process could not be stopped: ${error instanceof Error ? error.message : String(error)}`;
+      record.reason = `${why}, but its old process could not be stopped: ${error instanceof Error ? error.message : String(error)}`;
       await this.save();
       this.changed(live);
-      return true;
+      return;
     }
     record.holder = undefined;
     record.lifecycle = 'exited';
-    record.reason = 'Its sandbox policy changed and its process was stopped.';
+    record.reason = `${why} and its process was stopped.`;
     await this.save();
     live.resyncing = false;
     await this.relaunch(record, live, record.conversationId);
-    return true;
   }
 
   // drive the Agent through a process it started or reattached to
@@ -773,20 +787,21 @@ export class StructuredAgents {
     return guard;
   }
 
-  // Give a process holding a console token the console's MCP access over its protocol before it
-  // goes live, with what an ordinary Agent is told of its tools; one whose client cannot take it
-  // fails. The token is kept nowhere else in the console, only its hash.
+  // Give the Conductor, and a process holding a console token, the console's access over its
+  // protocol before it goes live, with what an ordinary Agent is told of its tools; one whose client
+  // cannot take it fails. The token is kept nowhere else in the console, only its hash.
   private async grantAccess(record: StructuredRecord, live: Live, instructions?: string): Promise<boolean> {
     const token = live.access;
     delete live.access;
-    if (token === undefined || record.lifecycle !== 'starting') return true;
-    const generation = live.generation;
     const conductor = record.role === 'conductor';
+    if (token === undefined && !conductor || record.lifecycle !== 'starting') return true;
+    const generation = live.generation;
     const endpoint = conductor ? this.conductor?.endpoint : this.agentTools?.endpoint;
-    const granted = endpoint !== undefined && await live.connection?.consoleAccess?.({ url: endpoint, token, ...(instructions === undefined ? {} : { instructions }) }).catch(() => false) === true;
+    // a Conductor whose kind serves the console's tools itself is given no token, only the go-ahead to serve them
+    const granted = endpoint !== undefined && await live.connection?.consoleAccess?.(token === undefined ? undefined : { url: endpoint, token, ...(instructions === undefined ? {} : { instructions }) }).catch(() => false) === true;
     // a process that exited or was replaced meanwhile has been dealt with
     if (live.generation !== generation || record.lifecycle !== 'starting') return false;
-    if (!granted) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
+    if (!granted) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its sandbox could not be confirmed again, or its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
     record.lifecycle = 'live';
     this.idlePoint(record, live);
     this.changed(live);
@@ -1366,8 +1381,8 @@ export class StructuredAgents {
           return;
         }
         record.version = event.report.version;
-        // one given a console token (only its hash is on the record) goes live once it holds the console's access
-        if (record.access === undefined) { record.lifecycle = 'live'; this.idlePoint(record, live); }
+        // the Conductor, and one given a console token (only its hash is on the record), goes live once it holds the console's access
+        if (record.access === undefined && record.role !== 'conductor') { record.lifecycle = 'live'; this.idlePoint(record, live); }
         live.reported?.(true);
         break;
       case 'conversation':

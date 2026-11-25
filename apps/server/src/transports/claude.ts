@@ -19,15 +19,17 @@ import { bounded, count, isObject, oneLine, outcome, strings, summary, text, tho
 
 /** Claude's effort levels, which RAC calls Efforts. */
 export const claudeEfforts = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-/** The SDK MCP server the client serves; a launch names it in `--mcp-config` as `{ type: 'sdk', name }`. */
+/** The SDK MCP server serving the console's tools, and `ask_user` but to the Conductor; a launch names it in `--mcp-config` as `{ type: 'sdk', name }`. */
 export const claudeMcpServer = 'rac';
 /** `ask_user` as the model calls it. */
 export const claudeAskUserTool = `mcp__${claudeMcpServer}__${askUser.name}`;
-/** The Conductor's SDK MCP server, since `rac` names the console's own MCP server there (ADR 0022). */
+/** The Conductor's SDK MCP server for `ask_user`, so its `rac` serves the console's tools alone, as `/mcp` once did (ADR 0022). */
 const claudeConductorMcpServer = 'operator';
 export const claudeConductorAskUserTool = `mcp__${claudeConductorMcpServer}__${askUser.name}`;
 /** The SDK MCP server serving `ask_user` to an Agent in `role`, as its launch declares it and its client serves it. */
 export const claudeAskUserServer = (role?: 'conductor'): string => role === 'conductor' ? claudeConductorMcpServer : claudeMcpServer;
+/** Every SDK MCP server an Agent in `role` is launched with. */
+export const claudeMcpServers = (role?: 'conductor'): string[] => role === 'conductor' ? [claudeConductorMcpServer, claudeMcpServer] : [claudeMcpServer];
 const askUserTools = new Set([claudeAskUserTool, claudeConductorAskUserTool]);
 // the Conductor's SessionStart (`compact`) hook callback; fixed, so a reattached client answers the
 // one an earlier client registered
@@ -36,6 +38,8 @@ const compactStateHook = 'rac-compact-state';
 const verbs: Record<string, string> = { Bash: 'Run', Grep: 'Search', Glob: 'Find', LS: 'List', MultiEdit: 'Edit', WebFetch: 'Fetch', [claudeAskUserTool]: 'Ask', [claudeConductorAskUserTool]: 'Ask' };
 const editTools = new Set(['Edit', 'MultiEdit', 'Write']);
 const controlTimeoutMs = 30_000;
+// tells the CLI to list the console's tools again (probed on 2.1.332)
+const toolsChanged = { subtype: 'mcp_message', server_name: claudeMcpServer, message: { jsonrpc: '2.0', method: 'notifications/tools/list_changed' } };
 const compactTimeoutMs = 10 * 60_000;
 // how long leftover steers wait, with the CLI quiet and nothing in flight, before they are taken as dropped
 const leftoverMs = 60_000;
@@ -333,15 +337,18 @@ type Question = ({ kind: 'permission'; input: unknown; deniable?: true } | { kin
 type Operation = { kind: 'rename' | 'compact' | 'clear' | 'model'; id?: string; seen: boolean; finish: (result?: Json) => void };
 
 // bind protocol history reads to the current profile
-export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, attached, tools: given }) => {
+export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, attached, tools }) => {
   const conductor = role === 'conductor';
-  const server = claudeAskUserServer(role);
-  // the console's tools, beside `ask_user` on the Agent's own server; the Conductor's `rac` is the console's
-  const tools = conductor ? undefined : given;
+  const askServer = claudeAskUserServer(role);
+  const servers = claudeMcpServers(role);
   // the console's state for the compaction under way, given once to its SessionStart callback
   let handoff: string | undefined;
-  // the console's MCP access, which is given once
+  // A Conductor's `rac` offers nothing until its CLI confirms, asked once, that it runs confined.
+  // One reattached to was live under an earlier console, so it was confirmed then.
   let accessAsked = false;
+  let confirmed = !conductor || attached !== undefined;
+  // resolved when the CLI next lists `rac` with the console's tools in it
+  let relisted: (() => void) | undefined;
   // request ids no earlier client used, so a response replayed from before a reattach answers nothing
   const prefix = `rac-${randomUUID().slice(0, 8)}`;
   let requests = 0;
@@ -550,32 +557,37 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     if (waiting !== undefined) transcript(waiting);
   };
 
-  // the console's SDK MCP server: `ask_user`, and the console's tools this Agent may use, which the
-  // console decides afresh on every call
+  // the console's SDK MCP servers: `ask_user`, and on `rac` the console's tools this Agent may use,
+  // which the console decides afresh on every call
   const mcp = (requestId: string, request: Json) => {
     const message = isObject(request.message) ? request.message : {};
     const params = isObject(message.params) ? message.params : {};
     const respond = (body: Json) => reply(requestId, { mcp_response: { jsonrpc: '2.0', ...(message.id === undefined ? {} : { id: message.id }), ...body } });
-    if (request.server_name !== server) { refuse(requestId, `No MCP server ${String(request.server_name)} is served here.`); return; }
+    const name = String(request.server_name);
+    if (!servers.includes(name)) { refuse(requestId, `No MCP server ${name} is served here.`); return; }
+    const asks = name === askServer;
+    const served = name === claudeMcpServer ? tools : undefined;
     switch (message.method) {
       case 'initialize':
-        respond({ result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: server, version: '1' }, ...(tools === undefined ? {} : { instructions: tools.instructions }) } });
+        respond({ result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: served === undefined ? {} : { listChanged: true } }, serverInfo: { name, version: '1' }, ...(served === undefined ? {} : { instructions: served.instructions }) } });
         return;
       case 'ping':
         respond({ result: {} });
         return;
       case 'tools/list':
-        respond({ result: { tools: [{ name: askUser.name, description: askUser.description, inputSchema: askUser.parameters }, ...tools?.list() ?? []] } });
+        respond({ result: { tools: [...asks ? [{ name: askUser.name, description: askUser.description, inputSchema: askUser.parameters }] : [], ...confirmed ? served?.list() ?? [] : []] } });
+        if (confirmed && served !== undefined) relisted?.();
         return;
       case 'tools/call': {
-        if (params.name !== askUser.name && tools !== undefined && typeof params.name === 'string') {
-          void tools.call(params.name, params.arguments ?? {}).then(result => respond({ result }), (error: unknown) => {
+        if (params.name !== askUser.name && served !== undefined && typeof params.name === 'string') {
+          if (!confirmed) { respond({ result: { content: [{ type: 'text', text: 'The console\'s tools are not available until it has confirmed this Agent\'s sandbox.' }], isError: true } }); return; }
+          void served.call(params.name, params.arguments ?? {}).then(result => respond({ result }), (error: unknown) => {
             console.error(`[claude] the console tool ${params.name as string} failed:`, error);
             respond({ result: { content: [{ type: 'text', text: 'The console could not run this tool.' }], isError: true } });
           });
           return;
         }
-        if (params.name !== askUser.name) { respond({ error: { code: -32602, message: `Unknown tool: ${String(params.name)}` } }); return; }
+        if (params.name !== askUser.name || !asks) { respond({ error: { code: -32602, message: `Unknown tool: ${String(params.name)}` } }); return; }
         const args = isObject(params.arguments) ? params.arguments : {};
         if (typeof args.question !== 'string' || args.question.trim() === '') { respond({ result: { content: [{ type: 'text', text: 'ask_user needs a question.' }], isError: true } }); return; }
         const choices = strings(args.choices).slice(0, maxChoices);
@@ -792,7 +804,7 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
   // The Conductor's role prompt rides it, and the hook that carries the console's state through a
   // compaction (ADR 0022).
   const initialize = async () => {
-    const response = await control({ subtype: 'initialize', sdkMcpServers: [server], ...(conductor ? { appendSystemPrompt: conductorPrompt({ codeMode: false }), hooks: { SessionStart: [{ matcher: 'compact', hookCallbackIds: [compactStateHook] }] } } : {}) });
+    const response = await control({ subtype: 'initialize', sdkMcpServers: servers, ...(conductor ? { appendSystemPrompt: conductorPrompt({ codeMode: false }), hooks: { SessionStart: [{ matcher: 'compact', hookCallbackIds: [compactStateHook] }] } } : {}) });
     if (response !== undefined) {
       if (typeof response.claude_code_version === 'string') version = response.claude_code_version;
       if (Array.isArray(response.models)) models = response.models.filter(isObject);
@@ -802,6 +814,8 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
       if (response === undefined || response.session_state === 'idle') { working = false; wake(); } else turnStarted();
     }
     if (attached !== undefined) void resync();
+    // the CLI keeps the list it took from an earlier console, made under the matrix of that day
+    if (attached !== undefined && tools !== undefined) void control(toolsChanged);
   };
   void initialize();
 
@@ -891,17 +905,21 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
       closeQuestion(questionId);
       return true;
     },
-    // Only a Conductor whose CLI says, asked again now, that it runs confined takes the console's
-    // endpoint and token, and only once, whoever asks. The token goes in an MCP server's header,
-    // never in a log line or an event: `mcp_status` would echo it, so it is never asked.
-    async consoleAccess({ url, token }) {
-      if (!conductor || accessAsked) return false;
+    // Only a Conductor whose CLI says, asked again now, that it runs confined is served the
+    // console's tools, and only once, whoever asks. Its CLI listed `rac` empty at its start, so it
+    // is told the list changed, and it has them once it lists them again.
+    async consoleAccess(access) {
+      if (!conductor || accessAsked || tools === undefined || access !== undefined) return false;
       accessAsked = true;
       if (await readConfinement() !== undefined) return false;
-      // the set replaces the CLI's whole set (probed on 2.1.328), so it names the operator's SDK server again
-      const set = await control({ subtype: 'mcp_set_servers', servers: { [server]: { type: 'sdk', name: server }, [claudeMcpServer]: { type: 'http', url, headers: { Authorization: `Bearer ${token}` } } } });
-      const added = strings(set?.added);
-      return set !== undefined && added.length === 1 && added[0] === claudeMcpServer && strings(set.removed).length === 0 && Object.keys(isObject(set.errors) ? set.errors : {}).length === 0;
+      confirmed = true;
+      let timer: NodeJS.Timeout | undefined;
+      const listed = new Promise<boolean>(resolve => { relisted = () => resolve(true); });
+      const taken = await control(toolsChanged) !== undefined && await Promise.race([listed, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), controlTimeoutMs); })]);
+      clearTimeout(timer);
+      relisted = undefined;
+      if (!taken) confirmed = false;
+      return taken;
     },
     close: () => channel.close()
   };

@@ -173,7 +173,7 @@ describe('structured claude launch', () => {
     expect(opened.args).toEqual([
       '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages', '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio',
       '--setting-sources', '', '--strict-mcp-config', '--tools', 'Bash,Read,Edit,Write,Grep,Glob',
-      '--mcp-config', '{"mcpServers":{"operator":{"type":"sdk","name":"operator"}}}', '--settings', settings,
+      '--mcp-config', '{"mcpServers":{"operator":{"type":"sdk","name":"operator"},"rac":{"type":"sdk","name":"rac"}}}', '--settings', settings,
       '--model', 'opus', '--effort', 'high'
     ]);
     const home = ['~/.ssh', '~/.gnupg', '~/.aws', '~/.config/gh', '~/.config/gcloud', '~/.docker/config.json', '~/.git-credentials', '~/.netrc', '~/.npmrc', '~/.claude/.credentials.json', '~/.codex/auth.json'];
