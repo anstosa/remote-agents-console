@@ -515,6 +515,11 @@ export interface StructuredAdapter {
    */
   readonly hostsConductor?: true;
   /**
+   * Its protocol cannot carry the console's tools, so an ordinary Agent of it that may use them
+   * takes a console token, as the Conductor does (`consoleAccess`), and calls `/mcp`.
+   */
+  readonly toolsByToken?: true;
+  /**
    * The kind can host the Conductor under the host bridge too. Pi's confinement there is its own
    * host runtime's (ADR 0017); a Claude Conductor's was probed only off the bridge (ADR 0022).
    */
@@ -546,11 +551,12 @@ export interface StructuredAdapter {
  * `models` scopes the Agent to them and names the model a new Conversation starts on. `files` are
  * the kind's console-rendered files, and `nonce` is what its launch report must echo. `role` launches
  * the Conductor: its client then takes the console's MCP access, and it gets the console's role prompt.
+ * `consoleTools` marks an ordinary Agent that may use the console's tools (ADR 0018).
  * `sandbox` is the kind's sandbox settings, the console's own paths and hosts included, for a kind
  * that writes them into its launch rather than a rendered file; `stateDirectory` is the launch
  * account's store root (`conversations.stateDirectory`).
  */
-export type StructuredLaunchInput = { cwd: string; sandboxed: boolean; responseOrigin?: string; resume?: string; continue?: true; models?: { allowed: readonly string[]; start?: ModelSetting }; files?: Record<string, string>; nonce?: string; role?: 'conductor'; sandbox?: SandboxSettings; stateDirectory?: string };
+export type StructuredLaunchInput = { cwd: string; sandboxed: boolean; responseOrigin?: string; resume?: string; continue?: true; models?: { allowed: readonly string[]; start?: ModelSetting }; files?: Record<string, string>; nonce?: string; role?: 'conductor'; consoleTools?: true; sandbox?: SandboxSettings; stateDirectory?: string };
 /**
  * A structured launch's arguments. A `sealed` launch is the whole of what the process loads: the
  * console composes only its model and Effort onto it, and none of the operator's arguments, the

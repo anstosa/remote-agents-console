@@ -52,7 +52,8 @@ const report = { loaded: true as const, sandbox: { engaged: false, reason: 'not 
 // `lines` is how many lines the console has read from its process, which a reattach (after a
 // console restart) resumes from; `attaches` lists the holders it was reattached to. A reattach
 // reports `attached` (as a client reading its state afresh does), or finds the holder `gone`.
-function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined } = {}) {
+// It takes the console's access unless it `refusesAccess`.
+function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined, refusesAccess = false } = {}) {
   const delivered: string[] = [];
   const launches: StructuredLaunch[] = [];
   const operations: string[] = [];
@@ -70,7 +71,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
   const attaches: HolderRef[] = [];
   // what each reattach was told of its Agent: its folder, Conversation and role
   const attachedAt: Array<Parameters<StructuredProcesses['attach']>[3]> = [];
-  const grants: Array<{ url: string; token: string }> = [];
+  const grants: Array<{ url: string; token: string; instructions?: string }> = [];
   let reporting = reports;
   // `own` is the process's own events, as `emit` was when it started
   const connection = (own = emit): StructuredConnection => ({
@@ -104,7 +105,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       return returned;
     },
     answer: async (id, answer) => { answers.push([id, answer]); emit({ type: 'question-closed', id }); return true; },
-    consoleAccess: async access => { grants.push(access); return true; },
+    consoleAccess: async access => { grants.push(access); return !refusesAccess; },
     // a closed connection hears its process go, as a holder's socket closing says
     close: () => { queueMicrotask(() => own({ type: 'exited' })); }
   });
@@ -154,6 +155,12 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
   };
   return { processes, delivered, launches, attaches, attachedAt, grants, operations, compactions, dispositions, answers, steers: () => pending, cancels: () => cancels, report: () => lastReport!, emit: (event: StructuredEvent) => emit(event), emitTo: (id: string, event: StructuredEvent) => emitters.get(id)?.(event), closed: () => closed, read: (count: number) => { lines = count; }, quiet: () => { reporting = false; } };
 }
+
+// a JSON-RPC call to the console's `/mcp` with `token`, answered with its status, body and headers
+const mcp = async (app: Awaited<ReturnType<typeof consoleWith>>['app'], token: string, method: string, params?: object) => {
+  const response = await app.inject({ method: 'POST', url: '/mcp', headers: { host: 'agents.example.com', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${token}` }, payload: { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) } });
+  return { status: response.statusCode, body: response.json(), headers: response.headers };
+};
 
 // the integration gateway's state and audit files, in a temporary folder
 async function integrationFiles(): Promise<void> {
@@ -2035,11 +2042,6 @@ describe('an Exited structured Agent', () => {
 });
 
 describe('the Conductor', () => {
-  // a JSON-RPC call to the console's `/mcp` with `token`, answered with its status, body and headers
-  const mcp = async (app: Awaited<ReturnType<typeof consoleWith>>['app'], token: string, method: string, params?: object) => {
-    const response = await app.inject({ method: 'POST', url: '/mcp', headers: { host: 'agents.example.com', 'mcp-protocol-version': '2025-06-18', authorization: `Bearer ${token}` }, payload: { jsonrpc: '2.0', id: 1, method, ...(params === undefined ? {} : { params }) } });
-    return { status: response.statusCode, body: response.json(), headers: response.headers };
-  };
   const conductorOf = async (app: Awaited<ReturnType<typeof consoleWith>>['app'], headers: Record<string, string>) => (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((agent: { structured?: { role?: string } }) => agent.structured?.role === 'conductor');
 
   it('rotates a bridged Sandboxed Conductor before reattach when its policy generation changes', async () => {
@@ -3473,6 +3475,76 @@ describe('an ordinary structured Agent\'s console tools', () => {
     expect(enabled.launches).toEqual([expect.objectContaining({ role: 'conductor' })]);
     expect(enabled.launches[0]).not.toHaveProperty('tools');
     await withConductor.app.close();
+  });
+
+  it('gives a Pi Agent a token for `/mcp` that acts as it on its own Worktree, kept across a restart and revoked when it closes', async () => {
+    await integrationFiles();
+    const fake = fakeAgent();
+    const { app, headers, restart } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
+    const [main, feat] = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees as Array<{ id: string }>;
+    const id = await launchAt(app, headers, main!.id);
+    // it goes live once its process took the token, told its own identifiers beside it
+    expect(fake.grants).toEqual([{ url: 'https://agents.example.com/mcp', token: expect.stringMatching(/^rac-conductor\./u), instructions: expect.stringContaining(JSON.stringify(main!.id)) }]);
+    expect(fake.grants[0]!.instructions).toContain(JSON.stringify(id));
+    const token = fake.grants[0]!.token;
+    const call = async (name: string, args: object) => (await mcp(app, token, 'tools/call', { name, arguments: args })).body.result.structuredContent;
+
+    const names: string[] = (await mcp(app, token, 'tools/list')).body.result.tools.map((tool: { name: string }) => tool.name);
+    expect(names.sort()).toEqual(Object.keys(allowed).sort());
+    expect((await mcp(app, token, 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'pi', version: '1' } })).body.result.instructions).not.toContain('Davo');
+    expect(await call('get_worktree_status', { worktree_id: main!.id })).toMatchObject({ ok: true });
+    expect(await call('get_worktree_status', { worktree_id: feat!.id })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    // a Note it writes over `/mcp` is its own, as one written over a pipe is
+    expect(await call('create_note', { worktree_id: main!.id, title: 'Findings', text: 'Slow.', request_id: 'pi-note-1' })).toMatchObject({ ok: true });
+    expect((await call('list_notes', { worktree_id: main!.id })).data.notes).toEqual([expect.objectContaining({ mine: true })]);
+
+    // a deploy keeps its process, and the token it holds
+    const next = fakeAgent();
+    const deployed = await restart(next, { agentsEnabled: true, mcpTools: allowed });
+    await deployed.reattached;
+    expect((await mcp(deployed.app, token, 'tools/list')).status).toBe(200);
+    expect((await deployed.app.inject({ method: 'DELETE', url: `/api/agents/${id}`, headers: deployed.headers })).statusCode).toBe(204);
+    expect((await mcp(deployed.app, token, 'tools/list')).status).toBe(401);
+    await deployed.app.close();
+  });
+
+  it('mints no token while Agents are switched off, and stops honouring one once they are', async () => {
+    await integrationFiles();
+    const off = fakeAgent();
+    const { app, headers } = await consoleWith(off, { conductor: {}, config: { mcpTools: allowed } });
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees[0] as { id: string };
+    const plain = await launchAt(app, headers, worktree.id);
+    expect(off.grants).toEqual([]);
+    expect((await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((agent: { id: string }) => agent.id === plain).structured.lifecycle).toBe('live');
+    await app.close();
+
+    // the Conductor keeps `/mcp` served once Agents are switched off
+    const fake = fakeAgent();
+    const on = await consoleWith(fake, { conductor: {}, config: { agentsEnabled: true, mcpTools: allowed } });
+    const own = (await on.app.inject({ method: 'GET', url: '/api/dashboard', headers: on.headers })).json().projects[0].worktrees[0] as { id: string };
+    await launchAt(on.app, on.headers, own.id);
+    const token = fake.grants[0]!.token;
+    expect((await mcp(on.app, token, 'tools/list')).status).toBe(200);
+    const deployed = await on.restart(fakeAgent(), { agentsEnabled: false, mcpTools: allowed });
+    await deployed.reattached;
+    expect((await mcp(deployed.app, token, 'tools/list')).status).toBe(401);
+    // switching them on again does not bring a revoked token back
+    const again = await on.restart(fakeAgent(), { agentsEnabled: true, mcpTools: allowed });
+    await again.reattached;
+    expect((await mcp(again.app, token, 'tools/list')).status).toBe(401);
+    await again.app.close();
+  });
+
+  it('fails a Pi Agent whose process does not take its token, which then works nowhere', async () => {
+    await integrationFiles();
+    const fake = fakeAgent({ refusesAccess: true });
+    const { app, headers, dashboardAgent } = await consoleWith(fake, { config: { agentsEnabled: true, mcpTools: allowed } });
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees[0] as { id: string };
+    const launched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(worktree.id)}/launch`, headers, payload: { kind: 'pi' } });
+    expect(launched.statusCode).not.toBe(201);
+    expect((await dashboardAgent(fake.launches[0]!.id)).structured).toMatchObject({ lifecycle: 'failed', reason: 'It could not be given the console\'s tools.' });
+    expect((await mcp(app, fake.grants[0]!.token, 'tools/list')).status).toBe(401);
+    await app.close();
   });
 
   it('holds each Agent\'s process to 120 console tool calls a minute', async () => {

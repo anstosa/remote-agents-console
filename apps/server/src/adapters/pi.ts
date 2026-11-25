@@ -29,9 +29,10 @@ const extension = (): string => {
 };
 
 // the tools declared to the model: Pi's defaults, the search tools the path policy covers, and the
-// RAC extension's `ask_user`; the Conductor adds code mode and the console's MCP tools, which only it
-// gets, so no other MCP server can turn code mode on
+// RAC extension's `ask_user`; an Agent that may use the console's tools adds them, and the Conductor
+// adds code mode too, which only it gets, so no other MCP server can turn code mode on
 const tools = 'read,bash,edit,write,grep,find,ls,ask_user';
+const withConsoleTools = `${tools},mcp__rac__*`;
 const conductorTools = `${tools},codemode,mcp__rac__*`;
 // a Worktree's own skills and prompt templates, passed explicitly because `--no-approve` keeps
 // every other trust-gated `.pi/` resource (settings, extensions, MCP servers) out
@@ -54,16 +55,16 @@ const projectResources = (cwd: string): string[] => [['--skill', '.pi/skills'], 
 export const piAdapter = {
   kind: 'pi',
   // recheck the host pin and helper bytes immediately before every launch
-  launch: ({ cwd, sandboxed, responseOrigin, files, nonce = '', resume, continue: latest, models, role }) => {
+  launch: ({ cwd, sandboxed, responseOrigin, files, nonce = '', resume, continue: latest, models, role, consoleTools }) => {
     const host = hostPiRuntime();
     return {
     args: [
       // the Conductor loads no project skills or prompt templates
-      host?.cli ?? piProgram(), '--mode', 'rpc', '-ne', '-e', host?.extension ?? extension(), '--offline', '--no-approve', '--tools', role === 'conductor' ? conductorTools : tools, ...(role === 'conductor' ? [] : projectResources(cwd)),
+      host?.cli ?? piProgram(), '--mode', 'rpc', '-ne', '-e', host?.extension ?? extension(), '--offline', '--no-approve', '--tools', role === 'conductor' ? conductorTools : consoleTools === true ? withConsoleTools : tools, ...(role === 'conductor' ? [] : projectResources(cwd)),
       ...(models === undefined || models.allowed.length === 0 ? [] : ['--models', models.allowed.join(',')]),
       ...(resume !== undefined ? ['--session', resume] : latest === true ? ['--continue'] : models?.start === undefined ? [] : ['--model', models.start.model, ...(models.start.effort === undefined ? [] : ['--thinking', models.start.effort])])
     ],
-    env: { RAC_LAUNCH_NONCE: nonce, ...responseUrlEnvironment(responseOrigin), ...(host === undefined ? {} : { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR! }), ...(sandboxed ? { RAC_SANDBOX_POLICY: files?.['sandbox.json'] ?? '' } : {}), ...(role === 'conductor' ? { RAC_ROLE: 'conductor' } : {}) }
+    env: { RAC_LAUNCH_NONCE: nonce, ...responseUrlEnvironment(responseOrigin), ...(host === undefined ? {} : { PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR! }), ...(sandboxed ? { RAC_SANDBOX_POLICY: files?.['sandbox.json'] ?? '' } : {}), ...(role === 'conductor' ? { RAC_ROLE: 'conductor' } : consoleTools === true ? { RAC_CONSOLE_TOOLS: '1' } : {}) }
     };
   },
   client: piClient,
@@ -73,6 +74,7 @@ export const piAdapter = {
   conversations: { stateDirectory: piAgentDir, validId: validPiSessionId, list: piConversationSummaries, readName: piConversationName, locate: locatePiSession },
   sandbox: true,
   hostsConductor: true,
+  toolsByToken: true,
   conductsUnderBridge: true,
   // the static policy: the kind's sandbox lists as the sandbox runtime takes them (none: no
   // network, no writes beyond what the extension adds), and the extra environment names commands get

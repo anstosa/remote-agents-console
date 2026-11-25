@@ -13,7 +13,7 @@ import { run } from '../src/tmux/command.js';
 import { cleanWorkingTree } from '../src/git/worktree-state.js';
 import { interactiveShellName } from '../src/tmux/interactive-shell.js';
 import { holderProcesses, StructuredAgents, type StructuredProcess, type StructuredProcesses } from '../src/transports/structured-agents.js';
-import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
+import type { ConsoleTools, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 import * as nativeScope from '../src/reply-suggestions/native-scope.js';
 import type { SocketRef } from '../src/domain/models.js';
 import { testConfig } from './helpers/config.js';
@@ -93,13 +93,13 @@ function collector(describe: () => Promise<string | undefined>): { events: Struc
 // makes first), environment the CLI and its holder get beyond the stub's (the operator's
 // `adapters.<kind>.env`), the policy's extra names, and whether the place is a repository's main
 // checkout or a linked Worktree of one, and the CLI's own `settings` in its state directory.
-type LaunchOptions = { sandboxed?: boolean; replies?: StubReply[]; toolCall?: { name: string; arguments: object }; env?: Record<string, string>; sandboxEnv?: string[]; git?: 'main' | 'linked'; responseOrigin?: string; role?: 'conductor'; settings?: object };
+type LaunchOptions = { sandboxed?: boolean; replies?: StubReply[]; toolCall?: { name: string; arguments: object }; env?: Record<string, string>; sandboxEnv?: string[]; git?: 'main' | 'linked'; responseOrigin?: string; role?: 'conductor'; tools?: ConsoleTools; settings?: object };
 const nonce = 'contract-nonce-0123456789abcdef';
 
 // launch `client`'s CLI under the holder in a Workspace session, its events collected in order;
 // the place is `<root>/place` (a repository, or a linked Worktree of `<root>/repo`, when asked),
 // the console's private directory `<root>/private`
-async function launched(client: ContractClient, { sandboxed = false, replies, toolCall, env = {}, sandboxEnv = [], git: checkout, responseOrigin, role, settings }: LaunchOptions = {}) {
+async function launched(client: ContractClient, { sandboxed = false, replies, toolCall, env = {}, sandboxEnv = [], git: checkout, responseOrigin, role, tools, settings }: LaunchOptions = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-contract-')));
   const socketPath = join(root, 'tmux');
   const state = join(root, 'state');
@@ -127,7 +127,7 @@ async function launched(client: ContractClient, { sandboxed = false, replies, to
   const processes = holderProcesses(launch, { [client.adapter.kind]: configured }, kind => launch.adapterFiles(kind));
   let started: StructuredProcess | undefined;
   const { events, emit, next } = collector(async () => started === undefined ? undefined : await processes.stderr(started.holder));
-  started = await processes.start({ id: 'contract', kind: client.adapter.kind, place, sandboxed, nonce, ...(role === undefined ? {} : { role }) }, emit);
+  started = await processes.start({ id: 'contract', kind: client.adapter.kind, place, sandboxed, nonce, ...(role === undefined ? {} : { role }), ...(tools === undefined ? {} : { tools }) }, emit);
   expect(started).toBeDefined();
   cleanups.push(async () => { started!.connection.close(); await processes.stop(started!.holder, { kind: client.adapter.kind, home }); });
   // what the CLI told the provider a tool call returned, for the `n`th completion's request (from 0)
@@ -608,6 +608,18 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined).each(clients)('the
     const agent = await launched(client);
     await agent.next('report');
     expect(await agent.connection.consoleAccess!({ url: 'http://127.0.0.1:1/mcp', token: 'rac-conductor.contract-token' })).toBe(false);
+  }, 60_000);
+
+  it('gives an ordinary Agent that may use the console\'s tools the console\'s MCP server and its identifiers', async () => {
+    const mcp = await stubMcp();
+    cleanups.push(mcp.close);
+    const agent = await launched(client, { tools: { instructions: '', list: () => [], call: async () => ({}) }, toolCall: { name: 'mcp__rac__list_agents', arguments: {} } });
+    await agent.next('report');
+    expect(await agent.connection.consoleAccess!({ url: mcp.url, token: 'rac-conductor.contract-token', instructions: 'Pass worktree_id contract-place.' })).toBe(true);
+    await turn(agent);
+    expect(mcp.requests).toContainEqual({ method: 'tools/call', name: 'list_agents', authorization: 'Bearer rac-conductor.contract-token' });
+    expect(agent.bodies[0]).toContain('Pass worktree_id contract-place.');
+    expect(agent.bodies.some(body => body.includes('contract-token'))).toBe(false);
   }, 60_000);
 
   it('ends a Conductor script that spins when its Turn is cancelled', async () => {

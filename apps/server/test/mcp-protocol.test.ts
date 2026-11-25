@@ -7,7 +7,7 @@ import { registerMcpServer } from '../src/integrations/mcp/server.js';
 async function fixture() {
   const app = Fastify();
   const gateway = { listTools: () => integrationTools, call: vi.fn(async () => ({ content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true } })) };
-  registerMcpServer({ app, publicOrigin: 'https://agents.example.com', gateway: gateway as never, realtimeScopes: [], conductor: { prefix: 'test_', authenticate: async () => ({ authentication: 'conductor', subjectId: 'agent', audience: 'https://agents.example.com/mcp', scopes: ['status:read'] }) } });
+  registerMcpServer({ app, publicOrigin: 'https://agents.example.com', gateway: gateway as never, realtimeScopes: [], consoleTokens: { prefix: 'test_', authenticate: async () => ({ authentication: 'conductor', subjectId: 'agent', audience: 'https://agents.example.com/mcp', scopes: ['status:read'] }) } });
   // use an isolated authenticated fixture and optional version header
   const call = async (payload: unknown, version?: string) => await app.inject({ method: 'POST', url: '/mcp', headers: { host: 'agents.example.com', authorization: 'Bearer test_token', ...(version === undefined ? {} : { 'mcp-protocol-version': version }) }, payload });
   return { app, gateway, call };

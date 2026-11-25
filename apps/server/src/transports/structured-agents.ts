@@ -142,7 +142,9 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       const allowed = configured.allowedModels ?? (model === undefined ? [] : [{ model: model.model }]);
       const rendered = await files(kind);
       const settings = sandbox(kind);
-      const spec = adapter.launch({ cwd: place.home, sandboxed, nonce, ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }), ...(role === undefined ? {} : { role }), ...(rendered === undefined ? {} : { files: rendered }), ...(settings === undefined ? {} : { sandbox: settings }), stateDirectory: adapter.conversations.stateDirectory(env), ...(resumed === undefined ? {} : { resume: resumed }), ...(continues ? { continue: true as const } : {}), ...(allowed.length === 0 ? {} : { models: { allowed: allowed.map(entry => entry.model), ...(model === undefined ? {} : { start: model }) } }) });
+      // a kind that takes the console's tools by token is given them with its token, not over its protocol
+      const byToken = tools !== undefined && adapter.toolsByToken === true;
+      const spec = adapter.launch({ cwd: place.home, sandboxed, nonce, ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }), ...(role === undefined ? {} : { role }), ...(byToken ? { consoleTools: true as const } : {}), ...(rendered === undefined ? {} : { files: rendered }), ...(settings === undefined ? {} : { sandbox: settings }), stateDirectory: adapter.conversations.stateDirectory(env), ...(resumed === undefined ? {} : { resume: resumed }), ...(continues ? { continue: true as const } : {}), ...(allowed.length === 0 ? {} : { models: { allowed: allowed.map(entry => entry.model), ...(model === undefined ? {} : { start: model }) } }) });
       // the operator's arguments, less what the launch composes itself (whatever the boot dropped,
       // for the Transport configured then), and the model and Launch menu choices, composed as for a
       // pane; a sealed launch takes only its model
@@ -160,7 +162,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // report is (30 s), not given up on first
       const connected = await connectHolder(holder.socket, { attempts: 300 });
       if (connected === undefined) { await windows.closeHolder(holder); return undefined; }
-      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }), ...(tools === undefined ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
+      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }), ...(tools === undefined || byToken ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
     },
     // restore profile-bound history after reconnecting
     async attach(holder, kind, emit, { cwd, conversation, role, tools }) {
@@ -168,7 +170,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // a holder that is gone, or not this Agent's any more, is never reached
       if (adapter === undefined || !await windows.holderRunning(holder)) return undefined;
       const connected = await connectHolder(holder.socket, { from: holder.read ?? 0, attempts: 3 });
-      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
+      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined || adapter.toolsByToken === true ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
     },
     sandboxGeneration: async kind => await windows.holderGeneration?.(kind),
     stderr: (holder, lines) => windows.captureHolder(holder, lines),
@@ -199,9 +201,12 @@ type Live = { generation: number; nonce?: string; access?: string; scripts?: Map
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 const maxTranscriptItems = 2_000;
 /** What every console MCP token a structured Agent holds starts with, so the gateway can tell it from OAuth's. */
+// every console token's, the Conductor's and an Agent's alike; a live process holds one across a deploy
 export const consoleTokenPrefix = 'rac-conductor.';
 const consoleTokenPattern = new RegExp(`${consoleTokenPrefix.replace('.', '\\.')}[A-Za-z0-9_-]+`, 'gu');
 const tokenHash = (token: string): string => createHash('sha256').update(token).digest('base64url');
+/** How the console gives ordinary Agents its tools: by `tools` over their protocol, or at `endpoint` with a token for a kind that takes them so. */
+export type AgentToolsOptions = { endpoint: string; tools: (agent: { id: string; placeId: string }) => ConsoleTools };
 /** What the console gives the Conductor: its MCP endpoint, the model a fresh Conversation starts on, and how long a script may run. */
 export type ConductorOptions = { endpoint: string; model: ModelSetting; scriptDeadlineMs: number };
 // a question as every Inline question reaches the web: its choices, if any, are also its own
@@ -435,11 +440,15 @@ export class StructuredAgents {
   useConductor(options: ConductorOptions): void { this.conductor = options; }
   private conductor?: ConductorOptions;
 
-  /** The console's tools for each ordinary Agent, when the operator lets Agents use them; the Conductor gets none here, since it reaches `/mcp`. */
-  useAgentTools(tools: (agent: { id: string; placeId: string }) => ConsoleTools): void { this.agentTools = tools; }
-  private agentTools?: (agent: { id: string; placeId: string }) => ConsoleTools;
+  /**
+   * The console's tools for each ordinary Agent, when the operator lets Agents use them, and the
+   * MCP endpoint a kind that takes them by token calls; the Conductor gets none here, since it
+   * reaches `/mcp` with its own token.
+   */
+  useAgentTools(options: AgentToolsOptions): void { this.agentTools = options; }
+  private agentTools?: AgentToolsOptions;
   private toolsFor(record: StructuredRecord): { tools?: ConsoleTools } {
-    return record.role === 'conductor' || this.agentTools === undefined ? {} : { tools: this.agentTools({ id: record.id, placeId: record.placeId }) };
+    return record.role === 'conductor' || this.agentTools === undefined ? {} : { tools: this.agentTools.tools({ id: record.id, placeId: record.placeId }) };
   }
 
   /** The Places a resume relaunches an Agent at, by id. */
@@ -605,10 +614,12 @@ export class StructuredAgents {
   private async start(record: StructuredRecord, live: Live, launch: Omit<StructuredLaunch, 'sandboxed' | 'nonce'>, commandId?: string): Promise<boolean | undefined> {
     const generation = live.generation += 1;
     // each process reports in under its own nonce, Sandboxed as the Agent was launched; a
-    // Conductor's gets its own console token, and the one before it no longer works
+    // Conductor's, and an Agent's whose kind takes the console's tools by token, gets its own
+    // console token, and the one before it no longer works
     live.nonce = randomBytes(16).toString('base64url');
     delete live.refusal;
-    if (record.role === 'conductor') {
+    const tools = this.toolsFor(record);
+    if (record.role === 'conductor' || tools.tools !== undefined && structuredAdapterFor(record.kind)?.toolsByToken === true) {
       live.access = `${consoleTokenPrefix}${randomBytes(32).toString('base64url')}`;
       record.access = tokenHash(live.access);
     } else delete record.access;
@@ -616,7 +627,7 @@ export class StructuredAgents {
       live.reported = resolve;
       setTimeout(() => resolve(false), this.options.reportTimeoutMs ?? 30_000).unref();
     });
-    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...this.toolsFor(record) }, event => this.observe(record, live, generation, event)).catch(() => undefined);
+    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...tools }, event => this.observe(record, live, generation, event)).catch(() => undefined);
     // closed while it started: nothing may keep running for it
     if (this.live.get(record.id) !== live || live.generation !== generation) {
       if (started !== undefined) { started.connection.close(); await this.processes.stop(started.holder, record); }
@@ -636,7 +647,7 @@ export class StructuredAgents {
     // bind the observed generation to the command that caused it
     if (commandId !== undefined) record.lifecycleCommand = { commandId, expectedGeneration: record.processGeneration - 1, effectGeneration: record.processGeneration };
     await this.save();
-    if (await reported) { if (await this.grantAccess(record, live)) await this.noteUnreachableModels(record, live); }
+    if (await reported) { if (await this.grantAccess(record, live, tools.tools?.instructions)) await this.noteUnreachableModels(record, live); }
     else if (record.lifecycle === 'starting') await this.fail(record, live, live.refusal ?? 'Its process did not report in after starting.', true);
     return true;
   }
@@ -652,8 +663,10 @@ export class StructuredAgents {
       const live = this.idle();
       this.live.set(record.id, live);
       live.resyncing = record.lifecycle === 'live';
+      // only a live process this console reattaches to keeps its console token, and an ordinary
+      // Agent's only while Agents may use the console's tools
+      if (record.role !== 'conductor' && this.agentTools === undefined) delete record.access;
       if (record.lifecycle !== 'live') {
-        // only a live process this console reattaches to keeps its console token
         delete record.access;
         if (record.lifecycle === 'starting') record.lifecycle = 'exited';
         await this.save();
@@ -760,17 +773,20 @@ export class StructuredAgents {
     return guard;
   }
 
-  // Give a Conductor's process the console's MCP access over its protocol before it goes live; one
-  // whose client cannot take it fails. The token is kept nowhere else in the console, only its hash.
-  private async grantAccess(record: StructuredRecord, live: Live): Promise<boolean> {
+  // Give a process holding a console token the console's MCP access over its protocol before it
+  // goes live, with what an ordinary Agent is told of its tools; one whose client cannot take it
+  // fails. The token is kept nowhere else in the console, only its hash.
+  private async grantAccess(record: StructuredRecord, live: Live, instructions?: string): Promise<boolean> {
     const token = live.access;
     delete live.access;
     if (token === undefined || record.lifecycle !== 'starting') return true;
     const generation = live.generation;
-    const granted = this.conductor !== undefined && await live.connection?.consoleAccess?.({ url: this.conductor.endpoint, token }).catch(() => false) === true;
+    const conductor = record.role === 'conductor';
+    const endpoint = conductor ? this.conductor?.endpoint : this.agentTools?.endpoint;
+    const granted = endpoint !== undefined && await live.connection?.consoleAccess?.({ url: endpoint, token, ...(instructions === undefined ? {} : { instructions }) }).catch(() => false) === true;
     // a process that exited or was replaced meanwhile has been dealt with
     if (live.generation !== generation || record.lifecycle !== 'starting') return false;
-    if (!granted) { await this.fail(record, live, 'It could not be given the console\'s tools: its kind cannot host the Conductor.', true); return false; }
+    if (!granted) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
     record.lifecycle = 'live';
     this.idlePoint(record, live);
     this.changed(live);
@@ -1350,8 +1366,8 @@ export class StructuredAgents {
           return;
         }
         record.version = event.report.version;
-        // a Conductor goes live once it holds the console's access
-        if (record.role !== 'conductor') { record.lifecycle = 'live'; this.idlePoint(record, live); }
+        // one given a console token (only its hash is on the record) goes live once it holds the console's access
+        if (record.access === undefined) { record.lifecycle = 'live'; this.idlePoint(record, live); }
         live.reported?.(true);
         break;
       case 'conversation':

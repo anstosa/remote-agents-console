@@ -133,7 +133,7 @@ _Avoid_: Scopes (for internal callers), permissions table, ceiling, deployment g
 The callers besides the operator a shell button lets run it (`runBy`): any of Davo, the Conductor and Agents, none by default. A caller still needs its caller-matrix cell for invoking configured actions; the command runs on the host as when the operator presses it. Prompt buttons have none: Davo and the Conductor may run any of them, Agents none.
 
 **Worker**:
-An Agent the Conductor spawned, with no console token of its own (a structured Claude worker may use the Agents column's tools on its own Place, as any ordinary Agent may): a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
+An Agent the Conductor spawned, acting on the console no more than any ordinary Agent (only the Agents column's tools, on its own Place): a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
 _Avoid_: Child, sub-agent
 
 **Report**:

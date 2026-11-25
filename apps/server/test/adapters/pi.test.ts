@@ -45,6 +45,14 @@ describe('the Pi Adapter\'s launch', () => {
     expect(env).toMatchObject({ RAC_ROLE: 'conductor' });
   });
 
+  it('launches an Agent that may use the console\'s tools with them, and lets its extension take their token', async () => {
+    const cwd = await worktree();
+    const { args, env } = piAdapter.launch({ cwd, sandboxed: true, nonce: 'n1', consoleTools: true });
+    expect(args).toEqual(expect.arrayContaining(['--tools', 'read,bash,edit,write,grep,find,ls,ask_user,mcp__rac__*']));
+    expect(env).toMatchObject({ RAC_CONSOLE_TOOLS: '1' });
+    expect(env).not.toHaveProperty('RAC_ROLE');
+  });
+
   it('names the policy only when Sandboxed, failing closed without a rendered one, and always the nonce', async () => {
     const cwd = await worktree();
     expect(piAdapter.launch({ cwd, sandboxed: false, nonce: 'n1' }).env).toEqual({ RAC_LAUNCH_NONCE: 'n1', ...responseUrlEnvironment() });

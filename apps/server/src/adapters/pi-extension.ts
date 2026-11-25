@@ -31,9 +31,12 @@ import { commandEnv, fileOperations, pathRefusal, sessionPolicyFrom, type Sandbo
  *
  * Launched as the Conductor (`RAC_ROLE`, ADR 0018), it adds Pi's MCP support with no configured
  * servers (the operator's `mcp.json` ones stay off) and code mode without `models`, and gives the
- * model the console's role prompt. The console hands over its MCP endpoint and token once, through
- * the `rac-console` command (the Pi client's `piConsoleCommand`), which Pi runs at once and keeps out
- * of the Conversation; the token stays in this process, never in a command's environment.
+ * model the console's role prompt. An ordinary Agent the operator lets use the console's tools
+ * (`RAC_CONSOLE_TOOLS`) adds the same MCP support alone. The console hands over its MCP endpoint and
+ * token once, through the `rac-console` command (the Pi client's `piConsoleCommand`), which Pi runs
+ * at once and keeps out of the Conversation; the token stays in this process, never in a command's
+ * environment. An ordinary Agent's command also carries its own identifiers, which the model is
+ * given as a system section.
  *
  * The Conductor's compactions are its handoff to itself: Pi's own summarizer runs with the
  * Conductor's instructions, and the console's state, when the console sent it (the Pi client's
@@ -52,8 +55,10 @@ export default function rac(pi: ExtensionAPI): void {
   }
 
   const conductor = process.env.RAC_ROLE === 'conductor';
+  // the Conductor, and an ordinary Agent the operator lets use the console's tools, take the console's access
+  const consoleTools = conductor || process.env.RAC_CONSOLE_TOOLS === '1';
+  if (consoleTools) createMcpExtension({ loadConfig: () => ({ servers: [], errors: [], autoEnableCodemode: false }) })(pi);
   if (conductor) {
-    createMcpExtension({ loadConfig: () => ({ servers: [], errors: [], autoEnableCodemode: false }) })(pi);
     createCodemodeExtension({ models: false })(pi);
     pi.on('before_agent_start', event => { event.systemPromptOptions.sections.rac_conductor = conductorPrompt({ codeMode: true }); });
     pi.on('session_before_compact', async (event, ctx) => {
@@ -76,15 +81,19 @@ export default function rac(pi: ExtensionAPI): void {
       }
     });
   }
-  // registered for every Pi, so the access can never reach a model as a prompt; taken once, by the Conductor only
+  // registered for every Pi, so the access can never reach a model as a prompt; taken once, and only
+  // where the launch said so; an ordinary Agent is told with it what the console's tools need of it
   let consoleGiven = false;
+  let consoleInstructions: string | undefined;
+  if (consoleTools && !conductor) pi.on('before_agent_start', event => { if (consoleInstructions !== undefined) event.systemPromptOptions.sections.rac_console = consoleInstructions; });
   pi.registerCommand('rac-console', {
     description: 'Used by the console only',
     async handler(args, ctx) {
-      if (!conductor || consoleGiven) { ctx.ui.notify('The console\'s access is given once, to the Conductor only.', 'error'); return; }
-      const { url, token } = JSON.parse(args) as { url?: unknown; token?: unknown };
-      if (typeof url !== 'string' || typeof token !== 'string') throw new Error('the console access is malformed');
+      if (!consoleTools || consoleGiven) { ctx.ui.notify('The console\'s access is given once, to the Conductor or an Agent the operator lets use the console\'s tools.', 'error'); return; }
+      const { url, token, instructions } = JSON.parse(args) as { url?: unknown; token?: unknown; instructions?: unknown };
+      if (typeof url !== 'string' || typeof token !== 'string' || instructions !== undefined && typeof instructions !== 'string') throw new Error('the console access is malformed');
       consoleGiven = true;
+      if (!conductor && instructions !== undefined) consoleInstructions = instructions;
       pi.registerMcpServer('rac', { url, headers: { Authorization: `Bearer ${token}` }, exposure: 'direct', description: 'The Remote Agent Console: its Agents, Worktrees, Stack processes, reviews and files' });
       // the console takes the access as given only once this says so (Pi answers `handled` either way)
       ctx.ui.setStatus('rac-console', 'ready');
