@@ -468,7 +468,7 @@ export function createAgentOperations(deps: AgentOperationDependencies): AgentTo
       if (resolved?.worktree === undefined) return developerFailure('not_found', 'Configured worktree not found.');
       try {
         const [comparison, tourCapability, codeCapability] = await Promise.all([
-          review.tours.current(resolved.worktree.id, { scope: 'working', includeTests: true, includeDocs: true }),
+          review.tours.current(resolved.worktree.id, { ...mcpReviewScope(input.scope ?? 'working', input.commit), includeTests: true, includeDocs: true }),
           review.tours.capability(),
           review.codeJobs.capability()
         ]);
@@ -479,7 +479,14 @@ export function createAgentOperations(deps: AgentOperationDependencies): AgentTo
           { id: 'tour', label: 'Review Tour', agent: tourCapability.agent, ...(tourCapability.effort === undefined ? {} : { effort: tourCapability.effort }), efforts: tourCapability.efforts, available: tourCapability.available, ...(tourCapability.available ? {} : { reason: tourCapability.reason }) },
           ...codeCapability.presets
         ].slice(0, 40);
-        return developerSuccess({ fingerprint: comparison.fingerprint, presets, scopes: [{ scope: 'working', label: 'Working changes', available: true }], selections: paged.items, selection_total: selections.length, ...(paged.next_cursor === undefined ? {} : { next_cursor: paged.next_cursor }), truncated: paged.truncated });
+        // the dashboard's resolved PR base is what the pr scope compares against, as in the web start sheet
+        const prAvailable = resolved.agent.gitPrStatus !== undefined;
+        const scopes = [
+          { scope: 'working', label: 'Working changes', available: true },
+          { scope: 'pr', label: 'All PR changes', available: prAvailable, ...(prAvailable ? {} : { reason: 'Merge target unavailable' }) },
+          ...(input.scope === 'commit' ? [{ scope: 'commit', commit: input.commit, label: `Commit ${(input.commit as string).slice(0, 7)}`, available: true }] : [])
+        ];
+        return developerSuccess({ fingerprint: comparison.fingerprint, presets, scopes, selections: paged.items, selection_total: selections.length, ...(paged.next_cursor === undefined ? {} : { next_cursor: paged.next_cursor }), truncated: paged.truncated });
       } catch (error) {
         return reviewFailure(error);
       }

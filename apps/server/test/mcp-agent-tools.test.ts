@@ -289,6 +289,61 @@ describe('MCP agent operations', () => {
     expect(tool('list_merge_bases').output.safeParse(bases.value).success).toBe(true);
   });
 
+  describe('list_review_options', () => {
+    const sha = 'c'.repeat(40);
+    // one stub Comparison per scope, so each fingerprint names the scope it was captured for
+    function reviewOperations(gitPrStatus?: { base: string; files: number }) {
+      const current = vi.fn(async (_worktreeId: string, input: { scope: string; commit?: string }) => ({ fingerprint: `fingerprint-${input.scope}-0123456789`, changes: [{ id: `chg_${input.scope}_000000`, file: `${input.scope}.ts`, category: 'implementation', kind: 'hunk' }] }));
+      const operations = createAgentOperations({
+        structuredAgents: {} as never,
+        comparison: {} as never,
+        resolveAgent: async () => ({ agent: { id: 'agent-c', ...(gitPrStatus === undefined ? {} : { gitPrStatus }) }, worktree: { id: 'worktree-1' } }) as never,
+        processGeneration: async () => 1,
+        capabilities: () => ({ attachments: false, steer: false, compact: false, resume: false, restart: false }),
+        createdAt: () => undefined,
+        review: {
+          tours: { current, capability: async () => ({ available: true, agent: 'codex', efforts: [] }) },
+          codeJobs: { capability: async () => ({ presets: [], defaultPreset: 'default' }) }
+        } as never
+      });
+      return { operations, current };
+    }
+
+    it('defaults to the working scope and offers pr only with a resolved PR comparison', async () => {
+      const without = reviewOperations();
+      const working = await without.operations.list_review_options!({ agent_id: 'agent-c' }, conductor);
+      if (!working.ok) throw new Error('options failed');
+      expect(without.current).toHaveBeenCalledWith('worktree-1', { scope: 'working', includeTests: true, includeDocs: true });
+      expect(working.value).toMatchObject({ fingerprint: 'fingerprint-working-0123456789', scopes: [{ scope: 'working', available: true }, { scope: 'pr', available: false, reason: expect.any(String) }], selections: [{ path: 'working.ts' }] });
+      expect(tool('list_review_options').output.safeParse(working.value).success).toBe(true);
+
+      const withPr = reviewOperations({ base: 'origin/main', files: 2 });
+      const listed = await withPr.operations.list_review_options!({ agent_id: 'agent-c' }, conductor);
+      expect(listed).toMatchObject({ ok: true, value: { scopes: [{ scope: 'working', available: true }, { scope: 'pr', available: true }] } });
+    });
+
+    it('returns the fingerprint and selections of the requested scope', async () => {
+      const { operations, current } = reviewOperations({ base: 'origin/main', files: 2 });
+      const pr = await operations.list_review_options!({ agent_id: 'agent-c', scope: 'pr' }, conductor);
+      expect(current).toHaveBeenLastCalledWith('worktree-1', { scope: 'pr', includeTests: true, includeDocs: true });
+      expect(pr).toMatchObject({ ok: true, value: { fingerprint: 'fingerprint-pr-0123456789', selections: [{ path: 'pr.ts' }] } });
+      const commit = await operations.list_review_options!({ agent_id: 'agent-c', scope: 'commit', commit: sha }, conductor);
+      if (!commit.ok) throw new Error('options failed');
+      expect(current).toHaveBeenLastCalledWith('worktree-1', { scope: 'commit', commit: sha, includeTests: true, includeDocs: true });
+      expect(commit.value).toMatchObject({ fingerprint: 'fingerprint-commit-0123456789', scopes: [{ scope: 'working' }, { scope: 'pr' }, { scope: 'commit', commit: sha, available: true }] });
+      expect(tool('list_review_options').output.safeParse(commit.value).success).toBe(true);
+    });
+
+    it('accepts an optional scope that names a commit exactly when scoped to one', () => {
+      const schema = tool('list_review_options').schema;
+      expect(schema.safeParse({ agent_id: 'agent-c' }).success).toBe(true);
+      expect(schema.safeParse({ agent_id: 'agent-c', scope: 'pr' }).success).toBe(true);
+      expect(schema.safeParse({ agent_id: 'agent-c', scope: 'commit', commit: sha }).success).toBe(true);
+      expect(schema.safeParse({ agent_id: 'agent-c', scope: 'commit' }).success).toBe(false);
+      expect(schema.safeParse({ agent_id: 'agent-c', commit: sha }).success).toBe(false);
+      expect(tool('list_review_options').inputSchema).toMatchObject({ if: { properties: { scope: { const: 'commit' } } } });
+    });
+  });
   it('refuses sensitive comparison files before reading Git', async () => {
     const file = vi.fn();
     const operations = createAgentOperations({
