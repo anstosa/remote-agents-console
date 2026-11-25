@@ -5,10 +5,16 @@ import { isDeepStrictEqual } from 'node:util';
 import { maxStoredAttachmentFootprintBytes, promptAttachmentBytes, promptAttachmentName, promptAttachmentsStorageFootprint, validPromptAttachments, type PromptAttachment } from '../prompts/validation.js';
 import { type Schedule, type ScheduleLastRun, validSchedule } from '../schedule/types.js';
 
-// `source`: a queued prompt saved as the Note, or the Conductor, which owns the Note until the operator saves it (ADR 0018)
-export type NoteSource = 'queued-prompt' | 'conductor';
-/** Who changes a Note: the operator, or the Conductor, which may change only its own. */
-export type NoteAuthor = 'operator' | 'conductor';
+// `source`: a queued prompt saved as the Note, or the Conductor or an ordinary Agent (by its id),
+// which owns the Note until the operator saves it (ADR 0018)
+export type NoteSource = 'queued-prompt' | 'conductor' | AgentNoteAuthor;
+type AgentNoteAuthor = `agent:${string}`;
+/** Who changes a Note: the operator, or the Conductor or an Agent, which may change only its own. */
+export type NoteAuthor = 'operator' | 'conductor' | AgentNoteAuthor;
+/** An ordinary Agent as the author of its Notes. */
+export const agentNoteAuthor = (agentId: string): AgentNoteAuthor => `agent:${agentId}`;
+// an Agent id is at most 240 characters, as every console identifier is
+const validSource = (source: unknown): boolean => source === 'queued-prompt' || source === 'conductor' || typeof source === 'string' && /^agent:.{1,240}$/su.test(source);
 export type WorktreeNote = { id: string; text: string; title?: string; source?: NoteSource; schedule?: Schedule; attachments?: PromptAttachment[]; locked?: boolean; allWorkspaces?: boolean };
 export type WorktreeNoteLocation = { key: string; note: WorktreeNote };
 export type WorktreeNoteDeletion = { note: WorktreeNote; undoToken: string };
@@ -47,7 +53,7 @@ const validNote = (value: unknown): value is WorktreeNote => {
   if (value === null || typeof value !== 'object') return false;
   const note = value as { id?: unknown; text?: unknown; title?: unknown; source?: unknown; schedule?: unknown; attachments?: unknown; locked?: unknown; allWorkspaces?: unknown };
   const attachments = note.attachments === undefined ? [] : note.attachments;
-  return typeof note.id === 'string' && validNoteId(note.id) && typeof note.text === 'string' && validText(note.text) && (note.title === undefined || typeof note.title === 'string' && validTitle(note.title)) && (note.source === undefined || note.source === 'queued-prompt' || note.source === 'conductor') && (note.schedule === undefined || validSchedule(note.schedule)) && (note.locked === undefined || typeof note.locked === 'boolean') && (note.allWorkspaces === undefined || typeof note.allWorkspaces === 'boolean') && Array.isArray(attachments) && attachments.every(attachment => attachment !== null && typeof attachment === 'object' && typeof (attachment as { name?: unknown }).name === 'string' && typeof (attachment as { data?: unknown }).data === 'string') && validPromptAttachments(attachments as PromptAttachment[]) && (attachments as PromptAttachment[]).every(attachment => promptAttachmentName(attachment.name) === attachment.name);
+  return typeof note.id === 'string' && validNoteId(note.id) && typeof note.text === 'string' && validText(note.text) && (note.title === undefined || typeof note.title === 'string' && validTitle(note.title)) && (note.source === undefined || validSource(note.source)) && (note.schedule === undefined || validSchedule(note.schedule)) && (note.locked === undefined || typeof note.locked === 'boolean') && (note.allWorkspaces === undefined || typeof note.allWorkspaces === 'boolean') && Array.isArray(attachments) && attachments.every(attachment => attachment !== null && typeof attachment === 'object' && typeof (attachment as { name?: unknown }).name === 'string' && typeof (attachment as { data?: unknown }).data === 'string') && validPromptAttachments(attachments as PromptAttachment[]) && (attachments as PromptAttachment[]).every(attachment => promptAttachmentName(attachment.name) === attachment.name);
 };
 const totalNoteLength = (stored: StoredNotes) => Object.values(stored).flat().reduce((total, note) => total + note.text.length + (note.title?.length ?? 0), 0);
 // total decoded attachment bytes
@@ -187,15 +193,15 @@ export class WorktreeNoteService {
     });
   }
 
-  // Whether `by` may change the note: the Conductor only its own.
+  // Whether `by` may change the note: the Conductor or an Agent only its own.
   private mayChange(note: WorktreeNote, by: NoteAuthor): boolean {
-    return by === 'operator' || note.source === 'conductor';
+    return by === 'operator' || note.source === by;
   }
 
   // A change that landed: any of the operator's (text, title, attachments, lock, visibility,
-  // Schedule) makes a Conductor's Note the operator's.
+  // Schedule) makes a Conductor's or an Agent's Note the operator's.
   private claim(note: WorktreeNote, by: NoteAuthor): void {
-    if (by === 'operator' && note.source === 'conductor') delete note.source;
+    if (by === 'operator' && note.source !== undefined && note.source !== 'queued-prompt') delete note.source;
   }
 
   // update one owned or shared note at its canonical storage location

@@ -202,6 +202,19 @@ link to the switch; ChatGPT's and the Agents' switches are at the top of the pag
 Each column's **Only reads** allows that caller's reads and turns its writes off.
 Only the cells you change are saved; save and restart RAC to apply them.
 
+The Agents column is for your structured Claude Agents (Transcript) while
+**Agents use console tools** is on: each one may check and start, stop or
+restart its own Worktree's Stack, read its process logs, see its Worktree, pull
+request and review status, and read its Project's Notes and keep Notes of its
+own, as far as its cells allow. It calls them as `mcp__rac__<tool>` beside
+`ask_user`, with no token and no permission prompt, at most 120 calls a minute,
+and reaches no other Worktree: a call naming one answers not found. A Note an
+Agent wrote shows an Agent chip until you save it. A cell you turn off refuses
+the Agent's next call once RAC restarts; the Agent keeps running but still
+lists the tool until it is next launched. Pi Agents, terminal Agents and Codex
+do not get these tools yet, and configured buttons wait for the buttons' own
+"who else may run this" setting.
+
 **Settings → Interface → Resource monitoring** is a server setting, off by
 default. Save and restart RAC to apply it to every browser connected to this
 server. Existing browser preferences are not carried over. The server flyout

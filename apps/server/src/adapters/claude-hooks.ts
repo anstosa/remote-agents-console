@@ -1,4 +1,5 @@
-import { claudeAskUserTool, claudeConductorAskUserTool } from '../transports/claude.js';
+import { claudeAskUserTool, claudeConductorAskUserTool, claudeMcpServer } from '../transports/claude.js';
+import { mcpPermissionCapabilities } from '../integrations/mcp/permissions.js';
 import { join } from 'node:path';
 import { expandHome, folderWritable, homeSecrets, piSecrets, piStateDir, staticPolicy } from './pi-sandbox.js';
 import { claudeReplyObserverConfiguration } from '../reply-suggestions/claude-observer.js';
@@ -110,13 +111,15 @@ export function claudeFiles(context: AdapterFileContext): Record<string, string>
 // lifecycle, which follows prompts over tmux only. one hook echoes the launch's nonce as JSON,
 // which the CLI keeps out of the model's context and the Claude client reads from `hook_response`;
 // the other adds the launch's workspace URL guidance to the model's session context.
-// The model asks through the console's `ask_user`, which needs no permission. Claude's own
-// `AskUserQuestion` is denied: under `--permission-prompt-tool stdio` it arrives as a permission
-// request, and allowing that answers none of its questions.
+// The model asks through the console's `ask_user`, and calls the console's tools the operator lets
+// Agents use, on the same server; none needs permission, since the console decides each call. Each
+// is allowed by name, so a server of the operator's that is also named `rac` gains nothing.
+// Claude's own `AskUserQuestion` is denied: under `--permission-prompt-tool stdio` it arrives as a
+// permission request, and allowing that answers none of its questions.
 const structuredHooks = { SessionStart: [{ hooks: [{ type: 'command', timeout: 5, command: `printf '{"suppressOutput":true,"rac":"%s"}\\n' "$RAC_LAUNCH_NONCE"` } satisfies CommandHandler, responseUrlSessionHook] }] };
 export const claudeStructuredSettings = JSON.stringify({
   hooks: structuredHooks,
-  permissions: { allow: [claudeAskUserTool], deny: ['AskUserQuestion'] }
+  permissions: { allow: [claudeAskUserTool, ...mcpPermissionCapabilities.filter(tool => tool.callers.agents !== 'never').map(tool => `mcp__${claudeMcpServer}__${tool.name}`)], deny: ['AskUserQuestion'] }
 });
 
 // what in a Claude account's config directory holds credentials, MCP server headers, or other

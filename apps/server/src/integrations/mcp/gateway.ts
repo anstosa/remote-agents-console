@@ -16,10 +16,10 @@ export type IntegrationToolActivity = {
   start: (event: { correlationId: string; tool: string; leaseKey: string }) => Promise<string | undefined>;
   finish: (handle: string, event: { correlationId: string; tool: string; outcome: IntegrationToolActivityOutcome }) => Promise<void>;
 };
-export type IntegrationGatewayOptions = { config: IntegrationConfig; tools?: McpToolCells; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
+export type IntegrationGatewayOptions = { config: IntegrationConfig; tools?: McpToolCells; agentsEnabled?: boolean; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
 type MutationArguments = Record<string, unknown> & { request_id: string };
 // the manifest column each principal is decided by
-const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
+const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor', agent: 'agents' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
 
 // route all transports through one policy boundary
 export class IntegrationGateway {
@@ -28,7 +28,7 @@ export class IntegrationGateway {
 
   // list only tools enabled for this deployment and principal
   listTools(principal: IntegrationPrincipal): IntegrationTool[] {
-    return this.definitions(principal).filter(candidate => this.enabled(candidate, principal) && consented(candidate, principal)).map(tool => ({ ...tool, annotations: { ...tool.annotations, ...(principal.authentication === 'conductor' && ['begin_file_upload', 'finalize_file_upload'].includes(tool.name) ? { destructiveHint: false } : {}), openWorldHint: tool.annotations.openWorldHint || principal.authentication !== 'conductor' && this.options.config.multiInstance.enabled } }));
+    return this.definitions(principal).filter(candidate => this.enabled(candidate, principal) && consented(candidate, principal)).map(tool => ({ ...tool, annotations: { ...tool.annotations, ...(principal.authentication === 'conductor' && ['begin_file_upload', 'finalize_file_upload'].includes(tool.name) ? { destructiveHint: false } : {}), openWorldHint: tool.annotations.openWorldHint || principal.places === undefined && this.options.config.multiInstance.enabled } }));
   }
 
   // select audience-specific contracts without widening the OAuth catalog
@@ -37,8 +37,8 @@ export class IntegrationGateway {
     // internal extensions replace a legacy name only for their declared audience; whether that
     // audience may call it at all is the manifest's
     for (const tool of this.options.developerTools?.() ?? []) {
-      // never advertise an internal contract to an OAuth caller
-      if (principal.authentication !== 'oauth' && tool.audiences.includes(principal.authentication)) definitions.set(tool.name, tool);
+      // never advertise an internal contract to an OAuth caller; Agents have none of their own yet
+      if (principal.authentication !== 'oauth' && principal.authentication !== 'agent' && tool.audiences.includes(principal.authentication)) definitions.set(tool.name, tool);
     }
     return [...definitions.values()];
   }
@@ -195,8 +195,8 @@ export class IntegrationGateway {
 
   // local leases are exact; verified federation retains only its bounded issuance authority
   private authorize(principal: IntegrationPrincipal, leaseKey: string | undefined): { ok: true } | { ok: false; code: string } {
-    // the Conductor does not require voice mode or acquire human approval
-    if (principal.authentication === 'conductor') return { ok: true };
+    // the Conductor and Agents do not require voice mode or acquire human approval
+    if (principal.authentication === 'conductor' || principal.authentication === 'agent') return { ok: true };
     // only the signed federation reconstruction can supply this server-side context
     if (principal.federated !== undefined) return principal.federated.destinationInstanceId === this.options.instanceId && principal.federated.expiresAt > Date.now() && principal.federated.issuedAuthority !== 'read' ? { ok: true } : { ok: false, code: 'voice_lease_changed' };
     // never let a stale or unbound Realtime principal adopt a new active lease
@@ -209,7 +209,7 @@ export class IntegrationGateway {
   private enabled(definition: IntegrationTool, principal: IntegrationPrincipal): boolean {
     const caller = principalCaller[principal.authentication];
     // the Conductor's switch is its configuration, without which it holds no principal
-    const on = caller === 'conductor' || this.options.config.enabled && (caller === 'chatgpt' || this.options.config.realtime.enabled);
+    const on = caller === 'conductor' || (caller === 'agents' ? this.options.agentsEnabled === true : this.options.config.enabled && (caller === 'chatgpt' || this.options.config.realtime.enabled));
     return on && mcpToolAllowed(this.options.tools, definition.name, caller);
   }
 
@@ -234,7 +234,7 @@ export class IntegrationGateway {
 
   // dispatch one already-authorized typed operation
   private async execute(name: string, input: Record<string, unknown>, principal: IntegrationPrincipal): Promise<OrchestrationResult<unknown>> {
-    const orchestration = principal.places === undefined ? this.options.orchestration : this.options.orchestration.scoped(principal.places, principal.authentication === 'conductor' ? principal.subjectId : undefined);
+    const orchestration = principal.places === undefined ? this.options.orchestration : this.options.orchestration.scoped(principal.places, principal.authentication === 'conductor' ? principal.subjectId : undefined, principal.authentication === 'agent' ? principal.subjectId : undefined);
     // an Agent outside a principal's Places is not found, whatever the tool
     if (principal.places !== undefined && typeof input.agent_id === 'string' && !await orchestration.hasAgent(input.agent_id)) return { ok: false, version: 'v1', error: { code: 'not_found', message: 'Agent not found.', retryable: false } };
     // map transport names to stable orchestration operations

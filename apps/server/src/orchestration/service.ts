@@ -11,7 +11,7 @@ import type { PullRequestSwitchService } from '../pull-requests/switch-service.j
 import type { StoredReviewTour } from '../review-tour/contracts.js';
 import type { ReviewTourInput } from '../review-tour/contracts.js';
 import type { NewTaskService } from '../new-task/service.js';
-import type { WorktreeNoteService } from '../notes/service.js';
+import { agentNoteAuthor, type NoteAuthor, type WorktreeNoteService } from '../notes/service.js';
 import { forkWithoutAgent } from '../pull-requests/switch-service.js';
 import type { AddInput, CreatedWorktree } from '../worktrees/management.js';
 import type { Schedule } from '../schedule/types.js';
@@ -102,6 +102,8 @@ export type OrchestrationDependencies = {
   startReview?: (agentId: string, input: ReviewTourInput, conductor?: string) => Promise<unknown>;
   /** The Conductor acting through these operations (ADR 0018), by its Agent id; none for the operator's integrations. */
   conductor?: string;
+  /** An ordinary Agent acting through these operations on its own Place, by its id. */
+  agent?: string;
   /** The Places these operations are scoped to, when scoped. */
   admits?: PlaceScope;
   /**
@@ -124,7 +126,7 @@ export type OrchestrationDependencies = {
 type NoteFacade = {
   key: (placeId: string) => Promise<string | undefined>;
   store: Pick<WorktreeNoteService, 'list' | 'resolve' | 'createWithText' | 'update' | 'rename' | 'setSchedule'>;
-  remove: (key: string, noteId: string) => Promise<unknown>;
+  remove: (key: string, noteId: string, by: NoteAuthor) => Promise<unknown>;
   conductorSchedule: (cron: string, enabled: boolean) => Schedule | string;
   changed: () => void;
 };
@@ -194,10 +196,10 @@ export class OrchestrationService {
 
   /**
    * The same operations over only the Places `admits` (a principal's scope), acting as `conductor`
-   * when given: Worktrees and Agents elsewhere are not listed, and `hasAgent` does not find such an
-   * Agent, which the gateway checks before any Agent-keyed call.
+   * or as the ordinary `agent` when given: Worktrees and Agents elsewhere are not listed, and
+   * `hasAgent` does not find such an Agent, which the gateway checks before any Agent-keyed call.
    */
-  scoped(admits: PlaceScope, conductor?: string): OrchestrationService {
+  scoped(admits: PlaceScope, conductor?: string, agent?: string): OrchestrationService {
     const { discovery, loadDashboard } = this.dependencies;
     const inScope = (agent: Pick<Agent, 'worktreeId' | 'placeId' | 'projectId'>) => admits({ id: agent.worktreeId ?? agent.placeId ?? '', projectId: agent.projectId ?? projectIdOf(agent.placeId ?? '') });
     return new OrchestrationService({
@@ -205,7 +207,8 @@ export class OrchestrationService {
       discovery: { target: (id, force) => discovery.target(id, force), worktreesNow: () => discovery.worktreesNow().filter(admits) },
       loadDashboard: async () => { const dashboard = await loadDashboard(); return { ...dashboard, agents: dashboard.agents.filter(inScope) }; },
       admits,
-      ...(conductor === undefined ? {} : { conductor })
+      ...(conductor === undefined ? {} : { conductor }),
+      ...(agent === undefined ? {} : { agent })
     });
   }
 
@@ -746,8 +749,8 @@ export class OrchestrationService {
   async runStackAction(input: RunStackActionInputV1): Promise<OrchestrationResult<{ started: true }>> {
     // enforce the fixed action vocabulary
     if (!validIdentifier(input.worktreeId) || !stackActions.includes(input.action) || (input.process !== undefined && !validIdentifier(input.process))) return failure('invalid_request', 'Invalid stack action.');
-    // the Conductor starts, stops and restarts; it never builds or migrates
-    if (this.dependencies.conductor !== undefined && !processActions.includes(input.action)) return failure('invalid_request', 'You may only start, stop or restart a stack.');
+    // the Conductor and Agents start, stop and restart; they never build or migrate
+    if ((this.dependencies.conductor !== undefined || this.dependencies.agent !== undefined) && !processActions.includes(input.action)) return failure('invalid_request', 'You may only start, stop or restart a stack.');
     return await this.operation(async () => {
       const worktree = this.worktree(input.worktreeId);
       // require an action configured for this worktree
@@ -914,63 +917,72 @@ export class OrchestrationService {
     return notes === undefined || key === undefined ? undefined : { notes, key };
   }
 
-  // list one Worktree's Notes, each saying whether it is the Conductor's
+  // who writes Notes through these operations: the Conductor, or an ordinary Agent
+  private get noteAuthor(): Exclude<NoteAuthor, 'operator'> | undefined {
+    const { conductor, agent } = this.dependencies;
+    return conductor !== undefined ? 'conductor' : agent !== undefined ? agentNoteAuthor(agent) : undefined;
+  }
+
+  // list one Worktree's Notes, each saying whether it is the caller's own
   async listNotes(worktreeId: string): Promise<OrchestrationResult<{ notes: Array<{ id: string; title?: string; text: string; mine: boolean; schedule?: { cron: string; enabled: boolean; conductor: boolean } }> }>> {
     if (!validIdentifier(worktreeId)) return failure('invalid_request', 'Invalid worktree identifier.');
     return await this.operation(async () => {
       const at = await this.notesAt(worktreeId);
       const notes = at === undefined ? undefined : await at.notes.store.list(at.key);
       if (notes === undefined) return failure('not_found', 'Place not found.');
-      return success({ notes: notes.map(note => ({ id: note.id, ...(note.title === undefined ? {} : { title: note.title }), text: redactIntegrationText(note.text), mine: note.source === 'conductor', ...(note.schedule === undefined ? {} : { schedule: { cron: note.schedule.cron, enabled: note.schedule.enabled, conductor: 'conductor' in note.schedule.target } }) })) });
+      return success({ notes: notes.map(note => ({ id: note.id, ...(note.title === undefined ? {} : { title: note.title }), text: redactIntegrationText(note.text), mine: note.source !== undefined && note.source === this.noteAuthor, ...(note.schedule === undefined ? {} : { schedule: { cron: note.schedule.cron, enabled: note.schedule.enabled, conductor: 'conductor' in note.schedule.target } }) })) });
     });
   }
 
-  // create a Note the Conductor owns until the operator saves it
+  // create a Note its writer owns until the operator saves it
   async createNote(input: { worktreeId: string; title: string; text: string }): Promise<OrchestrationResult<{ note_id: string }>> {
-    if (this.dependencies.conductor === undefined) return failure('unavailable', 'Only the Conductor writes Notes.');
+    const author = this.noteAuthor;
+    if (author === undefined) return failure('unavailable', 'Only the Conductor and Agents write Notes.');
     if (!validIdentifier(input.worktreeId)) return failure('invalid_request', 'Invalid worktree identifier.');
     return await this.operation(async () => {
       const at = await this.notesAt(input.worktreeId);
       if (at === undefined) return failure('not_found', 'Place not found.');
-      const note = await at.notes.store.createWithText(at.key, input.title, input.text, 'conductor');
+      const note = await at.notes.store.createWithText(at.key, input.title, input.text, author);
       if (note === undefined) return failure('conflict', 'The Note could not be created: the notes limit is reached.');
       at.notes.changed();
       return success({ note_id: note.id });
     });
   }
 
-  // run `change` on a Note the Conductor owns; one that is the operator's is refused
-  private async ownNote<T>(worktreeId: string, noteId: string, change: (at: { notes: NoteFacade; key: string }) => Promise<OrchestrationResult<T>>): Promise<OrchestrationResult<T>> {
-    if (this.dependencies.conductor === undefined) return failure('unavailable', 'Only the Conductor writes Notes.');
+  // run `change` on a Note the caller owns; one that is the operator's, or another writer's, is refused
+  private async ownNote<T>(worktreeId: string, noteId: string, change: (at: { notes: NoteFacade; key: string }, author: Exclude<NoteAuthor, 'operator'>) => Promise<OrchestrationResult<T>>): Promise<OrchestrationResult<T>> {
+    const author = this.noteAuthor;
+    if (author === undefined) return failure('unavailable', 'Only the Conductor and Agents write Notes.');
     if (!validIdentifier(worktreeId) || !validIdentifier(noteId)) return failure('invalid_request', 'Invalid note identifier.');
     return await this.operation(async () => {
       const at = await this.notesAt(worktreeId);
       const note = at === undefined ? undefined : await at.notes.store.resolve(at.key, noteId);
       if (at === undefined || note === undefined) return failure('not_found', 'Note not found.');
-      if (note.note.source !== 'conductor') return failure('conflict', 'That Note is the operator\'s: you may change only Notes you wrote that the operator has not saved.');
-      const result = await change(at);
+      if (note.note.source !== author) return failure('conflict', 'That Note is not yours: you may change only Notes you wrote that the operator has not saved.');
+      const result = await change(at, author);
       if (result.ok) at.notes.changed();
       return result;
     });
   }
 
   async updateNote(input: { worktreeId: string; noteId: string; title?: string; text?: string }): Promise<OrchestrationResult<{ updated: true }>> {
-    return await this.ownNote(input.worktreeId, input.noteId, async ({ notes, key }) => {
-      if (input.title !== undefined && await notes.store.rename(key, input.noteId, input.title, 'conductor') === undefined) return failure('conflict', 'The Note could not be renamed.');
-      if (input.text !== undefined && await notes.store.update(key, input.noteId, input.text, 'conductor') === undefined) return failure('conflict', 'The Note could not be updated.');
+    return await this.ownNote(input.worktreeId, input.noteId, async ({ notes, key }, author) => {
+      if (input.title !== undefined && await notes.store.rename(key, input.noteId, input.title, author) === undefined) return failure('conflict', 'The Note could not be renamed.');
+      if (input.text !== undefined && await notes.store.update(key, input.noteId, input.text, author) === undefined) return failure('conflict', 'The Note could not be updated.');
       return success({ updated: true as const });
     });
   }
 
   async deleteNote(input: { worktreeId: string; noteId: string }): Promise<OrchestrationResult<{ deleted: true }>> {
-    return await this.ownNote(input.worktreeId, input.noteId, async ({ notes, key }) => {
-      const deleted = await notes.remove(key, input.noteId);
+    return await this.ownNote(input.worktreeId, input.noteId, async ({ notes, key }, author) => {
+      const deleted = await notes.remove(key, input.noteId, author);
       return typeof deleted === 'object' && deleted !== null ? success({ deleted: true as const }) : failure('conflict', 'The Note could not be deleted (it is locked, or its Schedule is running).');
     });
   }
 
   // aim a Schedule on one of the Conductor's own Notes at the Conductor
   async scheduleNote(input: { worktreeId: string; noteId: string; cron: string; enabled: boolean }): Promise<OrchestrationResult<{ scheduled: true }>> {
+    if (this.dependencies.conductor === undefined) return failure('unavailable', 'Only the Conductor schedules Notes.');
     return await this.ownNote(input.worktreeId, input.noteId, async ({ notes, key }) => {
       const schedule = notes.conductorSchedule(input.cron, input.enabled);
       if (typeof schedule === 'string') return failure('invalid_request', schedule);

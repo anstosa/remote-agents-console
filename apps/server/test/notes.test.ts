@@ -262,6 +262,27 @@ describe('worktree notes', () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  // an Agent owns the Notes it wrote, as the Conductor owns its own, until the operator saves one
+  it('lets an Agent change only the Notes it wrote that the operator has not saved, which survive a reload', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-agent-notes-'));
+    try {
+      const service = new WorktreeNoteService(join(directory, 'notes.json'));
+      const mine = await service.createWithText('cora', 'Findings', 'The build is slow.', 'agent:agent-1');
+      expect(mine).toMatchObject({ source: 'agent:agent-1' });
+      await expect(new WorktreeNoteService(join(directory, 'notes.json')).list('cora')).resolves.toEqual([mine]);
+      await expect(service.update('cora', mine!.id, 'The build is fast now.', 'agent:agent-1')).resolves.toMatchObject({ source: 'agent:agent-1' });
+      // neither another Agent nor the Conductor may change it
+      await expect(service.update('cora', mine!.id, 'Mine now', 'agent:agent-2')).resolves.toBeUndefined();
+      await expect(service.rename('cora', mine!.id, 'Mine now', 'conductor')).resolves.toBeUndefined();
+      await expect(service.deleteWithUndo('cora', mine!.id, 'agent:agent-2')).resolves.toBeUndefined();
+      // once the operator saves it, it is theirs
+      await expect(service.rename('cora', mine!.id, 'Saved findings')).resolves.not.toHaveProperty('source');
+      await expect(service.update('cora', mine!.id, 'Again', 'agent:agent-1')).resolves.toBeUndefined();
+      const other = await service.createWithText('cora', 'Scratch', 'x', 'agent:agent-1');
+      await expect(service.deleteWithUndo('cora', other!.id, 'agent:agent-1')).resolves.toMatchObject({ note: { id: other!.id } });
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it('enumerates every scheduled note across all keys, and only scheduled ones', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-scheduled-notes-'));
     try {

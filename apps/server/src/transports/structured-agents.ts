@@ -14,7 +14,7 @@ import { compileNativeLaunch, nativeSecurityManifest } from '../launch/native-op
 import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import { run } from '../tmux/command.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
-import { connectHolder, type AgentUsage, type CompactRequest, type ClientContext, type HolderHello, type LineChannel, type PromptDisposition, type ModelInfo, type ModelSetting, type StructuredConnection, type StructuredEvent, type StructuredQuestion, type TranscriptItem, type TranscriptTool } from './structured.js';
+import { connectHolder, type AgentUsage, type CompactRequest, type ClientContext, type ConsoleTools, type HolderHello, type LineChannel, type PromptDisposition, type ModelInfo, type ModelSetting, type StructuredConnection, type StructuredEvent, type StructuredQuestion, type TranscriptItem, type TranscriptTool } from './structured.js';
 import { agentPanel, type InterruptOutcome, type QuestionAnswer, type TurnEvent } from './transport.js';
 import { validPrompt } from '../prompts/validation.js';
 import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles } from '../prompts/attachments.js';
@@ -50,9 +50,9 @@ export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; h
  * What a launch starts: one process of `kind` at `place`, for the Agent `id`, on a new
  * Conversation (on `model` when Allowed models are configured) or resuming the Conversation `resume`,
  * Sandboxed or not, with the Launch menu's native `security` choice (kept on the record, so a
- * restart keeps it), and the nonce its launch report must echo.
+ * restart keeps it), the nonce its launch report must echo, and the console's tools it may use.
  */
-export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor' };
+export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor'; tools?: ConsoleTools };
 /** One line between the console and an Agent's process, as it went over the wire. */
 export type RawLine = { from: 'agent' | 'console'; line: string };
 /**
@@ -69,10 +69,10 @@ export interface StructuredProcesses {
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
   /**
    * Connect again to a process this console started before it restarted, from the lines it had
-   * read (`holder.read`), running in `cwd` on the Conversation the console last knew; undefined
-   * when the process is gone.
+   * read (`holder.read`), running in `cwd` on the Conversation the console last knew, with the
+   * console's tools it may use; undefined when the process is gone.
    */
-  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; role?: 'conductor' }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; role?: 'conductor'; tools?: ConsoleTools }): Promise<StructuredProcess | undefined>;
   /** The current bridged sandbox/runtime generation, or undefined when it cannot be proven. */
   sandboxGeneration?(kind: AgentKind): Promise<string | undefined>;
   /** The process's recent stderr, shown when it fails: what its holder window shows, its last `lines` (40). */
@@ -125,7 +125,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
   return {
     conversationEnvironment: environment,
     // resolve history before creating a holder
-    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role }, emit) {
+    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools }, emit) {
       const adapter = structuredAdapterFor(kind);
       const configured = configs[kind];
       if (adapter === undefined || configured?.launchable !== true) return undefined;
@@ -160,15 +160,15 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // report is (30 s), not given up on first
       const connected = await connectHolder(holder.socket, { attempts: 300 });
       if (connected === undefined) { await windows.closeHolder(holder); return undefined; }
-      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
+      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }), ...(tools === undefined ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
     },
     // restore profile-bound history after reconnecting
-    async attach(holder, kind, emit, { cwd, conversation, role }) {
+    async attach(holder, kind, emit, { cwd, conversation, role, tools }) {
       const adapter = structuredAdapterFor(kind);
       // a holder that is gone, or not this Agent's any more, is never reached
       if (adapter === undefined || !await windows.holderRunning(holder)) return undefined;
       const connected = await connectHolder(holder.socket, { from: holder.read ?? 0, attempts: 3 });
-      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
+      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
     },
     sandboxGeneration: async kind => await windows.holderGeneration?.(kind),
     stderr: (holder, lines) => windows.captureHolder(holder, lines),
@@ -435,6 +435,13 @@ export class StructuredAgents {
   useConductor(options: ConductorOptions): void { this.conductor = options; }
   private conductor?: ConductorOptions;
 
+  /** The console's tools for each ordinary Agent, when the operator lets Agents use them; the Conductor gets none here, since it reaches `/mcp`. */
+  useAgentTools(tools: (agent: { id: string; placeId: string }) => ConsoleTools): void { this.agentTools = tools; }
+  private agentTools?: (agent: { id: string; placeId: string }) => ConsoleTools;
+  private toolsFor(record: StructuredRecord): { tools?: ConsoleTools } {
+    return record.role === 'conductor' || this.agentTools === undefined ? {} : { tools: this.agentTools({ id: record.id, placeId: record.placeId }) };
+  }
+
   /** The Places a resume relaunches an Agent at, by id. */
   usePlaces(place: (placeId: string) => Promise<Place | undefined>): void { this.place = place; }
   private place: (placeId: string) => Promise<Place | undefined> = async () => undefined;
@@ -609,7 +616,7 @@ export class StructuredAgents {
       live.reported = resolve;
       setTimeout(() => resolve(false), this.options.reportTimeoutMs ?? 30_000).unref();
     });
-    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }) }, event => this.observe(record, live, generation, event)).catch(() => undefined);
+    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...this.toolsFor(record) }, event => this.observe(record, live, generation, event)).catch(() => undefined);
     // closed while it started: nothing may keep running for it
     if (this.live.get(record.id) !== live || live.generation !== generation) {
       if (started !== undefined) { started.connection.close(); await this.processes.stop(started.holder, record); }
@@ -659,7 +666,7 @@ export class StructuredAgents {
       // a deploy may have raised the minimum: an older process restarts once idle
       const minimum = structuredAdapterFor(record.kind)?.pinned()?.version;
       live.offPin = record.version !== undefined && minimum !== undefined && !meetsMinimumVersion(record.version, minimum);
-      const attached = await this.processes.attach(record.holder!, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role }) }).catch(() => undefined);
+      const attached = await this.processes.attach(record.holder!, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role }), ...this.toolsFor(record) }).catch(() => undefined);
       if (this.live.get(record.id) !== live || live.generation !== generation) { attached?.connection.close(); return; }
       if (attached === undefined) {
         record.lifecycle = 'exited';

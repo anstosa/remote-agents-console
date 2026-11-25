@@ -333,9 +333,11 @@ type Question = ({ kind: 'permission'; input: unknown; deniable?: true } | { kin
 type Operation = { kind: 'rename' | 'compact' | 'clear' | 'model'; id?: string; seen: boolean; finish: (result?: Json) => void };
 
 // bind protocol history reads to the current profile
-export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, attached }) => {
+export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, attached, tools: given }) => {
   const conductor = role === 'conductor';
   const server = claudeAskUserServer(role);
+  // the console's tools, beside `ask_user` on the Agent's own server; the Conductor's `rac` is the console's
+  const tools = conductor ? undefined : given;
   // the console's state for the compaction under way, given once to its SessionStart callback
   let handoff: string | undefined;
   // the console's MCP access, which is given once
@@ -548,7 +550,8 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     if (waiting !== undefined) transcript(waiting);
   };
 
-  // the console's SDK MCP server: `ask_user`, and nothing else
+  // the console's SDK MCP server: `ask_user`, and the console's tools this Agent may use, which the
+  // console decides afresh on every call
   const mcp = (requestId: string, request: Json) => {
     const message = isObject(request.message) ? request.message : {};
     const params = isObject(message.params) ? message.params : {};
@@ -556,15 +559,22 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     if (request.server_name !== server) { refuse(requestId, `No MCP server ${String(request.server_name)} is served here.`); return; }
     switch (message.method) {
       case 'initialize':
-        respond({ result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: server, version: '1' } } });
+        respond({ result: { protocolVersion: typeof params.protocolVersion === 'string' ? params.protocolVersion : '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: server, version: '1' }, ...(tools === undefined ? {} : { instructions: tools.instructions }) } });
         return;
       case 'ping':
         respond({ result: {} });
         return;
       case 'tools/list':
-        respond({ result: { tools: [{ name: askUser.name, description: askUser.description, inputSchema: askUser.parameters }] } });
+        respond({ result: { tools: [{ name: askUser.name, description: askUser.description, inputSchema: askUser.parameters }, ...tools?.list() ?? []] } });
         return;
       case 'tools/call': {
+        if (params.name !== askUser.name && tools !== undefined && typeof params.name === 'string') {
+          void tools.call(params.name, params.arguments ?? {}).then(result => respond({ result }), (error: unknown) => {
+            console.error(`[claude] the console tool ${params.name as string} failed:`, error);
+            respond({ result: { content: [{ type: 'text', text: 'The console could not run this tool.' }], isError: true } });
+          });
+          return;
+        }
         if (params.name !== askUser.name) { respond({ error: { code: -32602, message: `Unknown tool: ${String(params.name)}` } }); return; }
         const args = isObject(params.arguments) ? params.arguments : {};
         if (typeof args.question !== 'string' || args.question.trim() === '') { respond({ result: { content: [{ type: 'text', text: 'ask_user needs a question.' }], isError: true } }); return; }

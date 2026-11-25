@@ -27,17 +27,18 @@ const config: IntegrationConfig = { enabled: true, realtime: { enabled: true, na
 const fixtureCells: McpToolCells = { ...Object.fromEntries(mcpPermissionCapabilities.filter(tool => tool.callers.chatgpt === 'off' && tool.risk !== 'dangerous').map(tool => [tool.name, { chatgpt: true }])), relay_agent_question_answer: { davo: true } };
 
 // create one private policy-backed gateway fixture
-async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, cells: McpToolCells = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, switches: Partial<typeof config> = {}) {
+async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, cells: McpToolCells = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, switches: Partial<typeof config> = {}, agentsEnabled = false) {
   const root = await mkdtemp(join(tmpdir(), 'rac-gateway-'));
   let queued = 0;
   const stackActions: unknown[] = [];
   const scopes: unknown[] = [];
+  const actors: unknown[][] = [];
   const githubCalls: unknown[] = [];
   const freshness = { state: 'cold', fetchedAt: null, ageSeconds: null, network: 'none', problem: null, backgroundPoll: 'none' };
   const orchestration = {
     githubOverview: async (input: unknown) => { githubCalls.push(['overview', input]); return { ok: true as const, version: 'v1' as const, value: { freshness, coverage: { viewer: null, repositories: [], lists: {}, notCovered: [] } } }; },
     githubPullRequest: async (input: unknown) => { githubCalls.push(['pull', input]); return { ok: true as const, version: 'v1' as const, value: { freshness, repository: 'octo/repo', number: 7, pullRequest: null } }; },
-    scoped: (admits: unknown) => { scopes.push(admits); return orchestration; },
+    scoped: (admits: unknown, ...actor: unknown[]) => { scopes.push(admits); actors.push(actor); return orchestration; },
     hasAgent: async () => true,
     listWorktrees: async () => ({ ok: true as const, version: 'v1' as const, value: [] }),
     listInstances: async () => ({ ok: true as const, version: 'v1' as const, value: [{ id: 'https://agents.example.com', name: 'Local', url: 'https://agents.example.com', local: true }] }),
@@ -52,6 +53,7 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
   const gateway = new IntegrationGateway({
     config: { ...config, ...switches },
     tools: { ...fixtureCells, ...cells },
+    agentsEnabled,
     instanceId: 'https://agents.example.com',
     orchestration: orchestration as never,
     policy,
@@ -65,7 +67,7 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
       return { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true, remote: true } };
     }
   });
-  return { root, gateway, control, policy, queued: () => queued, forwarded, stackActions, scopes, githubCalls };
+  return { root, gateway, control, policy, queued: () => queued, forwarded, stackActions, scopes, actors, githubCalls };
 }
 
 describe('IntegrationGateway', () => {
@@ -102,6 +104,34 @@ describe('IntegrationGateway', () => {
       }
       expect(githubCalls).toHaveLength(2);
       await expect(gateway.call(reader, 'get_github_overview', { instance_id: 'https://peer.example.com' })).resolves.toMatchObject({ structuredContent: { error: { code: 'instance_unavailable' } } });
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
+  // an ordinary Agent is decided by its column and its switch, acts as itself on its own Place, and is never forwarded
+  it('serves an Agent the tools its cells allow while Agents are switched on, without a Davo lease, and never forwards its calls', async () => {
+    const agent: IntegrationPrincipal = { authentication: 'agent', subjectId: 'agent-1', clientId: 'agent', audience: principal.audience, places: worktree => worktree.id === 'fern' };
+    const cells: McpToolCells = { list_worktrees: { chatgpt: true }, get_stack_status: { agents: true }, run_stack_action: { agents: true } };
+    const off = await fixture(undefined, cells);
+    try {
+      expect(off.gateway.listTools(agent)).toEqual([]);
+      await expect(off.gateway.call(agent, 'run_stack_action', { worktree_id: 'fern', action: 'restart', request_id: 'request-agent-0' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
+      expect(off.stackActions).toEqual([]);
+    } finally { await rm(off.root, { recursive: true, force: true }); }
+    const { root, gateway, control, stackActions, actors, forwarded } = await fixture(undefined, cells, [], undefined, {}, true);
+    try {
+      // nothing it lists reaches another instance
+      expect(gateway.listTools(agent).map(tool => [tool.name, tool.annotations.openWorldHint])).toEqual([['get_stack_status', false], ['run_stack_action', true]]);
+      expect(gateway.listTools({ ...principal, scopes: ['status:read'] }).find(tool => tool.name === 'get_stack_status')?.annotations.openWorldHint).toBe(true);
+      control.stopVoice('browser-session', 'voice-session-123456789');
+      await expect(gateway.call(agent, 'run_stack_action', { worktree_id: 'fern', action: 'restart', request_id: 'request-agent-1' })).resolves.toMatchObject({ structuredContent: { ok: true } });
+      expect(stackActions).toEqual([{ worktreeId: 'fern', action: 'restart' }]);
+      // it acts through operations held to its Places, as itself rather than as a Conductor
+      expect(actors).toEqual([[undefined, 'agent-1']]);
+      // a tool its column leaves off, and one it never has, are refused like any hidden tool
+      await expect(gateway.call(agent, 'get_worktree_status', { worktree_id: 'fern' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
+      await expect(gateway.call(agent, 'list_worktrees', {})).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
+      await expect(gateway.call(agent, 'get_stack_status', { worktree_id: 'fern', instance_id: 'https://peer.example.com' })).resolves.toMatchObject({ structuredContent: { error: { code: 'instance_unavailable' } } });
+      expect(forwarded).toEqual([]);
     } finally { await rm(root, { recursive: true, force: true }); }
   });
 

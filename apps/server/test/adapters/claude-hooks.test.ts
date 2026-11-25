@@ -72,7 +72,11 @@ describe('structured Claude settings', () => {
     expect(claudeHookNonce(stdout)).toBe('n0nce_-AZ');
   });
 
-  it('lets the structured Claude ask through ask_user without a permission prompt, and never through AskUserQuestion', () => {
-    expect(JSON.parse(claudeStructuredSettings).permissions).toEqual({ allow: ['mcp__rac__ask_user'], deny: ['AskUserQuestion'] });
+  // the console decides which of its tools the server serves, so none needs the operator's permission too
+  it('lets the structured Claude ask through ask_user and call the console\'s tools without a permission prompt, and never through AskUserQuestion', () => {
+    expect(JSON.parse(claudeStructuredSettings).permissions).toEqual({
+      allow: ['mcp__rac__ask_user', ...['get_configured_action_status', 'get_process_log', 'get_pull_request_status', 'get_review_status', 'get_stack_log', 'get_stack_status', 'get_worktree_status', 'invoke_configured_action', 'list_configured_actions', 'list_notes', 'resolve_configured_action', 'run_stack_action', 'create_note', 'delete_note', 'update_note'].map(name => `mcp__rac__${name}`)].sort(),
+      deny: ['AskUserQuestion']
+    });
   });
 });

@@ -1,6 +1,7 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { IntegrationAuthService, IntegrationPrincipal, OAuthResult } from '../auth/index.js';
 import type { IntegrationGateway } from './gateway.js';
+import type { IntegrationTool } from './catalog.js';
 import { digest } from '../policy/service.js';
 
 type JsonRpcId = string | number;
@@ -114,18 +115,7 @@ async function dispatch(request: JsonRpcRequest, principal: IntegrationPrincipal
   // answer one liveness probe
   if (request.method === 'ping') return rpcResult(id, {});
   // publish principal-filtered tools
-  if (request.method === 'tools/list') {
-    const tools = gateway.listTools(principal).map(definition => ({
-      name: definition.name,
-      title: definition.title,
-      description: definition.description,
-      inputSchema: definition.inputSchema,
-      ...(modern ? { outputSchema: definition.outputSchema } : {}),
-      annotations: definition.annotations,
-      ...(principal.authentication === 'oauth' ? { _meta: { securitySchemes: [{ type: 'oauth2', scopes: definition.requiredScopes }] } } : {})
-    }));
-    return rpcResult(id, { tools });
-  }
+  if (request.method === 'tools/list') return rpcResult(id, { tools: mcpToolDescriptors(gateway.listTools(principal), principal, modern) });
   // execute one tool through the shared gateway
   if (request.method === 'tools/call') {
     const params = request.params;
@@ -146,6 +136,19 @@ async function dispatch(request: JsonRpcRequest, principal: IntegrationPrincipal
     return rpcResult(id, result);
   }
   return rpcError(id, -32601, 'Method not found');
+}
+
+/** The MCP `tools/list` entries for the tools a principal was listed; a legacy client gets no output schemas. */
+export function mcpToolDescriptors(tools: readonly IntegrationTool[], principal: IntegrationPrincipal, modern = true): Array<Record<string, unknown>> {
+  return tools.map(definition => ({
+    name: definition.name,
+    title: definition.title,
+    description: definition.description,
+    inputSchema: definition.inputSchema,
+    ...(modern ? { outputSchema: definition.outputSchema } : {}),
+    annotations: definition.annotations,
+    ...(principal.authentication === 'oauth' ? { _meta: { securitySchemes: [{ type: 'oauth2', scopes: definition.requiredScopes }] } } : {})
+  }));
 }
 
 // encode one JSON-RPC success

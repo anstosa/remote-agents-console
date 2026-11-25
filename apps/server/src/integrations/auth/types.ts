@@ -141,11 +141,12 @@ export type AccessAuthenticationRequest = {
 };
 
 /**
- * Who calls the gateway: an OAuth client, the Realtime voice assistant, or the Conductor (an Agent
- * holding a console token, ADR 0018). `places` limits the Worktrees it may read to those it admits.
+ * Who calls the gateway: an OAuth client, the Realtime voice assistant, the Conductor (an Agent
+ * holding a console token, ADR 0018), or an ordinary Agent, which the console calls for over the
+ * Agent's protocol. `places` limits the Worktrees it may read to those it admits.
  */
 export type IntegrationPrincipal = {
-  authentication: 'oauth' | 'realtime' | 'conductor';
+  authentication: 'oauth' | 'realtime' | 'conductor' | 'agent';
   subjectId: string;
   audience: string;
   /** an OAuth token's consented scopes; other callers are decided by the caller matrix alone */

@@ -12,7 +12,7 @@ import { QueuedPromptService } from '../src/prompts/queue.js';
 import { StructuredAgents, type HolderRef, type RawLine, type StructuredLaunch, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import { PushService } from '../src/push-service.js';
 import { AgentNotificationCoordinator, type AgentNotification } from '../src/notifications.js';
-import type { CompactRequest, PromptDisposition, LaunchReport, ModelInfo, ModelSetting, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
+import type { CompactRequest, ConsoleTools, PromptDisposition, LaunchReport, ModelInfo, ModelSetting, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 import type { QuestionAnswer } from '../src/transports/transport.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
 import type { AllowedModel } from '../src/adapters/types.js';
@@ -69,7 +69,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
   let lines = 0;
   const attaches: HolderRef[] = [];
   // what each reattach was told of its Agent: its folder, Conversation and role
-  const attachedAt: Array<{ cwd: string; conversation?: string; role?: 'conductor' }> = [];
+  const attachedAt: Array<Parameters<StructuredProcesses['attach']>[3]> = [];
   const grants: Array<{ url: string; token: string }> = [];
   let reporting = reports;
   // `own` is the process's own events, as `emit` was when it started
@@ -3396,6 +3396,94 @@ describe('the Conductor\'s Watches', () => {
     fake.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Noted.' } });
     await vi.waitFor(async () => { await dashboard(); expect(notify).toHaveBeenCalledWith(expect.objectContaining({ kind: 'conductor', tag: 'conductor-throttled' })); }, { timeout: 2_000 });
     expect(events()).toHaveLength(1);
+    await app.close();
+  });
+});
+
+describe('an ordinary structured Agent\'s console tools', () => {
+  const allowed = { get_worktree_status: { agents: true }, list_notes: { agents: true }, create_note: { agents: true }, update_note: { agents: true }, delete_note: { agents: true }, run_stack_action: { agents: true } };
+  const launchAt = async (app: Awaited<ReturnType<typeof consoleWith>>['app'], headers: Record<string, string>, worktreeId: string) => {
+    const launched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(worktreeId)}/launch`, headers, payload: { kind: 'pi' } });
+    expect(launched.statusCode).toBe(201);
+    return launched.json().agentId as string;
+  };
+  const result = async (tools: ConsoleTools, name: string, args: Record<string, unknown>) => (await tools.call(name, args)).structuredContent as { ok: boolean; data?: Record<string, unknown>; error?: { code: string } };
+
+  it('serves the tools its column allows on its own Worktree alone, each Agent owning its Notes, and rechecks each call after a restart', async () => {
+    await integrationFiles();
+    const fake = fakeAgent();
+    const { app, headers, restart } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
+    const [main, feat] = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees as Array<{ id: string }>;
+    await launchAt(app, headers, main!.id);
+    await launchAt(app, headers, main!.id);
+    const [first, second] = fake.launches.map(launch => launch.tools!);
+    expect(first!.list().map(tool => tool.name).sort()).toEqual(Object.keys(allowed).sort());
+    // it is told its own identifiers, which it could not otherwise learn
+    const firstId = fake.launches[0]!.id;
+    expect(first!.instructions).toContain(JSON.stringify(main!.id));
+    expect(first!.instructions).toContain(JSON.stringify(firstId));
+
+    expect(await result(first!, 'get_worktree_status', { worktree_id: main!.id })).toMatchObject({ ok: true });
+    // another Worktree is not found, as if it did not exist
+    expect(await result(first!, 'get_worktree_status', { worktree_id: feat!.id })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(await result(first!, 'list_notes', { worktree_id: feat!.id })).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    // it starts, stops and restarts a Stack; it never builds or migrates one
+    expect(await result(first!, 'run_stack_action', { worktree_id: main!.id, action: 'build', request_id: 'agent-stack-1' })).toMatchObject({ ok: false, error: { code: 'invalid_request' } });
+
+    const created = await result(first!, 'create_note', { worktree_id: main!.id, title: 'Findings', text: 'The build is slow.', request_id: 'agent-note-1' });
+    expect(created).toMatchObject({ ok: true });
+    const noteId = created.data!.note_id as string;
+    expect((await result(first!, 'list_notes', { worktree_id: main!.id })).data!.notes).toEqual([expect.objectContaining({ id: noteId, mine: true })]);
+    // a Note is its writer's alone: another Agent sees it as not its own and cannot change it
+    expect((await result(second!, 'list_notes', { worktree_id: main!.id })).data!.notes).toEqual([expect.objectContaining({ id: noteId, mine: false })]);
+    expect(await result(second!, 'update_note', { worktree_id: main!.id, note_id: noteId, text: 'Mine now', request_id: 'agent-note-2' })).toMatchObject({ ok: false, error: { code: 'conflict' } });
+    expect(await result(first!, 'update_note', { worktree_id: main!.id, note_id: noteId, text: 'Fast now.', request_id: 'agent-note-3' })).toMatchObject({ ok: true });
+    const scratch = (await result(first!, 'create_note', { worktree_id: main!.id, title: 'Scratch', text: 'x', request_id: 'agent-note-4' })).data!.note_id as string;
+    expect(await result(first!, 'delete_note', { worktree_id: main!.id, note_id: scratch, request_id: 'agent-note-5' })).toMatchObject({ ok: true });
+    // the operator's own Note is never an Agent's
+    const operatorNote = (await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(main!.id)}/notes`, headers, payload: {} })).json() as { id: string };
+    expect((await result(first!, 'list_notes', { worktree_id: main!.id })).data!.notes).toEqual(expect.arrayContaining([expect.objectContaining({ id: operatorNote.id, mine: false }), expect.objectContaining({ id: noteId, mine: true })]));
+    expect(await result(first!, 'delete_note', { worktree_id: main!.id, note_id: operatorNote.id, request_id: 'agent-note-6' })).toMatchObject({ ok: false, error: { code: 'conflict' } });
+
+    // the operator turns a cell off: the next call is refused, the Agent's process unchanged
+    const next = fakeAgent();
+    const deployed = await restart(next, { agentsEnabled: true, mcpTools: { ...allowed, get_worktree_status: {} } });
+    await deployed.reattached;
+    expect(next.launches).toEqual([]);
+    const reattached = next.attachedAt[0]!.tools!;
+    expect(await result(reattached, 'get_worktree_status', { worktree_id: main!.id })).toMatchObject({ ok: false, error: { code: 'tool_disabled' } });
+    // its Notes stay its own across the restart
+    expect((await result(reattached, 'list_notes', { worktree_id: main!.id })).data!.notes).toEqual(expect.arrayContaining([expect.objectContaining({ id: noteId, mine: true })]));
+    expect(await result(reattached, 'update_note', { worktree_id: main!.id, note_id: noteId, text: 'Still mine.', request_id: 'agent-note-7' })).toMatchObject({ ok: true });
+    await deployed.app.close();
+  });
+
+  it('gives none while Agents are switched off, and none to the Conductor', async () => {
+    await integrationFiles();
+    const fake = fakeAgent();
+    const { app, headers } = await consoleWith(fake, { conductor: {}, config: { mcpTools: allowed } });
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees[0] as { id: string };
+    await launchAt(app, headers, worktree.id);
+    expect(fake.launches.at(-1)).not.toHaveProperty('tools');
+    await app.close();
+
+    const enabled = fakeAgent();
+    const withConductor = await consoleWith(enabled, { conductor: {}, config: { agentsEnabled: true, mcpTools: allowed } });
+    await withConductor.app.conductor.start();
+    expect(enabled.launches).toEqual([expect.objectContaining({ role: 'conductor' })]);
+    expect(enabled.launches[0]).not.toHaveProperty('tools');
+    await withConductor.app.close();
+  });
+
+  it('holds each Agent\'s process to 120 console tool calls a minute', async () => {
+    await integrationFiles();
+    const fake = fakeAgent();
+    const { app, headers } = await consoleWith(fake, { config: { agentsEnabled: true, mcpTools: allowed } });
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees[0] as { id: string };
+    await launchAt(app, headers, worktree.id);
+    const tools = fake.launches[0]!.tools!;
+    for (let call = 0; call < 120; call += 1) expect(await result(tools, 'get_worktree_status', { worktree_id: worktree.id })).toMatchObject({ ok: true });
+    expect(await result(tools, 'get_worktree_status', { worktree_id: worktree.id })).toMatchObject({ ok: false, error: { code: 'rate_limited' } });
     await app.close();
   });
 });

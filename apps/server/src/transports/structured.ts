@@ -145,9 +145,17 @@ export interface LineChannel {
  * replay overflowed) are resynced from the process, and `conversation` is the Conversation the
  * console last knew it on, for a protocol that does not say until a Turn starts.
  * `env` is the current profile's server read-view, not a holder launch environment. `role` is the
- * Agent's, on every process of it and every reattach to one.
+ * Agent's, on every process of it and every reattach to one, and `tools` the console's tools it
+ * may use.
  */
-export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string } };
+export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools };
+/**
+ * The console's tools an ordinary Agent may call, as the console decides them for that Agent: what
+ * the Agent is told of them (its own identifiers), the MCP descriptors of those it may call now,
+ * and a call's MCP result, which says when it was refused. A client whose protocol carries MCP
+ * serves them to its Agent beside `ask_user`.
+ */
+export type ConsoleTools = { instructions: string; list(): Json[]; call(name: string, args: unknown): Promise<Json> };
 /** A protocol client: it speaks one protocol over a channel and reports what it sees as events. */
 export type ProtocolClient = (channel: LineChannel, emit: (event: StructuredEvent) => void, context: ClientContext) => StructuredConnection;
 

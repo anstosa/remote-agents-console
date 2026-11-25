@@ -203,7 +203,8 @@ describe('settings catalog classification', () => {
     expect(appApply(['defaultAgent'])).toBe('live');
     expect(appApply(['integrations', 'realtime', 'enabled'])).toBe('live');
     expect(appApply(['proxy', 'trustedSourceIps'])).toBe('saved-only');
-    expect(appApply(['agents', 'enabled'])).toBe('saved-only');
+    expect(appApply(['agents', 'enabled'])).toBe('rac-restart');
+    expect(appApply(['mcp', 'tools', 'run_stack_action', 'agents'])).toBe('rac-restart');
     expect(appApply(['remoteServers', '0', 'name'])).toBe('rac-restart');
     expect(appApply(['remoteServers', '0', 'icon'])).toBe('rac-restart');
     expect(appApply(['integrations', 'enabled'])).toBe('rac-restart');

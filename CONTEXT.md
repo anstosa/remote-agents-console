@@ -122,7 +122,7 @@ One prompt and the Agent's complete response to it. What prompt history records;
 _Avoid_: Exchange, round, message pair
 
 **Conductor**:
-The one Agent that acts on the console itself, through the console's MCP server: it sends prompts to other Agents and hears back when their Turns end, spawns new Agents, keeps Notes of its own, and reacts to what it Watches. It lives in a directory Project the operator chooses, is always running, and is always Sandboxed; the Agents it spawns are Sandboxed Pi Agents unless the operator also lets it spawn Claude or Codex Agents. A role any kind could fill once the console can arm and confirm that kind's sandbox: Pi or Claude so far. No other Agent can act on the console.
+The one Agent that acts on the console itself, through the console's MCP server: it sends prompts to other Agents and hears back when their Turns end, spawns new Agents, keeps Notes of its own, and reacts to what it Watches. It lives in a directory Project the operator chooses, is always running, and is always Sandboxed; the Agents it spawns are Sandboxed Pi Agents unless the operator also lets it spawn Claude or Codex Agents. A role any kind could fill once the console can arm and confirm that kind's sandbox: Pi or Claude so far. Other Agents may use only the tools of the caller matrix's Agents column, on their own Place; only the Conductor acts across the console.
 _Avoid_: Foreman, Overseer, Supervisor (a process that keeps processes alive), orchestrator, Steward
 
 **Caller matrix**:
@@ -130,7 +130,7 @@ Which caller may use which of the console's tools: a cell per tool for each call
 _Avoid_: Scopes (for internal callers), permissions table, ceiling, deployment gates
 
 **Worker**:
-An Agent the Conductor spawned, with no access to the console of its own: a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
+An Agent the Conductor spawned, with no console token of its own (a structured Claude worker may use the Agents column's tools on its own Place, as any ordinary Agent may): a Sandboxed Pi Agent, or a Claude or Codex Agent where the operator enabled that kind, which runs under the operator's own configuration of it rather than the console's sandbox. The Conductor may close only its workers; it is their origin.
 _Avoid_: Child, sub-agent
 
 **Report**:

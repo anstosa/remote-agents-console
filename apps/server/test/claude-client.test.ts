@@ -622,6 +622,38 @@ describe('the Claude client', () => {
     expect(replies().at(-1)).toMatchObject({ subtype: 'error', request_id: 'q7' });
   });
 
+  // an Agent the operator lets use console tools gets them on its own server, decided by the console
+  it('serves the console\'s tools beside ask_user and answers their calls with what the console decided', async () => {
+    const calls: Array<[string, unknown]> = [];
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const stackStatus = { name: 'get_stack_status', description: 'Get stack status.', inputSchema: { type: 'object' } };
+    const tools = {
+      instructions: 'Your worktree_id is "fern".',
+      list: () => [stackStatus],
+      call: async (name: string, args: unknown) => { calls.push([name, args]); if (name === 'boom') throw new Error('down'); return { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true } }; }
+    };
+    const { claude, replies, sent } = await launched({ tools });
+    // the server's instructions tell the model its own identifiers
+    expect(sent.find(line => line.response?.response?.mcp_response?.result?.serverInfo !== undefined).response.response.mcp_response.result).toMatchObject({ serverInfo: { name: 'rac' }, instructions: 'Your worktree_id is "fern".' });
+    const rpc = (id: string, message: Record<string, unknown>) => claude({ type: 'control_request', request_id: id, request: { subtype: 'mcp_message', server_name: 'rac', message: { jsonrpc: '2.0', ...message } } });
+    const response = (id: string) => replies().find(reply => reply.request_id === id)?.response.mcp_response;
+    rpc('l1', { method: 'tools/list', id: 1 });
+    expect(response('l1').result.tools).toEqual([{ name: 'ask_user', description: askUser.description, inputSchema: askUser.parameters }, stackStatus]);
+    rpc('c1', { method: 'tools/call', id: 2, params: { name: 'get_stack_status', arguments: { worktree_id: 'fern' } } });
+    await vi.waitFor(() => expect(response('c1')).toEqual({ jsonrpc: '2.0', id: 2, result: { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true } } }));
+    // a call the console cannot run comes back as the tool's own error, not as a protocol failure
+    rpc('c2', { method: 'tools/call', id: 3, params: { name: 'boom' } });
+    await vi.waitFor(() => expect(response('c2')).toMatchObject({ id: 3, result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('could not run') }] } }));
+    expect(calls).toEqual([['get_stack_status', { worktree_id: 'fern' }], ['boom', {}]]);
+    expect(logged).toHaveBeenCalledTimes(1);
+    logged.mockRestore();
+
+    // the Conductor's operator server serves ask_user alone, whatever it is given
+    const conductor = claudeOverChannel({ role: 'conductor', tools });
+    conductor.claude({ type: 'control_request', request_id: 'l2', request: { subtype: 'mcp_message', server_name: 'operator', message: { method: 'tools/list', jsonrpc: '2.0', id: 1 } } });
+    expect(conductor.replies().at(-1).response.mcp_response.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['ask_user']);
+  });
+
   // `can_use_tool` as probe 6 recorded it, with `--permission-prompt-tool stdio`
   const permissionRequest = (id: string, input: Record<string, unknown>) => ({ type: 'control_request', request_id: id, request: { subtype: 'can_use_tool', tool_name: 'Bash', display_name: 'Bash', input, description: input.description, permission_suggestions: [{ type: 'addRules', rules: [{ toolName: 'Bash', ruleContent: input.command }], behavior: 'allow', destination: 'localSettings' }, { type: 'setMode', mode: 'acceptEdits', destination: 'session' }], blocked_path: '/work/project/install.sh', tool_use_id: `toolu_${id}` } });
 

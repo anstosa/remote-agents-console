@@ -177,3 +177,26 @@ test('keeps live dispatch available when note autosave fails', async ({ page }) 
   await expect(dialog.getByText('Unable to save', { exact: true })).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Note queued' })).toBeVisible();
 });
+
+// a Note the Conductor or an Agent wrote is marked with its writer until the operator saves it
+test('marks Notes the Conductor or an Agent wrote', async ({ page }) => {
+  const notes = [{ id: 'note-identifier-101', title: 'Plan', text: 'From the Conductor', source: 'conductor' }, { id: 'note-identifier-102', title: 'Findings', text: 'From an Agent', source: 'agent:agent-2' }, { id: 'note-identifier-103', title: 'Mine', text: 'From the operator' }];
+  await page.route('**/api/**', async route => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+    if (url.pathname === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [{ id: 'agent-1', sessionId: 'socket:$1', home: '/worktrees/cora', projectId: 'repo', worktreeId: 'cora', worktreeLabel: 'Cora', title: 'Ready' }], projects: [{ id: 'repo', label: 'Repo', available: true, worktrees: [{ id: 'cora', projectId: 'repo', label: 'Cora', path: '/worktrees/cora', main: true, detached: false, locked: false, available: true, pinned: true, order: 0, branch: 'main' }] }] } });
+    if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
+    if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'log-ticket' } });
+    if (url.pathname === '/api/agents/agent-1/saved-prompts') return route.fulfill({ json: { prompts: [] } });
+    if (url.pathname === '/api/worktrees/cora/notes') return route.fulfill({ json: { notes } });
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Notes (3)' }).click();
+  const row = (title: string) => page.locator('.note-menu-name', { hasText: title }).locator('..');
+  await expect(row('Plan').locator('.prompt-sender-chip')).toHaveText('Conductor');
+  await expect(row('Findings').locator('.prompt-sender-chip')).toHaveText('Agent');
+  await expect(row('Findings').locator('.prompt-sender-chip')).toHaveAttribute('title', 'An Agent wrote this Note; it is yours once you save it');
+  await expect(row('Mine').locator('.prompt-sender-chip')).toHaveCount(0);
+});
