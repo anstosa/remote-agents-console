@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { additiveTools, externalTools } from './annotations.js';
 import type { IntegrationPrincipal, IntegrationScope } from '../auth/index.js';
-import type { IntegrationTool, ToolRisk } from './catalog.js';
+import type { IntegrationTool } from './catalog.js';
+import type { ToolRisk } from './permissions.js';
 
 export type DeveloperResult = { ok: true; version: 'v2'; value: unknown } | { ok: false; version: 'v2'; error: { code: string; message: string; retryable: boolean } };
 export type DeveloperTool = IntegrationTool & {
+  // which callers this contract is served to; whether they may call it is the manifest's
   audiences: readonly ('conductor' | 'realtime')[];
   contractVersion?: 'v1' | 'v2';
   output: z.ZodTypeAny;

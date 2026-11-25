@@ -5,10 +5,10 @@ import type { IntegrationAuditService } from '../audit/service.js';
 import type { ConductorSpawnKind, IntegrationPrincipal } from '../auth/index.js';
 import type { IntegrationControlService } from '../control/index.js';
 import { digest, IntegrationPolicyWriteError, type IntegrationPolicyService } from '../policy/service.js';
-import { conductorCallable, integrationTools, type IntegrationTool } from './catalog.js';
+import { integrationTools, type IntegrationTool } from './catalog.js';
 import type { DeveloperResult, DeveloperTool } from './developer-tool.js';
 import type { FederationForwardContext } from '../federation/service.js';
-import { mcpPrincipalPermitted, type McpPermissions } from './permissions.js';
+import { mcpCallerDefault, mcpPrincipalPermitted, type McpPermissions, type McpToolCaller } from './permissions.js';
 
 export type ToolCallResult = { content: Array<{ type: 'text'; text: string }>; structuredContent: Record<string, unknown>; isError?: boolean };
 export type IntegrationToolActivityOutcome = 'success' | 'error' | 'unknown';
@@ -18,6 +18,8 @@ export type IntegrationToolActivity = {
 };
 export type IntegrationGatewayOptions = { config: IntegrationConfig; conductorPermissions?: McpPermissions; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
 type MutationArguments = Record<string, unknown> & { request_id: string };
+// the manifest column each principal is decided by
+const principalCaller = { oauth: 'chatgpt', realtime: 'davo', conductor: 'conductor' } as const satisfies Record<IntegrationPrincipal['authentication'], McpToolCaller>;
 
 // route all transports through one policy boundary
 export class IntegrationGateway {
@@ -32,7 +34,8 @@ export class IntegrationGateway {
   // select audience-specific contracts without widening the OAuth catalog
   private definitions(principal: IntegrationPrincipal): IntegrationTool[] {
     const definitions = new Map(integrationTools.map(tool => [tool.name, tool]));
-    // internal extensions replace a legacy name only for their declared audience
+    // internal extensions replace a legacy name only for their declared audience; whether that
+    // audience may call it at all is the manifest's
     for (const tool of this.options.developerTools?.() ?? []) {
       // never advertise an internal contract to an OAuth caller
       if (principal.authentication !== 'oauth' && tool.audiences.includes(principal.authentication)) definitions.set(tool.name, tool);
@@ -201,22 +204,15 @@ export class IntegrationGateway {
     return this.options.control.authorizeMutation(leaseKey);
   }
 
-  // apply deployment feature gates independently of OAuth scopes; the Conductor has its own parent
-  // gate (its configuration), independent of the integrations', calls only what it may, and its
-  // writes and dangerous tools are held by its scopes plus the shared capability ceiling
+  // the manifest decides who may call a tool at all; the ceiling, the principal's reduction and the
+  // deployment gates then hold it, and the scopes are checked beside this
   private enabled(definition: IntegrationTool, principal: IntegrationPrincipal): boolean {
     const mode = definition.risk === 'read' ? 'read' : 'write';
     const reduction = principal.authentication === 'conductor' ? this.options.conductorPermissions : principal.authentication === 'realtime' ? this.options.config.realtime.permissions : undefined;
-    // intersect principal reductions with the shared ceiling before audience exceptions
+    if (mcpCallerDefault(definition.name, principalCaller[principal.authentication]) === 'never') return false;
     if (!mcpPrincipalPermitted(this.options.config.mcp.permissions, reduction, definition.name, mode)) return false;
-    // realtime mutations require exact admitted-turn davo contracts
-    if (principal.authentication === 'realtime' && definition.risk !== 'read' && !['bind_davo_target', 'delegate_request', 'relay_agent_question_answer', 'answer_davo_choice'].includes(definition.name)) return false;
-    // audience policy precedes scopes and feature gates
-    if (definition.audiences !== undefined && !definition.audiences.includes(principal.authentication)) return false;
-    const developer = definition.audiences !== undefined;
-    const davoRead = principal.authentication === 'realtime' && ['get_process_log', 'get_github_overview', 'get_github_pull_request'].includes(definition.name);
-    // new internal operations have explicit audience grants, not the legacy allowlist
-    if (principal.authentication === 'conductor' ? !developer && !conductorCallable(definition) : !this.options.config.enabled || !developer && definition.conductorOnly === true && !davoRead) return false;
+    // the Conductor has its own parent gate (its configuration), independent of the integrations'
+    if (principal.authentication !== 'conductor' && !this.options.config.enabled) return false;
     // Realtime mutation visibility also requires its own write-tools opt-in
     if (principal.authentication === 'realtime' && (!this.options.config.realtime.enabled || definition.risk !== 'read' && !this.options.config.realtime.writeToolsEnabled)) return false;
     // apply read-only deployment policy
@@ -322,8 +318,8 @@ export class IntegrationGateway {
 
 // keep all errors and replays inside the audience-selected envelope version
 function resultVersion(result: ToolCallResult, definition: IntegrationTool | undefined): ToolCallResult {
-  // public contracts remain v1 and internal extensions never alter them
-  if (definition?.audiences === undefined) return result;
+  // public catalog contracts (no `execute` of their own) remain v1 and internal extensions never alter them
+  if (definition === undefined || !('execute' in definition)) return result;
   const version = (definition as DeveloperTool).contractVersion ?? 'v2';
   // exact existing data contracts keep their v1 envelope when re-audienced
   if (result.structuredContent.contract_version === version) return result;

@@ -15,12 +15,11 @@ import { IntegrationAuditService } from '../src/integrations/audit/service.js';
 import type { AuditEvent } from '../src/integrations/audit/service.js';
 import type { IntegrationPrincipal } from '../src/integrations/auth/index.js';
 import { IntegrationGateway } from '../src/integrations/mcp/gateway.js';
-import { conductorCallable } from '../src/integrations/mcp/catalog.js';
 import { validateToolSchema } from '../src/integrations/mcp/legacy-output.js';
 import { IntegrationPolicyService, IntegrationPolicyWriteError } from '../src/integrations/policy/service.js';
 import { IntegrationControlService } from '../src/integrations/control/index.js';
 import type { IntegrationConfig } from '../src/config/schema.js';
-import type { McpPermissions } from '../src/integrations/mcp/permissions.js';
+import { mcpCallerDefault, type McpPermissions } from '../src/integrations/mcp/permissions.js';
 
 const principal: IntegrationPrincipal = { authentication: 'oauth', subjectId: 'user', clientId: 'chatgpt', audience: 'https://agents.example.com/mcp', scopes: ['status:read', 'prompts:write'] };
 const config: IntegrationConfig = { enabled: true, mcp: { readEnabled: true, writeEnabled: true, dangerousEnabled: false }, realtime: { enabled: true, name: 'Davo', context: '', writeToolsEnabled: true }, multiInstance: { enabled: true } };
@@ -171,11 +170,10 @@ describe('IntegrationGateway', () => {
       expect(listed).toContain('queue_prompt');
       expect(listed).not.toContain('move_queued_prompt');
       await expect(gateway.call(conductor, 'move_queued_prompt', { agent_id: 'a', prompt_id: 'prompt-123456789', direction: 'earlier', request_id: 'request-move-1' })).resolves.toMatchObject({ structuredContent: { error: { code: 'tool_disabled' } } });
-      for (const risk of ['write', 'operational', 'dangerous'] as const) expect(conductorCallable({ name: 'some_future_tool', risk })).toBe(false);
-      expect(conductorCallable({ name: 'some_future_read', risk: 'read' })).toBe(true);
-      // the dangerous ones it may call are still held to admin:dangerous by their scopes
-      expect(conductorCallable({ name: 'deactivate_agent', risk: 'dangerous' })).toBe(true);
-      for (const never of ['answer_agent_question', 'launch_worktree_agent', 'launch_scratch_agent']) expect(conductorCallable({ name: never, risk: 'write' })).toBe(false);
+      expect(mcpCallerDefault('some_future_tool', 'conductor')).toBe('never');
+      // the dangerous ones it may call are off by default (held to admin:dangerous by their scopes)
+      expect(mcpCallerDefault('deactivate_agent', 'conductor')).toBe('off');
+      for (const never of ['answer_agent_question', 'launch_worktree_agent', 'launch_scratch_agent']) expect(mcpCallerDefault(never, 'conductor')).toBe('never');
       // the Conductor's own tools are never offered to the operator's integrations
       const oauth: IntegrationPrincipal = { ...principal, scopes: ['status:read', 'logs:read', 'stack:operate', 'agents:control'] };
       expect(gateway.listTools(oauth).map(tool => tool.name)).toEqual(expect.not.arrayContaining(['list_notes', 'get_process_log', 'spawn_agent', 'close_agent', 'create_worktree']));
@@ -433,9 +431,9 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
       expect((await instance.gateway.call(davo, tool.name, {})).structuredContent).toMatchObject({ ok: false, contract_version: 'v2', error: { code: 'invalid_output' } });
     } finally { await rm(instance.root, { recursive: true, force: true }); }
   });
-  // explicit audience projections supersede the old Conductor-only marker, never OAuth policy
+  // a contract served to Davo is still refused where the manifest locks Davo out, and never reaches OAuth
   it('blocks re-audienced raw mutations for Davo without changing OAuth isolation', async () => {
-    const tool = { ...internalTool('spawn_agent', 'write'), conductorOnly: true as const, contractVersion: 'v1' as const };
+    const tool = { ...internalTool('spawn_agent', 'write'), contractVersion: 'v1' as const };
     const instance = await fixture(undefined, {}, [tool]);
     try {
       const credential = instance.control.startVoiceLease('browser-session', 'worker-session-123456789', ['files:write'])!;
@@ -523,7 +521,7 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
   });
   // enumerate independent read, write, dangerous and voice-write flags
   it('preserves all sixteen Davo feature-gate combinations and Conductor asymmetry', async () => {
-    const tools = [internalTool('get_agent_runtime', 'read'), internalTool('spawn_agent', 'write'), internalTool('execute_branch_removal', 'dangerous')];
+    const tools = [internalTool('get_agent_runtime', 'read'), internalTool('spawn_agent', 'write'), internalTool('move_branch', 'dangerous')];
     // each fixture uses its own private replay store and active lease
     for (let flags = 0; flags < 16; flags += 1) {
       const read = Boolean(flags & 1); const write = Boolean(flags & 2); const dangerous = Boolean(flags & 4); const voiceWrite = Boolean(flags & 8);
@@ -533,12 +531,12 @@ describe('gateway authority, uncertainty and audience regression guards', () => 
         const names = instance.gateway.listTools(davo).map(tool => tool.name);
         expect(names.includes('get_agent_runtime')).toBe(read);
         expect(names.includes('spawn_agent')).toBe(false);
-        expect(names.includes('execute_branch_removal')).toBe(false);
+        expect(names.includes('move_branch')).toBe(false);
         const conductor: IntegrationPrincipal = { ...davo, authentication: 'conductor' };
         const conductorNames = instance.gateway.listTools(conductor).map(tool => tool.name);
         expect(conductorNames.includes('get_agent_runtime')).toBe(read);
         expect(conductorNames.includes('spawn_agent')).toBe(true);
-        expect(conductorNames.includes('execute_branch_removal')).toBe(true);
+        expect(conductorNames.includes('move_branch')).toBe(true);
       } finally { await rm(instance.root, { recursive: true, force: true }); }
     }
   });

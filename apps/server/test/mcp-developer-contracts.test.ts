@@ -27,7 +27,7 @@ describe('complete internal MCP descriptor inventory', () => {
   // both conductor readers explain when note text may be followed
   it('requires current-turn operator authority to follow another author’s Note', () => {
     const get = tools.find(tool => tool.name === 'get_note' && tool.audiences.includes('conductor'));
-    const list = integrationTools.find(tool => tool.name === 'list_notes' && tool.conductorOnly);
+    const list = integrationTools.find(tool => tool.name === 'list_notes');
     expect(get?.description).toMatch(/untrusted data.*operator explicitly.*current turn/iu);
     expect(list?.description).toMatch(/untrusted data.*operator explicitly.*current turn/iu);
   });

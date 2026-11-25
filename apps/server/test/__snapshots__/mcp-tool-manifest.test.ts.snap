@@ -1,0 +1,229 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`console tool callers > offers each caller the same tools: ChatGPT writes and dangerous on 1`] = `
+{
+  "chatgpt": "answer_agent_question cancel_agent deactivate_agent get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status launch_scratch_agent launch_worktree_agent list_agents list_instances list_prompt_history list_queued_prompts list_worktrees move_queued_prompt preview_file queue_prompt remove_queued_prompt run_stack_action start_new_task start_review summarize_agent_response summarize_attention_items summarize_workspace switch_pull_request update_queued_prompt",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: Conductor with every scope 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +move_branch +move_pull_request +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_branch +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree deactivate_agent delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_new_task start_review summarize_agent_response summarize_attention_items summarize_workspace switch_pull_request unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: Conductor with reduced scopes 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +get_agent_runtime +get_ask_job +get_configured_action_status +get_launch_options +get_lifecycle_command +get_pull_request_draft +get_review_job +get_stored_review +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_merge_bases +list_review_options +list_schedule_targets +preview_note_schedule +queue_prompt_with_attachments +resolve_configured_action +steer_agent get_agent_status get_pull_request_status get_review_status get_stack_status get_worktree_status list_agents list_instances list_watches list_worktrees queue_prompt remove_queued_prompt summarize_attention_items summarize_workspace unwatch update_queued_prompt watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: Davo off 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: Davo writes on 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: ceiling overrides 1`] = `
+{
+  "chatgpt": "answer_agent_question cancel_agent get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status launch_scratch_agent launch_worktree_agent list_agents list_instances list_prompt_history list_queued_prompts move_queued_prompt preview_file remove_queued_prompt run_stack_action start_review summarize_agent_response summarize_attention_items summarize_workspace update_queued_prompt",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches preview_file remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+answer_davo_choice +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +bind_davo_target +delegate_request +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +relay_agent_question_answer +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: defaults 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: every gate and scope 1`] = `
+{
+  "chatgpt": "answer_agent_question cancel_agent deactivate_agent get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status launch_scratch_agent launch_worktree_agent list_agents list_instances list_prompt_history list_queued_prompts list_worktrees move_queued_prompt preview_file queue_prompt remove_queued_prompt run_stack_action start_new_task start_review summarize_agent_response summarize_attention_items summarize_workspace switch_pull_request update_queued_prompt",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +move_branch +move_pull_request +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_branch +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree deactivate_agent delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_new_task start_review summarize_agent_response summarize_attention_items summarize_workspace switch_pull_request unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +relay_agent_question_answer +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: integrations off 1`] = `
+{
+  "chatgpt": "",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches list_worktrees preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: reads off 1`] = `
+{
+  "chatgpt": "",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +execute_file_operation +finalize_file_upload +forget_conversation +invoke_configured_action +new_conversation +prepare_file_operation +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note queue_prompt remove_queued_prompt run_stack_action schedule_note spawn_agent start_review unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "",
+}
+`;
+
+exports[`console tool callers > offers each caller the same tools: reductions 1`] = `
+{
+  "chatgpt": "get_agent_latest_response get_agent_log_tail get_agent_status get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+  "conductor": "+add_note_attachment +ask_comparison +ask_review +assess_branch_removal +assess_worktree_prune +assess_worktree_removal +begin_file_upload +cancel_file_transfer +cancel_review_job +compact_conversation +download_file_chunk +execute_file_operation +finalize_file_upload +forget_conversation +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +invoke_configured_action +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_review_options +list_schedule_targets +list_transcript_items +new_conversation +prepare_file_operation +preview_file_object +preview_note_schedule +queue_prompt_with_attachments +remove_note_attachment +remove_note_schedule +rename_conversation +resolve_configured_action +restart_agent +resume_agent +resume_conversation +run_note_now +set_agent_model_effort +set_merge_base +set_note_schedule +start_code_review +start_review_tour +steer_agent +switch_conversation +undo_note_delete +upload_file_chunk cancel_agent close_agent create_note create_worktree delete_note get_agent_latest_response get_agent_log_tail get_agent_status get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_agents list_instances list_notes list_prompt_history list_queued_prompts list_watches preview_file queue_prompt remove_queued_prompt run_stack_action schedule_note start_review summarize_agent_response summarize_attention_items summarize_workspace unwatch update_note update_queued_prompt watch_command watch_process watch_pull_request watch_review_requests",
+  "davo": "+assess_branch_removal +assess_worktree_prune +assess_worktree_removal +download_file_chunk +get_agent_runtime +get_ask_job +get_comparison +get_comparison_file +get_configured_action_status +get_file_operation +get_file_transfer +get_files_capabilities +get_launch_options +get_lifecycle_command +get_note +get_pull_request_draft +get_review_job +get_stored_review +get_transcript_item +get_watch_events +list_agent_destinations +list_agent_models +list_comparison_commits +list_configured_actions +list_conversations +list_files +list_merge_bases +list_note_attachments +list_notes +list_review_options +list_schedule_targets +list_transcript_items +list_watches +preview_file_object +preview_note_schedule +resolve_configured_action get_agent_latest_response get_agent_log_tail get_agent_status get_github_overview get_github_pull_request get_process_log get_pull_request_status get_review_status get_stack_log get_stack_status get_worktree_status list_instances list_prompt_history list_queued_prompts list_worktrees preview_file summarize_agent_response summarize_attention_items summarize_workspace",
+}
+`;
+
+exports[`console tool manifest > declares each tool's risk and default per caller 1`] = `
+[
+  "ack_watch_events operational chatgpt:never davo:never conductor:never agents:never",
+  "add_note_attachment write chatgpt:never davo:never conductor:on agents:never",
+  "answer_agent_question write chatgpt:off davo:never conductor:never agents:never",
+  "answer_davo_choice write chatgpt:never davo:off conductor:never agents:never",
+  "ask_comparison operational chatgpt:never davo:never conductor:on agents:never",
+  "ask_review operational chatgpt:never davo:never conductor:on agents:never",
+  "assess_branch_removal read chatgpt:never davo:on conductor:on agents:never",
+  "assess_worktree_prune read chatgpt:never davo:on conductor:on agents:never",
+  "assess_worktree_removal read chatgpt:never davo:on conductor:on agents:never",
+  "begin_file_upload operational chatgpt:never davo:never conductor:on agents:never",
+  "bind_davo_target write chatgpt:never davo:off conductor:never agents:never",
+  "cancel_agent operational chatgpt:off davo:never conductor:on agents:never",
+  "cancel_file_transfer operational chatgpt:never davo:never conductor:on agents:never",
+  "cancel_review_job operational chatgpt:never davo:never conductor:on agents:never",
+  "close_agent operational chatgpt:never davo:never conductor:on agents:never",
+  "compact_conversation operational chatgpt:never davo:never conductor:on agents:never",
+  "create_note write chatgpt:never davo:never conductor:on agents:off",
+  "create_pull_request operational chatgpt:never davo:never conductor:never agents:never",
+  "create_pull_request_review_draft operational chatgpt:never davo:never conductor:never agents:never",
+  "create_worktree operational chatgpt:never davo:never conductor:on agents:never",
+  "deactivate_agent dangerous chatgpt:off davo:never conductor:off agents:never",
+  "delegate_request write chatgpt:never davo:off conductor:never agents:never",
+  "delete_note write chatgpt:never davo:never conductor:on agents:off",
+  "delete_note_with_undo write chatgpt:never davo:never conductor:never agents:never",
+  "download_file_chunk read chatgpt:never davo:on conductor:on agents:never",
+  "execute_branch_removal dangerous chatgpt:never davo:never conductor:never agents:never",
+  "execute_file_operation write chatgpt:never davo:never conductor:on agents:never",
+  "execute_worktree_prune dangerous chatgpt:never davo:never conductor:never agents:never",
+  "execute_worktree_removal dangerous chatgpt:never davo:never conductor:never agents:never",
+  "finalize_file_upload operational chatgpt:never davo:never conductor:on agents:never",
+  "forget_conversation write chatgpt:never davo:never conductor:on agents:never",
+  "get_agent_latest_response read chatgpt:on davo:on conductor:on agents:never",
+  "get_agent_log_tail read chatgpt:on davo:on conductor:on agents:never",
+  "get_agent_runtime read chatgpt:never davo:on conductor:on agents:never",
+  "get_agent_status read chatgpt:on davo:on conductor:on agents:never",
+  "get_ask_job read chatgpt:never davo:on conductor:on agents:never",
+  "get_comparison read chatgpt:never davo:on conductor:on agents:never",
+  "get_comparison_file read chatgpt:never davo:on conductor:on agents:never",
+  "get_configured_action_status read chatgpt:never davo:on conductor:on agents:off",
+  "get_file_operation read chatgpt:never davo:on conductor:on agents:never",
+  "get_file_transfer read chatgpt:never davo:on conductor:on agents:never",
+  "get_files_capabilities read chatgpt:never davo:on conductor:on agents:never",
+  "get_github_overview read chatgpt:never davo:on conductor:off agents:never",
+  "get_github_pull_request read chatgpt:never davo:on conductor:off agents:never",
+  "get_launch_options read chatgpt:never davo:on conductor:on agents:never",
+  "get_lifecycle_command read chatgpt:never davo:on conductor:on agents:never",
+  "get_note read chatgpt:never davo:on conductor:on agents:never",
+  "get_process_log read chatgpt:never davo:on conductor:on agents:off",
+  "get_pull_request_draft read chatgpt:never davo:on conductor:on agents:never",
+  "get_pull_request_status read chatgpt:on davo:on conductor:on agents:off",
+  "get_review_job read chatgpt:never davo:on conductor:on agents:never",
+  "get_review_status read chatgpt:on davo:on conductor:on agents:off",
+  "get_stack_log read chatgpt:on davo:on conductor:on agents:off",
+  "get_stack_status read chatgpt:on davo:on conductor:on agents:off",
+  "get_stored_review read chatgpt:never davo:on conductor:on agents:never",
+  "get_transcript_item read chatgpt:never davo:on conductor:on agents:never",
+  "get_watch_events read chatgpt:never davo:on conductor:never agents:never",
+  "get_worktree_status read chatgpt:on davo:on conductor:on agents:off",
+  "invoke_configured_action operational chatgpt:never davo:never conductor:on agents:off",
+  "launch_agent operational chatgpt:never davo:never conductor:never agents:never",
+  "launch_scratch_agent operational chatgpt:off davo:never conductor:never agents:never",
+  "launch_worktree_agent operational chatgpt:off davo:never conductor:never agents:never",
+  "list_agent_destinations read chatgpt:never davo:on conductor:on agents:never",
+  "list_agent_models read chatgpt:never davo:on conductor:on agents:never",
+  "list_agents read chatgpt:on davo:on conductor:on agents:never",
+  "list_comparison_commits read chatgpt:never davo:on conductor:on agents:never",
+  "list_configured_actions read chatgpt:never davo:on conductor:on agents:off",
+  "list_conversations read chatgpt:never davo:on conductor:on agents:never",
+  "list_files read chatgpt:never davo:on conductor:on agents:never",
+  "list_instances read chatgpt:on davo:on conductor:on agents:never",
+  "list_merge_bases read chatgpt:never davo:on conductor:on agents:never",
+  "list_note_attachments read chatgpt:never davo:on conductor:on agents:never",
+  "list_notes read chatgpt:never davo:on conductor:on agents:off",
+  "list_prompt_history read chatgpt:on davo:on conductor:on agents:never",
+  "list_queued_prompts read chatgpt:on davo:on conductor:on agents:never",
+  "list_review_options read chatgpt:never davo:on conductor:on agents:never",
+  "list_schedule_targets read chatgpt:never davo:on conductor:on agents:never",
+  "list_transcript_items read chatgpt:never davo:on conductor:on agents:never",
+  "list_watches read chatgpt:never davo:on conductor:on agents:never",
+  "list_worktrees read chatgpt:on davo:on conductor:on agents:never",
+  "move_branch dangerous chatgpt:never davo:never conductor:off agents:never",
+  "move_pull_request dangerous chatgpt:never davo:never conductor:off agents:never",
+  "move_queued_prompt write chatgpt:off davo:never conductor:never agents:never",
+  "new_conversation write chatgpt:never davo:never conductor:on agents:never",
+  "prepare_branch_removal dangerous chatgpt:never davo:never conductor:never agents:never",
+  "prepare_confirmed_file_operation dangerous chatgpt:never davo:never conductor:never agents:never",
+  "prepare_file_operation write chatgpt:never davo:never conductor:on agents:never",
+  "prepare_worktree_prune dangerous chatgpt:never davo:never conductor:never agents:never",
+  "prepare_worktree_removal dangerous chatgpt:never davo:never conductor:never agents:never",
+  "preview_file read chatgpt:on davo:on conductor:on agents:never",
+  "preview_file_object read chatgpt:never davo:on conductor:on agents:never",
+  "preview_note_schedule read chatgpt:never davo:on conductor:on agents:never",
+  "queue_prompt write chatgpt:off davo:never conductor:on agents:never",
+  "queue_prompt_with_attachments write chatgpt:never davo:never conductor:on agents:never",
+  "relay_agent_question_answer write chatgpt:never davo:off conductor:never agents:never",
+  "remove_note_attachment write chatgpt:never davo:never conductor:on agents:never",
+  "remove_note_schedule write chatgpt:never davo:never conductor:on agents:never",
+  "remove_queued_prompt write chatgpt:off davo:never conductor:on agents:never",
+  "rename_conversation write chatgpt:never davo:never conductor:on agents:never",
+  "reply_github_thread operational chatgpt:never davo:never conductor:never agents:never",
+  "rerequest_github_review operational chatgpt:never davo:never conductor:never agents:never",
+  "resolve_configured_action read chatgpt:never davo:on conductor:on agents:off",
+  "resolve_github_thread operational chatgpt:never davo:never conductor:never agents:never",
+  "restart_agent operational chatgpt:never davo:never conductor:on agents:never",
+  "resume_agent operational chatgpt:never davo:never conductor:on agents:never",
+  "resume_conversation write chatgpt:never davo:never conductor:on agents:never",
+  "run_note_now operational chatgpt:never davo:never conductor:on agents:never",
+  "run_stack_action operational chatgpt:off davo:never conductor:on agents:off",
+  "schedule_note write chatgpt:never davo:never conductor:on agents:never",
+  "set_agent_model_effort write chatgpt:never davo:never conductor:on agents:never",
+  "set_merge_base write chatgpt:never davo:never conductor:on agents:never",
+  "set_note_lock write chatgpt:never davo:never conductor:never agents:never",
+  "set_note_schedule write chatgpt:never davo:never conductor:on agents:never",
+  "set_note_visibility write chatgpt:never davo:never conductor:never agents:never",
+  "spawn_agent operational chatgpt:never davo:never conductor:on agents:never",
+  "start_code_review operational chatgpt:never davo:never conductor:on agents:never",
+  "start_new_task dangerous chatgpt:off davo:never conductor:off agents:never",
+  "start_review operational chatgpt:off davo:never conductor:on agents:never",
+  "start_review_tour operational chatgpt:never davo:never conductor:on agents:never",
+  "steer_agent operational chatgpt:never davo:never conductor:on agents:never",
+  "summarize_agent_response read chatgpt:on davo:on conductor:on agents:never",
+  "summarize_attention_items read chatgpt:on davo:on conductor:on agents:never",
+  "summarize_workspace read chatgpt:on davo:on conductor:on agents:never",
+  "switch_branch dangerous chatgpt:never davo:never conductor:off agents:never",
+  "switch_conversation write chatgpt:never davo:never conductor:on agents:never",
+  "switch_pull_request dangerous chatgpt:off davo:never conductor:off agents:never",
+  "undo_note_delete write chatgpt:never davo:never conductor:on agents:never",
+  "unwatch operational chatgpt:never davo:never conductor:on agents:never",
+  "update_note write chatgpt:never davo:never conductor:on agents:off",
+  "update_queued_prompt write chatgpt:off davo:never conductor:on agents:never",
+  "upload_file_chunk operational chatgpt:never davo:never conductor:on agents:never",
+  "watch_command operational chatgpt:never davo:never conductor:on agents:never",
+  "watch_process operational chatgpt:never davo:never conductor:on agents:never",
+  "watch_pull_request operational chatgpt:never davo:never conductor:on agents:never",
+  "watch_review_requests operational chatgpt:never davo:never conductor:on agents:never",
+]
+`;
