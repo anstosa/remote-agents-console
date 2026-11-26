@@ -7,8 +7,8 @@ type Transcript = { items: unknown[]; earlier?: number; status?: { extension: st
 // stub a console whose one Worktree runs a Pi Agent, serving `transcript` and each item in `full`
 // (`lifecycle` the Agent's process state; `resumed` hears each Resume)
 // (`queued` and `history` are its prompts, `spawnedBy` the Conductor that spawned it)
-// (`watches` makes it the Conductor, keeping those Watches until each is removed)
-async function mockPi(page: Page, transcript: Transcript, { attention = 'finished', full = {}, lifecycle = 'live', resumed = () => {}, queued = [], history = [], spawnedBy, watches }: { attention?: 'working' | 'finished'; full?: Record<string, unknown>; lifecycle?: 'live' | 'exited'; resumed?: () => void; queued?: unknown[]; history?: unknown[]; spawnedBy?: string; watches?: Array<{ id: string }> } = {}) {
+// (`watches` makes it the Conductor, keeping those Watches until each is removed; `background` its background tasks)
+async function mockPi(page: Page, transcript: Transcript, { attention = 'finished', full = {}, lifecycle = 'live', resumed = () => {}, queued = [], history = [], spawnedBy, watches, background }: { attention?: 'working' | 'finished'; full?: Record<string, unknown>; lifecycle?: 'live' | 'exited'; resumed?: () => void; queued?: unknown[]; history?: unknown[]; spawnedBy?: string; watches?: Array<{ id: string }>; background?: unknown[] } = {}) {
   const requested: string[] = [];
   await page.route('**/api/**', route => {
     const request = route.request();
@@ -16,7 +16,7 @@ async function mockPi(page: Page, transcript: Transcript, { attention = 'finishe
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') {
       const worktree = { id: 'cora', projectId: 'app', label: 'Cora', path: '/worktrees/cora', main: false, detached: false, locked: false, branch: 'cora', available: true, pinned: true, order: 0 };
-      const agent = { id: 'agent-1', transport: 'structured', panel: 'transcript', home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: '', branch: 'cora', kind: 'pi', attention, ...(spawnedBy === undefined ? {} : { spawnedBy }), structured: { lifecycle, revision: 4, ...(watches === undefined ? {} : { role: 'conductor' }) }, queuedPromptCount: queued.length, ...(watches === undefined || watches.length === 0 ? {} : { watches }) };
+      const agent = { id: 'agent-1', transport: 'structured', panel: 'transcript', home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: '', branch: 'cora', kind: 'pi', attention, ...(spawnedBy === undefined ? {} : { spawnedBy }), structured: { lifecycle, revision: 4, ...(watches === undefined ? {} : { role: 'conductor' }), ...(background === undefined ? {} : { background }) }, queuedPromptCount: queued.length, ...(watches === undefined || watches.length === 0 ? {} : { watches }) };
       return route.fulfill({ json: { generation: 1, agents: [agent], projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }] } });
     }
     if (url.pathname === '/api/agents/agent-1/transcript') {
@@ -190,6 +190,27 @@ test('a status line above the composer shows the extension status, context and c
   const statusBox = (await status.boundingBox())!;
   const promptBox = (await panel.getByRole('region', { name: 'Prompt composer' }).boundingBox())!;
   expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(promptBox.y + 1);
+});
+
+test('background tasks show as work after the Turn ends, counted by kind in the status line, which lists them', async ({ page }) => {
+  await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Start them' }, { id: 'e1', kind: 'settled', outcome: 'done', toolCalls: 2 }], status: { extension: [], contextPercent: 12 } }, { background: [
+    { id: 'a1', kind: 'agent', description: 'Count to three', agentType: 'general-purpose' },
+    { id: 'b1', kind: 'shell', description: 'Sleep 15 seconds then echo hi' },
+    { id: 'b2', kind: 'shell', description: 'Run the dev server' }
+  ] });
+  await page.goto('/');
+  await expect(page.getByRole('tab', { name: /^Cora — / })).toHaveClass(/status-working/u);
+  const panel = page.locator('.log-split > .log-output');
+  await expect(panel.locator('.agent-state-pill')).toHaveText('Background');
+  const status = panel.getByRole('status', { name: 'Status line' });
+  await expect(status).toHaveText('bg 1 agent · 2 shellsctx 12%');
+  // the Turn's group is not live: the Agent itself waits for a prompt
+  await expect(log(page).locator('.transcript-group.live')).toHaveCount(0);
+  await status.getByRole('button', { name: 'bg 1 agent · 2 shells' }).click();
+  const list = page.getByRole('dialog', { name: 'Background tasks' });
+  await expect(list.locator('.watch-row')).toHaveText(['Count to threeAgent · general-purpose', 'Sleep 15 seconds then echo hiShell command', 'Run the dev serverShell command']);
+  await page.keyboard.press('Escape');
+  await expect(list).toHaveCount(0);
 });
 
 test('a long transcript starts with Load earlier, which reads more of it', async ({ page }) => {

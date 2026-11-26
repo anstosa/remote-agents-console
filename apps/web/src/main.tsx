@@ -79,6 +79,7 @@ import { GithubPanel, type GithubFocus, type GithubPanelView, type OpenWorktree,
 import { normalizeGithubRepository, type GithubNewWorktreeContext } from './github-client.js';
 import { CodeLoading } from './code-panel/loading.js';
 import { ModelChip, type AgentModel } from './model-picker.js';
+import { BackgroundTasksButton, type BackgroundTask } from './background-tasks.js';
 import { WatchesButton, type WatchSummary } from './watches-button.js';
 import { commitAgentUpdateFingerprint, commitRacUpdateFingerprint, reserveAgentUpdateFingerprint, reserveRacUpdateFingerprint, releaseUpdateFingerprint, clearAgentUpdateFingerprint, clearRacUpdateFingerprint, type UpdateFingerprintReservation } from './notification-fingerprints.js';
 import { captureNotificationInventory, closeNotificationEvent, displayNotificationEvent, disposeNotificationCoordinator, isBrowserNotificationEvent, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, type CapturedNotificationInventory } from './notification-coordinator.js';
@@ -331,7 +332,8 @@ function placeTabState(agents: readonly Agent[]): { state: AgentState; unread: b
   const states = agents.map(agentState);
   if (states.includes('action-required')) return { state: 'action-required', unread: false };
   if (agents.some(agent => agent.unread === true)) return { state: 'prompt-done', unread: true };
-  if (states.includes('working')) return { state: 'working', unread: false };
+  // background tasks show as work, though the Agent's Turn has ended
+  if (states.includes('working') || agents.some(agent => agent.structured?.background !== undefined)) return { state: 'working', unread: false };
   return { state: states.length === 0 ? 'closed' : 'prompt-done', unread: false };
 }
 // draft-only replies on the dashboard's agent payload
@@ -9288,6 +9290,7 @@ function agentPanelState(agent: Agent, starting: boolean): AgentPanelState {
   if (state === 'action-required') return { label: 'Needs answer', tone: 'needs-answer' };
   if (state === 'working') return { label: 'Working', tone: 'working' };
   if (agent.structured?.compacting === true) return { label: 'Compacting', tone: 'working' };
+  if (agent.structured?.background !== undefined) return { label: 'Background', tone: 'working' };
   return agent.unread === true ? { label: 'Done', tone: 'done' } : { label: 'Idle', tone: 'idle' };
 }
 
@@ -9325,7 +9328,7 @@ function AgentPanelTitle({ kind, sandboxed, title, switcher, state, connection =
 // A structured Agent's process state (`revision` changes with its transcript). `questions` are
 // every open question (the first is the Agent's `question`), `steers` the steers its process holds
 // not yet taken, and `draft` text it offers for an empty composer
-type StructuredAgentState = { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true };
+type StructuredAgentState = { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
 // A tool call as the transcript lists it: one result (a short line, an edit's diff, or a command's
 // last lines with their count). Its full output and a script's source are read when it is opened.
 type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
@@ -9438,7 +9441,8 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
     setLimit(limit + transcriptPageSize);
   };
   const status = current?.status;
-  const showStatus = status !== undefined && (status.extension.length > 0 || status.cost !== undefined || status.contextPercent !== undefined || status.contextTokens !== undefined);
+  const background = agent.structured?.background;
+  const showStatus = background !== undefined || status !== undefined && (status.extension.length > 0 || status.cost !== undefined || status.contextPercent !== undefined || status.contextTokens !== undefined);
   return <div className="structured-transcript">
     <div ref={log} className="transcript-log" role="log" aria-label="Transcript" style={{ fontSize }} onScroll={event => {
       // only scrolling up stops following: the scroll event from re-pinning to the bottom can arrive
@@ -9473,9 +9477,10 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
       {state?.lifecycle === 'failed' && <div className="transcript-failure" role="alert"><p>{state.reason ?? 'The agent failed to start.'}</p>{current?.stderr !== undefined && current.stderr !== '' && <pre>{current.stderr}</pre>}</div>}
     </div>
     {showStatus && <div className="transcript-statusline" role="status" aria-label="Status line">
-      {status.extension.map((text, index) => <span key={index} className="transcript-extension-status">{text}</span>)}
-      {(status.contextPercent !== undefined || status.contextTokens !== undefined) && <span>ctx {[status.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ')}</span>}
-      {status.cost !== undefined && <span>{transcriptCost(status.cost)}</span>}
+      {status?.extension.map((text, index) => <span key={index} className="transcript-extension-status">{text}</span>)}
+      {background !== undefined && <BackgroundTasksButton tasks={background} />}
+      {status !== undefined && (status.contextPercent !== undefined || status.contextTokens !== undefined) && <span>ctx {[status.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ')}</span>}
+      {status?.cost !== undefined && <span>{transcriptCost(status.cost)}</span>}
     </div>}
   </div>;
 }

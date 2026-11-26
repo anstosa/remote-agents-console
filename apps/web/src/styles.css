@@ -440,6 +440,9 @@ html.software-keyboard-open .tabs { display: none; }
 .transcript-children { margin-left: 1.2rem; }
 .transcript-statusline { display: flex; gap: .6rem; overflow: hidden; padding: .2rem .75rem; border-top: 1px solid var(--surface-0); background: var(--mantle); color: var(--overlay-1); font-size: .68rem; white-space: nowrap; }
 .transcript-extension-status { color: var(--green); }
+/* the count of background tasks, opening their list */
+.transcript-background { padding: 0; border: 0; border-bottom: 1px dotted currentColor; background: transparent; color: var(--peach); font: inherit; cursor: pointer; }
+.transcript-background:hover, .transcript-background.active { color: var(--text); }
 /* the model chip in a structured Agent's header, and its picker of Allowed models */
 .model-chip-control, .watches-control { position: relative; display: inline-flex; min-width: 0; }
 .model-chip, .watches-chip { display: inline-flex; min-width: 0; max-width: 14rem; height: 1.25rem; align-items: center; gap: .3rem; padding: 0 .5rem; overflow: hidden; border: 1px solid var(--surface-1); border-radius: 999px; background: transparent; color: var(--subtext-0); font: 650 .62rem var(--font-mono); text-overflow: ellipsis; white-space: nowrap; }
