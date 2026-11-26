@@ -69,7 +69,8 @@ describe('new task', () => {
           expect(shellIndex).toBeGreaterThan(0);
           output = execFileSync(shell!, args.slice(shellIndex + 1), {
             cwd: path,
-            env: { HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, '.config'), PATH: '/usr/bin:/bin', TERM: 'dumb' },
+            // Homebrew's mise activates itself in every fish through fish's vendor_conf.d, adding its shims to PATH
+            env: { HOME: home, ZDOTDIR: home, XDG_CONFIG_HOME: join(home, '.config'), PATH: '/usr/bin:/bin', TERM: 'dumb', MISE_FISH_AUTO_ACTIVATE: '0' },
             input: `printf 'resumed:%s\\n' ${absentCommand}\nexit\n`,
             encoding: 'utf8', stdio: ['pipe', 'pipe', 'ignore'], timeout: 5_000
           });

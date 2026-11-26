@@ -112,7 +112,9 @@ describe('configured agent probes', () => {
   it('times out a command whose descendant keeps its output pipe open', async () => {
     const location = await nativeLocation('rac-agent-update-probe-pipe-');
     const startedAt = Date.now();
-    const result = await runConfiguredAgentProbe(location, '/bin/sleep 5 & printf done', 100);
+    // the inner deadline leaves room for a login shell's startup (~90ms on a desktop host), so
+    // `printf` runs and the outer deadline is what ends the wait on the still-open pipe
+    const result = await runConfiguredAgentProbe(location, '/bin/sleep 5 & printf done', 500);
 
     expect(result).toEqual({ code: -1, output: 'done', failure: 'timed_out' });
     expect(Date.now() - startedAt).toBeLessThan(4_000);
