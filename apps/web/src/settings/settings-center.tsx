@@ -20,6 +20,7 @@ import { openBindingsSheet } from '../keyboard.js';
 import { KeyboardConfigurationEditor } from './key-tables-editor.js';
 import { RemoteServerFields, type RemoteServerDefaults } from './remote-server-fields.js';
 import { PanelIcon, panelIcons, workspacePanelGlyphs } from '../panel-header.js';
+import { StackIcon, stackGlyphs } from '../stack-controls.js';
 import { SplitConfirmation } from '../split-confirmation.js';
 import { SettingsSourceHandover, type SettingsHandoverChoices } from './source-handover.js';
 import { isTmuxSettingsChange, tmuxEnvironmentKeys, tmuxEnvironmentKeysForInstallation } from './tmux-settings.js';
@@ -1139,7 +1140,7 @@ function CallerMatrixEditor({ source, issues, disabled, onPatch, onOpenPage }: C
       const isOpen = expanded.has(group.name);
       const toggle = () => setExpanded(current => { const next = new Set(current); if (!next.delete(group.name)) next.add(group.name); return next; });
       return [
-        <tr key={group.name} data-mcp-group={group.name} data-settings-path={`mcp.groups.${group.name}`} data-settings-search-path={JSON.stringify(['mcp', 'groups', group.name])}><th scope="row"><button type="button" className="settings-mcp-expand" aria-expanded={isOpen} onClick={toggle}><strong>{group.title}</strong></button><small>{group.description}</small></th>{callerColumns.map(({ caller }) => <Fragment key={caller}>{checkbox(group.title, names, caller, ['mcp', 'groups', group.name, caller], !isOpen)}</Fragment>)}</tr>,
+        <tr key={group.name} data-mcp-group={group.name} data-settings-path={`mcp.groups.${group.name}`} data-settings-search-path={JSON.stringify(['mcp', 'groups', group.name])}><th scope="row"><button type="button" className="settings-mcp-expand" aria-expanded={isOpen} onClick={toggle}><StackIcon path={stackGlyphs.chevron} className="settings-mcp-chevron" /><strong>{group.title}</strong></button><small>{group.description}</small></th>{callerColumns.map(({ caller }) => <Fragment key={caller}>{checkbox(group.title, names, caller, ['mcp', 'groups', group.name, caller], !isOpen)}</Fragment>)}</tr>,
         ...isOpen ? names.map(name => {
           const capability = manifest.get(name)!;
           return <tr key={name} data-mcp-tool={name} className="settings-mcp-tool"><th scope="row"><strong>{capability.title}</strong><code>{name}</code><small data-risk={capability.risk}>{riskLabels[capability.risk]}</small></th>{callerColumns.map(({ caller }) => <Fragment key={caller}>{checkbox(capability.title, [name], caller, ['mcp', 'tools', name, caller], true)}</Fragment>)}</tr>;

@@ -573,10 +573,12 @@ button.settings-installation-file-link:disabled { background: transparent; color
 .settings-mcp-table .settings-mcp-off .settings-mcp-cell:has(input:disabled) { opacity: 1; }
 .settings-mcp-switch-link, .settings-mcp-bulk { display: block; margin: .25rem auto 0; padding: .1rem .3rem; border: 1px solid var(--surface-1); border-radius: var(--control-radius); background: none; color: var(--subtext-0); font: inherit; font-size: .6rem; cursor: pointer; }
 .settings-mcp-bulk:disabled { cursor: default; opacity: .45; }
-.settings-mcp-expand { padding: 0; border: none; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.settings-mcp-expand::before { content: '▸ '; }
-.settings-mcp-expand[aria-expanded="true"]::before { content: '▾ '; }
-.settings-mcp-tool th { padding-left: 1.2rem; }
+.settings-mcp-expand { display: inline-flex; align-items: center; gap: .35rem; min-height: 1.75rem; margin-left: -.25rem; padding: 0 .35rem 0 .25rem; border: none; border-radius: 4px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.settings-mcp-expand:hover { background: var(--surface-0); }
+.settings-mcp-chevron { width: 1.25rem; height: 1.25rem; flex: none; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 2.5; color: var(--overlay-1); transition: transform .12s ease; }
+.settings-mcp-expand:hover .settings-mcp-chevron { color: var(--lavender); }
+.settings-mcp-expand[aria-expanded="true"] .settings-mcp-chevron { transform: rotate(90deg); }
+.settings-mcp-tool th { padding-left: 1.9rem; }
 .settings-mcp-tool [data-risk="dangerous"] { color: var(--red); }
 .settings-mcp > .settings-field { margin-bottom: .75rem; }
 
