@@ -837,6 +837,27 @@ describe('a structured Agent over HTTP', () => {
     await app.close();
   });
 
+  it('shows the background tasks still running on the dashboard, until they end or the process exits', async () => {
+    const fake = fakeAgent();
+    const { app, headers, dashboardAgent } = await consoleWith(fake);
+    const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    expect((await dashboardAgent(id)).structured.background).toBeUndefined();
+    const tasks = [{ id: 'a1', kind: 'agent' as const, description: 'Count to three', agentType: 'general-purpose' }, { id: 'b1', kind: 'shell' as const, description: 'Sleep' }];
+    const before = (await dashboardAgent(id)).structured.revision;
+    fake.emit({ type: 'background', tasks });
+    expect((await dashboardAgent(id)).structured).toMatchObject({ background: tasks, revision: expect.any(Number) });
+    expect((await dashboardAgent(id)).structured.revision).toBeGreaterThan(before);
+    // the Turn ending leaves them running
+    fake.emit({ type: 'turn', turn: { type: 'settled', message: '' } });
+    expect((await dashboardAgent(id)).structured.background).toEqual(tasks);
+    fake.emit({ type: 'background', tasks: [] });
+    expect((await dashboardAgent(id)).structured.background).toBeUndefined();
+    fake.emit({ type: 'background', tasks });
+    fake.emit({ type: 'exited' });
+    expect((await dashboardAgent(id)).structured.background).toBeUndefined();
+    await app.close();
+  });
+
   it('replaces the transcript with a Conversation\'s history, and marks a prompt that came from the queue', async () => {
     const fake = fakeAgent();
     const { app, headers, structuredAgents } = await consoleWith(fake);

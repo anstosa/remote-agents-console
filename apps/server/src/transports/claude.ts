@@ -3,7 +3,7 @@ import { askUser, askUserReply } from '../adapters/ask-user.js';
 import { claudeConversationName, claudeHookNonce, claudeTranscriptRecords, validClaudeSessionId } from '../adapters/claude-conversations.js';
 import { conductorHandoff, conductorPrompt } from '../adapters/conductor-role.js';
 import type { QuestionField } from '../adapters/types.js';
-import { bounded, count, isObject, oneLine, outcome, strings, summary, text, thousands, waitingForAnswer, type Json, type LaunchReport, type ModelInfo, type ModelSetting, type ProtocolClient, type StructuredQuestion, type TranscriptItem, type TranscriptTool } from './structured.js';
+import { bounded, count, isObject, oneLine, outcome, strings, summary, text, thousands, waitingForAnswer, type Json, type LaunchReport, type BackgroundTask, type ModelInfo, type ModelSetting, type ProtocolClient, type StructuredQuestion, type TranscriptItem, type TranscriptTool } from './structured.js';
 
 /**
  * The Claude protocol client (ADR 0015): Claude Code driven headless over stream-json lines,
@@ -47,7 +47,14 @@ const leftoverMs = 60_000;
 const maxQuestions = 20;
 const maxChoices = 50;
 
-const ignored = new Set(['stream_event', 'rate_limit_event', 'system/status', 'system/thinking_tokens', 'system/hook_started', 'system/task_started', 'system/task_progress', 'system/task_notification', 'system/permission_denied']);
+const ignored = new Set(['stream_event', 'rate_limit_event', 'system/status', 'system/thinking_tokens', 'system/hook_started', 'system/task_started', 'system/task_progress', 'system/task_updated', 'system/task_notification', 'system/permission_denied']);
+// a task in the CLI's `background_tasks_changed` list (probed on 2.1.332); a subagent's own commands are not in it
+const backgroundTask = (task: Json): BackgroundTask[] => typeof task.task_id !== 'string' ? [] : [{
+  id: task.task_id,
+  kind: task.task_type === 'local_agent' ? 'agent' : task.task_type === 'local_bash' ? 'shell' : 'other',
+  description: typeof task.description === 'string' ? oneLine(task.description) : '',
+  ...(typeof task.subagent_type === 'string' ? { agentType: oneLine(task.subagent_type) } : {})
+}];
 const logged = new Set<string>();
 const unknown = (kind: string): void => {
   if (ignored.has(kind) || logged.has(kind)) return;
@@ -699,6 +706,9 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
             for (const item of reader.items(record)) transcript(item);
             tokens = compaction(record).after;
             usage();
+            return;
+          case 'background_tasks_changed':
+            emit({ type: 'background', tasks: Array.isArray(record.tasks) ? record.tasks.filter(isObject).flatMap(backgroundTask) : [] });
             return;
           default:
             unknown(`system/${String(record.subtype)}`);

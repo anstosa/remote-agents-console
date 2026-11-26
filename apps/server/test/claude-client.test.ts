@@ -100,6 +100,18 @@ describe('the Claude client', () => {
     client.connection.close();
   });
 
+  it('reports the background tasks still running, as the CLI lists them, leaving out a subagent\'s own commands', async () => {
+    const { play, of } = await launched();
+    play(fixture('background-tasks.jsonl'));
+    const agent = { id: 'aaabb8d94e708090e', kind: 'agent', description: 'Count to three', agentType: 'general-purpose' };
+    expect(of('background').map(event => event.tasks)).toEqual([
+      [agent],
+      [agent, { id: 'b7n0l29yl', kind: 'shell', description: 'Sleep 15 seconds then echo hi' }],
+      [agent],
+      []
+    ]);
+  });
+
   it('reads the lines a channel replays as the client attaches', () => {
     // a holder channel hands its early lines to the listener inside `onLine`
     const early = JSON.stringify({ type: 'system', subtype: 'init', session_id: session, model: 'claude-haiku-4-5' });

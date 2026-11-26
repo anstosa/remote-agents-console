@@ -38,6 +38,8 @@ export type TranscriptItem =
   | TranscriptTool;
 /** What an Agent has used of its Conversation: its cost so far and how full its context is, as a share and in tokens. */
 export type AgentUsage = { cost: number; contextPercent?: number; contextTokens?: number };
+/** A task the Agent left running in the background, between and across its Turns: a subagent, a shell command, or another kind. */
+export type BackgroundTask = { id: string; kind: 'agent' | 'shell' | 'other'; description: string; agentType?: string };
 /**
  * A request to compact the Conversation: `instructions` for the summary, and the console's `state`
  * for an Agent whose extension appends it to the summary (the Conductor's).
@@ -58,7 +60,7 @@ export type ModelSetting = { model: string; effort?: string };
  */
 export type StructuredQuestion = { id: string; text: string; detail?: string; permission?: true; field: QuestionField; expiresAt?: number };
 /**
- * What a protocol client reports: its launch report, a Turn's steps, its transcript and usage, the current
+ * What a protocol client reports: its launch report, a Turn's steps, its transcript, usage and background tasks, the current
  * Conversation and model, the steers still pending (the whole list each time), questions opening and
  * closing, text the Agent offers for the operator's draft, and the process exiting.
  */
@@ -72,6 +74,8 @@ export type StructuredEvent =
   // a status line the Agent's extension set, or cleared (no `text`)
   | { type: 'status'; key: string; text?: string }
   | { type: 'usage'; usage: AgentUsage }
+  // the background tasks still running (the whole list each time)
+  | { type: 'background'; tasks: BackgroundTask[] }
   | { type: 'conversation'; id: string; name?: string }
   | { type: 'model'; current: ModelSetting; native?: ModelInfo }
   | { type: 'steers'; pending: string[] }
