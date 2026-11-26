@@ -277,7 +277,7 @@ Within the single-operator boundary, defenses are layered:
 | Browser mutations | Canonical Origin and CSRF validation plus an explicit single-controller lease. |
 | WebSocket admission | Short-lived, single-use tickets bound to the session, capability kind, and target. |
 | Agent prompt and lifecycle effects | Fresh target resolution, mutation serialization, and rejection of replaced or drifted identities. |
-| MCP and Realtime tools | Scoped typed operations, deployment gates, redaction, idempotency, and auditing. |
+| MCP and Realtime tools | Typed operations decided by one caller matrix, OAuth scopes for ChatGPT, redaction, idempotency, and auditing. |
 | Resource consumption | Bounded request bodies, frames, retained state, file operations, and model-run output. |
 
 Operational safety extends to configuration changes. The settings apply/recovery

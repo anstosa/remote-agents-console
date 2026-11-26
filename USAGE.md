@@ -225,7 +225,9 @@ Its **Who else may run this** checkboxes (`runBy` on its `shellCommand` action:
 any of `davo`, `conductor`, `agents`; empty by default) let those callers run it
 too, where their column allows **Invoke configured action**. The command runs
 unsandboxed on the host, at its Workspace, as when you press it; an Agent can
-run it only at its own Worktree. Prompt buttons have no such field: Davo and the
+run it only at its own Worktree, and never from a Files split. Naming Agents lets
+the Conductor have one run it too, since it can prompt Agents and spawn workers.
+Prompt buttons have no such field: Davo and the
 Conductor may run any of them, and Agents none. Upgrading a config that still has
 the old MCP permission settings writes `runBy: [davo]` on each shell button that
 names no one; Davo can press them only once you allow its Invoke cell.

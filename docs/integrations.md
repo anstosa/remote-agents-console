@@ -7,8 +7,11 @@ Remote Agents exposes one typed orchestration gateway through two clients:
 
 Both paths use the same tool catalog, caller matrix, voice-mode mutation gate,
 idempotency store, and redacted audit log. A configured Conductor is a third
-caller of the same endpoint, with its own token, column of the matrix and rate
-limit and no voice-mode gate; see "The Conductor" in `setup.md`. They do not
+caller, with its own column of the matrix and rate limit and no voice-mode gate:
+a Pi Conductor calls the same endpoint with its own token, a Claude Conductor is
+served over its own protocol; see "The Conductor" in `setup.md`. Ordinary
+structured Agents are a fourth, off until `agents.enabled`; see "Agents' tools"
+there. They do not
 expose the raw terminal or an arbitrary shell. Integration prompts beginning
 with `!` are rejected rather than entering the console's local shell mode.
 
@@ -113,7 +116,10 @@ cancelling agent work. Hiding the fullscreen call on mobile leaves the call
 active. Losing browser control or disappearing without a clean close expires
 access within 25 seconds.
 
-## Scopes and gates
+## OAuth scopes
+
+Scopes are what a ChatGPT token consents to, and narrow only ChatGPT's column;
+Davo, the Conductor and Agents are decided by the caller matrix alone.
 
 | Scope | Capability |
 | --- | --- |
@@ -126,7 +132,7 @@ access within 25 seconds.
 | `review:write` | reserved for typed review operations |
 | `admin:dangerous` | additive scope for disruptive operations |
 
-Scopes do not override deployment flags or the active browser voice-mode gate.
+Scopes do not override the caller matrix or the active browser voice-mode gate.
 Mutation calls also require an idempotency request ID. Interrupted effects are
 recorded as an unknown outcome and are not repeated automatically.
 

@@ -3481,7 +3481,7 @@ describe('an ordinary structured Agent\'s console tools', () => {
   it('serves the tools its column allows on its own Worktree alone, each Agent owning its Notes, and rechecks each call after a restart', async () => {
     await integrationFiles();
     const fake = fakeAgent();
-    const { app, headers, restart } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
+    const { app, headers, restart, root } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
     const [main, feat] = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees as Array<{ id: string }>;
     await launchAt(app, headers, main!.id);
     await launchAt(app, headers, main!.id);
@@ -3547,13 +3547,15 @@ describe('an ordinary structured Agent\'s console tools', () => {
   it('gives a Pi Agent a token for `/mcp` that acts as it on its own Worktree, kept across a restart and revoked when it closes', async () => {
     await integrationFiles();
     const fake = fakeAgent();
-    const { app, headers, restart } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
+    const { app, headers, restart, root } = await consoleWith(fake, { linked: true, config: { agentsEnabled: true, mcpTools: allowed } });
     const [main, feat] = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees as Array<{ id: string }>;
     const id = await launchAt(app, headers, main!.id);
     // it goes live once its process took the token, told its own identifiers beside it
     expect(fake.grants).toEqual([{ url: 'https://agents.example.com/mcp', token: expect.stringMatching(/^rac-conductor\./u), instructions: expect.stringContaining(JSON.stringify(main!.id)) }]);
     expect(fake.grants[0]!.instructions).toContain(JSON.stringify(id));
     const token = fake.grants[0]!.token;
+    // only its hash is kept
+    expect(await readFile(join(root, 'structured-agents.json'), 'utf8')).not.toContain(token);
     const call = async (name: string, args: object) => (await mcp(app, token, 'tools/call', { name, arguments: args })).body.result.structuredContent;
 
     const names: string[] = (await mcp(app, token, 'tools/list')).body.result.tools.map((tool: { name: string }) => tool.name);
@@ -3585,7 +3587,7 @@ describe('an ordinary structured Agent\'s console tools', () => {
     expect((await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((agent: { id: string }) => agent.id === plain).structured.lifecycle).toBe('live');
     await app.close();
 
-    // the Conductor keeps `/mcp` served once Agents are switched off
+    // a Conductor keeps `/mcp` served once Agents are switched off, so a dropped token answers 401
     const fake = fakeAgent();
     const on = await consoleWith(fake, { conductor: {}, config: { agentsEnabled: true, mcpTools: allowed } });
     const own = (await on.app.inject({ method: 'GET', url: '/api/dashboard', headers: on.headers })).json().projects[0].worktrees[0] as { id: string };

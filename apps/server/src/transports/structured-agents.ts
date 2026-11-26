@@ -441,9 +441,9 @@ export class StructuredAgents {
   private conductor?: ConductorOptions;
 
   /**
-   * The console's tools for each ordinary Agent, when the operator lets Agents use them, and the
-   * MCP endpoint a kind that takes them by token calls; the Conductor gets none here, since it
-   * reaches `/mcp` with its own token.
+   * The console's tools for each ordinary Agent, the Conductor's workers included, when the
+   * operator lets Agents use them, and the MCP endpoint a kind that takes them by token calls; the
+   * Conductor's own come from `useConductorTools`.
    */
   useAgentTools(options: AgentToolsOptions): void { this.agentTools = options; }
   private agentTools?: AgentToolsOptions;
@@ -799,8 +799,8 @@ export class StructuredAgents {
     const endpoint = conductor ? this.conductor?.endpoint : this.agentTools?.endpoint;
     // a Conductor whose kind serves the console's tools itself is given no token, only the go-ahead to serve them
     const granted = endpoint !== undefined && await live.connection?.consoleAccess?.(token === undefined ? undefined : { url: endpoint, token, ...(instructions === undefined ? {} : { instructions }) }).catch(() => false) === true;
-    // a process that exited or was replaced meanwhile has been dealt with
-    if (live.generation !== generation || record.lifecycle !== 'starting') return false;
+    // a process that exited, was replaced or was closed meanwhile has been dealt with
+    if (live.generation !== generation || this.live.get(record.id) !== live || record.lifecycle !== 'starting') return false;
     if (!granted) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its sandbox could not be confirmed again, or its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
     record.lifecycle = 'live';
     this.idlePoint(record, live);

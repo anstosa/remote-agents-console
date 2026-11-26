@@ -423,7 +423,7 @@ describe('configured actions by caller', () => {
 
   // one catalog with a Conductor shell button, a Davo-only one, an operator-only one and a prompt
   function harness(cells: McpToolCells = { invoke_configured_action: { davo: true } }) {
-    const catalog = new ConfiguredButtonCatalog({ buttons: { ...structuredClone(defaultButtons), pullRequest: [], leftNav: [shell('Pull latest', ['conductor']), shell('Deploy', ['davo']), shell('Wipe'), prompt] }, projects: [] });
+    const catalog = new ConfiguredButtonCatalog({ buttons: { ...structuredClone(defaultButtons), pullRequest: [], leftNav: [shell('Pull latest', ['conductor']), shell('Deploy', ['davo']), shell('Wipe'), shell('Restart', ['agents']), prompt], splits: { ...structuredClone(defaultButtons.splits), files: [shell('Compress', ['agents'])] } }, projects: [] });
     const started: unknown[] = [];
     const tools = createWorkspaceTools({
       now: () => 1_000,
@@ -481,5 +481,20 @@ describe('configured actions by caller', () => {
     await expect(run(conductor, 'Pull latest')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
     await expect(run(conductor, 'Review')).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
     expect(started).toEqual([]);
+  });
+
+  it('rechecks at invoke who may run the button', async () => {
+    const cells: McpToolCells = { invoke_configured_action: { davo: true } };
+    const { tool, id, catalog, started } = harness(cells);
+    const resolved = await tool('resolve_configured_action').execute({ action_id: id('Pull latest'), revision: catalog.value.revision, place_id: 'place-a' }, conductor);
+    expect(resolved.ok).toBe(true);
+    cells.invoke_configured_action = { conductor: false };
+    await expect(tool('invoke_configured_action').execute({ request_id: 'request-recheck', invocation_id: (resolved.value as { invocation_id: string }).invocation_id }, conductor)).resolves.toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(started).toEqual([]);
+  });
+
+  it('never lists an Agent a Files split\'s shell button, which needs a directory it cannot hold', async () => {
+    const { labels } = harness({ invoke_configured_action: { agents: true } });
+    expect(await labels({ authentication: 'agent', subjectId: 'agent-a', audience: 'agent', places: (place: { id: string }) => place.id === 'place-a' })).toEqual(['Restart']);
   });
 });

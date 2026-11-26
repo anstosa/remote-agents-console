@@ -919,8 +919,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const integrationAuth = integrationConfig.enabled ? new IntegrationAuthService({ issuer: config.publicOrigin.origin, resource, stateFile: process.env.RAC_INTEGRATION_AUTH_FILE ?? '.data/integration-auth.json', realtimeAuthenticator: token => integrationControl.authenticateRealtimeBearer(token) }) : undefined;
     registerMcpServer({ app, publicOrigin: config.publicOrigin.origin, ...(integrationAuth === undefined ? {} : { auth: integrationAuth }), gateway: integrationGateway, ...(consoleTokens === undefined ? {} : { consoleTokens }) });
     // An Agent served the console's tools over its own protocol is held to `/mcp`'s rate, which its
-    // calls do not pass through, and its principal is built afresh for every call, so the
-    // Conductor's scope is the one at that call; a kind that takes them by token calls `/mcp` itself
+    // calls do not pass through; the Conductor's principal is built afresh for every call, so its
+    // scope is the one at that call. A kind that takes them by token calls `/mcp` itself
     const consoleCallsPerMinute = 120;
     const consoleTools = (instructions: string, principal: () => IntegrationPrincipal): ConsoleTools => {
       const recent: number[] = [];

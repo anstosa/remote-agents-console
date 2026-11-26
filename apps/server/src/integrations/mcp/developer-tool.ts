@@ -13,7 +13,7 @@ export type DeveloperTool = IntegrationTool & {
   idempotency?: 'generic' | 'domain_cursor' | 'lifecycle';
   execute: (input: Record<string, unknown>, principal: IntegrationPrincipal) => Promise<DeveloperResult>;
 };
-export type DeveloperToolInput = Omit<DeveloperTool, 'annotations' | 'outputSchema' | 'feature'> & {
+export type DeveloperToolInput = Omit<DeveloperTool, 'annotations' | 'outputSchema'> & {
   dataSchema: Record<string, unknown>;
   openWorld?: boolean;
   destructive?: boolean;
@@ -28,7 +28,6 @@ export function developerTool(input: DeveloperToolInput): DeveloperTool {
   return {
     ...definition,
     inputSchema: { type: 'object', ...instanceInput(definition.inputSchema) },
-    feature: input.risk === 'read' ? 'read' : input.risk === 'dangerous' ? 'dangerous' : 'write',
     outputSchema: { type: 'object', ...(definitions === undefined ? {} : { $defs: definitions }), oneOf: [
       { type: 'object', properties: { ...common, ok: { const: true }, data }, required: ['ok', 'contract_version', 'correlation_id', 'data'], additionalProperties: false },
       { type: 'object', properties: { ...common, ok: { const: false }, error }, required: ['ok', 'contract_version', 'correlation_id', 'error'], additionalProperties: false }

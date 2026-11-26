@@ -78,6 +78,7 @@ describe('caller matrix migration planner', () => {
     expect(planCallerMatrixMigration({ integrations: { mcp: { writeEnabled: 'yes', permissions: { no_such_tool: { read: true }, list_agents: { write: true } } } }, conductor: { scopes: ['root'] } }).errors).toEqual([
       'conductor.scopes must list known scopes',
       'integrations.mcp.writeEnabled must be a boolean',
+      'integrations.mcp.permissions.no_such_tool is not a known tool',
       'integrations.mcp.permissions.list_agents takes only a boolean `read`'
     ]);
     expect(planCallerMatrixMigration({ integrations: { mcp: {} }, mcp: { tools: {} } }).errors).toEqual(['configuration declares both `mcp` and the permission settings it replaces; migrate one representation only']);

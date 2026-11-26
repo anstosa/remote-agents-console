@@ -564,7 +564,7 @@ function registerActions(ctx: RegistryContext): void {
       if (!await deps.canInvokeActionTarget(target, principal)) throw failure('forbidden', 'Configured action target unavailable');
     }
     const slots = deps.buttonCatalog.value.projects[place.projectId] ?? deps.buttonCatalog.value.application;
-    const actions = buttonSlotNames.flatMap(slot => slots[slot].filter(action => mayRun(deps, action, principal)).map(action => ({ action_id: action.id, revision: deps.buttonCatalog.value.revision, label: action.text.slice(0, 240), kind: action.actionKind })));
+    const actions = buttonSlotNames.flatMap(slot => slots[slot].filter(action => mayRun(deps, action, slot, principal)).map(action => ({ action_id: action.id, revision: deps.buttonCatalog.value.revision, label: action.text.slice(0, 240), kind: action.actionKind })));
     const limit = (value.limit as number | undefined) ?? 50;
     const binding = { place_id: value.place_id, target_agent_id: value.target_agent_id, revision: deps.buttonCatalog.value.revision };
     const offset = pages.offset(value.cursor, principal, 'list_configured_actions', binding);
@@ -576,7 +576,7 @@ function registerActions(ctx: RegistryContext): void {
     const place = await requiredPlace(deps, value.place_id as string, principal);
     const found = findAction(deps.buttonCatalog, place.projectId, value.action_id as string, value.revision as string);
     // a button this caller may not run is as absent as an unknown one
-    if (found === undefined || !mayRun(deps, found, principal)) throw failure('not_found', 'Configured action unavailable');
+    if (found === undefined || !mayRun(deps, found, found.slot, principal)) throw failure('not_found', 'Configured action unavailable');
     let target: AgentTarget | undefined;
     if (value.target_agent_id !== undefined) target = await requiredAgent(deps, value.target_agent_id as string, principal);
     // enforce self or owned-worker policy after scope resolution
@@ -793,7 +793,7 @@ async function invokeAction(deps: WorkspaceToolsDependencies, invocations: Retur
   if (principal.authentication === 'realtime' && invocation.leaseKey !== principal.leaseKey) throw failure('lease_expired', 'Action invocation lease changed');
   // recheck who may run it, so the check at resolve is not the only one standing before a host command
   const action = findAction(deps.buttonCatalog, invocation.projectId, invocation.actionId, invocation.revision);
-  if (action === undefined || !mayRun(deps, action, principal)) throw failure('not_found', 'Configured action unavailable');
+  if (action === undefined || !mayRun(deps, action, action.slot, principal)) throw failure('not_found', 'Configured action unavailable');
   const operation = await deps.buttons.startOwned(actionOwner(deps, principal), { requestId: value.request_id as string, actionId: invocation.actionId, configRevision: invocation.revision, placeId: invocation.placeId, slot: invocation.slot, ...(invocation.agentId === undefined ? {} : { agentId: invocation.agentId }), ...(invocation.filesDirectoryToken === undefined ? {} : { filesDirectoryToken: invocation.filesDirectoryToken }) });
   return actionOperationView(operation);
 }
@@ -813,11 +813,13 @@ function findAction(catalog: ConfiguredButtonCatalog, projectId: string, actionI
 }
 
 // whether a caller other than the operator may run a button: only where its cell lets it press
-// buttons at all, and then a prompt unless it is an Agent, or a shell button that names it
-function mayRun(deps: WorkspaceToolsDependencies, action: ButtonPresentation, principal: IntegrationPrincipal): boolean {
+// buttons at all, and then a prompt unless it is an Agent, or a shell button that names it; an
+// Agent holds no Files directory, so a Files split's shell buttons are never its to run
+function mayRun(deps: WorkspaceToolsDependencies, action: ButtonPresentation, slot: ButtonSlot, principal: IntegrationPrincipal): boolean {
   const caller: McpToolCaller = principalCaller[principal.authentication];
   if (!mcpToolAllowed(deps.tools, 'invoke_configured_action', caller)) return false;
-  return action.actionKind === 'prompt' ? caller !== 'agents' : caller !== 'chatgpt' && deps.buttonCatalog.runBy(action.id).includes(caller);
+  if (action.actionKind === 'prompt') return caller !== 'agents';
+  return caller !== 'chatgpt' && !(caller === 'agents' && slot === 'split:files') && deps.buttonCatalog.runBy(action.id).includes(caller);
 }
 
 // project one action engine snapshot
@@ -1241,7 +1243,7 @@ function registerLegacyDavoNotes(ctx: RegistryContext): void {
     const at = await noteAt(deps, value.worktree_id as string, principal);
     const notes = await deps.notes.list(at.key);
     if (notes === undefined) throw failure('not_found', 'Notes unavailable');
-    return { notes: notes.map(note => ({ id: note.id, ...(note.title === undefined ? {} : { title: note.title }), text: redactIntegrationText(note.text), mine: note.source !== 'conductor', ...(note.schedule === undefined ? {} : { schedule: { cron: note.schedule.cron, enabled: note.schedule.enabled, conductor: 'conductor' in note.schedule.target } }) })) };
+    return { notes: notes.map(note => ({ id: note.id, ...(note.title === undefined ? {} : { title: note.title }), text: redactIntegrationText(note.text), mine: note.source === undefined || note.source === 'queued-prompt', ...(note.schedule === undefined ? {} : { schedule: { cron: note.schedule.cron, enabled: note.schedule.enabled, conductor: 'conductor' in note.schedule.target } }) })) };
   } });
   mutation({ name: 'create_note', title: 'Create Note', description: 'Create one operator-owned Note.', scopes: scopes('notes:write'), audiences: ['realtime'], contractVersion: 'v1', destructive: false, schema: z.object({ worktree_id: developerIdentifier, title: z.string().min(1).max(120), text: z.string().max(30_000) }).strict(), properties: { worktree_id: idJson, title: stringJson(1, 120), text: stringJson(0, 30_000) }, required: ['worktree_id', 'title', 'text'], output: createOutput.output, dataSchema: withLegacyDefinitions(createOutput), execute: async (value, principal) => {
     requireDavo(principal);

@@ -79,7 +79,7 @@ describe('conversation account MCP boundary', () => {
         // retain only the Conductor token as live authority
         if (property === 'tokenHolder') return async (token: string) => token === 'rac-conductor.test' ? { id: agent.id, role: 'conductor' } : undefined;
         // setup hooks are synchronous
-        if (property === 'usePlaces' || property === 'useConductor' || property === 'onChange') return () => undefined;
+        if (property === 'usePlaces' || property === 'useConductor' || property === 'useConductorTools' || property === 'useAgentTools' || property === 'onChange') return () => undefined;
         // no structured Agent owns this tmux target
         if (property === 'agent') return async () => undefined;
         // no process holder belongs to the target

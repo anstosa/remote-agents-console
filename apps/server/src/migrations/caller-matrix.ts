@@ -148,7 +148,7 @@ export function needsCallerMatrixMigration(raw: unknown): boolean {
 
 // whether a caller could call a tool under the old scopes, gates, ceiling and reductions, its own switch aside
 function legacyAllowed(policy: LegacyPolicy, name: string, caller: McpToolCaller): boolean {
-  const tool = legacyTools[name];
+  const tool = Object.hasOwn(legacyTools, name) ? legacyTools[name] : undefined;
   if (tool === undefined || !tool.callers.includes(caller)) return false;
   const lane = tool.gate === 'read' ? 'read' : 'write';
   if (!(policy.ceiling[name]?.[lane] ?? tool.ceiling ?? true)) return false;
@@ -174,8 +174,11 @@ function lanes(value: unknown, path: string, errors: string[]): Record<string, L
   if (!isObject(value)) { errors.push(`${path} must be an object`); return {}; }
   const out: Record<string, Lane> = {};
   for (const [name, lane] of Object.entries(value)) {
-    const tool = legacyTools[name];
-    if (tool === undefined) continue;
+    const tool = Object.hasOwn(legacyTools, name) ? legacyTools[name] : undefined;
+    if (tool === undefined) {
+      if (!mcpPermissionCapabilities.some(capability => capability.name === name)) errors.push(`${path}.${name} is not a known tool`);
+      continue;
+    }
     const mode = tool.gate === 'read' ? 'read' : 'write';
     if (!isObject(lane) || Object.keys(lane).some(key => key !== mode) || lane[mode] !== undefined && typeof lane[mode] !== 'boolean') { errors.push(`${path}.${name} takes only a boolean \`${mode}\``); continue; }
     out[name] = lane as Lane;
@@ -226,8 +229,10 @@ export function planCallerMatrixMigration(raw: unknown): CallerMatrixPlan {
   };
   const tools: Json = {};
   let cells = 0;
-  // write a cell only where the old rules and the manifest's default disagree; Agents had no old rules
+  // write a cell only where the old rules and the manifest's default disagree; Agents had no old rules,
+  // and a tool the frozen table does not name had none either, so it keeps its default
   for (const { name } of mcpPermissionCapabilities) {
+    if (!Object.hasOwn(legacyTools, name)) continue;
     for (const caller of mcpToolCallers.filter(candidate => candidate !== 'agents')) {
       const fallback = mcpCallerDefault(name, caller);
       if (fallback === 'never') continue;
