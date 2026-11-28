@@ -13,7 +13,7 @@ import type { ValidatedConfig } from '../src/config/schema.js';
 import { parseKeysConfig, type KeysConfig } from '../src/config/keys.js';
 import { resolveReviewConfig } from '../src/review-runs/config.js';
 import type { ReviewRunProgress } from '../src/review-runs/runner.js';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueuedPromptService } from '../src/prompts/queue.js';
@@ -27,6 +27,7 @@ import { GithubRequestError } from '../src/github/github.js';
 import { dashboardFingerprint, DashboardUpdates, type DashboardPayload } from '../src/dashboard/updates.js';
 import { EventEmitter } from 'node:events';
 import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../src/update-advisor.js';
+import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
 const config: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen:{host:'127.0.0.1',port:8787},publicOrigin:new URL('https://agents.example.com'),trustedProxyIps:new Set(['127.0.0.1']),pollIntervalMs:500,adapters:{},projects:[] };
 const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } };
 
@@ -1474,6 +1475,71 @@ describe('configured worktree deactivation', () => {
       expect(events).toEqual(['close:agent-1', 'fresh:cora:claude']);
     } finally { await restartApp.close(); await rm(directory, { recursive: true, force: true }); }
   }, 15_000);
+
+  // a scratch restart never closes a pane without an exact conversation
+  it('restarts only the selected scratch pane and returns its receipt before discovery', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'rac-restart-scratch-pane-')));
+    const place = { id: `scratch:${home}`, kind: 'scratch', projectId: 'scratch', home, label: 'Tools', adhoc: true };
+    const first = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home, placeId: place.id, title: 'Ready', recoveryProcessKey: 'original' });
+    // identify other agents independently of the source
+    const withId = (paneId: string) => ({ ...first, id: `socket:${paneId}`, pane: { ...first.pane, paneId } });
+    const sibling = withId('%2');
+    const otherLaunch = withId('%3');
+    const replacement = withId('%4');
+    const conversation = '0f8fad5b-d9cb-469f-a165-70867728950e';
+    const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
+    const reportedIds = new Map([[sibling.id, '7c9e6679-7425-40de-944b-e07fc1f90ae7']]);
+    let replacedDuringLookup = false;
+    let processKey = first.recoveryProcessKey;
+    let restarted = false;
+    const pane = { paneId: first.pane.paneId, sessionId: '$1', socket };
+    // replace the process during the conversation lookup, under the same pane id
+    const conversationId = vi.fn(async (id: string) => {
+      if (replacedDuringLookup) processKey = 'replaced';
+      return reportedIds.get(id);
+    });
+    const discovery = {
+      worktreesNow: () => [],
+      dashboard: async () => ({ generation: restarted ? 2 : 1, places: [place], agents: restarted ? [sibling, otherLaunch] : [first, sibling], projects: [] }),
+      place: async () => place,
+      target: async (id: string) => id === first.id ? { agent: { ...first, recoveryProcessKey: processKey }, socket } : undefined,
+      restartPane: () => pane,
+      restartConversationId: conversationId
+    };
+    const closePaneForRestart = vi.fn(async () => true);
+    // expose another newly discovered pane but keep the real receipt out of discovery
+    const resumeScratch = vi.fn(async (_place: unknown, _conversation: string, _choice: unknown, close: () => Promise<boolean>) => {
+      if (!await close()) return { sourceClosed: false };
+      restarted = true;
+      return { agentId: replacement.id };
+    });
+    const app = await buildApp({ ...config, adapters: launchAdapters }, { auth: await testAuthService(), discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never, launchPollDelay: async () => {} });
+    try {
+      const headers = await authenticatedHeaders(app);
+      const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(first.id)}/restart`, headers });
+      expect((await restart()).statusCode).toBe(409);
+      expect(closePaneForRestart).not.toHaveBeenCalled();
+      expect(resumeScratch).not.toHaveBeenCalled();
+
+      reportedIds.set(first.id, conversation);
+      replacedDuringLookup = true;
+      expect((await restart()).statusCode).toBe(409);
+      expect(closePaneForRestart).not.toHaveBeenCalled();
+
+      replacedDuringLookup = false;
+      processKey = first.recoveryProcessKey;
+      const response = await restart();
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toEqual({ agentId: replacement.id });
+      expect(closePaneForRestart).toHaveBeenCalledExactlyOnceWith(pane);
+      expect(resumeScratch).toHaveBeenLastCalledWith(place, conversation, expect.objectContaining({ kind: 'codex' }), expect.any(Function), undefined);
+      expect(conversationId.mock.calls).toHaveLength(5);
+      expect(new Set(conversationId.mock.calls.flat())).toEqual(new Set([first.id]));
+    } finally {
+      await app.close();
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Console shells server lifecycle', () => {

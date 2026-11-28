@@ -251,6 +251,75 @@ describe('LaunchService', () => {
     expect(panes.enter).not.toHaveBeenCalled();
   });
 
+  // cover both paths that can supply the exact replacement pane
+  it.each([true, false])('resumes an exact scratch conversation (joins existing session: %s)', async joined => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    const socket: SocketRef = { fingerprint: 'scratch-socket', path: '/host-tmux/default', device: 1, inode: 2 };
+    const place = { id: 'scratch:/srv/tools', kind: 'scratch', projectId: 'scratch', label: 'tools', home: '/srv/tools', adhoc: true } as const;
+    const panes = { listPanes: async () => joined ? [{ paneId: '%4', sessionId: '$1', pid: 123, path: place.home, command: 'zsh', title: '', placeMark: place.id, socket }] : [] };
+    const command = joined ? 'new-window' : 'new-session';
+    let currentSocket = socket;
+    let replaceOnCreate = false;
+    // change the socket identity just after the selected session is used
+    run.mockImplementation(async (_binary: string, args: string[]) => {
+      if (replaceOnCreate && args.includes(command)) currentSocket = { ...socket, fingerprint: 'replacement-socket', inode: 3 };
+      return { code: 0, stdout: args.includes(command) ? '%9' : '', stderr: '' };
+    });
+    const service = new LaunchService(codex, { find: async () => [currentSocket] }, panes as never);
+    const choice = { kind: 'codex', security: {}, optionsRevision: 'prepared' } as const;
+    const conversation = '0198c333-3333-7333-8333-333333333333';
+    const closeSource = vi.fn(async () => true);
+
+    await expect(service.resumeScratch(place, 'not-a-conversation', choice, closeSource)).resolves.toEqual({ sourceClosed: false });
+    expect(closeSource).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+    await expect(service.resumeScratch(place, conversation, choice, closeSource)).resolves.toEqual({ agentId: 'scratch-socket:%9' });
+    expect(closeSource).toHaveBeenCalledOnce();
+    const created = run.mock.calls.find(([, args]) => (args as string[]).includes(command))?.[1] as string[];
+    expect(created).toEqual(expect.arrayContaining(['-c', place.home]));
+    expect(created.at(-1)).toContain(`${codexProgram} resume ${conversation}`);
+    expect(created.at(-1)).not.toContain('--last');
+
+    // reused session ids on another server cannot produce a joined-place receipt
+    if (joined) {
+      replaceOnCreate = true;
+      await expect(service.resumeScratch(place, conversation, choice, closeSource)).resolves.toEqual({ sourceClosed: true });
+      expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', socket.path, 'kill-pane', '-t', '%9']);
+    }
+  });
+
+  // check place reservation and roll back a pane without an exact receipt
+  it('keeps the source open during a competing launch and removes an unidentified replacement', async () => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    const place = { id: 'scratch:/srv/tools', kind: 'scratch', projectId: 'scratch', label: 'tools', home: '/srv/tools', adhoc: true } as const;
+    const opened = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let hold = true;
+    run.mockImplementation(async (_binary: string, args: string[]) => {
+      // hold an ordinary launch slot while the restart attempts to reserve it
+      if (hold && args.includes('new-session')) { opened.resolve(); await release.promise; }
+      return { code: 0, stdout: args.includes('new-session') ? '%9' : '', stderr: '' };
+    });
+    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} } as never);
+    const choice = { kind: 'codex', security: {}, optionsRevision: 'prepared' } as const;
+    const close = vi.fn(async () => true);
+    const conversation = '0198c333-3333-7333-8333-333333333333';
+    const launching = service.launchAt(place);
+    await opened.promise;
+    try {
+      await expect(service.resumeScratch(place, conversation, choice, close)).resolves.toEqual({ sourceClosed: false });
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      hold = false;
+      release.resolve();
+      await expect(launching).resolves.toBe(true);
+    }
+
+    await expect(service.resumeScratch(place, conversation, choice, close)).resolves.toEqual({ sourceClosed: true });
+    expect(close).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'kill-pane', '-t', '%9']);
+  });
+
   // selecting old history never restores the account that originally created it
   it('resumes a saved conversation with the currently selected Codex credentials', async () => {
     const home = await mkdtemp(join(tmpdir(), 'rac-current-resume-account-'));

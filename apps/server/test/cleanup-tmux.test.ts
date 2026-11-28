@@ -95,3 +95,33 @@ it.skipIf(!existsSync(binary))('rechecks output and active viewers without block
     vi.unstubAllEnvs();
   }
 });
+
+// use a real tmux queue to prove a stale restart guard can never kill the observed pane
+it.skipIf(!existsSync(binary))('restarts only the exact idle pane while its native conversation is unchanged', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rac-restart-tmux-'));
+  const path = join(root, 'tmux');
+  // target only the private fixture socket
+  const tmux = (...args: string[]) => run(binary, ['-S', path, ...args]);
+  vi.stubEnv('RAC_TMUX_BIN', binary);
+  try {
+    expect((await tmux('-f', '/dev/null', 'new-session', '-d', '-s', 'source', '/bin/cat')).code).toBe(0);
+    expect((await tmux('new-session', '-d', '-s', 'sibling', '/bin/cat')).code).toBe(0);
+    const { dev: device, ino: inode } = await lstat(path);
+    const socket = { fingerprint: `${device}:${inode}`, path, device, inode };
+    const adapter = new TmuxAdapter();
+    const source = (await adapter.listPanes(socket)).find(pane => pane.sessionName === 'source')!;
+    const id = source.paneId;
+    expect((await tmux('set-option', '-p', '-t', id, '@rac_session', 'current-session-id')).code).toBe(0);
+    await expect(adapter.closePaneForRestart(source)).resolves.toBe(false);
+    const expected = { ...source, reportedSession: 'current-session-id' };
+    expect((await tmux('set-option', '-p', '-t', id, '@rac_attention', 'working')).code).toBe(0);
+    await expect(adapter.closePaneForRestart(expected)).resolves.toBe(false);
+    expect((await tmux('set-option', '-p', '-t', id, '@rac_attention', 'finished')).code).toBe(0);
+    await expect(adapter.closePaneForRestart(expected)).resolves.toBe(true);
+    expect((await adapter.listPanes(socket)).map(pane => pane.sessionName)).toEqual(['sibling']);
+  } finally {
+    await tmux('kill-server').catch(() => undefined);
+    await rm(root, { recursive: true, force: true });
+    vi.unstubAllEnvs();
+  }
+});

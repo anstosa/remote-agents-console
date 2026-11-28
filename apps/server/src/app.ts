@@ -43,7 +43,7 @@ import { launchFresh, managedRunProgress, type FreshLaunchFailure, type Readines
 import { atPlace, createAgentWaiter, inWorktree, reviewRunAgent, launchPollAttempts, launchPollDelay as defaultLaunchPollDelay, launchPollIntervalMs, launchReadyTimeoutSeconds } from './launch/wait.js';
 import { scratchLaunchKey, validIssue, WorktreeLaunchStore } from './worktrees/store.js';
 import { OpenedFolderStore, resolveFolderPath } from './places/opened-folders.js';
-import { folderNoteKey, accountHome, configuredPlaces, placeForRoot, placeHostRoot, placeLaunchScope, placeNoteKey, worktreePlace, type Place } from './places/places.js';
+import { folderNoteKey, accountHome, configuredPlaces, placeForRoot, placeHostRoot, placeLaunchScope, placeNoteKey, scratchProjectId, worktreePlace, type Place } from './places/places.js';
 import { safeEnv } from './tmux/command.js';
 import { PushService, type PushSubscriptionResult } from './push-service.js';
 import type { PushDiagnostics } from './push-diagnostics.js';
@@ -4006,6 +4006,54 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (result.status === 'restarted') return { status: 'switched', agentId: result.agentId };
     return { status: result.reason === 'unavailable' ? 'unavailable' : result.reason === 'not-idle' ? 'busy' : result.reason === 'timed-out' ? 'timed-out' : 'failed', error: result.error };
   };
+  // restart one idle scratch agent without falling back to a sibling's history
+  const restartIdleScratchAgent = async (id: string, placeId: string, reply: FastifyReply) => {
+    const releaseRestart = await prompts.acquireRestartLock(id, prompts.mutationVersion(id), prompts.mutationGeneration());
+    // reject competing prompt work before touching the process
+    if (releaseRestart === undefined) return reply.code(409).send({ error: 'The scratch agent is no longer idle.' });
+    try {
+      const current = await discovery.dashboard(true);
+      const agent = current.agents.find(candidate => candidate.id === id);
+      const place = await resolvePlace(placeId);
+      // require the original scratch folder to still resolve
+      if (agent?.placeId !== placeId || agent.worktreeId !== undefined || place?.kind !== 'scratch' || isUpdateAdvisorLabel(agent.displayLabel)) return reply.code(404).send({ error: 'The scratch agent is no longer open.' });
+      // pending turns, questions and model preparation cannot survive a restart
+      if (agentAttentionState(agent) !== 'finished' || agent.structured?.compacting === true || agent.structured?.preparing === true) return reply.code(409).send({ error: 'Only idle scratch agents can restart.' });
+      const queued = await queuedPrompts.list(promptScope(id)).then(entries => entries?.length).catch(() => undefined);
+      // preserve queued or unreadable work
+      if (queued !== 0) return reply.code(409).send({ error: 'The agent has queued prompts.' });
+      requireLaunchHome(agent.kind);
+      const folder = await resolveFolderPath(place.home);
+      // refuse a removed or redirected scratch directory
+      if (!('path' in folder) || folder.path !== place.home) return reply.code(409).send({ error: 'The scratch folder is no longer available.' });
+      // a holder restarts its own process while preserving its agent id and settings
+      if (agent.transport === 'structured') {
+        const restarted = await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id, { requireConversation: true }), result => result === true);
+        await dashboardUpdates.refresh().catch(() => undefined);
+        return restarted ? reply.code(201).send({ agentId: id }) : reply.code(409).send({ error: 'The scratch conversation is not available to restart or the agent is no longer idle.' });
+      }
+      const manual = await prepareManual({ type: 'agent', id }, {});
+      // revalidate launch policy before the final pane check
+      await confirmManual(manual);
+      const target = await discovery.target(id, true);
+      // bind the resume to the original native process before looking up history
+      if (target === undefined || target.agent.kind !== agent.kind || manual.choice.kind !== target.agent.kind || target.agent.placeId !== placeId
+        || target.agent.recoveryProcessKey === undefined || target.agent.recoveryProcessKey !== agent.recoveryProcessKey || agentAttentionState(target.agent) !== 'finished') return reply.code(409).send({ error: 'The scratch agent is no longer idle or its process could not be verified.' });
+      const conversationId = await discovery.restartConversationId(id);
+      // never close a pane if its conversation cannot be identified and resumed
+      if (conversationId === undefined || adapterFor(agent.kind)?.conversations?.validId(conversationId) !== true || launchTransport(agent.kind, config.adapters) !== 'tmux') return reply.code(409).send({ error: 'This scratch agent has no resumable conversation. Keep it open to preserve its history.' });
+      // close the source only after launch owns the destination and proves the source is unchanged
+      const resumed = await launch.resumeScratch(place, conversationId, manual.choice, () => prompts.close(id, { ...target, conversation: conversationId }), agent.spawnedBy);
+      // a refused restart may have reached the close but cannot return an unrelated agent
+      if (!('agentId' in resumed)) return reply.code(409).send({ error: resumed.sourceClosed ? 'The agent closed, but its resumed conversation could not be opened.' : 'The scratch agent or folder is busy or has changed. No pane was closed by this restart.' });
+      await prompts.handOver(id, resumed.agentId).catch(() => undefined);
+      // return the exact receipt without waiting for the first dashboard listing
+      void dashboardUpdates.refresh().catch(() => undefined);
+      return reply.code(201).send({ agentId: resumed.agentId });
+    } finally {
+      releaseRestart();
+    }
+  };
   // query all configured Codex accounts on menu open
   app.get('/api/codex/accounts', async (request, reply) => {
     controlled(request);
@@ -4248,12 +4296,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     await dashboardUpdates.refresh().catch(() => undefined);
     return reply.code(204).send();
   });
-  // restart one idle configured agent by resuming its last conversation
+  // restart one idle worktree or scratch agent by resuming its conversation
   app.post('/api/agents/:id/restart', async (request, reply) => {
     controlled(request, true);
     const id = (request.params as { id: string }).id;
     // the Conductor's process starts again in place, keeping its id, queue and Conversation
     if ((await structuredAgents.agent(id))?.structured?.role === 'conductor') return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
+    const scratch = (await discovery.dashboard()).agents.find(agent => agent.id === id && agent.worktreeId === undefined && agent.placeId?.startsWith(`${scratchProjectId}:/`) === true);
+    // scratch restart is same-kind only
+    if (scratch?.placeId !== undefined) {
+      // reject launch overrides instead of ignoring them
+      if (hasManualFields(body(request))) return reply.code(400).send({ error: 'Scratch restart uses the current agent kind and does not accept launch options.' });
+      return await restartIdleScratchAgent(id, scratch.placeId, reply);
+    }
     const manual = await prepareManual({ type: 'agent', id }, body(request));
     const mutationGeneration = prompts.mutationGeneration();
     const result = await restartIdleConfiguredAgent(id, undefined, prompts.mutationVersion(id), mutationGeneration, undefined, manual.choice.kind, manual);

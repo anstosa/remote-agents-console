@@ -312,6 +312,10 @@ other architecture decisions.
 | **Files** | Browse the ordinary host account's filesystem from any Place, preview files in their own split or open them in the configured editor, manage files with explicit delete/conflict confirmation, download files or ZIPs, and save favorites per exact Place. |
 | **Conversational control** | Connect ChatGPT through scoped remote MCP or use the built-in OpenAI Realtime voice dialog to inspect and direct the same agents. |
 
+Use **Agent power options → Restart** on an idle Scratch agent to reconnect its
+conversation. If RAC cannot identify the exact terminal conversation or find a
+structured agent's saved history, it leaves the current session open.
+
 ### Review implementation changes
 
 Open the branch-status flyout, choose **Working** or **All PR**, then select

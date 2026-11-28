@@ -19,6 +19,9 @@ describe('DiscoveryService reply source targets', () => {
       const [disabled] = await service.refresh(true);
       expect(disabled?.previewConversationId).toBeUndefined();
       expect(writer).not.toHaveBeenCalled();
+      // destructive restart may use a writer proof without enabling previews
+      await expect(service.restartConversationId(disabled!.id)).resolves.toBe(first);
+      expect(writer).toHaveBeenLastCalledWith(456);
 
       service.enableScreensaverPreviews();
       const [agent] = await service.refresh(true);
@@ -94,6 +97,7 @@ describe('DiscoveryService reply source targets', () => {
     const [agent] = await service.refresh(true);
     const original = service.replySuggestionTarget(agent!.id)!;
     await expect(service.previewConversationOwned(original)).resolves.toBe(true);
+    await expect(service.restartConversationId(agent!.id)).resolves.toBe(firstSession);
 
     // a session-only update cannot reuse ancestry reported for another session
     pane.reportedSession = secondSession;
@@ -110,11 +114,13 @@ describe('DiscoveryService reply source targets', () => {
     await service.refresh(true);
     const mixed = service.replySuggestionTarget(agent!.id)!;
     await expect(service.previewConversationOwned(mixed)).resolves.toBe(false);
+    await expect(service.restartConversationId(agent!.id)).resolves.toBeUndefined();
 
     // a hook report from the replacement establishes its exact lifetime
     pane.reportedSessionProcesses = `${secondSession}|789:200`;
     await service.refresh(true);
     await expect(service.previewConversationOwned(service.replySuggestionTarget(agent!.id)!)).resolves.toBe(true);
+    await expect(service.restartConversationId(agent!.id)).resolves.toBe(secondSession);
   });
 
   it('publishes an observed source key for a tmux message question', async () => {
