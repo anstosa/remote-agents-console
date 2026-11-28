@@ -13,7 +13,7 @@ import { PromptOperationLedger, type AgentActivitySnapshot, type PromptOperation
 import { validPrompt, type PromptAttachment } from './validation.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
 import { isFullGitSha } from '../git/revision.js';
-import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type AttachmentStagingWorkspace, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
+import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type AttachmentStagingWorkspace, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type RestartPaneTarget, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
 import { structuredTurnMarkPrefix } from '../transports/structured-agents.js';
 import type { PromptHistoryEntry } from '../prompt-history/service.js';
 import type { AgentTransport, Gate, InterruptOutcome, QuestionAnswer } from '../transports/transport.js';
@@ -1398,16 +1398,17 @@ export class PromptService {
 
   // stop one Agent; closing it makes every accepted tracked request terminal. A structured
   // Agent's queue becomes Notes at once; a pane's departs with it after the departure grace.
-  async close(agentId: string): Promise<boolean> {
+  async close(agentId: string, restart?: RestartPaneTarget): Promise<boolean> {
     // reuse an outer manual activity stamp when one exists
-    if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId);
-    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId), closed => closed);
+    if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId, restart);
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart), closed => closed);
   }
 
   // close one exact transport after its caller owns the activity boundary
-  private async closeNow(agentId: string): Promise<boolean> {
+  private async closeNow(agentId: string, restart?: RestartPaneTarget): Promise<boolean> {
     const transport = await this.transportFor(agentId);
-    if (!await transport.close(agentId)) return false;
+    // a guarded restart must never fall back to unconditional closure on another transport
+    if (!(restart === undefined ? await transport.close(agentId) : transport === this.transport && await this.transport.close(agentId, restart))) return false;
     for (const [requestId, request] of this.trackedRequests) {
       if (request.agentId === agentId && request.terminalAt === undefined) this.settleTrackedRequest(requestId, 'interrupted', 'agent_closed');
     }

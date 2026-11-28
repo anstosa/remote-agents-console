@@ -106,7 +106,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
     answer: async (id, answer) => { answers.push([id, answer]); emit({ type: 'question-closed', id }); return true; },
     consoleAccess: async access => { grants.push(access); return true; },
     // a closed connection hears its process go, as a holder's socket closing says
-    close: () => { const closing = emit; queueMicrotask(() => closing({ type: 'exited' })); }
+    close: () => { queueMicrotask(() => own({ type: 'exited' })); }
   });
   let lastReport: LaunchReport | undefined;
   const processes: StructuredProcesses = {
@@ -538,6 +538,44 @@ describe('a structured Agent over HTTP', () => {
     expect((await app.inject({ method: 'POST', url: `/api/agents/${next}/restart`, headers })).statusCode).toBe(201);
     expect(fake.launches.at(-1)!.resume).toBe('01a188d1-e7d9-711a-aba8-381b96066aa5');
     await app.close();
+  });
+
+  // restart scratch in place without selecting another agent's history
+  it('restarts an idle Pi in Scratch on its exact conversation', async () => {
+    const fake = fakeAgent();
+    const { app, headers, root, dashboardAgent } = await consoleWith(fake);
+    vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi'));
+    try {
+      const launch = async () => (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId as string;
+      const id = await launch();
+      const sibling = await launch();
+      const conversation = '01a188d1-e7d9-711a-aba8-381b96066aa5';
+      // an absent or unreadable conversation must not restart into a fresh one
+      const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${id}/restart`, headers });
+      expect((await restart()).statusCode).toBe(409);
+      fake.emitTo(id, { type: 'conversation', id: conversation });
+      expect((await restart()).statusCode).toBe(409);
+      expect(fake.closed()).toBe(false);
+      expect(fake.launches).toHaveLength(2);
+      expect(await dashboardAgent(id)).toMatchObject({ id, conversationId: conversation, structured: { lifecycle: 'live' } });
+
+      await piSession(join(root, 'pi'), root, conversation, 'Fix the parser');
+      fake.emitTo(id, { type: 'turn', turn: { type: 'started' } });
+      expect((await restart()).statusCode).toBe(409);
+      expect(fake.closed()).toBe(false);
+      fake.emitTo(id, { type: 'turn', turn: { type: 'aborted' } });
+
+      const restarted = await restart();
+
+      expect(restarted.statusCode).toBe(201);
+      expect(restarted.json()).toEqual({ agentId: id });
+      expect(fake.launches).toHaveLength(3);
+      expect(fake.launches.at(-1)).toMatchObject({ id, kind: 'pi', place: { kind: 'scratch', home: root }, resume: conversation });
+      expect(fake.launches.at(-1)?.continue).toBeUndefined();
+      expect(await dashboardAgent(sibling)).toMatchObject({ id: sibling, structured: { lifecycle: 'live' } });
+    } finally {
+      await app.close();
+    }
   });
 
   // ordinary restarts must preserve history from the current configured profile

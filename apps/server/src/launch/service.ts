@@ -1,4 +1,4 @@
-import { lstat, mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 import { resolveAgentProgram, type ValidatedConfig } from '../config/schema.js';
@@ -447,9 +447,10 @@ export class LaunchService implements HolderWindows {
   }
 
   // the inner command for a directory or scratch launch with its Place origin
-  private async scratchCommand(kind: AgentKind, cwd: string, responseOrigin?: string, model?: ModelSetting, prepared?: PreparedLaunchChoice): Promise<string | undefined> {
+  private async scratchCommand(kind: AgentKind, cwd: string, responseOrigin?: string, model?: ModelSetting, prepared?: PreparedLaunchChoice, conversationId?: string): Promise<string | undefined> {
     const files = await this.adapterFiles(kind);
-    return this.composeKindLaunch(kind, { mode: 'fresh', cwd, sandboxed: false, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(model === undefined ? {} : { model }), ...(prepared === undefined ? {} : { prepared }), ...(files === undefined ? {} : { files }) });
+    const mode = conversationId === undefined ? { mode: 'fresh' as const } : { mode: 'resume' as const, conversationId };
+    return this.composeKindLaunch(kind, { ...mode, cwd, sandboxed: false, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(model === undefined ? {} : { model }), ...(prepared === undefined ? {} : { prepared }), ...(files === undefined ? {} : { files }) });
   }
 
   // resolve the authenticated account home independently from the launch directory
@@ -628,8 +629,36 @@ export class LaunchService implements HolderWindows {
     } finally { this.pending.delete(key); }
   }
 
+  // resume an exact pane conversation and identify only the pane this launch opened
+  async resumeScratch(place: Place, conversationId: string, prepared: PreparedLaunchChoice, closeSource: () => Promise<boolean>, spawnedBy?: string): Promise<{ agentId: string } | { sourceClosed: boolean }> {
+    const kind = prepared.kind;
+    // never fall back to the latest conversation in a shared folder
+    if (place.kind !== 'scratch' || launchTransport(kind, this.config.adapters) !== 'tmux' || adapterFor(kind)?.conversations?.validId(conversationId) !== true) return { sourceClosed: false };
+    let sourceClosed = false;
+    let agentId: string | undefined;
+    // reserve the place and prepare its command before asking the transport to close the source
+    const launched = await this.launchInPlace(place, kind, prepared.model, undefined, prepared, spawnedBy, { conversationId, closeSource: async () => {
+      sourceClosed = await closeSource();
+      return sourceClosed;
+    }, identify: async (pane, socket) => {
+      // use the bridge's visible path or ask the local default server for its socket
+      const knownPath = socket?.path ?? this.hostSocket;
+      const socketPath = knownPath === undefined ? await run(this.tmux, ['display-message', '-p', '-t', pane, '#{socket_path}']) : undefined;
+      const path = knownPath ?? (socketPath?.code === 0 ? socketPath.stdout.trim() : '');
+      // an unproven socket cannot identify the replacement
+      if (path === '') return false;
+      const canonical = await realpath(path).catch(() => path);
+      const found = (await this.finder.find()).find(candidate => candidate.path === canonical);
+      // a replaced server cannot prove that the joined session still belongs to this place
+      if (found === undefined || socket !== undefined && found.fingerprint !== socket.fingerprint) return false;
+      agentId = `${found.fingerprint}:${pane}`;
+      return true;
+    } });
+    return launched && agentId !== undefined ? { agentId } : { sourceClosed };
+  }
+
   // launch into a directory-Project or Scratch Place without modifying an idle shell's input
-  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string): Promise<boolean> {
+  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
     if (this.pending.has(place.id)) { console.warn(`[launch] ${place.home}: a launch is already in progress`); return false; }
     this.pending.add(place.id);
     try {
@@ -641,8 +670,10 @@ export class LaunchService implements HolderWindows {
       // under the Docker bridge the host-visible path is what the host tmux can cd into; HOME is
       // the default account home for every directory-Project and Scratch launch
       const site: LaunchSite = { cwd: placeHostRoot(place), home: this.agentHome() };
-      const command = await this.scratchCommand(kind, site.cwd, place.responseOrigin, model, prepared);
+      const command = await this.scratchCommand(kind, site.cwd, place.responseOrigin, model, prepared, resume?.conversationId);
       if (command === undefined) { console.warn(`[launch] ${place.home}: agent kind ${kind} produced no launch command`); return false; }
+      // an exact resume must not spawn a second writer if closure is refused
+      if (resume !== undefined && !await resume.closeSource()) return false;
       const id = randomBytes(18).toString('base64url');
       const marks: PaneMarks = { sandboxed: false, ...(spawnedBy === undefined ? {} : { spawnedBy }) };
       const joined = await this.placeSession(place);
@@ -650,14 +681,14 @@ export class LaunchService implements HolderWindows {
         const pane = await this.launchInSessionWindow(site, command, id, marks, joined, place.home);
         // the window failed or already rolled back
         if (pane === undefined) return false;
-        // protect the pane until its label is complete
-        return await this.finishCreatedPane(joined.socket.path, pane, place.home, async () => await this.labelPane(joined.socket.path, pane, place.label));
+        // protect the pane until its label and restart identity are complete
+        return await this.finishCreatedPane(joined.socket.path, pane, place.home, async () => await this.labelPane(joined.socket.path, pane, place.label) && (resume === undefined || await resume.identify(pane, joined.socket)));
       }
       const session = await this.availableSessionName(placeSessionName(place));
       const pane = await this.openLaunchPane(site, command, id, session, place.home);
       if (pane === undefined) return false;
-      // protect the pane until all place metadata is complete
-      return await this.finishCreatedPane(this.hostSocket, pane, place.home, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks));
+      // protect the pane until all place metadata and restart identity are complete
+      return await this.finishCreatedPane(this.hostSocket, pane, place.home, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && (resume === undefined || await resume.identify(pane)));
     } finally {
       this.pending.delete(place.id);
     }

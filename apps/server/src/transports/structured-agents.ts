@@ -456,12 +456,12 @@ export class StructuredAgents {
    * Stop the Agent's process, if it runs, and start it again on its Conversation, keeping its id and
    * queue. Not while it works: its Turn would never end, and the queue behind it would not wait.
    */
-  async restart(id: string): Promise<boolean> {
+  async restart(id: string, { requireConversation = false } = {}): Promise<boolean> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || live.busy || live.working || record.lifecycle === 'starting') return false;
     this.live.set(id, live);
-    return await this.relaunch(record, live, record.conversationId) === true;
+    return await this.relaunch(record, live, record.conversationId, { requireConversation }) === true;
   }
 
   /** Restart only the exact process generation a durable command claimed. */
@@ -552,12 +552,17 @@ export class StructuredAgents {
   // start the Agent's process again under a new holder, on `conversationId` when its kind's store
   // still has it (a Conversation never saved starts afresh; one the caller `located` is taken as
   // found), on `model` when given; the old holder window goes first
-  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false }: { commandId?: string; model?: ModelSetting; located?: boolean } = {}): Promise<boolean | undefined> {
+  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean } = {}): Promise<boolean | undefined> {
     live.busy = true;
     try {
       const place = await this.place(record.placeId);
       if (place === undefined) return false;
-      const resume = conversationId === undefined || !located && await structuredAdapterFor(record.kind)?.conversations.locate(conversationId, record.home, this.conversationEnvironment(record.kind)) === undefined ? undefined : conversationId;
+      const history = structuredAdapterFor(record.kind)?.conversations;
+      // an exact restart requires a valid history identity before looking for it
+      if (requireConversation && (conversationId === undefined || history?.validId(conversationId) !== true)) return false;
+      const resume = conversationId === undefined || !located && await history?.locate(conversationId, record.home, this.conversationEnvironment(record.kind)) === undefined ? undefined : conversationId;
+      // exact restarts must not turn missing history into a fresh session or end newer work
+      if (requireConversation && (resume === undefined || record.conversationId !== resume || live.working || live.questions.length > 0 || live.compacting || live.resyncing)) return false;
       // the old process's last events (its exit) are not this Agent's any more
       live.generation += 1;
       live.connection?.close();

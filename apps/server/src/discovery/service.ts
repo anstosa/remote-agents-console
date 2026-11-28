@@ -198,6 +198,8 @@ async function gitMeta(path: string, rootKnown = false, defaultBranch?: string):
 export class DiscoveryService {
   private generation = 0; private snapshot: Agent[] = [];
   private panePids = new Map<string, number>();
+  // retain native pane facts privately for conditional restarts
+  private restartPanes = new Map<string, Pane>();
   // distinguish native agent replacement beneath an unchanged tmux shell
   private agentPids = new Map<string, number>();
   // bind Claude's reported session to the exact agent ancestry that emitted its hook
@@ -481,6 +483,7 @@ export class DiscoveryService {
     // incomplete listings cannot publish targets, even when some rows parsed successfully
     const panes = listings.flatMap(({ socket, inventory }) => inventory.status === 'available' ? inventory.panes.filter(pane => pane.dead !== true).map(pane => ({ ...pane, socket })) : []);
     const panePids = new Map<string, number>();
+    const restartPanes = new Map<string, Pane>();
     const agentPids = new Map<string, number>();
     const paneCwds = new Map<string, string>();
     const paneReported = new Map<string, AttentionState>();
@@ -503,6 +506,7 @@ export class DiscoveryService {
       const home = await this.cachedWorkspaceRoot(pane.path);
       const id = `${pane.socket.fingerprint}:${pane.paneId}`;
       panePids.set(id, pane.pid);
+      restartPanes.set(id, pane);
       agentPids.set(id, recognized.pid);
       paneCwds.set(id, pane.path);
       const reported = parseReportedAttention(pane.reportedAttention);
@@ -558,6 +562,7 @@ export class DiscoveryService {
     this.consoleShellSessions = panes.filter(pane => pane.role === 'shell').map(sessionKey);
     this.snapshot = agents;
     this.panePids = panePids;
+    this.restartPanes = restartPanes;
     this.agentPids = agentPids;
     this.paneCwds = paneCwds;
     this.paneReported = paneReported;
@@ -614,6 +619,11 @@ export class DiscoveryService {
   // the OS pid backing one discovered pane, for the Adapter's rollout reads
   paneProcessId(id: string): number | undefined {
     return this.panePids.get(id);
+  }
+
+  // read the pane facts alongside the last refreshed agent target
+  restartPane(id: string): Pane | undefined {
+    return this.restartPanes.get(id);
   }
 
   // expose the recognized native descendant rather than its persistent pane shell
@@ -724,6 +734,20 @@ export class DiscoveryService {
     const context = await this.conversationContext(id);
     if (context === undefined) return undefined;
     return this.reportedConversationId(context) ?? (await context.adapter.discover?.(context.pane))?.id;
+  }
+
+  // a destructive restart requires process-bound history, not the latest history in a directory
+  async restartConversationId(id: string): Promise<string | undefined> {
+    const target = await this.target(id);
+    // reject absent or superseded process identity before reading a pane's proof
+    if (target?.agent.recoveryProcessKey === undefined || this.snapshot.find(agent => agent.id === id)?.recoveryProcessKey !== target.agent.recoveryProcessKey) return undefined;
+    const { kind, conversationId } = target.agent;
+    const proof = this.paneConversationProcessProofs.get(id);
+    // accept an adapter-validated report only when discovery tied it to this process
+    if (conversationId !== undefined && proof?.startsWith(`${conversationId}|`) && adapterFor(kind)?.conversations?.validId(conversationId) === true) return conversationId;
+    const pid = this.agentPids.get(id);
+    // native Codex writer evidence works when a pane was started without hooks
+    return pid !== undefined && codexFamily(kind) ? await codexWriterConversationId(pid).catch(() => undefined) : undefined;
   }
 
   // the pane's current Conversation with its name (the id resolved and its store name read)

@@ -684,15 +684,15 @@ const pendingNewTaskSources = new Map<string, string>();
 // retain launch handoffs by place
 // `excludedAgentIds` are the Agents already at the Worktree when the launch began (a restart's
 // siblings), none of which can be the launch's replacement
-type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number };
+type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true };
 const pendingWorktreeLaunches = new Map<string, PendingWorktreeLaunch>();
 const worktreeLaunchConfirmationMs = 30_000;
 const pullRequestSwitchCache = new Map<string, PullRequestSwitchAvailability>();
 const newTaskOperationKey = (worktreeId: string) => `new-task:${worktreeId}`;
 const launchOperationKey = (worktreeId: string) => `worktree-launch:${worktreeId}`;
 const deactivateOperationKey = (worktreeId: string) => `deactivate:${worktreeId}`;
-// track restart transitions by worktree
-const restartOperationKey = (worktreeId: string) => `restart:${worktreeId}`;
+// track restart transitions by place
+const restartOperationKey = (placeId: string) => `restart:${placeId}`;
 // track clear transitions by agent
 const clearOperationKey = (agentId: string) => `clear:${agentId}`;
 // retain compaction ownership across selected panel remounts
@@ -703,7 +703,7 @@ const agentPendingOperation = (agent: Agent): DashboardOperation | undefined => 
   // prioritize new-task replacement
   if (pendingOperations.has(newTaskOperationKey(scope))) return 'new-task';
   // preserve restart handoff state
-  if (pendingOperations.has(restartOperationKey(scope))) return 'restarting';
+  if (pendingOperations.has(restartOperationKey(agent.worktreeId ?? agent.placeId ?? agent.id))) return 'restarting';
   // expose conversation clearing
   if (pendingOperations.has(clearOperationKey(agent.id))) return 'clearing';
   // expose permanent shutdown
@@ -8777,18 +8777,22 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       if (mounted.current) setDeactivating(false);
     }
   };
-  // restart one configured agent, optionally under a different kind ("Restart as…")
+  // restart one agent at a worktree or scratch place
+  const scratchPlaceId = agent.worktreeId === undefined && agent.placeId?.startsWith('scratch:/') === true ? agent.placeId : undefined;
+  const restartPlaceId = agent.worktreeId ?? scratchPlaceId;
+  const restartPending = usePendingOperation(restartOperationKey(restartPlaceId ?? agent.id));
+  // worktrees can also restart under a different kind
   const restart = async (choice?: LaunchChoice) => {
-    // require an idle configured target
-    if (restarting || agent.worktreeId === undefined || !beginPendingOperation(restartOperationKey(agent.worktreeId), workspace.viewKey)) return;
-    const operationKey = restartOperationKey(agent.worktreeId);
-    // the other Agents at the Worktree keep running and are never the replacement
+    // require an idle target with a known place
+    if (active || restarting || restartPlaceId === undefined || !beginPendingOperation(restartOperationKey(restartPlaceId), workspace.viewKey)) return;
+    const operationKey = restartOperationKey(restartPlaceId);
+    // other agents at this place keep running and are never the replacement
     const excludedAgentIds = agents.filter(candidate => candidate.id !== agent.id).map(candidate => candidate.id);
-    pendingWorktreeLaunches.set(agent.worktreeId, { operationKey, sourceAgentId: agent.id, excludedAgentIds });
+    pendingWorktreeLaunches.set(restartPlaceId, { operationKey, sourceAgentId: agent.id, excludedAgentIds, ...(scratchPlaceId === undefined ? {} : { scratchRestart: true, kind: agent.kind }) });
     let handedOff = false;
     setRestarting(true);
     const label = displayLabel;
-    onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
+    onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: scratchPlaceId === undefined ? 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.' : 'Waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
     try {
       // keep default restarts parseable through chunked tunnel transports
       const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/restart`, choice === undefined ? emptyJsonMutation('POST') : launchRequestInit(choice));
@@ -8803,35 +8807,42 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       // require the discovered replacement agent
       if (typeof payload.agentId !== 'string') {
         await onDeleted();
-        return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The resume alias ran, but the replacement agent could not be opened.' });
+        return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console did not identify the restarted agent.' });
       }
       const replacementId = payload.agentId;
-      const pendingLaunch = pendingWorktreeLaunches.get(agent.worktreeId);
+      const pendingLaunch = pendingWorktreeLaunches.get(restartPlaceId);
+      // a scratch receipt identifies the pane even before discovery can list it
+      if (scratchPlaceId !== undefined && pendingLaunch !== undefined) {
+        pendingWorktreeLaunches.set(restartPlaceId, { ...pendingLaunch, agentId: replacementId });
+        handedOff = true;
+        onOperationFeedback({ tone: 'pending', message: `Reconnecting ${label}…`, detail: 'Waiting for the restarted agent. Your unsent draft will transfer when it appears.', workspaceKey: workspace.viewKey });
+        await onDeleted();
+        return;
+      }
       // retain only handoffs not already confirmed by dashboard push
       if (pendingLaunch !== undefined) {
-        const worktreeId = agent.worktreeId;
         const confirmationTimer = window.setTimeout(() => {
-          const pending = pendingWorktreeLaunches.get(worktreeId);
+          const pending = pendingWorktreeLaunches.get(restartPlaceId);
           // ignore completed or replaced restarts
           if (pending?.agentId !== replacementId) return;
-          pendingWorktreeLaunches.delete(worktreeId);
+          pendingWorktreeLaunches.delete(restartPlaceId);
           setPendingOperation(operationKey, false);
-          onOperationFeedback({ tone: 'error', message: `${label} did not finish restarting`, detail: 'The replacement agent did not remain discoverable. Check the worktree before trying again.' });
+          onOperationFeedback({ tone: 'error', message: `${label} did not finish restarting`, detail: 'The restarted agent did not appear in the workspace.' });
           void onDeleted();
         }, worktreeLaunchConfirmationMs);
-        pendingWorktreeLaunches.set(worktreeId, { ...pendingLaunch, agentId: replacementId, confirmationTimer });
+        pendingWorktreeLaunches.set(restartPlaceId, { ...pendingLaunch, agentId: replacementId, confirmationTimer });
       }
       handedOff = true;
       await onDeleted();
       onOperationFeedback({ tone: 'success', message: `${label} restarted`, detail: 'The previous Codex conversation resumed and its output is reconnecting.', worktreeId: agent.worktreeId });
     } catch {
       await onDeleted().catch(() => undefined);
-      onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console could not confirm the restart. Check the worktree before trying again.' });
+      onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console could not confirm the restart. Check the workspace before trying again.' });
     }
     finally {
       // keep successful replacements locked until dashboard confirmation
       if (!handedOff) {
-        pendingWorktreeLaunches.delete(agent.worktreeId);
+        pendingWorktreeLaunches.delete(restartPlaceId);
         setPendingOperation(operationKey, false);
       }
       // avoid updating an unmounted agent panel
@@ -8912,7 +8923,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     finally { if (mounted.current) setRestarting(false); }
   };
   const onCompact = agent.structured === undefined ? undefined : (instructions?: string) => void compact(instructions);
-  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || clearing || compacting || deactivating || deleting} progressColor={restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active} {...(active ? { disabledReason: 'Cancel the agent’s work before restarting, clearing or turning it off' } : {})} onClear={() => void clear()} onCompact={onCompact} onTurnOff={() => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={agent.worktreeId !== undefined || agent.placeId === undefined ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} {...(agent.worktreeId === undefined ? {} : { onRestart: () => void restart(), restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
+  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restartPending || restarting || clearing || compacting || deactivating || deleting} progressColor={restartPending || restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active} {...(active ? { disabledReason: 'Cancel the agent’s work before restarting, clearing or turning it off' } : {})} onClear={() => void clear()} onCompact={onCompact} onTurnOff={() => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={agent.worktreeId !== undefined || agent.placeId === undefined ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} onRestart={restartPlaceId === undefined ? undefined : () => { /* restart in the same place */ void restart(); }} {...(agent.worktreeId === undefined ? {} : { restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
   // reuse power actions for the requested agent without switching selection
   const turnOff = (target: Agent = agent) => {
     // keep the configured primary Conductor running
@@ -9697,12 +9708,15 @@ function PlaceCard({ place, tabBar, cleanupControl, transient = false, launchDis
     }
   };
   const launchKind = launch?.resolution?.kind;
-  const workspace = useWorkspace({ id: place.id, path: place.home }, { agentPanelAvailable: running, noteOptions: { schedulePrefill, ...(launch === undefined ? {} : { onLaunchAndRun: launchAndRun, launchRunLabel: `${launchKind === undefined ? 'an agent' : agentKindLabel[launchKind]} on ${place.label}` }) }, onOperationFeedback });
+  const restarting = usePendingOperation(restartOperationKey(place.id));
+  const restartKind = pendingWorktreeLaunches.get(place.id)?.kind;
+  const workspace = useWorkspace({ id: place.id, path: place.home }, { agentPanelAvailable: running || restarting, noteOptions: { schedulePrefill, ...(launch === undefined ? {} : { onLaunchAndRun: launchAndRun, launchRunLabel: `${launchKind === undefined ? 'an agent' : agentKindLabel[launchKind]} on ${place.label}` }) }, onOperationFeedback });
   // an ad-hoc Scratch folder has no launch: only its terminals and notes live here
-  const toolbarLaunch: ToolbarLaunch | undefined = launch === undefined ? undefined : { label: place.label, resolution: launch.resolution, target: launch.target, disabled: launchDisabled || running, pending: running, start: launch.start };
+  const toolbarLaunch: ToolbarLaunch | undefined = launch === undefined ? undefined : { label: place.label, resolution: launch.resolution, target: launch.target, disabled: launchDisabled || running || restarting, pending: running, start: launch.start };
   const empty = <EmptyWorkspace workspace={workspace} label={place.label} detail={`${place.home} · ${place.kind === 'scratch' ? 'Scratch folder' : 'directory Project'}`} launch={toolbarLaunch} onPin={transient ? onTogglePin : undefined} />;
-  // a note's Run launches here: the agent panel shows the start
-  const agentPanel = running ? <PendingAgentPanel kind={launchKind} title={place.label} state={{ label: 'Starting', tone: 'starting' }} loading={<PanelNotice busy heading={`Starting ${launchKind === undefined ? 'agent' : agentKindLabel[launchKind]} at ${place.label}…`} detail="Launching an agent to run the note." />} /> : undefined;
+  // keep the panel available while scratch reconnects or a note launches
+  const agentPanel = restarting ? <PendingAgentPanel kind={restartKind} title={place.label} state={{ label: 'Restarting', tone: 'restarting' }} loading={<PanelNotice busy heading="Restarting agent…" detail="Waiting for the conversation to reconnect." />} />
+    : running ? <PendingAgentPanel kind={launchKind} title={place.label} state={{ label: 'Starting', tone: 'starting' }} loading={<PanelNotice busy heading={`Starting ${launchKind === undefined ? 'agent' : agentKindLabel[launchKind]} at ${place.label}…`} detail="Launching an agent to run the note." />} /> : undefined;
   return <article className="agent-view"><Workspace workspace={workspace} output={agentPanel} empty={empty} />{tabBar}<WorkspaceToolbar workspace={workspace} launch={toolbarLaunch} cleanupControl={cleanupControl} menu={{ pinned: place.pinned, onTogglePin }} /></article>;
 }
 
@@ -10720,6 +10734,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const dashboardPushSynchronized = useRef(false);
   const dashboardContent = useRef('');
   const dashboardSnapshot = useRef<Dashboard | undefined>(undefined);
+  // retain stopped restart drafts that could not be persisted to their exact receipt
+  const stoppedScratchDrafts = useRef(new Set<string>());
   const latestDashboardServerStartedAt = useRef<number | undefined>(undefined);
   const latestDashboardGeneration = useRef<number | undefined>(undefined);
   const notificationSnapshotRevision = useRef(0);
@@ -10728,7 +10744,12 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // Agent is gone) shows its first Agent
   const [agentChoice, setAgentChoice] = useState<Readonly<Record<string, string>>>({});
   // choose the Agent a tab's switcher shows
-  const chooseAgent = useCallback((key: string, agentId: string) => setAgentChoice(current => current[key] === agentId ? current : { ...current, [key]: agentId }), []);
+  const chooseAgent = useCallback((key: string, agentId: string) => {
+    const pending = key.startsWith('place-') ? pendingWorktreeLaunches.get(key.slice('place-'.length)) : undefined;
+    // respect a deliberate sibling selection instead of the temporary fallback agent
+    if (pending?.scratchRestart === true && pending.sourceAgentId !== agentId && pending.agentId !== agentId) pending.skipScratchFollow = true;
+    setAgentChoice(current => current[key] === agentId ? current : { ...current, [key]: agentId });
+  }, []);
   // the Agent in view (the active tab's switcher choice), so its notifications stay quiet
   const viewedAgentId = useRef<string | undefined>(undefined);
   // retain the last viewed completion across buffered dashboard publications
@@ -10845,10 +10866,18 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     setOutageDashboard(undefined);
     const retainedWorktrees: Worktree[] = [];
+    const retainedPlaces: Place[] = [];
     const priorWorktrees = dashboardSnapshot.current === undefined ? [] : allWorktrees(dashboardSnapshot.current);
     const pendingWorktreeIds = new Set([...pendingNewTaskSources.keys(), ...pendingWorktreeLaunches.keys()]);
     // preserve every pending handoff workspace
     for (const worktreeId of pendingWorktreeIds) {
+      // an unpinned ad-hoc scratch place can disappear until its replacement opens
+      if (pendingWorktreeLaunches.get(worktreeId)?.scratchRestart === true) {
+        const prior = dashboardSnapshot.current?.places?.find(place => place.id === worktreeId);
+        // use the snapshot only when the server has no current place entry
+        if (prior !== undefined && payload.places?.some(place => place.id === worktreeId) !== true) retainedPlaces.push(prior);
+        continue;
+      }
       const visible = payload.agents.some(agent => agent.worktreeId === worktreeId) || allWorktrees(payload).some(worktree => worktree.id === worktreeId);
       // keep server-provided workspace entries
       if (visible) continue;
@@ -10863,7 +10892,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     // keep a viewed completion read without suppressing a different completed turn
     const agents = payload.agents.map(agent => agent.completionId !== undefined && viewedCompletions.current.get(agent.id) === agent.completionId ? { ...agent, unread: false } : agent);
-    const nextPayload = { ...payload, agents, ...(retainedWorktrees.length === 0 ? {} : { projects: mergeRetainedWorktrees(payload.projects, retainedWorktrees) }) };
+    const nextPayload = { ...payload, agents, ...(retainedWorktrees.length === 0 ? {} : { projects: mergeRetainedWorktrees(payload.projects, retainedWorktrees) }), ...(retainedPlaces.length === 0 ? {} : { places: [...payload.places ?? [], ...retainedPlaces] }) };
     dashboardSnapshot.current = nextPayload;
     notificationSnapshotRevision.current += 1;
     const notificationSnapshotToken = `${nextPayload.serverStartedAt ?? 'legacy'}:${nextPayload.generation ?? 'unordered'}:${notificationSnapshotRevision.current}`;
@@ -10910,6 +10939,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       setActivatePendingSessionId(current => current !== undefined && confirmedSessionLaunchIds.has(current) ? undefined : current);
     }
     const retainedPromptIds = new Set([...activeAgentIds, ...Array.from(activeWorktreeIds, worktreePromptId), ...pendingSessionLaunchesRef.current.map(launch => launch.draftId)]);
+    // keep memory-only drafts until their stopped receipt becomes a live agent
+    for (const id of stoppedScratchDrafts.current) {
+      // live agents and successfully persisted drafts need no extra retention
+      if (activeAgentIds.has(id) || !unsavedPromptDrafts.has(id)) stoppedScratchDrafts.current.delete(id);
+      else retainedPromptIds.add(id);
+    }
+    // keep the source draft during the gap in discovery
+    for (const launch of pendingWorktreeLaunches.values()) {
+      // only a scratch restart hands over the previous agent's browser draft
+      if (launch.scratchRestart === true && launch.sourceAgentId !== undefined) retainedPromptIds.add(launch.sourceAgentId);
+    }
     // retire optimistic dismissals for removed agents
     for (const id of dismissedQuestionIds.keys()) if (!activeAgentIds.has(id)) dismissedQuestionIds.delete(id);
     // retain drafts while their agent or inactive worktree still exists
@@ -10933,17 +10973,23 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       if (replacement !== undefined) showOperationFeedback({ tone: 'success', message: 'New task is ready', detail: `${agentLabel(replacement)} is ready for a fresh prompt.`, worktreeId });
     }
     // finish launches only after their dashboard agent appears
-    for (const [worktreeId, pendingLaunch] of pendingWorktreeLaunches) {
+    for (const [placeId, pendingLaunch] of pendingWorktreeLaunches) {
+      // scratch must wait for the response identity, even if candidates already appeared
+      if (pendingLaunch.scratchRestart === true && pendingLaunch.agentId === undefined) continue;
       const replacement = pendingLaunch.agentId === undefined
-        ? nextPayload.agents.find(agent => agentPlaceId(agent) === worktreeId && agent.id !== pendingLaunch.sourceAgentId && pendingLaunch.excludedAgentIds?.includes(agent.id) !== true && agent.reviewRun === undefined)
-        : nextPayload.agents.find(agent => agent.id === pendingLaunch.agentId && agentPlaceId(agent) === worktreeId);
+        ? nextPayload.agents.find(agent => agentPlaceId(agent) === placeId && agent.id !== pendingLaunch.sourceAgentId && pendingLaunch.excludedAgentIds?.includes(agent.id) !== true && agent.reviewRun === undefined)
+        : nextPayload.agents.find(agent => agent.id === pendingLaunch.agentId && agentPlaceId(agent) === placeId);
       // wait for the matching agent identity
       if (replacement === undefined) continue;
-      const shouldActivate = selectedItemKey.current === placeItemKey(worktreeId);
+      const shouldActivate = selectedItemKey.current === placeItemKey(placeId) && pendingLaunch.skipScratchFollow !== true;
+      // move the draft only when the restarted pane has a different identity
+      if (pendingLaunch.scratchRestart === true && pendingLaunch.sourceAgentId !== undefined && pendingLaunch.sourceAgentId !== replacement.id) handoffPromptDraft(pendingLaunch.sourceAgentId, replacement.id);
       // cancel confirmation recovery
       if (pendingLaunch.confirmationTimer !== undefined) window.clearTimeout(pendingLaunch.confirmationTimer);
-      pendingWorktreeLaunches.delete(worktreeId);
+      pendingWorktreeLaunches.delete(placeId);
       setPendingOperation(pendingLaunch.operationKey, false);
+      // confirm scratch success only when discovery shows the exact pane
+      if (pendingLaunch.scratchRestart === true) showOperationFeedback({ tone: 'success', message: `${agentLabel(replacement)} restarted`, detail: 'The conversation reconnected.', workspaceKey: placeItemKey(placeId) });
       // preserve newer navigation choices
       if (shouldActivate) setActivateAgentId(replacement.id);
     }
@@ -11258,9 +11304,10 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // holds a Console shell, so turning its Agent off never hides the operator's terminals
     for (const place of data.places ?? []) {
       if (agentsByPlace.has(placeItemKey(place.id))) continue;
-      const kept = place.pinned || (place.consoleShells ?? 0) > 0;
+      const restarting = pendingOperations.has(restartOperationKey(place.id));
+      const kept = place.pinned || (place.consoleShells ?? 0) > 0 || restarting;
       if (!kept && !openedPlaces.has(place.id)) continue;
-      items.push({ key: placeItemKey(place.id), label: place.label, state: 'closed', order: Number.MAX_SAFE_INTEGER, unread: false, agents: [], placeId: place.id, place, transient: !kept });
+      items.push({ key: placeItemKey(place.id), label: place.label, state: 'closed', order: Number.MAX_SAFE_INTEGER, unread: false, operation: restarting ? 'restarting' : undefined, agents: [], placeId: place.id, place, transient: !kept });
     }
     for (const pendingLaunch of pendingSessionLaunches) items.push({ key: `pending-${pendingLaunch.id}`, label: pendingLaunch.label, state: 'closed', order: Number.MAX_SAFE_INTEGER, unread: false, operation: pendingLaunch.phase === 'failed' ? undefined : 'launching', agents: [], pendingLaunch });
     // preserve server-owned worktree names and apply client-local aliases elsewhere
@@ -12364,6 +12411,29 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       { type: 'action', id: 'rename', label: 'Rename', disabled: creatingAgent, onSelect: () => renameWorkspaceEntry(entry) },
       { type: 'action', id: 'close-all', label: 'Close all splits', disabled: splits.length === 0 || entry.pendingLaunch !== undefined || workspaceViews.get(entry.key)?.canClose === false, onSelect: () => closeWorkspaceSplits(entry) }
     ];
+    const restart = entry.placeId === undefined ? undefined : pendingWorktreeLaunches.get(entry.placeId);
+    // let an operator end a stalled handoff without stopping the launched process
+    if (entry.placeId !== undefined && restart?.scratchRestart === true && restart.agentId !== undefined) {
+      const placeId = entry.placeId;
+      menu.push({ type: 'action', id: 'stop-waiting-restart', label: 'Stop waiting for restart', onSelect: () => {
+        const pending = pendingWorktreeLaunches.get(placeId);
+        // do not dismiss a newer or completed handoff
+        if (pending !== restart || pending.agentId === undefined) return;
+        const from = pending.sourceAgentId;
+        // keep saved text on the exact restarted agent and ask before losing files
+        if (from !== undefined && from !== pending.agentId) {
+          if (promptAttachments.has(from) && !window.confirm('Stop waiting and discard the unsent attachments? Your draft text will be kept.')) return;
+          promptAttachments.delete(from);
+          handoffPromptDraft(from, pending.agentId);
+          // preserve in-memory text if browser storage rejected the handoff
+          if (unsavedPromptDrafts.has(pending.agentId)) stoppedScratchDrafts.current.add(pending.agentId);
+        }
+        pendingWorktreeLaunches.delete(placeId);
+        setPendingOperation(pending.operationKey, false);
+        setOperationFeedback(current => current?.tone === 'pending' && current.workspaceKey === entry.key ? undefined : current);
+        void refresh();
+      } });
+    }
     // separate workspace commands from split navigation
     if (splits.length > 0) menu.push({ type: 'separator' });
     // capture each target workspace and split by identity

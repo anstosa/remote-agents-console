@@ -59,6 +59,8 @@ export type AdapterView = Pick<Adapter, 'stateSource' | 'submission' | 'turns' |
 // `finished` itself.
 export const reportsOwnState = (adapter: AdapterView) => adapter.stateSource !== 'title';
 export type TmuxTarget = NonNullable<Awaited<ReturnType<DiscoveryService['target']>>> & { processId?: number };
+// bind destructive restart to this target and its resolved conversation
+export type RestartPaneTarget = TmuxTarget & { conversation: string };
 // retain a failed native draft until clearing succeeds or ownership is lost
 export type FailedDraft = { agentId: string; target: TmuxTarget; prompt: string; submission: Adapter['submission'] };
 // the pane marks a Turn's completion is read past: the last completed turn on screen and the rollout position
@@ -1016,9 +1018,24 @@ export class TmuxTransport implements AgentTransport {
   // stop one Agent by killing its pane; a kind with a configured teardown command
   // then gets a best-effort post-stop cleanup in the stopped agent's home
   // (never on cleanup or new-task pane kills, which bypass this path)
-  async close(agentId: string): Promise<boolean> {
-    const target = await this.discovery.target(agentId);
-    if (target === undefined || !await this.tmux.close(target.socket, target.agent.pane.paneId)) return false;
+  async close(agentId: string, expected?: RestartPaneTarget): Promise<boolean> {
+    // resolve history before the last forced scan so a slow rollout read cannot age the idle check
+    if (expected !== undefined && await this.discovery.restartConversationId(agentId) !== expected.conversation) return false;
+    const target = await this.discovery.target(agentId, expected !== undefined);
+    // never let a new process in the same pane inherit restart authority
+    if (target === undefined || expected !== undefined && (
+      expected.agent.recoveryProcessKey === undefined || target.agent.recoveryProcessKey !== expected.agent.recoveryProcessKey
+      || target.agent.kind !== expected.agent.kind || target.agent.placeId !== expected.agent.placeId || agentAttentionState(target.agent) !== 'finished'
+      || target.agent.pane.paneId !== expected.agent.pane.paneId || target.agent.pane.sessionId !== expected.agent.pane.sessionId
+      || target.socket.fingerprint !== expected.socket.fingerprint || target.agent.conversationId !== expected.agent.conversationId
+    )) return false;
+    // close with the pane facts from that scan, not an unconditional second lookup
+    if (expected !== undefined) {
+      const pane = this.discovery.restartPane(agentId);
+      // bind those facts back to the checked socket and pane before issuing the native guard
+      if (pane === undefined || pane.socket.fingerprint !== target.socket.fingerprint || `${pane.socket.fingerprint}:${pane.sessionId}` !== target.agent.pane.sessionId
+        || pane.paneId !== target.agent.pane.paneId || pane.reportedSession !== target.agent.conversationId || !await this.tmux.closePaneForRestart(pane)) return false;
+    } else if (!await this.tmux.close(target.socket, target.agent.pane.paneId)) return false;
     const teardown = this.teardownFor(target.agent.kind);
     if (teardown !== undefined) {
       const done = await this.tmux.runShell(target.socket, expandCommand(teardown, { identity: target.agent.home })).catch(() => false);

@@ -717,6 +717,24 @@ export class TmuxAdapter {
     return paneId.test(pane) && (await run(this.binary, ['-S', socket.path, 'kill-pane', '-t', pane])).code === 0;
   }
 
+  // close only while the observed pane and its native activity markers still match
+  async closePaneForRestart(pane: Pane): Promise<boolean> {
+    const { socket, paneId: id, sessionId: session, pid, cleanupActivity, reportedSession = '' } = pane;
+    // validate every value interpolated into a tmux format
+    if (this.commandsClosed || !paneId.test(id) || !sessionId.test(session) || !Number.isSafeInteger(pid) || pid <= 1
+      || cleanupActivity === undefined || !cleanupActivityPattern.test(cleanupActivity) || !/^[A-Za-z0-9_-]*$/u.test(reportedSession)
+      || !await socketIsCurrent(socket) || this.commandsClosed) return false;
+    const checks = [
+      `#{==:#{pane_id},${id}}`, `#{==:#{session_id},${session}}`, `#{==:#{pane_pid},${pid}}`,
+      `#{==:${cleanupActivityFormat},${cleanupActivity}}`, `#{==:#{@rac_session},${reportedSession}}`,
+      '#{==:#{pane_dead},0}', '#{==:#{@rac_question},}', '#{||:#{==:#{@rac_attention},},#{==:#{@rac_attention},finished}}'
+    ];
+    // check in the same tmux command queue as the kill
+    const guard = checks.reduce((condition, check) => `#{&&:${condition},${check}}`);
+    const result = await run(this.binary, ['-S', socket.path, 'if-shell', '-F', '-t', id, guard, `kill-pane -t ${id}`, 'display-message -p skipped']);
+    return result.code === 0 && !result.timedOut && result.stdout === '';
+  }
+
   // let tmux recheck identity and activity in the same command queue as the close
   async closeIdlePane(pane: Pane & { cleanupActivity: string }): Promise<boolean> {
     const { socket, paneId: id, pid, sessionId: session, windowId: window, cleanupActivity } = pane;
