@@ -315,7 +315,6 @@ test('moves Codex accounts from settings into the launcher submenu', async ({ pa
   await menu.getByRole('menuitem', { name: 'Codex accounts' }).click();
   const accounts = menu.getByRole('group', { name: 'Codex accounts' });
   await expect(accounts.getByRole('heading', { name: 'Accounts' })).toBeVisible();
-  await expect(accounts.getByRole('button', { name: '+ Add account' })).toBeVisible();
   await accounts.getByRole('button', { name: /Back to agents/u }).click();
   await expect(menu.getByRole('group', { name: 'Codex agent' }).getByRole('menuitem').first()).toBeVisible();
 });

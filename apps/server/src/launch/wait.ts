@@ -29,7 +29,7 @@ export const inWorktree = (worktreeId: string) => (agent: Agent): boolean => age
 // the waiter match for the Agent one interactive Review run launched, by its pane mark
 export const reviewRunAgent = (runId: string) => (agent: Agent): boolean => agent.reviewRun === runId;
 
-export function createAgentWaiter(discovery: { dashboard(force?: boolean): Promise<Dashboard> }, pollDelay: () => Promise<void>): AgentWaiter {
+export function createAgentWaiter(discovery: { dashboard(force?: boolean): Promise<Pick<Dashboard, 'agents'>> }, pollDelay: () => Promise<void>): AgentWaiter {
   return async (before, matches) => {
     // poll for up to sixty seconds
     for (let attempt = 0; attempt < launchPollAttempts; attempt += 1) {

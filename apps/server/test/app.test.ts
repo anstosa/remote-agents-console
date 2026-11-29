@@ -1485,13 +1485,30 @@ describe('configured worktree deactivation', () => {
     const withId = (paneId: string) => ({ ...first, id: `socket:${paneId}`, pane: { ...first.pane, paneId } });
     const sibling = withId('%2');
     const otherLaunch = withId('%3');
-    const replacement = withId('%4');
+    const replacement = { ...withId('%4'), recoveryProcessKey: 'replacement' };
     const conversation = '0f8fad5b-d9cb-469f-a165-70867728950e';
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
+    const managedCodexHome = join(home, '.managed-codex');
+    const scratchAdapters = { ...launchAdapters, codex: { ...launchAdapters.codex, env: { CODEX_HOME: managedCodexHome } } };
     const reportedIds = new Map([[sibling.id, '7c9e6679-7425-40de-944b-e07fc1f90ae7']]);
     let replacedDuringLookup = false;
     let processKey = first.recoveryProcessKey;
     let restarted = false;
+    let replacementVisible = false;
+    let rejectRecognitionScan = false;
+    let recognitionDelayCount = 0;
+    let markResumeStarted!: () => void;
+    let releaseResume!: () => void;
+    let markRecognitionWaitStarted!: () => void;
+    let releaseRecognitionWait!: () => void;
+    let markRejectedScanHandled!: () => void;
+    let releaseRejectedScanWait!: () => void;
+    const resumeStarted = new Promise<void>(resolve => { markResumeStarted = resolve; });
+    const resumeGate = new Promise<void>(resolve => { releaseResume = resolve; });
+    const recognitionWaitStarted = new Promise<void>(resolve => { markRecognitionWaitStarted = resolve; });
+    const recognitionGate = new Promise<void>(resolve => { releaseRecognitionWait = resolve; });
+    const rejectedScanHandled = new Promise<void>(resolve => { markRejectedScanHandled = resolve; });
+    const rejectedScanGate = new Promise<void>(resolve => { releaseRejectedScanWait = resolve; });
     const pane = { paneId: first.pane.paneId, sessionId: '$1', socket };
     // replace the process during the conversation lookup, under the same pane id
     const conversationId = vi.fn(async (id: string) => {
@@ -1500,20 +1517,50 @@ describe('configured worktree deactivation', () => {
     });
     const discovery = {
       worktreesNow: () => [],
-      dashboard: async () => ({ generation: restarted ? 2 : 1, places: [place], agents: restarted ? [sibling, otherLaunch] : [first, sibling], projects: [] }),
+      // withhold the exact replacement after its receipt
+      dashboard: async () => {
+        // make one readiness scan inconclusive
+        if (rejectRecognitionScan) { rejectRecognitionScan = false; throw new Error('synthetic discovery failure'); }
+        return { generation: replacementVisible ? 3 : restarted ? 2 : 1, places: [place], agents: replacementVisible ? [sibling, otherLaunch, replacement] : restarted ? [sibling, otherLaunch] : [first, sibling], projects: [] };
+      },
       place: async () => place,
       target: async (id: string) => id === first.id ? { agent: { ...first, recoveryProcessKey: processKey }, socket } : undefined,
       restartPane: () => pane,
       restartConversationId: conversationId
     };
     const closePaneForRestart = vi.fn(async () => true);
-    // expose another newly discovered pane but keep the real receipt out of discovery
+    // hold the exact handoff before source closure
     const resumeScratch = vi.fn(async (_place: unknown, _conversation: string, _choice: unknown, close: () => Promise<boolean>) => {
+      // let the stale-process attempt reach its close-time rejection
+      if (!replacedDuringLookup) {
+        markResumeStarted();
+        await resumeGate;
+      }
+      // require the verified source closure
       if (!await close()) return { sourceClosed: false };
       restarted = true;
       return { agentId: replacement.id };
     });
-    const app = await buildApp({ ...config, adapters: launchAdapters }, { auth: await testAuthService(), discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never, launchPollDelay: async () => {} });
+    const accounts = {
+      codexHome: managedCodexHome,
+      // model removal of the active account
+      removeAccount: async (_id: string, _version: string, guards: { beforeWrite?: () => void; beginActiveRemoval?: () => () => void; onActiveChanged?: () => void }) => {
+        const release = guards.beginActiveRemoval?.();
+        try { guards.beforeWrite?.(); guards.onActiveChanged?.(); } finally { release?.(); }
+      },
+      // close without retained resources
+      close: async () => {}
+    };
+    const app = await buildApp({ ...config, adapters: scratchAdapters }, { auth: await testAuthService(), accounts: accounts as never, discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never,
+      // pause after the missing and rejected recognition scans
+      launchPollDelay: async () => {
+        recognitionDelayCount += 1;
+        // hold the first missing scan separately
+        if (recognitionDelayCount === 1) { markRecognitionWaitStarted(); await recognitionGate; return; }
+        markRejectedScanHandled();
+        await rejectedScanGate;
+      }
+    });
     try {
       const headers = await authenticatedHeaders(app);
       const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(first.id)}/restart`, headers });
@@ -1528,14 +1575,45 @@ describe('configured worktree deactivation', () => {
 
       replacedDuringLookup = false;
       processKey = first.recoveryProcessKey;
-      const response = await restart();
+      const restarting = restart();
+      // surface an early refusal instead of waiting for the handoff signal
+      await Promise.race([
+        resumeStarted,
+        restarting.then(response => { throw new Error(`restart ended before handoff: ${response.statusCode} ${response.body}`); })
+      ]);
+      const logout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
+      expect(logout.statusCode).toBe(409);
+      expect(logout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
+      expect(closePaneForRestart).not.toHaveBeenCalled();
+      releaseResume();
+      const response = await restarting;
       expect(response.statusCode).toBe(201);
       expect(response.json()).toEqual({ agentId: replacement.id });
       expect(closePaneForRestart).toHaveBeenCalledExactlyOnceWith(pane);
       expect(resumeScratch).toHaveBeenLastCalledWith(place, conversation, expect.objectContaining({ kind: 'codex' }), expect.any(Function), undefined);
       expect(conversationId.mock.calls).toHaveLength(5);
       expect(new Set(conversationId.mock.calls.flat())).toEqual(new Set([first.id]));
+      await recognitionWaitStarted;
+      const pendingRecognitionLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
+      expect(pendingRecognitionLogout.statusCode).toBe(409);
+      expect(pendingRecognitionLogout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
+      rejectRecognitionScan = true;
+      releaseRecognitionWait();
+      await rejectedScanHandled;
+      const rejectedScanLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
+      expect(rejectedScanLogout.statusCode).toBe(409);
+      expect(rejectedScanLogout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
+      replacementVisible = true;
+      releaseRejectedScanWait();
+      // allow the readiness promise to release the handoff
+      await new Promise<void>(resolve => setImmediate(resolve));
+      const recognizedLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
+      expect(recognizedLogout.statusCode).toBe(200);
+      expect(recognizedLogout.json()).toEqual({ activeChanged: true });
     } finally {
+      releaseResume();
+      releaseRecognitionWait();
+      releaseRejectedScanWait();
       await app.close();
       await rm(home, { recursive: true, force: true });
     }

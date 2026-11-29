@@ -1,6 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { constants, type Dirent } from 'node:fs';
-import { mkdir, mkdtemp, open, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { record, safeAccountId } from './validation.js';
@@ -35,6 +35,7 @@ export type AccountSummary = {
   planType?: string;
   limits?: AccountLimits;
   error?: string;
+  logoutVersion?: string;
 };
 
 export type AccountResetOutcome = 'reset' | 'nothingToReset' | 'noCredit' | 'alreadyRedeemed';
@@ -68,7 +69,7 @@ export type StartAddAccountResult = {
 
 export type AddAccountStatus =
   | { status: 'pending' }
-  | { status: 'succeeded'; account: AccountSummary }
+  | { status: 'succeeded'; account: AccountSummary; activeChanged?: true }
   | { status: 'failed'; error: string };
 
 export type AccountServiceOptions = {
@@ -99,10 +100,28 @@ type Slot = {
   label: string;
 };
 
+type AccountMove = {
+  id: string;
+  neighborId: string;
+  direction: 'up' | 'down';
+};
+
+type StoreIdentity = {
+  device: bigint;
+  inode: bigint;
+};
+
+export type AccountMutationGuards = {
+  beforeWrite?: () => void;
+  beginActiveRemoval?: () => () => void;
+  onActiveChanged?: () => void;
+};
+
 type LoginSession = {
   loginId: string;
   tempHome: string;
   repair?: RepairTarget;
+  onActiveChanged?: () => void;
   client?: CodexProtocolClient;
   unsubscribe?: () => void;
   expiry?: NodeJS.Timeout;
@@ -119,6 +138,9 @@ type RepairTarget = {
 
 const maxAuthFileBytes = 1024 * 1024;
 const maxLabelFileBytes = 4096;
+const maxOrderFileBytes = 128 * 1024;
+const maxSequenceFileBytes = 64;
+const maxOrderedAccounts = 1_000;
 const defaultQueryTimeoutMs = 15_000;
 const defaultLoginTimeoutMs = 10 * 60_000;
 const completedLoginRetentionMs = 60 * 60_000;
@@ -133,6 +155,12 @@ class InvalidAccountFileError extends Error {}
 
 // identify account operations unsupported by one auth mode
 export class UnsupportedAccountOperationError extends Error {}
+
+// identify malformed reorder commands before storage access
+export class InvalidAccountOrderError extends Error {}
+
+// identify stale account views without converting them to storage failures
+export class AccountConflictError extends Error {}
 
 // match one filesystem error code
 function hasFileErrorCode(error: unknown, code: string): boolean {
@@ -202,8 +230,9 @@ function parseAuth(contents: Buffer): ParsedAuth {
   // require recognized credential material
   if ((mode === 'chatgpt' && (!accountId || (!accessToken && !refreshToken && !idToken))) || (mode === 'apikey' && !apiKey) || (mode !== 'chatgpt' && mode !== 'apikey')) throw new Error('Invalid account credentials file');
   const contentDigest = digest(canonicalJson(value));
-  const identityKind = accountId ? 'account' : apiKey ? 'api-key' : 'content';
-  const identityValue = accountId ?? (apiKey ? digest(apiKey) : contentDigest);
+  // api keys remain distinct even when provider metadata contains one shared account id
+  const identityKind = mode === 'apikey' ? 'api-key' : accountId ? 'account' : 'content';
+  const identityValue = mode === 'apikey' ? digest(apiKey ?? '') : accountId ?? contentDigest;
   return {
     contents,
     contentDigest: digest(contents),
@@ -225,15 +254,46 @@ async function readRegularFile(path: string, maxBytes: number): Promise<Buffer> 
   }
 }
 
-// atomically replace one private file
-async function atomicWrite(path: string, contents: Buffer | string): Promise<void> {
+// replace one private file with optional crash durability
+async function replacePrivateFile(path: string, contents: Buffer | string, durable: boolean): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temporary = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
   try {
     await writeFile(temporary, contents, { mode: 0o600, flag: 'wx' });
+    // persist durable metadata contents before publishing the pathname
+    if (durable) {
+      const temporaryHandle = await open(temporary, constants.O_RDONLY);
+      try {
+        await temporaryHandle.sync();
+      } finally {
+        await temporaryHandle.close();
+      }
+    }
     await rename(temporary, path);
+    // commit durable metadata path changes before acknowledging them
+    if (durable) await syncDirectory(dirname(path));
   } finally {
     await rm(temporary, { force: true }).catch(() => undefined);
+  }
+}
+
+// atomically replace one private file
+async function atomicWrite(path: string, contents: Buffer | string): Promise<void> {
+  await replacePrivateFile(path, contents, false);
+}
+
+// durably replace order or sequence metadata
+async function durableMetadataWrite(path: string, contents: Buffer | string): Promise<void> {
+  await replacePrivateFile(path, contents, true);
+}
+
+// commit directory entry changes before reporting a durable mutation
+async function syncDirectory(path: string): Promise<void> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
   }
 }
 
@@ -400,11 +460,14 @@ export class CodexAccountService {
   readonly codexHome: string;
   readonly accountsDirectory: string;
   private readonly activeAuthFile: string;
+  private readonly accountOrderFile: string;
+  private readonly accountSequenceFile: string;
   private readonly queryTimeoutMs: number;
   private readonly loginTimeoutMs: number;
   private readonly createClient: CodexProtocolClientFactory;
   private readonly codexProgram?: string;
   private readonly injectedQuery?: AccountQuery;
+  private readonly logoutKey = randomBytes(32);
   private readonly logins = new Map<string, LoginSession>();
   private mutationTail: Promise<void> = Promise.resolve();
 
@@ -413,6 +476,8 @@ export class CodexAccountService {
     this.codexHome = options.codexHome ?? defaultCodexHome();
     this.accountsDirectory = join(this.codexHome, 'accounts');
     this.activeAuthFile = join(this.codexHome, 'auth.json');
+    this.accountOrderFile = join(this.accountsDirectory, 'order.json');
+    this.accountSequenceFile = join(this.accountsDirectory, 'sequence');
     this.queryTimeoutMs = boundedTimeout(options.queryTimeoutMs, defaultQueryTimeoutMs, 60_000);
     this.loginTimeoutMs = boundedTimeout(options.loginTimeoutMs, defaultLoginTimeoutMs, 24 * 60 * 60_000);
     this.createClient = options.createClient ?? createCodexProtocolClient;
@@ -422,21 +487,9 @@ export class CodexAccountService {
 
   // list and query all configured accounts concurrently
   async listAccounts(): Promise<AccountSummary[]> {
-    const [slots, activeAuth] = await Promise.all([this.listSlots(), this.readActiveAuth()]);
-    const unique: Slot[] = [];
-    const fingerprints = new Set<string>();
-    // collapse duplicate configured identities
-    for (const slot of slots) {
-      try {
-        const fingerprint = parseAuth(await readRegularFile(slot.authFile, maxAuthFileBytes)).fingerprint;
-        // retain the first deterministic slot
-        if (fingerprints.has(fingerprint)) continue;
-        fingerprints.add(fingerprint);
-      } catch { /* retain invalid slots as independent errors */ }
-      unique.push(slot);
-    }
+    const [slots, activeContents] = await Promise.all([this.listCanonicalSlots(), this.readActiveContents()]);
     // query independent slots concurrently
-    return await Promise.all(unique.map(slot => this.querySlot(slot, activeAuth)));
+    return await Promise.all(slots.map(slot => this.querySlot(slot, activeContents)));
   }
 
   // atomically select one configured account
@@ -453,7 +506,7 @@ export class CodexAccountService {
       }
       const label = await this.readLabel(id);
       await atomicWrite(this.activeAuthFile, parsed.contents);
-      return { id, label, active: true, ...(parsed.mode === 'apikey' ? { authMode: 'apikey' as const } : {}) };
+      return { id, label, active: true, logoutVersion: this.logoutVersion(id, parsed.fingerprint, true), ...(parsed.mode === 'apikey' ? { authMode: 'apikey' as const } : {}) };
     });
   }
 
@@ -479,14 +532,208 @@ export class CodexAccountService {
       try {
         parsed = parseAuth(contents);
       } catch { /* broken regular slots remain renameable */ }
-      const activeAuth = parsed === undefined ? undefined : await this.readActiveAuth();
+      const activeContents = await this.readActiveContents();
+      let activeAuth: ParsedAuth | undefined;
+      try {
+        activeAuth = activeContents === undefined ? undefined : parseAuth(activeContents);
+      } catch { /* invalid active credentials match only identical invalid contents */ }
+      const active = parsed === undefined
+        ? activeContents !== undefined && digest(contents) === digest(activeContents)
+        : parsed.fingerprint === activeAuth?.fingerprint;
       await atomicWrite(join(this.accountsDirectory, `${id}.label`), normalized);
       return {
         id,
         label: normalized,
-        active: parsed !== undefined && parsed.fingerprint === activeAuth?.fingerprint,
+        active,
+        logoutVersion: this.logoutVersion(id, parsed?.fingerprint ?? `invalid:${digest(contents)}`, active),
         ...(parsed?.mode === 'apikey' ? { authMode: 'apikey' as const } : {})
       };
+    });
+  }
+
+  // persist one adjacent move against the authoritative canonical rows
+  async moveAccount(raw: unknown, beforeWrite?: () => void): Promise<string[]> {
+    const command = this.parseMove(raw);
+    return await this.mutate(async () => {
+      let storeIdentity: StoreIdentity;
+      try {
+        storeIdentity = await this.accountStoreIdentity();
+      } catch (error) {
+        // an absent store has no canonical row or expected neighbor
+        if (hasFileErrorCode(error, 'ENOENT')) throw new AccountConflictError('Account order changed');
+        throw error;
+      }
+      const slots = await this.listCanonicalSlots();
+      const ids = slots.map(slot => slot.id);
+      const index = ids.indexOf(command.id);
+      const expectedNeighbor = index + (command.direction === 'up' ? -1 : 1);
+      // reject removed, hidden, or no-longer-adjacent rows
+      if (index < 0 || expectedNeighbor < 0 || expectedNeighbor >= ids.length || ids[expectedNeighbor] !== command.neighborId) throw new AccountConflictError('Account order changed');
+      await this.assertAccountStoreIdentity(storeIdentity);
+      beforeWrite?.();
+      [ids[index], ids[expectedNeighbor]] = [ids[expectedNeighbor]!, ids[index]!];
+      await durableMetadataWrite(this.accountOrderFile, `${JSON.stringify(ids)}\n`);
+      return ids;
+    });
+  }
+
+  // remove one locally saved account without contacting the credential provider
+  async removeAccount(id: string, logoutVersion: string, guards: AccountMutationGuards = {}): Promise<void> {
+    // reject unsafe ids before path construction
+    if (!safeAccountId.test(id)) throw new Error('Invalid account id');
+    if (!/^[a-f0-9]{64}$/u.test(logoutVersion)) throw new AccountConflictError('Account changed');
+    await this.mutate(async () => {
+      let storeIdentity: StoreIdentity;
+      try {
+        storeIdentity = await this.accountStoreIdentity();
+      } catch (error) {
+        // retain the established missing-account response for an absent store
+        if (hasFileErrorCode(error, 'ENOENT')) throw new Error('Account not found');
+        throw error;
+      }
+      const authFile = join(this.accountsDirectory, `${id}.auth.json`);
+      let contents: Buffer;
+      try {
+        contents = await readRegularFile(authFile, maxAuthFileBytes);
+      } catch (error) {
+        // reject absent, linked, and non-regular slots without mutating their paths
+        if (hasFileErrorCode(error, 'ENOENT') || hasFileErrorCode(error, 'ELOOP') || error instanceof InvalidAccountFileError) throw new Error('Account not found');
+        throw error;
+      }
+      let removedAuth: ParsedAuth | undefined;
+      try {
+        removedAuth = parseAuth(contents);
+      } catch { /* invalid regular slots remain locally removable */ }
+      const activeContents = await this.readOptionalManagedFile(this.activeAuthFile);
+      const targetIdentity = removedAuth?.fingerprint ?? `invalid:${digest(contents)}`;
+      const activeIdentity = activeContents === undefined ? undefined : this.logoutIdentity(activeContents);
+      const removesActive = targetIdentity === activeIdentity;
+      // require the exact identity and active impact shown in the confirmation dialog
+      if (!this.matchesLogoutVersion(logoutVersion, id, targetIdentity, removesActive)) throw new AccountConflictError('Account changed');
+      const matchingIds = [id];
+      // discover other regular saved copies of the same reliable credential identity
+      if (removedAuth !== undefined) {
+        const entries = await readDirectory(this.accountsDirectory);
+        // inspect only independently owned regular slot files
+        for (const entry of entries) {
+          // skip the target, links, directories, unrelated files, and unsafe ids
+          if (!entry.isFile() || !entry.name.endsWith('.auth.json')) continue;
+          const candidateId = entry.name.slice(0, -'.auth.json'.length);
+          // keep only safe non-target ids
+          if (candidateId === id || !safeAccountId.test(candidateId)) continue;
+          const candidateContents = await readRegularFile(join(this.accountsDirectory, entry.name), maxAuthFileBytes);
+          let candidate: ParsedAuth | undefined;
+          try {
+            candidate = parseAuth(candidateContents);
+          } catch { /* invalid non-target slots cannot match a verified identity */ }
+          // delete every saved copy of the same verified provider identity
+          if (candidate?.fingerprint === removedAuth.fingerprint) matchingIds.push(candidateId);
+        }
+      }
+      let removedSequence = 0;
+      // retain the largest conventional id removed with this credential identity
+      for (const matchingId of matchingIds) {
+        const match = /^account-(\d+)$/u.exec(matchingId);
+        const sequence = match?.[1] === undefined ? 0 : Number(match[1]);
+        // keep only safe conventional sequence numbers
+        if (Number.isSafeInteger(sequence) && sequence > removedSequence) removedSequence = sequence;
+      }
+      const currentSequence = removedSequence > 0 ? await this.readAccountSequence() : 0;
+      let releaseActiveRemoval: (() => void) | undefined;
+      // acquire lifecycle coordination only when the managed active credential changes
+      if (removesActive) releaseActiveRemoval = guards.beginActiveRemoval?.();
+      try {
+        let writingStarted = false;
+        // recheck controller ownership exactly once at the first mutating operation
+        const beginWrite = () => {
+          // started writes retain their original transaction authority
+          if (writingStarted) return;
+          guards.beforeWrite?.();
+          writingStarted = true;
+        };
+        const activeBeforeEffects = await this.readOptionalManagedFile(this.activeAuthFile);
+        const activeBeforeIdentity = activeBeforeEffects === undefined ? undefined : this.logoutIdentity(activeBeforeEffects);
+        // preserve the active impact accepted by the destructive confirmation
+        if ((targetIdentity === activeBeforeIdentity) !== removesActive) throw new AccountConflictError('Account changed');
+        await this.assertAccountStoreIdentity(storeIdentity);
+        // persist the id high-water mark before deletion to prevent billing-map id reuse
+        if (removedSequence > 0) {
+          beginWrite();
+          await durableMetadataWrite(this.accountSequenceFile, `${Math.max(removedSequence, currentSequence)}\n`);
+        }
+        const activeBeforeCopies = await this.readOptionalManagedFile(this.activeAuthFile);
+        const activeBeforeCopyIdentity = activeBeforeCopies === undefined ? undefined : this.logoutIdentity(activeBeforeCopies);
+        // avoid deleting saved copies after the confirmed active impact changes
+        if ((targetIdentity === activeBeforeCopyIdentity) !== removesActive) throw new AccountConflictError('Account changed');
+        const removedIds = new Set<string>();
+        // remove matching duplicate slots first so a failure leaves the requested target retryable
+        for (const matchingId of matchingIds.filter(candidateId => candidateId !== id)) {
+          const matchingFile = join(this.accountsDirectory, `${matchingId}.auth.json`);
+          let candidateContents: Buffer;
+          try {
+            candidateContents = await readRegularFile(matchingFile, maxAuthFileBytes);
+          } catch (error) {
+            // ignore copies that disappeared, but preserve operational read failures for retry
+            if (!hasFileErrorCode(error, 'ENOENT')) throw error;
+            continue;
+          }
+          let candidate: ParsedAuth;
+          try {
+            candidate = parseAuth(candidateContents);
+          } catch {
+            // preserve a duplicate concurrently changed to invalid or unrelated contents
+            continue;
+          }
+          // preserve a duplicate concurrently changed to another identity
+          if (candidate.fingerprint !== removedAuth?.fingerprint) continue;
+          try {
+            beginWrite();
+            await rm(matchingFile);
+            removedIds.add(matchingId);
+          } catch (error) {
+            // ignore copies that disappeared, but preserve operational deletion failures for retry
+            if (!hasFileErrorCode(error, 'ENOENT')) throw error;
+          }
+        }
+        // persist duplicate removals before risking the requested retry target
+        if (removedIds.size > 0) await syncDirectory(this.accountsDirectory);
+        if (removesActive) {
+          let activeNow: Buffer;
+          try {
+            activeNow = await readRegularFile(this.activeAuthFile, maxAuthFileBytes);
+          } catch (error) {
+            // disappearance changes the confirmed active impact
+            if (hasFileErrorCode(error, 'ENOENT')) throw new AccountConflictError('Account changed');
+            throw error;
+          }
+          // preserve a newer selection written by a native Codex process
+          if (this.logoutIdentity(activeNow) !== targetIdentity) throw new AccountConflictError('Account changed');
+          // an uncoordinated native writer can still replace this path after revalidation
+          beginWrite();
+          await rm(this.activeAuthFile);
+          guards.onActiveChanged?.();
+        } else {
+          const activeNow = await this.readOptionalManagedFile(this.activeAuthFile);
+          // preserve a slot that became active after the original confirmation
+          if (activeNow !== undefined && this.logoutIdentity(activeNow) === targetIdentity) throw new AccountConflictError('Account changed');
+        }
+        // also durably complete an active unlink left unsynced by an earlier attempt
+        await syncDirectory(this.codexHome);
+        const finalTarget = await readRegularFile(authFile, maxAuthFileBytes);
+        // revalidate immediately before unlinking to narrow the external replacement race
+        if (this.logoutIdentity(finalTarget) !== targetIdentity) throw new AccountConflictError('Account changed');
+        // delete the requested slot last so all reported failures remain retryable
+        beginWrite();
+        await rm(authFile);
+        await syncDirectory(this.accountsDirectory);
+        removedIds.add(id);
+        // optional labels and order metadata must not turn a completed credential deletion into a failure
+        await Promise.all([...removedIds].map(matchingId => rm(join(this.accountsDirectory, `${matchingId}.label`), { force: true }).catch(() => undefined)));
+        const order = (await this.readAccountOrder()).filter(orderedId => !removedIds.has(orderedId));
+        await durableMetadataWrite(this.accountOrderFile, `${JSON.stringify(order)}\n`).catch(() => undefined);
+      } finally {
+        releaseActiveRemoval?.();
+      }
     });
   }
 
@@ -591,7 +838,7 @@ export class CodexAccountService {
   }
 
   // begin an isolated device-code login
-  async startAddAccount(repairAccountId?: string): Promise<StartAddAccountResult> {
+  async startAddAccount(repairAccountId?: string, onActiveChanged?: () => void): Promise<StartAddAccountResult> {
     const repair = repairAccountId === undefined ? undefined : await this.prepareRepairTarget(repairAccountId);
     const tempHome = await mkdtemp(join(tmpdir(), 'rac-codex-login-'));
     await mkdir(tempHome, { recursive: true, mode: 0o700 });
@@ -630,7 +877,16 @@ export class CodexAccountService {
         unsubscribe();
         throw new Error('Codex returned a duplicate login id');
       }
-      const registeredSession: LoginSession = { loginId, tempHome, ...(repair === undefined ? {} : { repair }), client, unsubscribe, finalized: false, state: { status: 'pending' } };
+      const registeredSession: LoginSession = {
+        loginId,
+        tempHome,
+        ...(repair === undefined ? {} : { repair }),
+        ...(onActiveChanged === undefined ? {} : { onActiveChanged }),
+        client,
+        unsubscribe,
+        finalized: false,
+        state: { status: 'pending' }
+      };
       session = registeredSession;
       this.logins.set(loginId, registeredSession);
       // expire abandoned login sessions
@@ -689,9 +945,9 @@ export class CodexAccountService {
     this.logins.clear();
   }
 
-  // discover regular safe-id slot files
-  private async listSlots(): Promise<Slot[]> {
-    const entries = await readDirectory(this.accountsDirectory);
+  // discover canonical credential rows before applying presentation order
+  private async listCanonicalSlots(): Promise<Slot[]> {
+    const [entries, order] = await Promise.all([readDirectory(this.accountsDirectory), this.readAccountOrder()]);
     const slots: Slot[] = [];
     // inspect sorted directory entries
     for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
@@ -702,7 +958,121 @@ export class CodexAccountService {
       if (!safeAccountId.test(id)) continue;
       slots.push({ id, authFile: join(this.accountsDirectory, entry.name), label: await this.readLabel(id) });
     }
-    return slots;
+    const canonical: Slot[] = [];
+    const fingerprints = new Set<string>();
+    // retain the filename-first representative for each valid credential identity
+    for (const slot of slots) {
+      try {
+        const fingerprint = parseAuth(await readRegularFile(slot.authFile, maxAuthFileBytes)).fingerprint;
+        // hide later copies without letting presentation order change the representative
+        if (fingerprints.has(fingerprint)) continue;
+        fingerprints.add(fingerprint);
+      } catch { /* retain each invalid regular slot as an independently repairable row */ }
+      canonical.push(slot);
+    }
+    const rank = new Map(order.map((id, index) => [id, index]));
+    // keep unlisted and newly discovered slots in deterministic filename order
+    return canonical.sort((left, right) => (rank.get(left.id) ?? Number.MAX_SAFE_INTEGER) - (rank.get(right.id) ?? Number.MAX_SAFE_INTEGER));
+  }
+
+  // parse one bounded adjacent-move command without filesystem access
+  private parseMove(value: unknown): AccountMove {
+    const move = record(value);
+    // require only the documented scalar fields
+    if (!move || Object.keys(move).sort().join(',') !== 'direction,id,neighborId'
+      || typeof move.id !== 'string' || !safeAccountId.test(move.id)
+      || typeof move.neighborId !== 'string' || !safeAccountId.test(move.neighborId)
+      || move.id === move.neighborId || move.direction !== 'up' && move.direction !== 'down') throw new InvalidAccountOrderError('Invalid account order');
+    return { id: move.id, neighborId: move.neighborId, direction: move.direction };
+  }
+
+  // sign the identity and active impact shown for destructive confirmation
+  private logoutVersion(id: string, identity: string, removesActive: boolean): string {
+    return createHmac('sha256', this.logoutKey).update(JSON.stringify([id, identity, removesActive])).digest('hex');
+  }
+
+  // derive the stable verified identity or protected invalid-content identity
+  private logoutIdentity(contents: Buffer): string {
+    try {
+      return parseAuth(contents).fingerprint;
+    } catch {
+      return `invalid:${digest(contents)}`;
+    }
+  }
+
+  // compare fixed-length versions without exposing credential identity material
+  private matchesLogoutVersion(version: string, id: string, identity: string, removesActive: boolean): boolean {
+    const expected = this.logoutVersion(id, identity, removesActive);
+    return timingSafeEqual(Buffer.from(version, 'hex'), Buffer.from(expected, 'hex'));
+  }
+
+  // reject redirected or replaced account stores before destructive writes
+  private async accountStoreIdentity(): Promise<StoreIdentity> {
+    const metadata = await lstat(this.accountsDirectory, { bigint: true });
+    // refuse an accounts child redirected outside the configured Codex home
+    if (metadata.isSymbolicLink() || !metadata.isDirectory()) throw new InvalidAccountFileError('Invalid accounts directory');
+    const [resolvedHome, resolvedAccounts] = await Promise.all([realpath(this.codexHome), realpath(this.accountsDirectory)]);
+    // preserve bind-mounted configured homes while requiring their accounts child
+    if (dirname(resolvedAccounts) !== resolvedHome) throw new InvalidAccountFileError('Invalid accounts directory');
+    return { device: metadata.dev, inode: metadata.ino };
+  }
+
+  // ensure preflight and mutation still address the same directory object
+  private async assertAccountStoreIdentity(expected: StoreIdentity): Promise<void> {
+    const observed = await lstat(this.accountsDirectory, { bigint: true });
+    // reject redirected, replaced, or non-directory stores
+    if (observed.isSymbolicLink() || !observed.isDirectory() || observed.dev !== expected.device || observed.ino !== expected.inode) throw new AccountConflictError('Account store changed');
+  }
+
+  // read an optional managed file without masking inspection failures
+  private async readOptionalManagedFile(path: string): Promise<Buffer | undefined> {
+    try {
+      return await readRegularFile(path, maxAuthFileBytes);
+    } catch (error) {
+      // absence is the only optional state
+      if (hasFileErrorCode(error, 'ENOENT')) return undefined;
+      throw error;
+    }
+  }
+
+  // read a valid saved row order and ignore corrupt optional metadata
+  private async readAccountOrder(): Promise<string[]> {
+    try {
+      const value = JSON.parse((await readRegularFile(this.accountOrderFile, maxOrderFileBytes)).toString('utf8')) as unknown;
+      // require one bounded array
+      if (!Array.isArray(value) || value.length > maxOrderedAccounts) return [];
+      const ids: string[] = [];
+      const unique = new Set<string>();
+      // retain only safe unique ids from optional metadata
+      for (const id of value) {
+        // reject the entire corrupt order rather than partially reordering rows
+        if (typeof id !== 'string' || !safeAccountId.test(id) || unique.has(id)) return [];
+        unique.add(id);
+        ids.push(id);
+      }
+      return ids;
+    } catch {
+      return [];
+    }
+  }
+
+  // read the optional conventional account-id high-water mark
+  private async readAccountSequence(): Promise<number> {
+    let contents: Buffer;
+    try {
+      contents = await readRegularFile(this.accountSequenceFile, maxSequenceFileBytes);
+    } catch (error) {
+      // only a never-created sequence may start at zero
+      if (hasFileErrorCode(error, 'ENOENT')) return 0;
+      throw error;
+    }
+    const value = contents.toString('utf8').trim();
+    // accept the full decimal range of non-negative JavaScript safe integers
+    if (!/^\d{1,16}$/u.test(value)) throw new Error('Invalid account sequence');
+    const sequence = Number(value);
+    // fail closed instead of risking reuse after corrupt metadata
+    if (!Number.isSafeInteger(sequence) || sequence < 0) throw new Error('Invalid account sequence');
+    return sequence;
   }
 
   // read a bounded optional label
@@ -719,6 +1089,15 @@ export class CodexAccountService {
   private async readActiveAuth(): Promise<ParsedAuth | undefined> {
     try {
       return parseAuth(await readRegularFile(this.activeAuthFile, maxAuthFileBytes));
+    } catch {
+      return undefined;
+    }
+  }
+
+  // read active credential bytes for confirmation while preserving legacy list behavior
+  private async readActiveContents(): Promise<Buffer | undefined> {
+    try {
+      return await readRegularFile(this.activeAuthFile, maxAuthFileBytes);
     } catch {
       return undefined;
     }
@@ -767,17 +1146,30 @@ export class CodexAccountService {
   }
 
   // query one slot in a disposable codex home
-  private async querySlot(slot: Slot, activeAuth: ParsedAuth | undefined): Promise<AccountSummary> {
-    let parsed: ParsedAuth;
+  private async querySlot(slot: Slot, activeContents: Buffer | undefined): Promise<AccountSummary> {
+    let contents: Buffer;
     try {
-      parsed = parseAuth(await readRegularFile(slot.authFile, maxAuthFileBytes));
+      contents = await readRegularFile(slot.authFile, maxAuthFileBytes);
     } catch {
       return { id: slot.id, label: slot.label, active: false, error: 'Invalid account credentials file' };
     }
+    let parsed: ParsedAuth;
+    try {
+      parsed = parseAuth(contents);
+    } catch {
+      const active = activeContents !== undefined && digest(activeContents) === digest(contents);
+      return { id: slot.id, label: slot.label, active, error: 'Invalid account credentials file', logoutVersion: this.logoutVersion(slot.id, `invalid:${digest(contents)}`, active) };
+    }
+    let activeAuth: ParsedAuth | undefined;
+    try {
+      activeAuth = activeContents === undefined ? undefined : parseAuth(activeContents);
+    } catch { /* a valid slot never matches invalid active credentials */ }
+    const active = parsed.fingerprint === activeAuth?.fingerprint;
     const summary: AccountSummary = {
       id: slot.id,
       label: slot.label,
-      active: parsed.fingerprint === activeAuth?.fingerprint,
+      active,
+      logoutVersion: this.logoutVersion(slot.id, parsed.fingerprint, active),
       ...(parsed.mode === 'apikey' ? { authMode: 'apikey' } : {})
     };
     const queryAuth = summary.active && activeAuth !== undefined ? activeAuth : parsed;
@@ -928,10 +1320,17 @@ export class CodexAccountService {
       }
       // require a validated account identity
       if (!identity) throw new Error('Invalid account identity');
-      const account = session.repair === undefined
-        ? await this.persistAddedAccount(parsed, identity)
-        : await this.persistRepairedAccount(parsed, identity, session.repair);
-      session.state = { status: 'succeeded', account };
+      let account: AccountSummary;
+      let activeChanged = false;
+      // only a repair can change the managed active credentials
+      if (session.repair === undefined) {
+        account = await this.persistAddedAccount(parsed, identity);
+      } else {
+        const repaired = await this.persistRepairedAccount(parsed, identity, session.repair, session.onActiveChanged);
+        account = repaired.account;
+        activeChanged = repaired.activeChanged;
+      }
+      session.state = { status: 'succeeded', account, ...(activeChanged ? { activeChanged: true as const } : {}) };
     } catch (error) {
       console.error('[accounts] device login persistence failed:', error instanceof Error ? error.message : 'unknown error');
       session.state = { status: 'failed', error: 'Unable to save account' };
@@ -960,12 +1359,12 @@ export class CodexAccountService {
   // allocate and persist the next conventional account id
   private async persistAddedAccount(parsed: ParsedAuth, identity: AccountIdentity): Promise<AccountSummary> {
     return await this.mutate(async () => {
-      const entries = await readDirectory(this.accountsDirectory);
-      let highest = 0;
+      const [entries, savedSequence] = await Promise.all([readDirectory(this.accountsDirectory), this.readAccountSequence()]);
+      let highest = savedSequence;
       let existingId: string | undefined;
       let persistedLabel: string | undefined;
       // find the highest slot and any matching safe identity
-      for (const entry of entries) {
+      for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
         // ignore unrelated and non-file entries
         if (!entry.isFile() || !entry.name.endsWith('.auth.json')) continue;
         const configuredId = entry.name.slice(0, -'.auth.json'.length);
@@ -1001,6 +1400,8 @@ export class CodexAccountService {
           const labelFile = join(this.accountsDirectory, `${candidate}.label`);
           const label = parsed.mode === 'apikey' ? `API key (${candidate})` : identity.email ?? candidate;
           try {
+            // reserve every attempted id before credential creation so failed slots are never reused
+            await durableMetadataWrite(this.accountSequenceFile, `${sequence}\n`);
             await writeFile(authFile, parsed.contents, { mode: 0o600, flag: 'wx' });
             try {
               await writeFile(labelFile, label, { mode: 0o600, flag: 'wx' });
@@ -1029,12 +1430,17 @@ export class CodexAccountService {
       // require the completed allocation
       if (persistedId === undefined || persistedLabel === undefined) throw new Error('Unable to allocate account slot');
       const active = parsed.fingerprint === (await this.readActiveAuth())?.fingerprint;
-      return { id: persistedId, label: persistedLabel, active, ...(parsed.mode === 'apikey' ? { authMode: 'apikey' as const } : {}), ...identity };
+      return { id: persistedId, label: persistedLabel, active, logoutVersion: this.logoutVersion(persistedId, parsed.fingerprint, active), ...(parsed.mode === 'apikey' ? { authMode: 'apikey' as const } : {}), ...identity };
     });
   }
 
   // replace one unchanged slot without changing the selected account
-  private async persistRepairedAccount(parsed: ParsedAuth, identity: AccountIdentity, repair: RepairTarget): Promise<AccountSummary> {
+  private async persistRepairedAccount(
+    parsed: ParsedAuth,
+    identity: AccountIdentity,
+    repair: RepairTarget,
+    onActiveChanged?: () => void
+  ): Promise<{ account: AccountSummary; activeChanged: boolean }> {
     return await this.mutate(async () => {
       const currentContents = await readRegularFile(repair.authFile, maxAuthFileBytes).catch(() => undefined);
       // preserve concurrent slot changes
@@ -1044,11 +1450,18 @@ export class CodexAccountService {
       const activeByContents = activeContents !== undefined && digest(activeContents) === repair.sourceContentDigest;
       const activeByIdentity = repair.sourceFingerprint !== undefined && activeAuth?.fingerprint === repair.sourceFingerprint;
       const active = activeByContents || activeByIdentity;
+      const activeChanged = active && (activeContents === undefined || digest(activeContents) !== parsed.contentDigest);
       await atomicWrite(repair.authFile, parsed.contents);
       // repair live credentials only when this slot is still selected
-      if (active) await atomicWrite(this.activeAuthFile, parsed.contents);
+      if (activeChanged) {
+        await atomicWrite(this.activeAuthFile, parsed.contents);
+        onActiveChanged?.();
+      }
       const label = await this.readLabel(repair.id);
-      return { id: repair.id, label, active, ...identity };
+      return {
+        account: { id: repair.id, label, active, logoutVersion: this.logoutVersion(repair.id, parsed.fingerprint, active), ...identity },
+        activeChanged
+      };
     });
   }
 

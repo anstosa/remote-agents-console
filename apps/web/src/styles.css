@@ -2200,7 +2200,7 @@ button.progress-icon-button.progress-border > .update-progress-ring::after { dis
 .client-settings-davo-form > footer > button { width: auto; min-height: 1.8rem; justify-content: center; padding: .3rem .7rem; font-size: .65rem; }
 .client-settings-accounts > header { grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: .75rem; }
 .client-settings-accounts > header > small, .client-settings-accounts > header > h2 { grid-column: 1; }
-.client-settings-accounts > header > .chatgpt-account-add { grid-column: 2; grid-row: 1 / span 2; }
+.chatgpt-account-header-actions { display: flex; grid-column: 2; grid-row: 1 / span 2; flex-wrap: wrap; justify-content: flex-end; gap: .35rem; }
 .client-settings-account-list { display: grid; min-width: 0; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: .9rem 1.5rem; }
 .client-settings-accounts .chatgpt-account-option { display: grid; min-width: 0; align-content: start; white-space: normal; }
 .client-settings-accounts .chatgpt-account-select { width: 100%; min-width: 0; align-items: flex-start; gap: .55rem; border: 0; border-radius: 0; padding: .1rem 0; background: transparent; box-shadow: none; color: var(--text); white-space: normal; }
@@ -2225,14 +2225,16 @@ button.progress-icon-button.progress-border > .update-progress-ring::after { dis
 .chatgpt-limit-heading small.chatgpt-limit-pace.over { color: var(--peach); }
 /* align account actions under the account details */
 .client-settings-accounts .chatgpt-account-actions { display: flex; min-width: 0; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .25rem 0 0 1.55rem; }
-/* keep account labels editable without changing selection */
-.client-settings-accounts .chatgpt-account-rename { width: auto; min-height: 1.8rem; margin: 0; border: 1px solid var(--surface-2); padding: .35rem .6rem; background: var(--surface-0); color: var(--text); box-shadow: none; font-size: .68rem; }
-.client-settings-accounts .chatgpt-account-rename:not(:disabled):hover { border-color: var(--overlay-0); background: var(--surface-1); }
-.client-settings-accounts .chatgpt-account-reset { width: auto; min-height: 1.8rem; margin: 0; border: 1px solid color-mix(in srgb, var(--red) 70%, var(--surface-2)); padding: .35rem .6rem; background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); box-shadow: none; font-size: .68rem; }
-.client-settings-accounts .chatgpt-account-reset:not(:disabled):hover { border-color: var(--red); background: color-mix(in srgb, var(--red) 22%, var(--surface-0)); color: var(--red); }
+/* keep rename and reorder controls visually distinct from destructive actions */
+.client-settings-accounts .chatgpt-account-edit-action { width: auto; min-height: 1.8rem; margin: 0; border: 1px solid var(--surface-2); padding: .35rem .6rem; background: var(--surface-0); color: var(--text); box-shadow: none; font-size: .68rem; }
+.client-settings-accounts .chatgpt-account-edit-action:not(:disabled, [aria-disabled="true"]):hover { border-color: var(--overlay-0); background: var(--surface-1); }
+.client-settings-accounts .chatgpt-account-move { min-width: 1.8rem; justify-content: center; padding-inline: .3rem; font-size: .9rem; line-height: 1; }
+.client-settings-accounts .chatgpt-account-move[aria-disabled="true"] { cursor: default; opacity: .5; }
+.client-settings-accounts :is(.chatgpt-account-reset, .chatgpt-account-logout) { width: auto; min-height: 1.8rem; margin: 0; border: 1px solid color-mix(in srgb, var(--red) 70%, var(--surface-2)); padding: .35rem .6rem; background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); box-shadow: none; font-size: .68rem; }
+.client-settings-accounts :is(.chatgpt-account-reset, .chatgpt-account-logout):not(:disabled):hover { border-color: var(--red); background: color-mix(in srgb, var(--red) 22%, var(--surface-0)); color: var(--red); }
 .client-settings-accounts .chatgpt-account-relogin { width: auto; min-height: 1.8rem; margin: 0; border: 1px solid color-mix(in srgb, var(--blue) 70%, var(--surface-2)); padding: .35rem .6rem; background: color-mix(in srgb, var(--blue) 12%, transparent); color: var(--blue); box-shadow: none; font-size: .68rem; }
 .client-settings-accounts .chatgpt-account-relogin:not(:disabled):hover { border-color: var(--blue); background: color-mix(in srgb, var(--blue) 22%, var(--surface-0)); color: var(--blue); }
-.client-settings-accounts .chatgpt-account-add { width: max-content; min-height: 1.75rem; justify-content: center; border-color: color-mix(in srgb, var(--blue) 62%, var(--surface-2)); padding: .25rem .5rem; background: color-mix(in srgb, var(--blue) 14%, var(--surface-0)); color: var(--blue); box-shadow: none; font-size: .62rem; }
+.client-settings-accounts :is(.chatgpt-account-add, .chatgpt-account-edit-toggle) { width: max-content; min-height: 1.75rem; justify-content: center; border-color: color-mix(in srgb, var(--blue) 62%, var(--surface-2)); padding: .25rem .5rem; background: color-mix(in srgb, var(--blue) 14%, var(--surface-0)); color: var(--blue); box-shadow: none; font-size: .62rem; }
 .client-settings-accounts .chatgpt-account-loading { display: flex; min-height: 4rem; align-items: center; justify-content: center; gap: .5rem; color: var(--overlay-1); }
 .chatgpt-account-message { display: block; color: var(--subtext-0); font: 600 .65rem/1.35 var(--font-mono); letter-spacing: normal; white-space: normal; }
 @media (max-width: 600px) { .client-settings-page-content { gap: 1.1rem; padding: .75rem; }.client-settings-section { gap: .65rem; }.client-settings-davo-form { grid-template-columns: minmax(0, 1fr); }.client-settings-overview { gap: 1rem; } }
@@ -2749,7 +2751,6 @@ button.progress-icon-button.progress-border > .update-progress-ring::after { dis
 .launch-accounts-submenu .client-settings-accounts > header > h2 { font-size: .95rem; }
 .launch-accounts-submenu .client-settings-account-list { grid-template-columns: minmax(0, 1fr); gap: .45rem; }
 .launch-accounts-submenu .chatgpt-account-option { padding: .4rem 0; border-top: 1px solid var(--surface-1); }
-.launch-accounts-submenu .api-key-spend-note { margin: 0; font-size: .65rem; }
 .launch-row { display: flex !important; width: 100%; align-items: center; gap: .6rem; padding: .5rem .55rem !important; border: 0 !important; border-radius: calc(var(--control-radius) - .1rem); background: transparent; color: var(--text); box-shadow: none; text-align: left; white-space: normal; }
 .launch-row:not(:disabled):hover { background: var(--surface-0); filter: none; }
 .launch-row:disabled { opacity: .5; }
@@ -3026,7 +3027,6 @@ body:has(> .open-folder-dialog) > .launch-menu { z-index: calc(var(--layer-dialo
 .api-key-spend > span { display: flex; min-width: 0; flex-direction: column; gap: .2rem; }
 .chatgpt-account-copy .api-key-spend strong { font: 600 .9rem/1.4 var(--font-mono); font-variant-numeric: tabular-nums; white-space: normal; overflow-wrap: anywhere; }
 .chatgpt-account-copy .api-key-spend-detail { margin-top: .25rem; font-size: .6rem; font-weight: 400; }
-.api-key-spend-note { margin: 0 0 .9rem; color: var(--subtext-0); font-size: .75rem; line-height: 1.5; }
 .stack-use-error { color: var(--red); font-size: .62rem; font-weight: 600; overflow-wrap: anywhere; }
 
 /* Keyboard: the waiting-table badge, the bindings sheet and the pickers (palette, w, s). */

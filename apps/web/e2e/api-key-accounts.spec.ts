@@ -48,6 +48,7 @@ async function setupAccounts(page: Page) {
 // open the add popup through the Codex account submenu
 async function openAccountDialog(page: Page) {
   const accounts = await openCodexAccounts(page);
+  await accounts.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await accounts.getByRole('button', { name: '+ Add account' }).click();
   return page.getByRole('dialog', { name: 'Add ChatGPT account', exact: true });
 }
@@ -96,6 +97,7 @@ test('adds a masked API key without changing the selected account', async ({ pag
   await expect(savedKey.getByText('API key (API Key)', { exact: true })).toBeVisible();
   await expect(accounts.getByRole('status')).toContainText('API key added. Select it to use it.');
   await expect(accounts).not.toContainText('account-2');
+  await accounts.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await accounts.getByRole('button', { name: 'Rename API key', exact: true }).click();
   const rename = page.getByRole('dialog', { name: 'Rename API key', exact: true });
   await expect(rename.getByLabel('API key name', { exact: true })).toHaveValue('API key');
@@ -149,6 +151,7 @@ test('does not offer ChatGPT repair or reset actions for an API-key account', as
   await expect(savedKey).not.toContainText('account-1');
   await expect(accounts.getByRole('button', { name: /Re-login/u })).toHaveCount(0);
   await expect(accounts.getByRole('button', { name: /Use reset/u })).toHaveCount(0);
+  await accounts.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await accounts.getByRole('button', { name: '+ Add account' }).click();
   await expect(page.getByRole('dialog', { name: 'Add ChatGPT account', exact: true }).getByLabel('API key', { exact: true })).toBeVisible();
 });
