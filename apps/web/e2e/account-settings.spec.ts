@@ -6,6 +6,7 @@ type Account = {
   id: string;
   label: string;
   active: boolean;
+  logoutVersion?: string;
   authMode?: 'apikey';
   spend?: Spend;
   email?: string;
@@ -26,9 +27,13 @@ test.describe.configure({ timeout: 180_000 });
 // create one isolated settings backend
 async function setupAccountSettings(page: Page, initialAccounts: Account[], renameFailures: RenameFailure[] = [], usagePace = true) {
   const state = {
-    accounts: structuredClone(initialAccounts),
+    accounts: structuredClone(initialAccounts).map((account, index) => ({ ...account, logoutVersion: account.logoutVersion ?? (index + 1).toString(16).padStart(64, '0') })),
     accountQueries: 0,
+    revisionedManifests: false,
+    manifestQueries: 0,
     patches: [] as Array<{ id: string; body: unknown; csrf: string }>,
+    orders: [] as Array<{ body: unknown; csrf: string }>,
+    deletes: [] as Array<{ id: string; csrf: string; ifMatch: string }>,
     renameFailures: [...renameFailures],
   };
   // keep fixture sockets connected without a real backend
@@ -45,12 +50,44 @@ async function setupAccountSettings(page: Page, initialAccounts: Account[], rena
     if (path === '/api/dashboard/ticket') return route.fulfill({ json: { ticket: 'dashboard-ticket' } });
     // avoid unrelated update indicators
     if (path === '/api/agents/updates') return route.fulfill({ json: { agents: [] } });
+    // provide a revisioned launch manifest so account tests can observe invalidation
+    if (state.revisionedManifests && path === '/api/launch/options' && request.method() === 'POST') {
+      state.manifestQueries += 1;
+      return route.fulfill({ json: { kinds: [{ kind: 'codex', optionsRevision: `accounts-${state.manifestQueries}`, modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable', message: 'Uses the native default.' }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported', message: 'Uses Codex native security.' } }] } });
+    }
     // reload the server-owned labels whenever settings opens
     if (path === '/api/codex/accounts' && request.method() === 'GET') {
       state.accountQueries += 1;
       return route.fulfill({ json: { accounts: state.accounts } });
     }
+    // persist one adjacent move against the current fixture order
+    if (path === '/api/codex/accounts/order' && request.method() === 'PUT') {
+      const body = request.postDataJSON() as { id?: unknown; neighborId?: unknown; direction?: unknown };
+      state.orders.push({ body, csrf: request.headers()['x-csrf-token'] ?? '' });
+      // reject malformed fixture requests
+      if (typeof body.id !== 'string' || typeof body.neighborId !== 'string' || body.direction !== 'up' && body.direction !== 'down') return route.fulfill({ status: 400, json: { error: 'Invalid account order.' } });
+      const index = state.accounts.findIndex(account => account.id === body.id);
+      const neighborIndex = state.accounts.findIndex(account => account.id === body.neighborId);
+      const expectedNeighbor = index + (body.direction === 'up' ? -1 : 1);
+      // expose stale adjacency as a retryable conflict
+      if (index < 0 || neighborIndex !== expectedNeighbor) return route.fulfill({ status: 409, json: { error: 'Account order changed.' } });
+      [state.accounts[index], state.accounts[neighborIndex]] = [state.accounts[neighborIndex], state.accounts[index]];
+      return route.fulfill({ json: { ids: state.accounts.map(account => account.id) } });
+    }
     const renameMatch = path.match(/^\/api\/codex\/accounts\/([^/]+)$/u);
+    // remove one local account without provider interaction
+    if (renameMatch !== null && request.method() === 'DELETE') {
+      const id = decodeURIComponent(renameMatch[1]);
+      state.deletes.push({ id, csrf: request.headers()['x-csrf-token'] ?? '', ifMatch: request.headers()['if-match'] ?? '' });
+      const index = state.accounts.findIndex(account => account.id === id);
+      // reject missing fixture accounts explicitly
+      if (index < 0) return route.fulfill({ status: 404, json: { error: 'Account not found.' } });
+      const account = state.accounts[index]!;
+      // require the exact identity version shown by the confirmation
+      if (request.headers()['if-match'] !== `"${account.logoutVersion}"`) return route.fulfill({ status: 409, json: { error: 'Account changed. Review it and try again.', activeChanged: false } });
+      const [removed] = state.accounts.splice(index, 1);
+      return route.fulfill({ json: { activeChanged: removed?.active === true } });
+    }
     // handle one account-label update
     if (renameMatch !== null && request.method() === 'PATCH') {
       const id = decodeURIComponent(renameMatch[1]);
@@ -269,8 +306,8 @@ test('shows API-key spend and persists trimmed account and API-key names', async
   const unknown = settings.getByRole('radio').filter({ hasText: 'Unknown billing API' });
   const unavailable = settings.getByRole('radio').filter({ hasText: 'Unavailable API' });
 
-  await expect(settings.getByText('API-key spend is in USD, using UTC days and weeks starting Monday. OpenAI reporting may be delayed.')).toBeVisible();
   await expect(paid.getByText('Production API (API Key)', { exact: true })).toBeVisible();
+  await expect(settings).not.toContainText('API-key spend is in USD');
   await expect(paid.getByText('Spent today', { exact: true })).toBeVisible();
   await expect(paid.getByText('Spent this week', { exact: true })).toBeVisible();
   await expect(paid.getByText('$12.35', { exact: true })).toBeVisible();
@@ -286,6 +323,7 @@ test('shows API-key spend and persists trimmed account and API-key names', async
   await expect(unavailable).toContainText('Billing query failed. Reopen settings to retry.');
   await expect(unavailable).not.toContainText('$0.00');
 
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await settings.getByRole('button', { name: 'Rename Personal', exact: true }).click();
   let rename = page.getByRole('dialog', { name: 'Rename account', exact: true });
   const accountName = rename.getByLabel('account name', { exact: true });
@@ -355,6 +393,7 @@ test('keeps rename drafts through cancel, HTTP failure, network failure, and ret
   ], ['http', 'network']);
   const settings = await openCodexAccounts(page);
 
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await settings.getByRole('button', { name: 'Rename Retry API', exact: true }).click();
   let rename = page.getByRole('dialog', { name: 'Rename API key', exact: true });
   await rename.getByLabel('API key name', { exact: true }).fill('Cancelled name');
@@ -393,6 +432,114 @@ test('keeps rename drafts through cancel, HTTP failure, network failure, and ret
   expect(pageErrors).toEqual([]);
 });
 
+test('gates local account management and persists account order and logout', async ({ page }) => {
+  const state = await setupAccountSettings(page, [
+    { id: 'personal', label: 'Personal', email: 'personal@example.com', active: true },
+    { id: 'work', label: 'Work', email: 'work@example.com', active: false },
+    { id: 'backup', label: 'Backup API', authMode: 'apikey', active: false },
+  ]);
+  state.revisionedManifests = true;
+  let settings = await openCodexAccounts(page);
+  let rows = settings.getByRole('radiogroup', { name: 'ChatGPT accounts' }).getByRole('radio');
+
+  await expect(settings.getByRole('button', { name: 'Edit accounts', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: '+ Add account', exact: true })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /^Rename /u })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /^Move /u })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /^Log out /u })).toHaveCount(0);
+
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
+  await expect(settings.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: '+ Add account', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'Rename Personal', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'Move Personal up', exact: true })).toBeDisabled();
+  await expect(settings.getByRole('button', { name: 'Move Backup API down', exact: true })).toBeDisabled();
+
+  await settings.getByRole('button', { name: 'Move Work up', exact: true }).click();
+  await expect(rows.nth(0)).toContainText('Work');
+  await expect(rows.nth(1)).toContainText('Personal');
+  await settings.getByRole('button', { name: 'Move Work down', exact: true }).click();
+  await expect(rows.nth(0)).toContainText('Personal');
+  await expect(rows.nth(1)).toContainText('Work');
+  expect(state.orders).toEqual([
+    { body: { id: 'work', neighborId: 'personal', direction: 'up' }, csrf: 'account-settings-csrf' },
+    { body: { id: 'work', neighborId: 'personal', direction: 'down' }, csrf: 'account-settings-csrf' },
+  ]);
+
+  await settings.getByRole('button', { name: /Back to agents/u }).click();
+  const menu = page.getByRole('menu', { name: 'Choose agent', exact: true });
+  await menu.getByRole('menuitem', { name: 'Codex accounts', exact: true }).click();
+  settings = menu.getByRole('group', { name: 'Codex accounts', exact: true });
+  await expect(settings.getByRole('button', { name: 'Edit accounts', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: /^Rename /u })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(settings).toHaveCount(0);
+  settings = await openCodexAccounts(page, false);
+  rows = settings.getByRole('radiogroup', { name: 'ChatGPT accounts' }).getByRole('radio');
+  await expect(rows.nth(0)).toContainText('Personal');
+  await expect(rows.nth(1)).toContainText('Work');
+  await expect.poll(() => state.accountQueries).toBe(2);
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
+
+  await settings.getByRole('button', { name: 'Log out Personal', exact: true }).click();
+  let logout = page.getByRole('dialog', { name: 'Log out of account', exact: true });
+  await expect(logout).toContainText('Personal');
+  await expect(logout.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+  await logout.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await expect(logout).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: 'Log out Personal', exact: true })).toBeFocused();
+  await expect(settings.getByRole('radio').filter({ hasText: 'Personal' })).toBeVisible();
+  expect(state.deletes).toEqual([]);
+
+  await settings.getByRole('button', { name: 'Log out Personal', exact: true }).click();
+  logout = page.getByRole('dialog', { name: 'Log out of account', exact: true });
+  const manifestsBeforeLogout = state.manifestQueries;
+  await logout.getByRole('button', { name: 'Log out', exact: true }).click();
+  await expect(logout).toHaveCount(0);
+  await expect(rows).toHaveCount(2);
+  await expect(settings.getByRole('radio').filter({ hasText: 'Personal' })).toHaveCount(0);
+  await expect(settings.getByRole('status')).toContainText('Logged out of Personal on this console.');
+  await expect.poll(() => state.manifestQueries).toBeGreaterThan(manifestsBeforeLogout);
+  expect(state.deletes).toEqual([{ id: 'personal', csrf: 'account-settings-csrf', ifMatch: `"${'1'.padStart(64, '0')}"` }]);
+
+  await settings.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(settings.getByRole('button', { name: 'Edit accounts', exact: true })).toBeVisible();
+  await expect(settings.getByRole('button', { name: /^Rename /u })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /^Move /u })).toHaveCount(0);
+  await expect(settings.getByRole('button', { name: /^Log out /u })).toHaveCount(0);
+});
+
+test('refreshes stale account moves and logout confirmations before retry', async ({ page }) => {
+  const state = await setupAccountSettings(page, [
+    { id: 'one', label: 'One', active: true },
+    { id: 'two', label: 'Two', active: false },
+    { id: 'three', label: 'Three', active: false },
+  ]);
+  const settings = await openCodexAccounts(page);
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
+  const rows = settings.getByRole('radiogroup', { name: 'ChatGPT accounts' }).getByRole('radio');
+
+  // simulate another editor acknowledging a move before this stale click arrives
+  [state.accounts[1], state.accounts[2]] = [state.accounts[2], state.accounts[1]];
+  await settings.getByRole('button', { name: 'Move Two down', exact: true }).click();
+  await expect.poll(() => state.accountQueries).toBe(2);
+  await expect(rows.nth(1)).toContainText('Three');
+  await expect(rows.nth(2)).toContainText('Two');
+  await expect(settings.getByRole('status')).toContainText('Account order changed.');
+
+  await settings.getByRole('button', { name: 'Log out Two', exact: true }).click();
+  const logout = page.getByRole('dialog', { name: 'Log out of account', exact: true });
+  const two = state.accounts.find(account => account.id === 'two')!;
+  // replace the confirmed identity version before the destructive request
+  two.logoutVersion = 'f'.repeat(64);
+  await logout.getByRole('button', { name: 'Log out', exact: true }).click();
+  await expect(logout).toHaveCount(0);
+  await expect.poll(() => state.accountQueries).toBe(3);
+  await expect(settings.getByRole('radio').filter({ hasText: 'Two' })).toBeVisible();
+  await expect(settings.getByRole('status')).toContainText('Account changed. Review it and try again.');
+  await expect(settings.getByRole('button', { name: 'Done', exact: true })).toBeFocused();
+});
+
 test('rejects a malformed API-key spend contract instead of showing zero dollars', async ({ page }) => {
   const malformed = { id: 'malformed-key', label: 'Malformed API', active: true, authMode: 'apikey' as const, spend: { status: 'available', todayUsd: 0, asOf: 1_800_000_000 } };
   await setupAccountSettings(page, [malformed as unknown as Account]);
@@ -423,17 +570,20 @@ test('stops labeling yesterday totals as today and requeries after UTC rollover'
   await expect(row).not.toContainText('$7.00');
 });
 
-test('keeps all ChatGPT account actions on one row at desktop and mobile widths', async ({ page }) => {
+test('keeps ChatGPT account actions usable at desktop and mobile widths', async ({ page }) => {
   await setupAccountSettings(page, [
     { id: 'action-account', label: 'Action account', email: 'actions@example.com', active: true, planType: 'pro', primary: { usedPercent: 100 }, resetCount: 1, error: 'Account query failed' },
   ]);
   const settings = await openCodexAccounts(page);
   const actions = settings.getByRole('group', { name: 'Actions for Action account', exact: true });
+  await expect(actions.getByRole('button', { name: 'Rename Action account', exact: true })).toHaveCount(0);
+  await expect(actions.getByRole('button')).toHaveText(['Use reset', 'Re-login']);
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   const rename = actions.getByRole('button', { name: 'Rename Action account', exact: true });
   const reset = actions.getByRole('button', { name: 'Use reset for Action account', exact: true });
   const relogin = actions.getByRole('button', { name: 'Re-login to Action account', exact: true });
-  await expect(actions.getByRole('button')).toHaveCount(3);
-  await expect(actions.getByRole('button')).toHaveText(['Rename', 'Use reset', 'Re-login']);
+  await expect(rename).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'Log out Action account', exact: true })).toBeVisible();
   await actions.scrollIntoViewIfNeeded();
   await expect(actions).toBeInViewport();
 
@@ -449,28 +599,23 @@ test('keeps all ChatGPT account actions on one row at desktop and mobile widths'
   expect(Math.abs(desktopReset!.height - desktopRelogin!.height)).toBeLessThanOrEqual(1);
   expect(desktopRename!.x + desktopRename!.width).toBeLessThan(desktopReset!.x);
   expect(desktopReset!.x + desktopReset!.width).toBeLessThan(desktopRelogin!.x);
-  await page.screenshot({ path: '/tmp/remoteagents-account-actions-desktop.png' });
 
+  await settings.getByRole('button', { name: 'Done', exact: true }).click();
   await page.setViewportSize({ width: 320, height: 640 });
   await expect(page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Launch agent' })).toBeVisible();
   await actions.evaluate(element => element.scrollIntoView({ block: 'nearest' }));
   await expect(actions).toBeInViewport();
-  const mobileRename = await rename.boundingBox();
-  const mobileReset = await reset.boundingBox();
-  const mobileRelogin = await relogin.boundingBox();
-  expect(mobileRename).not.toBeNull();
-  expect(mobileReset).not.toBeNull();
-  expect(mobileRelogin).not.toBeNull();
-  expect(Math.abs(mobileRename!.y - mobileReset!.y)).toBeLessThanOrEqual(1);
-  expect(Math.abs(mobileReset!.y - mobileRelogin!.y)).toBeLessThanOrEqual(1);
-  expect(Math.abs(mobileRename!.height - mobileReset!.height)).toBeLessThanOrEqual(1);
-  expect(Math.abs(mobileReset!.height - mobileRelogin!.height)).toBeLessThanOrEqual(1);
-  expect(mobileRename!.x + mobileRename!.width).toBeLessThan(mobileReset!.x);
-  expect(mobileReset!.x + mobileReset!.width).toBeLessThan(mobileRelogin!.x);
+  await expect(reset).toBeVisible();
+  await expect(relogin).toBeVisible();
+  await expect(rename).toHaveCount(0);
+  await settings.getByRole('button', { name: 'Edit accounts', exact: true }).click();
+  await expect(rename).toBeVisible();
+  await expect(settings.getByRole('button', { name: 'Log out Action account', exact: true })).toBeVisible();
+  await actions.evaluate(element => element.scrollIntoView({ block: 'nearest' }));
+  await expect(actions).toBeInViewport();
   const horizontalMetrics = await page.evaluate(() => ({ viewport: window.innerWidth, document: document.documentElement.scrollWidth, body: document.body.scrollWidth }));
   expect(horizontalMetrics.document).toBeLessThanOrEqual(horizontalMetrics.viewport);
   expect(horizontalMetrics.body).toBeLessThanOrEqual(horizontalMetrics.viewport);
-  await page.screenshot({ path: '/tmp/remoteagents-account-actions-mobile.png' });
 });
 
 // verify active account identity beside the installed Codex version
@@ -481,6 +626,7 @@ test('shows the active Codex account beside its version in launch menus', async 
     { id: 'personal-account', label: 'Personal', email: 'personal@example.com', active: true, planType: 'pro' },
     { id: 'work-account', label: 'Work', email: 'work@example.com', active: false, planType: 'business' },
   ]);
+  state.revisionedManifests = true;
   let switchBody: unknown;
   let switchCsrf = '';
   // publish current and available Codex versions for the launch row
@@ -527,8 +673,10 @@ test('shows the active Codex account beside its version in launch menus', async 
   let accounts = menu.getByRole('group', { name: 'Codex accounts', exact: true });
   const work = accounts.getByRole('radio').filter({ hasText: 'Work' });
   await expect(work).toHaveAttribute('aria-checked', 'false');
+  const manifestsBeforeSwitch = state.manifestQueries;
   await work.click();
   await expect(work).toHaveAttribute('aria-checked', 'true');
+  await expect.poll(() => state.manifestQueries).toBe(manifestsBeforeSwitch + 1);
   expect(switchBody).toEqual({ id: 'work-account' });
   expect(switchCsrf).toBe('account-settings-csrf');
   expect(state.accountQueries).toBe(1);
@@ -538,6 +686,7 @@ test('shows the active Codex account beside its version in launch menus', async 
 
   await codex.getByRole('menuitem', { name: 'Codex accounts', exact: true }).click();
   accounts = menu.getByRole('group', { name: 'Codex accounts', exact: true });
+  await accounts.getByRole('button', { name: 'Edit accounts', exact: true }).click();
   await accounts.getByRole('button', { name: 'Rename Work', exact: true }).click();
   const rename = page.getByRole('dialog', { name: 'Rename account', exact: true });
   await rename.getByLabel('account name', { exact: true }).fill(longName);

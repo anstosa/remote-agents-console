@@ -4,8 +4,8 @@ import rateLimit from '@fastify/rate-limit';
 import websocket from '@fastify/websocket';
 import staticPlugin from '@fastify/static';
 import { fileURLToPath } from 'node:url';
-import { readFile, realpath } from 'node:fs/promises';
-import { basename, isAbsolute, join, relative } from 'node:path';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ValidatedConfig } from './config/schema.js';
 import { registerHealthRoute } from './settings/health-proof.js';
@@ -22,6 +22,7 @@ import { ClaudeReplySourcePolicyTracker } from './reply-suggestions/claude-obser
 import { registerReplySuggestionRoutes } from './reply-suggestions/routes.js';
 import { adapterFor, launchTransport, structuredAdapterFor } from './adapters/registry.js';
 import { conversationEnvironment } from './adapters/conversation-environment.js';
+import { codexHome } from './adapters/codex-conversations.js';
 import { agentChoiceProblem, agentEffort, agentEfforts, agentModel } from './launch/agent-choice.js';
 import type { ModelSetting } from './transports/structured.js';
 import type { ConversationTarget, LaunchOutcome, SwitchOutcome } from './transports/transport.js';
@@ -148,7 +149,7 @@ import { RecoveryResourceSampler } from './server-admin/recovery-resources.js';
 import { RecoveryAgentService } from './server-admin/recovery-agents.js';
 import { ApiKeySpendService } from './accounts/spend.js';
 import { readClaudeAccount } from './accounts/claude.js';
-import { CodexAccountService, normalizeAccountLabel, normalizeApiKey, safeAccountId, UnsupportedAccountOperationError, type AccountRateLimitWindow, type AccountSummary } from './accounts/index.js';
+import { AccountConflictError, CodexAccountService, InvalidAccountOrderError, normalizeAccountLabel, normalizeApiKey, safeAccountId, UnsupportedAccountOperationError, type AccountRateLimitWindow, type AccountSummary } from './accounts/index.js';
 import { ConsoleNamedConversationService, type ConsoleNamedConversation } from './conversations/console-named-service.js';
 import { isLegacyUpdateAdvisorForTarget, isUpdateAdvisorForTarget, isUpdateAdvisorLabel, updateAdvisorLabel, updateAdvisorPendingLabel } from './update-advisor.js';
 import { isFullGitSha } from './git/revision.js';
@@ -415,6 +416,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     }
   };
   let accountSwitching = false;
+  let activeAccountLogout = false;
+  let accountRestartHandoffs = 0;
   let notesRevision = 0;
   // derive peer forwarding independently of the legacy saved toggle
   const integrationConfig = structuredClone(integrationConfigForRemotes(config.integrations, config.remoteServers));
@@ -642,6 +645,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     id: account.id,
     label: account.label,
     active: account.active,
+    ...(account.logoutVersion === undefined ? {} : { logoutVersion: account.logoutVersion }),
     ...(account.authMode === 'apikey' ? { authMode: 'apikey' as const } : {}),
     ...(account.email === undefined ? {} : { email: account.email }),
     ...(account.planType === undefined ? {} : { planType: account.planType }),
@@ -3444,6 +3448,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   };
   // wait for slow agent startup, shared with the Run primitive (launch/wait.ts)
   const waitForAgent = createAgentWaiter(discovery, launchPollDelay);
+  // an unavailable scan is inconclusive while protecting an exact scratch handoff
+  const waitForScratchStartup = createAgentWaiter({
+    dashboard: async () => await discovery.dashboard().catch(() => ({ agents: [] }))
+  }, launchPollDelay);
   // launch an Agent and answer with it: `start` opens it (a pane, or a structured Agent's holder),
   // and the new Agent is the first one that `matches` among those not running before
   const launchAgent = async (matches: (agent: Agent) => boolean, start: () => Promise<boolean>): Promise<LaunchOutcome> =>
@@ -3941,6 +3949,36 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return agentId === undefined ? reply.code(503).send({ error: 'Unable to start the update advisor.' }) : reply.code(201).send({ agentId, targetSha });
   });
   type IdleRestartResult = { status: 'restarted'; worktreeId: string; agentId: string } | { status: 'skipped'|'failed'; worktreeId: string; reason: 'unavailable'|'not-idle'|'launch-failed'|'timed-out'; error: string; agentId?: string };
+  const activeAccountBusy = 'The active Codex account is changing or an agent restart is in progress. Try again shortly.';
+  // unrelated restarts do not need an active-auth reservation
+  const releaseUnmanagedRestart = () => {};
+  // recognize distinct names for the same observer-visible codex directory
+  const sameAccountStore = async (left: string, right: string): Promise<boolean> => {
+    // recognize identical paths even before either exists
+    if (resolve(left) === resolve(right)) return true;
+    const [first, second] = await Promise.all([stat(left, { bigint: true }), stat(right, { bigint: true })]).catch(() => [undefined, undefined] as const);
+    return first?.isDirectory() === true && second?.isDirectory() === true && first.dev === second.dev && first.ino === second.ino;
+  };
+  // reserve only handoffs that can consume this installation's active codex auth
+  const reserveAccountRestart = async (kind: AgentKind, structured: boolean, home?: string): Promise<(() => void) | undefined> => {
+    // unrelated agents cannot use this credential store
+    if (!codexFamily(kind)) return releaseUnmanagedRestart;
+    const defaultHome = nativeHome();
+    const env = structured && typeof structuredAgents.conversationEnvironment === 'function'
+      ? structuredAgents.conversationEnvironment(kind)
+      : conversationEnvironment(kind, config.adapters[kind]?.env, home, defaultHome);
+    const managedHome = accounts.codexHome ?? codexHome();
+    const targetHome = codexHome(env);
+    const mayInheritNativeHome = !structured && env.CODEX_HOME === undefined && env.HOME === process.env.HOME;
+    // the bridged host's default can be explicitly named but mounted under a different container path
+    const bridgedDefault = process.env.RAC_HOST_TMUX_DIR !== undefined && defaultHome !== undefined && resolve(targetHome) === resolve(defaultHome, '.codex');
+    // explicit, separate homes are not affected by this logout
+    if (!mayInheritNativeHome && !bridgedDefault && !await sameAccountStore(managedHome, targetHome)) return releaseUnmanagedRestart;
+    // refuse before source closure while active auth is being removed
+    if (activeAccountLogout) return undefined;
+    accountRestartHandoffs += 1;
+    return () => { accountRestartHandoffs -= 1; };
+  };
   // restart one still-idle configured agent
   const restartIdleConfiguredAgent = async (id: string, expectedWorktreeId?: string, expectedMutationVersion?: number, expectedMutationGeneration?: number, threadId?: string, kind?: AgentKind, preparedManual?: PreparedManual): Promise<IdleRestartResult> => {
     const manual = preparedManual ?? await prepareManual({ type: 'agent', id }, kind === undefined ? {} : { kind });
@@ -3948,6 +3986,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const releaseRestart = await prompts.acquireRestartLock(id, expectedMutationVersion, expectedMutationGeneration);
     // reject overlapping prompt and lifecycle work
     if (releaseRestart === undefined) return { status: 'skipped', worktreeId: expectedWorktreeId ?? 'unknown', reason: 'not-idle', error: 'The worktree is no longer idle.' };
+    let releaseAccountRestart: (() => void) | undefined;
     try {
       const current = await discovery.dashboard(true);
       const observed = current.agents.find(agent => agent.id === id);
@@ -3978,6 +4017,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       // validate exact resume before closing the current agent
       if (resumeThread !== undefined && !launch.canResumeConversation(worktree.id)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'Exact chat resume is not configured for this worktree.' };
       const before = new Set(current.agents.map(agent => agent.id));
+      releaseAccountRestart = await reserveAccountRestart(kind, launchTransport(kind, config.adapters) === 'structured', manual.context.home);
+      // keep the source open while its active credentials are being removed
+      if (releaseAccountRestart === undefined) return { status: 'skipped', worktreeId, reason: 'not-idle', error: activeAccountBusy };
       // reject stale choices while the lifecycle lock is held
       await confirmManual(manual);
       // require the original agent to close
@@ -3997,6 +4039,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       await dashboardUpdates.refresh().catch(() => undefined);
       return { status: 'restarted', worktreeId, agentId: launched.agent.id };
     } finally {
+      releaseAccountRestart?.();
       releaseRestart();
     }
   };
@@ -4011,6 +4054,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const releaseRestart = await prompts.acquireRestartLock(id, prompts.mutationVersion(id), prompts.mutationGeneration());
     // reject competing prompt work before touching the process
     if (releaseRestart === undefined) return reply.code(409).send({ error: 'The scratch agent is no longer idle.' });
+    let releaseAccountRestart: (() => void) | undefined;
     try {
       const current = await discovery.dashboard(true);
       const agent = current.agents.find(candidate => candidate.id === id);
@@ -4028,13 +4072,14 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (!('path' in folder) || folder.path !== place.home) return reply.code(409).send({ error: 'The scratch folder is no longer available.' });
       // a holder restarts its own process while preserving its agent id and settings
       if (agent.transport === 'structured') {
+        releaseAccountRestart = await reserveAccountRestart(agent.kind, true);
+        // refuse before stopping the holder when the account is changing
+        if (releaseAccountRestart === undefined) return reply.code(409).send({ error: activeAccountBusy });
         const restarted = await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id, { requireConversation: true }), result => result === true);
         await dashboardUpdates.refresh().catch(() => undefined);
         return restarted ? reply.code(201).send({ agentId: id }) : reply.code(409).send({ error: 'The scratch conversation is not available to restart or the agent is no longer idle.' });
       }
       const manual = await prepareManual({ type: 'agent', id }, {});
-      // revalidate launch policy before the final pane check
-      await confirmManual(manual);
       const target = await discovery.target(id, true);
       // bind the resume to the original native process before looking up history
       if (target === undefined || target.agent.kind !== agent.kind || manual.choice.kind !== target.agent.kind || target.agent.placeId !== placeId
@@ -4042,15 +4087,41 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const conversationId = await discovery.restartConversationId(id);
       // never close a pane if its conversation cannot be identified and resumed
       if (conversationId === undefined || adapterFor(agent.kind)?.conversations?.validId(conversationId) !== true || launchTransport(agent.kind, config.adapters) !== 'tmux') return reply.code(409).send({ error: 'This scratch agent has no resumable conversation. Keep it open to preserve its history.' });
+      releaseAccountRestart = await reserveAccountRestart(agent.kind, false, manual.context.home);
+      // revalidate the launch under the handoff guard before closing the source
+      if (releaseAccountRestart === undefined) return reply.code(409).send({ error: activeAccountBusy });
+      await confirmManual(manual);
       // close the source only after launch owns the destination and proves the source is unchanged
       const resumed = await launch.resumeScratch(place, conversationId, manual.choice, () => prompts.close(id, { ...target, conversation: conversationId }), agent.spawnedBy);
       // a refused restart may have reached the close but cannot return an unrelated agent
       if (!('agentId' in resumed)) return reply.code(409).send({ error: resumed.sourceClosed ? 'The agent closed, but its resumed conversation could not be opened.' : 'The scratch agent or folder is busy or has changed. No pane was closed by this restart.' });
       await prompts.handOver(id, resumed.agentId).catch(() => undefined);
+      // an exact pane receipt can precede cli startup, so transfer its reservation to readiness polling
+      if (releaseAccountRestart !== releaseUnmanagedRestart) {
+        const release = releaseAccountRestart;
+        releaseAccountRestart = undefined;
+        const agentId = resumed.agentId;
+        let finished = false;
+        // release exactly once when the replacement is recognized or the wait ends
+        const finish = () => {
+          // an elapsed timeout may have already released this handoff
+          if (finished) return;
+          finished = true;
+          clearTimeout(timeout);
+          release();
+        };
+        // limit the reservation even if a discovery attempt itself stalls
+        const timeout = setTimeout(finish, launchReadyTimeoutSeconds * 1_000);
+        timeout.unref();
+        // wait for the exact replacement rather than a sibling in the same place
+        void waitForScratchStartup(new Set(), candidate => candidate.id === agentId && candidate.kind === agent.kind && candidate.recoveryProcessKey !== undefined && candidate.recoveryProcessKey !== agent.recoveryProcessKey)
+          .then(finish).catch(() => undefined);
+      }
       // return the exact receipt without waiting for the first dashboard listing
       void dashboardUpdates.refresh().catch(() => undefined);
       return reply.code(201).send({ agentId: resumed.agentId });
     } finally {
+      releaseAccountRestart?.();
       releaseRestart();
     }
   };
@@ -4080,6 +4151,29 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     controlled(request);
     return { accounts: [publicAccount(await claudeAccount())] };
   });
+  // fence queued account changes without renewing a displaced reservation
+  const admitAccountEdit = (request: FastifyRequest): (() => void) => {
+    const admitted = controlled(request, true);
+    const reservation = control.reservationGeneration(admitted.id);
+    return () => {
+      // recheck control just before storage effects
+      if (auth.get(admitted)?.id !== admitted.id || reservation === undefined || control.reservationGeneration(admitted.id) !== reservation) throw inactiveClient();
+    };
+  };
+  // reorder locally saved codex accounts without changing stable account ids
+  app.put('/api/codex/accounts/order', async (request, reply) => {
+    const beforeWrite = admitAccountEdit(request);
+    try {
+      return { ids: await accounts.moveAccount(body(request), beforeWrite) };
+    } catch (error) {
+      // preserve the controller response after a queued handoff
+      if ((error as { statusCode?: number } | null)?.statusCode === 423) throw error;
+      // distinguish malformed commands from stale adjacency
+      if (error instanceof InvalidAccountOrderError) return reply.code(400).send({ error: 'Invalid account order.' });
+      if (error instanceof AccountConflictError) return reply.code(409).send({ error: 'Account order changed. Review the current order and try again.' });
+      return reply.code(503).send({ error: 'Unable to reorder accounts.' });
+    }
+  });
   // rename one configured codex account without selecting it
   app.patch('/api/codex/accounts/:id', async (request, reply) => {
     controlled(request, true);
@@ -4095,6 +4189,38 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       return reply.code(503).send({ error: 'Unable to rename account.' });
     }
   });
+  // remove one locally saved codex account without revoking provider credentials
+  app.delete('/api/codex/accounts/:id', async (request, reply) => {
+    const beforeWrite = admitAccountEdit(request);
+    const id = (request.params as { id: string }).id;
+    const match = request.headers['if-match'];
+    const version = typeof match === 'string' ? /^"([0-9a-f]{64})"$/u.exec(match)?.[1] : undefined;
+    // require the server-issued version of the confirmed credential and impact
+    if (!safeAccountId.test(id) || version === undefined) return reply.code(400).send({ error: 'Invalid account logout confirmation.' });
+    let activeChanged = false;
+    try {
+      await accounts.removeAccount(id, version, {
+        beforeWrite,
+        // exclude active removal from an existing switch or close-to-launch handoff
+        beginActiveRemoval: () => {
+          if (accountSwitching || accountRestartHandoffs > 0 || activeAccountLogout) throw new AccountConflictError(activeAccountBusy);
+          activeAccountLogout = true;
+          return () => { activeAccountLogout = false; };
+        },
+        // retire catalogs even when a later cleanup step fails
+        onActiveChanged: () => { activeChanged = true; launchOptions.invalidate('codex'); }
+      });
+      return { activeChanged };
+    } catch (error) {
+      // preserve the controller response after a queued handoff
+      if ((error as { statusCode?: number } | null)?.statusCode === 423) throw error;
+      // stale confirmation and occupied active-auth handoffs require a new attempt
+      if (error instanceof AccountConflictError) return reply.code(409).send({ error: error.message, ...(activeChanged ? { activeChanged } : {}) });
+      // distinguish missing slots from storage failures
+      if (error instanceof Error && error.message === 'Account not found') return reply.code(404).send({ error: 'Account not found.' });
+      return reply.code(503).send({ error: 'Unable to log out account.', ...(activeChanged ? { activeChanged } : {}) });
+    }
+  });
   // switch the global account and restart every open idle worktree
   app.post('/api/codex/accounts/switch', { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } }, async (request, reply) => {
     controlled(request, true);
@@ -4103,6 +4229,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (typeof id !== 'string' || !safeAccountId.test(id)) return reply.code(400).send({ error: 'Invalid ChatGPT account.' });
     // serialize switch and restart handoffs
     if (accountSwitching) return reply.code(409).send({ error: 'Another ChatGPT account switch is already running.' });
+    // do not replace the selection mid-logout
+    if (activeAccountLogout) return reply.code(409).send({ error: activeAccountBusy });
     accountSwitching = true;
     try {
       const selectionMutationGeneration = prompts.mutationGeneration();
@@ -4174,7 +4302,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // validate optional repair targets
     if (repairAccountId !== undefined && (typeof repairAccountId !== 'string' || !safeAccountId.test(repairAccountId))) return reply.code(400).send({ error: 'Invalid ChatGPT account.' });
     try {
-      return reply.code(201).send({ login: await accounts.startAddAccount(repairAccountId) });
+      return reply.code(201).send({ login: await accounts.startAddAccount(repairAccountId, () => launchOptions.invalidate('codex')) });
     } catch (error) {
       // reject device repair unsupported by the stored auth mode
       if (error instanceof UnsupportedAccountOperationError) return reply.code(400).send({ error: 'API key accounts do not support ChatGPT login.' });
@@ -4191,8 +4319,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (apiKey === undefined) return reply.code(400).send({ error: 'Invalid API key.' });
     try {
       const account = await accounts.addApiKeyAccount(apiKey);
-      // authentication changes invalidate prior catalogs
-      launchOptions.invalidate('codex');
       return reply.code(201).send({ account: publicAccount(account) });
     } catch {
       return reply.code(503).send({ error: 'Unable to add API key account.' });
@@ -4202,8 +4328,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   app.get('/api/codex/accounts/login/:id', async (request) => {
     controlled(request);
     const status = await accounts.status((request.params as { id: string }).id);
-    // completed authentication changes the native discovery context
-    if (status.status === 'succeeded') launchOptions.invalidate('codex');
     // flatten newly configured accounts
     return status.status === 'succeeded' ? { ...status, account: publicAccount(status.account) } : status;
   });
@@ -4300,8 +4424,18 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   app.post('/api/agents/:id/restart', async (request, reply) => {
     controlled(request, true);
     const id = (request.params as { id: string }).id;
+    const holder = await structuredAgents.agent(id);
     // the Conductor's process starts again in place, keeping its id, queue and Conversation
-    if ((await structuredAgents.agent(id))?.structured?.role === 'conductor') return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
+    if (holder?.structured?.role === 'conductor') {
+      const release = await reserveAccountRestart(holder.kind, true);
+      // preserve a holder using the active credential during logout
+      if (release === undefined) return reply.code(409).send({ error: activeAccountBusy });
+      try {
+        return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
+      } finally {
+        release();
+      }
+    }
     const scratch = (await discovery.dashboard()).agents.find(agent => agent.id === id && agent.worktreeId === undefined && agent.placeId?.startsWith(`${scratchProjectId}:/`) === true);
     // scratch restart is same-kind only
     if (scratch?.placeId !== undefined) {

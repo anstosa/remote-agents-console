@@ -317,6 +317,38 @@ describe('Codex catalog execution boundary', () => {
     expect(omxProbe).toHaveBeenCalledTimes(2);
   });
 
+  // a delayed old response cannot advance either current account revision
+  it('keeps freshly loaded Codex and OMX revisions valid after older probes finish', async () => {
+    vi.stubEnv('RAC_HOST_TMUX_DIR', '/run/host-tmux');
+    let releaseOlder!: () => void;
+    const olderProbe = new Promise<void>(resolve => { releaseOlder = resolve; });
+    let useOlder = true;
+    // hold only the probes belonging to the previous account
+    const probe = vi.fn(async (): Promise<OmxCatalogProbe> => {
+      if (useOlder) await olderProbe;
+      return hostProbe();
+    });
+    const service = new LaunchOptionsService({
+      codex: codexConfig(),
+      omx: { program: '/host/tools/omx', args: [], env: {}, launchable: true }
+    }, { codexHostProbe: probe, omxProbe: probe });
+    const context = { cwd: '/console/repo', hostCwd: '/host/repo', home: '/host/home' };
+    const older = service.list(context);
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(2));
+    useOlder = false;
+    service.invalidate('codex');
+    const current = (await service.list(context)).kinds;
+
+    const rejected = expect(older).rejects.toMatchObject({ statusCode: 409, code: 'launch_options_stale' });
+    releaseOlder();
+    await rejected;
+    expect(current.map(choice => choice.kind)).toEqual(['codex', 'omx']);
+    // both fresh choices still use the revisions issued to the chooser
+    for (const { kind, optionsRevision } of current) {
+      await expect(service.prepare(kind, { kind, optionsRevision }, context)).resolves.toMatchObject({ optionsRevision });
+    }
+  });
+
   // bind successful host caches to exact configured argv and environment
   it('segregates Codex host discovery when configured args or env change', async () => {
     vi.stubEnv('RAC_HOST_TMUX_DIR', '/run/host-tmux');

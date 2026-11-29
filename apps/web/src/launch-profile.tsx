@@ -21,10 +21,12 @@ export type AgentUpdateStatus = { kind: AgentKind; currentVersion?: string; late
 type AgentLaunchSettings = { statuses: AgentUpdateStatus[]; loading: boolean; updating?: AgentKind; versionCheckError?: string; refreshVersions: () => void; retryVersions?: () => void; updateAgent: (kind: AgentKind) => void };
 export const AgentLaunchSettingsContext = createContext<AgentLaunchSettings | undefined>(undefined);
 // keep per-agent account controls in the launcher without coupling this module to settings
-export type AgentAccountsMenu = { menus: Partial<Record<AgentKind, { content: ReactNode; activeName?: string }>>; onOpen: () => void; onClose: () => void };
+export type AgentAccountsMenu = { menus: Partial<Record<AgentKind, { content: ReactNode; activeName?: string; onBack?: () => void }>>; onOpen: () => void; onClose: () => void };
 export const AgentAccountsMenuContext = createContext<AgentAccountsMenu | undefined>(undefined);
 // share authenticated launch-option reads without coupling cards to the dashboard
 export const LaunchOptionsContext = createContext<((url: string, init?: RequestInit) => Promise<Response>) | undefined>(undefined);
+// let account changes retire launch manifests without coupling settings to launcher state
+export const launchOptionsRefreshEvent = 'rac-launch-options-refresh';
 
 // The capability record the Dashboard publishes per kind and Transport (ADR 0002, ADR 0015). The
 // web reads presence and reasons; it never re-derives capabilities. `sandbox*` stay undefined
@@ -194,7 +196,19 @@ function useLaunchOptions(
   const request = useContext(LaunchOptionsContext);
   const [remote, setRemote] = useState<LaunchKindManifest[]>();
   const [error, setError] = useState<string>();
+  const [refreshRevision, setRefreshRevision] = useState(0);
   const key = target === undefined ? "" : JSON.stringify(target);
+  // refetch a mounted chooser after its server-side manifest was invalidated
+  useEffect(() => {
+    const refresh = () => {
+      // retire the old manifest in the same event turn before another launch can submit it
+      setRemote(undefined);
+      setError(undefined);
+      setRefreshRevision(current => current + 1);
+    };
+    window.addEventListener(launchOptionsRefreshEvent, refresh);
+    return () => window.removeEventListener(launchOptionsRefreshEvent, refresh);
+  }, []);
   useEffect(() => {
     let live = true;
     // retain dashboard capabilities where no exact target exists
@@ -233,7 +247,7 @@ function useLaunchOptions(
     return () => {
       live = false;
     };
-  }, [request, key]);
+  }, [request, key, refreshRevision]);
   const manifests = new Map<AgentKind, LaunchKindManifest>();
   // publish one manifest for every configured row
   for (const kind of kinds) {
@@ -840,7 +854,11 @@ export function LaunchMenu({
         <button
           className="launch-submenu-back"
           type="button"
-          onClick={() => setAccountsView(undefined)}
+          onClick={() => {
+            // leave any account edit mode before returning to agent choices
+            openAccounts.onBack?.();
+            setAccountsView(undefined);
+          }}
         >
           ‹ Back to agents
         </button>

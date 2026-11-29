@@ -688,6 +688,8 @@ export class LaunchOptionsService {
       discover ? this.catalog(kind, config, context) : Promise.resolve(this.cachedCatalog(kind, context) ?? this.fallbackCatalog(kind)),
       this.nativeCapabilities(kind, config, context)
     ]);
+    // never let completed discovery from a retired account supersede a current revision
+    if ((this.invalidations.get(kind) ?? 0) !== invalidation) throw new LaunchOptionsError(409, 'launch_options_stale');
     return { ...this.manifestFromEvidence(kind, config, context, catalog, capabilities, invalidation), catalog, capabilities, invalidation };
   }
 

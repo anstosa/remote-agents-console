@@ -56,7 +56,7 @@ import { isReviewJob, type ReviewJob, type ReviewRunLink } from './review-jobs.j
 import { useAskThreads } from './asks.js';
 import { useLineAsks } from './ask-thread.js';
 import { VoiceDialog, type VoiceWorktree } from './voice/voice-dialog.js';
-import { AdaptersContext, agentCapability, AgentLaunchSettingsContext, AgentAccountsMenuContext, LaunchOptionsContext, agentKindGlyph, agentKindLabel, agentKinds, configuredKinds, defaultSandboxed, LaunchMenu, LaunchSplitButton, LaunchTabBadge, launchRequestInit, originCopy, resolvedLaunchChoice, sandboxCopy, type AdapterCapabilities, type AgentKind, type AgentUpdateStatus, type LaunchMenuEntry, type LaunchResolution, type LaunchChoice } from './launch-profile.js';
+import { AdaptersContext, agentCapability, AgentLaunchSettingsContext, AgentAccountsMenuContext, LaunchOptionsContext, agentKindGlyph, agentKindLabel, agentKinds, configuredKinds, defaultSandboxed, launchOptionsRefreshEvent, LaunchMenu, LaunchSplitButton, LaunchTabBadge, launchRequestInit, originCopy, resolvedLaunchChoice, sandboxCopy, type AdapterCapabilities, type AgentKind, type AgentUpdateStatus, type LaunchMenuEntry, type LaunchResolution, type LaunchChoice } from './launch-profile.js';
 import type { LaunchSelectionTarget } from '../../server/src/launch/options-types.js';
 import type { NotificationEvent, NotificationState } from '../../server/src/notification-events.js';
 import { ScheduleEditor, defaultScheduleCron, lastRunNeedsAttention, scheduleInvalid, type Schedule, type ScheduleAdapterOption, type ScheduleSetBody, type ScheduleTarget, type ScheduleTargetOption } from './schedule-editor.js';
@@ -385,11 +385,11 @@ type DavoSettings = { enabled: boolean; available: boolean; name: string; contex
 type SessionInfo = { csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; davo?: DavoSettings; server?: ServerInfo };
 type CodexLimitWindow = { usedPercent: number; windowDurationMins?: number; resetsAt?: number };
 type ApiKeySpend = { status: 'available'; todayUsd: number; weekUsd: number; asOf: number } | { status: 'unconfigured' | 'unavailable' };
-type CodexAccount = { id: string; label: string; active: boolean; authMode?: 'apikey'; spend?: ApiKeySpend; email?: string; planType?: string; primary?: CodexLimitWindow; secondary?: CodexLimitWindow; resetCount?: number; error?: string };
+type CodexAccount = { id: string; label: string; active: boolean; logoutVersion?: string; authMode?: 'apikey'; spend?: ApiKeySpend; email?: string; planType?: string; primary?: CodexLimitWindow; secondary?: CodexLimitWindow; resetCount?: number; error?: string };
 type CodexAccountRestart = { worktreeId: string; status: 'restarted'|'skipped'|'failed'; error?: string };
 type CodexAccountResetOutcome = 'reset'|'nothingToReset'|'noCredit'|'alreadyRedeemed';
 type CodexAccountLogin = { loginId: string; verificationUrl: string; userCode: string };
-type CodexAccountLoginStatus = { status: 'pending'|'succeeded'|'failed'; account?: CodexAccount; error?: string };
+type CodexAccountLoginStatus = { status: 'pending'|'succeeded'|'failed'; account?: CodexAccount; activeChanged?: true; error?: string };
 // The prompt box's `$skill`/`/slash` catalog is served per Agent by the server
 // from the addressed Agent's Adapter (ADR 0002); the web no longer hard-codes it.
 type PromptCommand = { value: string; description?: string };
@@ -1329,6 +1329,8 @@ type ClientSettings = {
   claudeAccounts: () => Promise<{ accounts?: CodexAccount[]; error?: string }>;
   switchCodexAccount: (id: string) => Promise<{ account?: CodexAccount; restarts?: CodexAccountRestart[]; error?: string }>;
   renameCodexAccount: (id: string, label: string) => Promise<{ account?: CodexAccount; error?: string }>;
+  reorderCodexAccounts: (move: { id: string; neighborId: string; direction: 'up' | 'down' }) => Promise<{ ids?: string[]; error?: string; conflict?: boolean }>;
+  logoutCodexAccount: (id: string, version: string) => Promise<{ activeChanged: boolean; error?: string; conflict?: boolean }>;
   resetCodexAccount: (id: string) => Promise<{ outcome?: CodexAccountResetOutcome; account?: CodexAccount; error?: string }>;
   addCodexApiKeyAccount: (apiKey: string) => Promise<{ account?: CodexAccount; error?: string }>;
   startCodexAccountLogin: (repairAccountId?: string) => Promise<{ login?: CodexAccountLogin; error?: string }>;
@@ -1578,6 +1580,7 @@ const isCodexAccount = (value: unknown): value is CodexAccount => value !== null
   && typeof (value as CodexAccount).id === 'string'
   && typeof (value as CodexAccount).label === 'string'
   && typeof (value as CodexAccount).active === 'boolean'
+  && ((value as CodexAccount).logoutVersion === undefined || typeof (value as CodexAccount).logoutVersion === 'string' && /^[a-f0-9]{64}$/u.test((value as CodexAccount).logoutVersion!))
   && ((value as CodexAccount).authMode === undefined || (value as CodexAccount).authMode === 'apikey')
   && ((value as CodexAccount).spend === undefined || isApiKeySpend((value as CodexAccount).spend))
   && ((value as CodexAccount).email === undefined || typeof (value as CodexAccount).email === 'string')
@@ -2155,17 +2158,24 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const settingsSession = useSettingsSession();
   const [requestedSection, setRequestedSection] = useState<{ id: string; request: number; workspaceKey: string }>();
   const [accountsVisible, setAccountsVisible] = useState(false);
-  const [dialog, setDialog] = useState<'server' | 'account-login' | 'account-rename'>();
+  const [editingAccounts, setEditingAccounts] = useState(false);
+  const [dialog, setDialog] = useState<'server' | 'account-login' | 'account-rename' | 'account-logout'>();
   const [name, setName] = useState(settings.serverName);
   const [renamingAccount, setRenamingAccount] = useState<CodexAccount>();
+  const [loggingOutAccount, setLoggingOutAccount] = useState<CodexAccount>();
+  const logoutTriggerRef = useRef<HTMLButtonElement>(null);
+  const editAccountsRef = useRef<HTMLButtonElement>(null);
   const [pending, setPending] = useState(false);
-  // leave live rename dialogs open until their owner saves or dismisses them
-  useUiReloadBlocker(dialog === 'server' || dialog === 'account-rename');
+  // leave account confirmations and rename dialogs open until they settle
+  useUiReloadBlocker(dialog === 'server' || dialog === 'account-rename' || dialog === 'account-logout');
   const [error, setError] = useState('');
   const [accounts, setAccounts] = useState<CodexAccount[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [switchingAccountId, setSwitchingAccountId] = useState<string>();
   const [resettingAccountId, setResettingAccountId] = useState<string>();
+  const [reorderingAccounts, setReorderingAccounts] = useState(false);
+  const accountEditRevision = useRef(0);
+  const accountsBusy = accountsLoading || switchingAccountId !== undefined || resettingAccountId !== undefined || reorderingAccounts || pending;
   const [accountMessage, setAccountMessage] = useState('');
   const [claudeAccounts, setClaudeAccounts] = useState<CodexAccount[]>([]);
   // an empty provider result is settled rather than perpetually loading
@@ -2174,7 +2184,10 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   // clear stale feedback when opening an account-aware launcher
   const showAccounts = useCallback(() => { setAccountMessage(''); setAccountsVisible(true); }, []);
   // stop account polling when the launcher closes
-  const hideAccounts = useCallback(() => setAccountsVisible(false), []);
+  const hideAccounts = useCallback(() => {
+    setAccountsVisible(false);
+    setEditingAccounts(false);
+  }, []);
   const [accountClock, setAccountClock] = useState(() => Date.now());
   const accountDay = Math.floor(accountClock / 86_400_000);
   const [accountLogin, setAccountLogin] = useState<CodexAccountLogin>();
@@ -2184,6 +2197,67 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const [accountApiKeyError, setAccountApiKeyError] = useState('');
   const [deviceCodeCopied, setDeviceCodeCopied] = useState(false);
   const accountLoginRequest = useRef(0);
+  const accountLoginRefreshes = useRef(new Set<string>());
+  const abandonedAccountLoginPolls = useRef(new Map<string, number | undefined>());
+  const accountLoginTrackingActive = useRef(true);
+  // publish one bounded refresh notification per completed login
+  const publishAccountLoginRefresh = useCallback((loginId: string, status: CodexAccountLoginStatus) => {
+    // ignore saved-only completions and an already-published login
+    if (status.activeChanged !== true || accountLoginRefreshes.current.has(loginId)) return;
+    accountLoginRefreshes.current.add(loginId);
+    // bound retained login identities across a long-lived console
+    if (accountLoginRefreshes.current.size > 32) {
+      const oldest = accountLoginRefreshes.current.values().next().value;
+      // remove only an established oldest identity
+      if (oldest !== undefined) accountLoginRefreshes.current.delete(oldest);
+    }
+    window.dispatchEvent(new Event(launchOptionsRefreshEvent));
+  }, []);
+  // watch a repair whose cancellation lost to finalization
+  const trackAbandonedAccountLogin = useCallback((loginId: string) => {
+    // avoid duplicate trackers and work after unmount
+    if (!accountLoginTrackingActive.current || abandonedAccountLoginPolls.current.has(loginId)) return;
+    abandonedAccountLoginPolls.current.set(loginId, undefined);
+    // follow the server-owned login lifetime until one terminal outcome
+    const poll = async (): Promise<void> => {
+      let status: CodexAccountLoginStatus | undefined;
+      try {
+        status = await settings.codexAccountLoginStatus(loginId);
+      } catch {
+        // retry transient transport failures at the unavailable cadence
+      }
+      // stop a tracker removed during the request
+      if (!abandonedAccountLoginPolls.current.has(loginId)) return;
+      // publish a completed active repair without restoring its dialog
+      if (status?.status === 'succeeded') {
+        abandonedAccountLoginPolls.current.delete(loginId);
+        publishAccountLoginRefresh(loginId, status);
+        return;
+      }
+      // stop only an authoritative failed login
+      if (status?.status === 'failed') {
+        abandonedAccountLoginPolls.current.delete(loginId);
+        return;
+      }
+      const retryDelay = status === undefined ? 5_000 : 1_000;
+      const timeout = window.setTimeout(() => { /* continue the terminal watch */ void poll(); }, retryDelay);
+      abandonedAccountLoginPolls.current.set(loginId, timeout);
+    };
+    void poll();
+  }, [publishAccountLoginRefresh, settings.codexAccountLoginStatus]);
+  // stop abandoned-login timers with this settings owner
+  useEffect(() => {
+    accountLoginTrackingActive.current = true;
+    return () => {
+      accountLoginTrackingActive.current = false;
+      // clear every bounded tracker
+      for (const timeout of abandonedAccountLoginPolls.current.values()) {
+        // skip a tracker currently inside its request
+        if (timeout !== undefined) window.clearTimeout(timeout);
+      }
+      abandonedAccountLoginPolls.current.clear();
+    };
+  }, []);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const pageRef = useRef<HTMLDivElement>(null);
   const settingsCloseGuard = useRef<SettingsCloseGuard>(null);
@@ -2239,11 +2313,14 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     // skip hidden launchers and consoles without a configured Codex adapter
     if (!accountsVisible || !codexConfigured) return;
     let active = true;
+    const revision = accountEditRevision.current;
     setAccountsLoading(true);
     void settings.codexAccounts().then(result => {
       // ignore closed-launcher responses
       if (!active) return;
       setAccountsLoading(false);
+      // never replace a saved order or restore a removed row from a stale read
+      if (revision !== accountEditRevision.current) return;
       // retain the last good list on failure
       if (result.accounts === undefined) {
         setAccountMessage(result.error ?? 'Unable to load ChatGPT accounts.');
@@ -2289,10 +2366,102 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     setError('');
     setDialog('account-rename');
   };
+  // replace the editor with one authoritative account snapshot
+  const refreshAccountSnapshot = async (fallbackError: string): Promise<boolean> => {
+    accountEditRevision.current += 1;
+    const refreshed = await settings.codexAccounts();
+    // retain the current rows when the refresh is unavailable
+    if (refreshed.accounts === undefined) {
+      setAccountMessage(refreshed.error ?? fallbackError);
+      return false;
+    }
+    setAccounts(refreshed.accounts);
+    return true;
+  };
+  // persist one adjacent move without changing selection or refreshing usage
+  const moveAccount = async (index: number, offset: -1 | 1, trigger: HTMLButtonElement) => {
+    const target = index + offset;
+    // do not wrap at either end or overlap another account write
+    if (!editingAccounts || accountsBusy || target < 0 || target >= accounts.length) return;
+    const account = accounts[index];
+    const neighbor = accounts[target];
+    // require both rows from the same rendered snapshot
+    if (account === undefined || neighbor === undefined) return;
+    setReorderingAccounts(true);
+    setAccountMessage('');
+    const result = await settings.reorderCodexAccounts({ id: account.id, neighborId: neighbor.id, direction: offset === -1 ? 'up' : 'down' });
+    setReorderingAccounts(false);
+    // refresh stale adjacency before another move
+    if (result.ids === undefined) {
+      if (result.conflict) {
+        const message = result.error ?? 'Account order changed. Review the latest order and try again.';
+        if (await refreshAccountSnapshot(message)) setAccountMessage(message);
+      } else setAccountMessage(result.error ?? 'Unable to reorder accounts.');
+      return;
+    }
+    accountEditRevision.current += 1;
+    const positions = new Map(result.ids.map((id, position) => [id, position]));
+    const restoreFocus = document.activeElement === trigger;
+    // preserve cached usage and place any newly loaded accounts after the saved order
+    setAccounts(current => [...current].sort((a, b) => (positions.get(a.id) ?? result.ids!.length) - (positions.get(b.id) ?? result.ids!.length)));
+    setAccountMessage(`Moved ${codexAccountName(account)} ${offset === -1 ? 'up' : 'down'}.`);
+    // reordering a focused row in the dom can send focus back to the body
+    if (restoreFocus) window.requestAnimationFrame(() => {
+      // avoid stealing focus if the user already moved on
+      if (document.activeElement === document.body) trigger.focus();
+    });
+  };
+  // confirm local credential removal before sending the request
+  const beginAccountLogout = (account: CodexAccount, trigger: HTMLButtonElement) => {
+    logoutTriggerRef.current = trigger;
+    setLoggingOutAccount(account);
+    setError('');
+    setDialog('account-logout');
+  };
+  // remove one saved credential without switching to another account
+  const submitAccountLogout = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const account = loggingOutAccount;
+    // require a live target and prevent duplicate submission
+    if (pending || account?.logoutVersion === undefined) return;
+    setPending(true);
+    setError('');
+    setAccountMessage('');
+    const result = await settings.logoutCodexAccount(account.id, account.logoutVersion);
+    setPending(false);
+    // retire any launch manifest whose selected credentials changed
+    if (result.activeChanged) window.dispatchEvent(new Event(launchOptionsRefreshEvent));
+    // require a new confirmation when the saved identity changed
+    if (result.conflict) {
+      setDialog(undefined);
+      setLoggingOutAccount(undefined);
+      logoutTriggerRef.current = null;
+      const refreshed = await refreshAccountSnapshot(result.error ?? 'Account changed. Review it and try again.');
+      if (refreshed) setAccountMessage(result.error ?? 'Account changed. Review it and try again.');
+      window.requestAnimationFrame(() => editAccountsRef.current?.focus());
+      return;
+    }
+    // keep other failures available for retry against the same version
+    if (result.error !== undefined) {
+      setError(result.error);
+      // reflect a partial active-auth change without restoring stale row state
+      if (result.activeChanged) await refreshAccountSnapshot(result.error);
+      return;
+    }
+    accountEditRevision.current += 1;
+    // retain every other account and its current usage
+    setAccounts(current => current.filter(candidate => candidate.id !== account.id));
+    setLoggingOutAccount(undefined);
+    logoutTriggerRef.current = null;
+    setDialog(undefined);
+    setAccountMessage(`Logged out of ${codexAccountName(account)} on this console.`);
+    // the original trigger was removed with its row
+    window.requestAnimationFrame(() => editAccountsRef.current?.focus());
+  };
   // switch the global Codex account
   const switchAccount = async (account: CodexAccount) => {
     // ignore active or duplicate selections
-    if (account.active || switchingAccountId !== undefined || resettingAccountId !== undefined) return;
+    if (account.active || accountsBusy) return;
     setSwitchingAccountId(account.id);
     setAccountMessage('');
     const result = await settings.switchCodexAccount(account.id);
@@ -2303,6 +2472,8 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
       return;
     }
     const switchedAccount = result.account;
+    // every successful switch retires the launch catalog
+    window.dispatchEvent(new Event(launchOptionsRefreshEvent));
     setAccounts(current => current.map(candidate => candidate.id === switchedAccount.id ? { ...candidate, ...switchedAccount, active: true } : { ...candidate, active: false }));
     const restarted = result.restarts?.filter(item => item.status === 'restarted').length ?? 0;
     const failed = result.restarts?.filter(item => item.status === 'failed').length ?? 0;
@@ -2312,7 +2483,7 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const useAccountReset = async (account: CodexAccount) => {
     const atLimit = account.primary?.usedPercent === 100 || account.secondary?.usedPercent === 100;
     // require an eligible idle account action
-    if (!atLimit || !account.resetCount || switchingAccountId !== undefined || resettingAccountId !== undefined) return;
+    if (!atLimit || !account.resetCount || accountsBusy) return;
     setResettingAccountId(account.id);
     setAccountMessage('');
     const result = await settings.resetCodexAccount(account.id);
@@ -2357,7 +2528,16 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     // cancel logins created after the dialog closes or another request starts
     if (accountLoginRequest.current !== requestId) {
       // stop the late server session
-      if (result.login !== undefined) await settings.cancelCodexAccountLogin(result.login.loginId);
+      if (result.login !== undefined) {
+        try {
+          const cancelled = await settings.cancelCodexAccountLogin(result.login.loginId);
+          // watch a late repair when cancellation lost to finalization
+          if (!cancelled && account !== undefined) trackAbandonedAccountLogin(result.login.loginId);
+        } catch {
+          // an ambiguous late repair needs the same bounded watch
+          if (account !== undefined) trackAbandonedAccountLogin(result.login.loginId);
+        }
+      }
       return;
     }
     // retain a visible failure
@@ -2438,10 +2618,27 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     if (dialog === 'account-login' && accountLoginState === 'pending') {
       accountLoginRequest.current += 1;
       // cancel a started server session
-      if (accountLogin !== undefined) void settings.cancelCodexAccountLogin(accountLogin.loginId);
+      if (accountLogin !== undefined) {
+        const loginId = accountLogin.loginId;
+        const repairing = accountLoginTarget !== undefined;
+        void settings.cancelCodexAccountLogin(loginId).then(cancelled => {
+          // keep watching only an active repair the server could not cancel
+          if (!cancelled && repairing) trackAbandonedAccountLogin(loginId);
+        }, () => {
+          // an ambiguous repair cancellation needs the same bounded watch
+          if (repairing) trackAbandonedAccountLogin(loginId);
+        });
+      }
+    }
+    // restore the row's action when the user cancels logout
+    if (dialog === 'account-logout') {
+      const trigger = logoutTriggerRef.current;
+      logoutTriggerRef.current = null;
+      window.requestAnimationFrame(() => trigger?.focus());
     }
     setDialog(undefined);
     setRenamingAccount(undefined);
+    setLoggingOutAccount(undefined);
     setAccountApiKey('');
     setAccountApiKeyError('');
     setError('');
@@ -2505,6 +2702,7 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     // require an active login
     if (dialog !== 'account-login' || accountLogin === undefined || accountLoginState !== 'pending') return;
     let active = true;
+    let completionPublished = false;
     const requestId = accountLoginRequest.current;
     // ignore device responses after an API-key submission
     const poll = async () => {
@@ -2517,10 +2715,18 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
         setError(status.error ?? 'ChatGPT login failed.');
         return;
       }
+      // publish one completion even when interval polls overlap
+      if (completionPublished) return;
+      completionPublished = true;
+      // refresh only when a repair replaced the active credentials
+      publishAccountLoginRefresh(accountLogin.loginId, status);
       // publish the completed account before the list refresh
       if (status.account !== undefined) {
         const completedAccount = status.account;
-        setAccounts(current => [...current.filter(account => account.id !== completedAccount.id), completedAccount]);
+        // retain the saved position for repairs and append only new identities
+        setAccounts(current => current.some(account => account.id === completedAccount.id)
+          ? current.map(account => account.id === completedAccount.id ? { ...account, ...completedAccount, error: completedAccount.error } : account)
+          : [...current, completedAccount]);
       }
       const refreshed = await settings.codexAccounts();
       // publish the newly configured account list
@@ -2538,19 +2744,58 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     void poll();
     const interval = window.setInterval(() => { void poll(); }, 1_000);
     return () => { active = false; window.clearInterval(interval); };
-  }, [accountLogin, accountLoginState, accountLoginTarget, dialog, settings.codexAccountLoginStatus, settings.codexAccounts]);
-  // render each configured account
-  const accountRows = accounts.map(account => {
-    const email = codexAccountName(account);
+  }, [accountLogin, accountLoginState, accountLoginTarget, dialog, publishAccountLoginRefresh, settings.codexAccountLoginStatus, settings.codexAccounts]);
+  // toggle management controls without changing the selected account
+  const toggleAccountEditing = () => {
+    setEditingAccounts(!editingAccounts);
+    setAccountMessage('');
+  };
+  // return to the default view after leaving the accounts submenu
+  const finishAccountEditing = () => setEditingAccounts(false);
+  // render each configured account in its saved order
+  const accountRows = accounts.map((account, index) => {
+    const accountName = codexAccountName(account);
     // api keys do not support chatgpt limit resets
     const atLimit = account.authMode !== 'apikey' && [account.primary, account.secondary].some(window => window?.usedPercent === 100);
-    const busy = accountsLoading || switchingAccountId !== undefined || resettingAccountId !== undefined || pending;
+    const canReset = atLimit && account.resetCount !== undefined && account.resetCount > 0;
+    const canRelogin = account.error !== undefined && account.authMode !== 'apikey';
     const switching = switchingAccountId === account.id;
     const resetting = resettingAccountId === account.id;
-    return <div key={account.id} className="chatgpt-account-option"><button className={`chatgpt-account-select${progressBorder(switching, 'blue')}`} type="button" role="radio" aria-busy={switching || undefined} aria-checked={account.active} disabled={account.active || busy} onClick={() => void switchAccount(account)}><ProgressRing busy={switching} /><span className="chatgpt-account-check" aria-hidden="true">{account.active ? '✓' : ''}</span><AccountCopy account={account} now={accountClock} /></button>{/* keep account actions in one shared row */}<div className="chatgpt-account-actions" role="group" aria-label={`Actions for ${email}`}><button className="chatgpt-account-rename" type="button" aria-label={`Rename ${email}`} disabled={busy} onClick={() => { /* edit this account label */ beginAccountRename(account); }}>Rename</button>{atLimit && account.resetCount !== undefined && account.resetCount > 0 && <button className={`chatgpt-account-reset${progressBorder(resetting, 'blue')}`} type="button" aria-busy={resetting || undefined} aria-label={`Use reset for ${email}`} disabled={busy} onClick={() => void useAccountReset(account)}><ProgressRing busy={resetting} />{resetting ? 'Using reset…' : 'Use reset'}</button>}{account.error !== undefined && account.authMode !== 'apikey' && <button className="chatgpt-account-relogin" type="button" aria-label={`Re-login to ${email}`} disabled={busy} onClick={() => void beginAccountLogin(account)}>Re-login</button>}</div></div>;
+    return (
+      <div key={account.id} className="chatgpt-account-option">
+        <button className={`chatgpt-account-select${progressBorder(switching, 'blue')}`} type="button" role="radio" aria-busy={switching || undefined} aria-checked={account.active} disabled={account.active || accountsBusy} onClick={() => void switchAccount(account)}>
+          <ProgressRing busy={switching} /><span className="chatgpt-account-check" aria-hidden="true">{account.active ? '✓' : ''}</span><AccountCopy account={account} now={accountClock} />
+        </button>
+        {(editingAccounts || canReset || canRelogin) && <div className="chatgpt-account-actions" role="group" aria-label={`Actions for ${accountName}`}>
+          {editingAccounts && <>
+            <button className="chatgpt-account-edit-action" type="button" aria-label={`Rename ${accountName}`} disabled={accountsBusy} onClick={() => { /* edit this account label */ beginAccountRename(account); }}>Rename</button>
+            {/* retain keyboard focus when a move puts the row at an edge */}
+            <button className="chatgpt-account-edit-action chatgpt-account-move" type="button" aria-label={`Move ${accountName} up`} aria-disabled={accountsBusy || index === 0} onClick={event => void moveAccount(index, -1, event.currentTarget)}>↑</button>
+            <button className="chatgpt-account-edit-action chatgpt-account-move" type="button" aria-label={`Move ${accountName} down`} aria-disabled={accountsBusy || index === accounts.length - 1} onClick={event => void moveAccount(index, 1, event.currentTarget)}>↓</button>
+            <button className="chatgpt-account-logout" type="button" aria-label={`Log out ${accountName}`} disabled={accountsBusy || account.logoutVersion === undefined} onClick={event => { /* confirm before removing the saved login */ beginAccountLogout(account, event.currentTarget); }}>Log out</button>
+          </>}
+          {canReset && <button className={`chatgpt-account-reset${progressBorder(resetting, 'blue')}`} type="button" aria-busy={resetting || undefined} aria-label={`Use reset for ${accountName}`} disabled={accountsBusy} onClick={() => void useAccountReset(account)}><ProgressRing busy={resetting} />{resetting ? 'Using reset…' : 'Use reset'}</button>}
+          {canRelogin && <button className="chatgpt-account-relogin" type="button" aria-label={`Re-login to ${accountName}`} disabled={accountsBusy} onClick={() => void beginAccountLogin(account)}>Re-login</button>}
+        </div>}
+      </div>
+    );
   });
   // the Codex accounts section renders only when adapters.codex is configured
-  const accountsSection = !codexConfigured ? null : <section className="client-settings-section client-settings-accounts" aria-labelledby="launcher-accounts-title"><header><small>CODEX</small><h2 id="launcher-accounts-title">Accounts</h2><button className="chatgpt-account-add" type="button" disabled={accountsLoading || switchingAccountId !== undefined || resettingAccountId !== undefined} onClick={() => void beginAccountLogin()}>+ Add account</button></header>{/* define billing periods separately from account selection */}{accounts.some(account => account.authMode === 'apikey') && <p className="api-key-spend-note">API-key spend is in USD, using UTC days and weeks starting Monday. OpenAI reporting may be delayed.</p>}<div className="client-settings-account-list" role="radiogroup" aria-label="ChatGPT accounts">{accountsLoading ? <AccountSkeletons /> : accounts.length === 0 && !accountMessage ? <p className="account-empty">No ChatGPT accounts configured.</p> : accountRows}</div>{accountMessage && <span className="chatgpt-account-message" role="status">{accountMessage}</span>}</section>;
+  const accountsSection = !codexConfigured ? null : (
+    <section className="client-settings-section client-settings-accounts" aria-labelledby="launcher-accounts-title">
+      <header>
+        <small>CODEX</small><h2 id="launcher-accounts-title">Accounts</h2>
+        <div className="chatgpt-account-header-actions">
+          <button ref={editAccountsRef} className="chatgpt-account-edit-toggle" type="button" disabled={accountsBusy} onClick={toggleAccountEditing}>{editingAccounts ? 'Done' : 'Edit accounts'}</button>
+          {editingAccounts && <button className="chatgpt-account-add" type="button" disabled={accountsBusy} onClick={() => void beginAccountLogin()}>+ Add account</button>}
+        </div>
+      </header>
+      <div className="client-settings-account-list" role="radiogroup" aria-label="ChatGPT accounts">
+        {accountsLoading ? <AccountSkeletons /> : accounts.length === 0 && !accountMessage ? <p className="account-empty">No ChatGPT accounts configured.</p> : accountRows}
+      </div>
+      {accountMessage && <span className="chatgpt-account-message" role="status">{accountMessage}</span>}
+    </section>
+  );
   // Claude has one signed-in account, so its section only reports usage
   const claudeAccountsSection = !claudeConfigured ? null : <section className="client-settings-section client-settings-accounts" aria-labelledby="launcher-claude-accounts-title"><header><small>CLAUDE</small><h2 id="launcher-claude-accounts-title">Account</h2></header><div className="client-settings-account-list">{claudeAccountsLoading ? <AccountSkeletons /> : claudeAccounts.length === 0 && !claudeAccountMessage ? <p className="account-empty">No Claude account information available.</p> : claudeAccounts.map(account => <div key={account.id} className="chatgpt-account-option"><AccountCopy account={account} now={accountClock} /></div>)}</div>{claudeAccountMessage && <span className="chatgpt-account-message" role="status">{claudeAccountMessage}</span>}</section>;
   // serialize closes within their originating workspace until explicitly resolved
@@ -2588,6 +2833,25 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   if (renameTarget === 'server') { renameTitle = 'Server'; renameMaxLength = 80; }
   // reuse the bounded name editor for accounts and console identities
   const renameDialog = renameTarget === undefined ? null : createPortal(<div className="dialog client-rename-dialog" data-launch-submenu-dialog={renameTarget === 'account-rename' || undefined} role="dialog" aria-modal="true" aria-labelledby="settings-rename-title" onKeyDown={accountLoginKey}><div><header><div><small>{renameTarget === 'server' ? 'SERVER' : 'CODEX ACCOUNTS'}</small><h2 id="settings-rename-title">Rename {renameTitle}</h2></div><button type="button" aria-label={`Close rename ${renameTitle.toLowerCase()}`} disabled={pending} onClick={closeDialog}><PanelIcon path={panelIcons.close} /></button></header><form onSubmit={event => { /* save the edited name */ void submitRename(event); }}><label>{renameTitle} name<input autoFocus type="text" value={name} maxLength={renameMaxLength} autoComplete="off" disabled={pending} onChange={event => { /* retain the current draft */ setName(event.target.value); }} /></label>{error && <span className="auth-error" role="alert">{error}</span>}<footer><button type="button" disabled={pending} onClick={closeDialog}>Cancel</button><button type="submit" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !name.trim()}><ProgressRing busy={pending} />{pending ? 'Renaming…' : 'Save'}</button></footer></form></div></div>, document.body);
+  // make local removal explicit and default focus to the safe action
+  const accountLogoutDialog = dialog !== 'account-logout' || loggingOutAccount === undefined ? null : createPortal(
+    <div className="dialog client-rename-dialog" data-launch-submenu-dialog role="dialog" aria-modal="true" aria-labelledby="account-logout-title" aria-describedby="account-logout-description" onKeyDown={accountLoginKey}>
+      <div>
+        <header><div><small>CODEX ACCOUNTS</small><h2 id="account-logout-title">Log out of account</h2></div></header>
+        <form onSubmit={event => { /* remove the confirmed local account */ void submitAccountLogout(event); }}>
+          <p id="account-logout-description">Remove the saved credentials for <strong>{codexAccountName(loggingOutAccount)}</strong> from this console? This does not revoke access with OpenAI.</p>
+          {loggingOutAccount.active && <p>No other account will be selected automatically.</p>}
+          {error && <span className="auth-error" role="alert">{error}</span>}
+          <footer>
+            <button autoFocus type="button" disabled={pending} onClick={closeDialog}>Cancel</button>
+            <button type="submit" className={`danger${progressBorder(pending, 'blue')}`} aria-busy={pending || undefined} disabled={pending}>
+              <ProgressRing busy={pending} />{pending ? 'Logging out…' : 'Log out'}
+            </button>
+          </footer>
+        </form>
+      </div>
+    </div>, document.body,
+  );
   let accountLoginContent: ReactNode;
   // offer device authorization again after an API-key attempt
   if (accountLoginState === 'idle') {
@@ -2618,10 +2882,10 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const trigger = <span className="server-switcher-settings-wrap"><button ref={triggerRef} type="button" className="server-switcher-button server-switcher-settings" aria-label="Global settings" aria-haspopup="dialog" aria-controls="global-settings-page" aria-expanded={open} onClick={toggleSettings}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z" /><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 9 19.37a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.63 15 1.7 1.7 0 0 0 3.08 14H3v-4h.08A1.7 1.7 0 0 0 4.63 9a1.7 1.7 0 0 0-.34-1.88l-.06-.06 2.83-2.83.06.06A1.7 1.7 0 0 0 9 4.63a1.7 1.7 0 0 0 1-1.55V3h4v.08A1.7 1.7 0 0 0 15 4.63a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.83 2.83-.06-.06A1.7 1.7 0 0 0 19.37 9a1.7 1.7 0 0 0 1.55 1H21v4h-.08A1.7 1.7 0 0 0 19.4 15Z" /></svg></button></span>;
   // reuse the saved label for the selected launcher account
   const activeName = (list: CodexAccount[]) => { const active = list.find(account => account.active); return active === undefined ? undefined : codexAccountName(active); };
-  const accountMenus = { ...(accountsSection === null ? {} : { codex: { content: accountsSection, activeName: activeName(accounts) } }), ...(claudeAccountsSection === null ? {} : { claude: { content: claudeAccountsSection, activeName: activeName(claudeAccounts) } }) };
+  const accountMenus = { ...(accountsSection === null ? {} : { codex: { content: accountsSection, activeName: activeName(accounts), onBack: finishAccountEditing } }), ...(claudeAccountsSection === null ? {} : { claude: { content: claudeAccountsSection, activeName: activeName(claudeAccounts) } }) };
   // keep account mutations mounted while the launch flyout changes menu pages
   const accountsMenu = Object.keys(accountMenus).length === 0 ? undefined : { menus: accountMenus, onOpen: showAccounts, onClose: hideAccounts };
-  return <ClientSettingsSplitContext.Provider value={{ open, page: settingsPage, trigger, close: closeSettings, renameServer: beginServerRename }}><AgentAccountsMenuContext.Provider value={accountsMenu}>{children}</AgentAccountsMenuContext.Provider>{renameDialog}{accountLoginDialog}</ClientSettingsSplitContext.Provider>;
+  return <ClientSettingsSplitContext.Provider value={{ open, page: settingsPage, trigger, close: closeSettings, renameServer: beginServerRename }}><AgentAccountsMenuContext.Provider value={accountsMenu}>{children}</AgentAccountsMenuContext.Provider>{renameDialog}{accountLoginDialog}{accountLogoutDialog}</ClientSettingsSplitContext.Provider>;
 }
 
 // place the global settings button at the end of the static tab row
@@ -12905,6 +13169,26 @@ function App() {
     if (!response.ok || !isCodexAccount(payload?.account) || payload.account.id !== id) return { error: typeof payload?.error === 'string' ? payload.error : 'Unable to rename account.' };
     return { account: payload.account };
   }, []);
+  // persist the requested display order without querying provider usage again
+  const reorderCodexAccounts = useCallback(async (move: { id: string; neighborId: string; direction: 'up' | 'down' }): Promise<{ ids?: string[]; error?: string; conflict?: boolean }> => {
+    const response = await request('/api/codex/accounts/order', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(move) });
+    const payload = await response.json().catch(() => undefined) as { ids?: unknown; error?: unknown } | undefined;
+    const saved = payload?.ids;
+    // update the UI only from one authoritative unique-id order
+    if (!response.ok || !Array.isArray(saved) || !saved.every(id => typeof id === 'string') || new Set(saved).size !== saved.length) {
+      return { error: typeof payload?.error === 'string' ? payload.error : 'Unable to reorder accounts.', ...(response.status === 409 ? { conflict: true } : {}) };
+    }
+    return { ids: saved };
+  }, []);
+  // remove only the selected local credential
+  const logoutCodexAccount = useCallback(async (id: string, version: string): Promise<{ activeChanged: boolean; error?: string; conflict?: boolean }> => {
+    const response = await request(`/api/codex/accounts/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { 'if-match': `"${version}"` } });
+    const payload = await response.json().catch(() => undefined) as { activeChanged?: unknown; error?: unknown } | undefined;
+    const activeChanged = payload?.activeChanged === true;
+    // require an explicit active-auth outcome on success
+    if (response.ok && typeof payload?.activeChanged === 'boolean') return { activeChanged: payload.activeChanged };
+    return { activeChanged, error: typeof payload?.error === 'string' ? payload.error : 'Unable to log out of account.', ...(response.status === 409 ? { conflict: true } : {}) };
+  }, []);
   // redeem one ChatGPT rate-limit reset credit
   const resetCodexAccount = useCallback(async (id: string): Promise<{ outcome?: CodexAccountResetOutcome; account?: CodexAccount; error?: string }> => {
     const response = await request(`/api/codex/accounts/${encodeURIComponent(id)}/reset`, { method: 'POST' });
@@ -12936,13 +13220,15 @@ function App() {
   // read one account-login state
   const codexAccountLoginStatus = useCallback(async (id: string): Promise<CodexAccountLoginStatus | undefined> => {
     const response = await request(`/api/codex/accounts/login/${encodeURIComponent(id)}`);
-    const payload = await response.json().catch(() => undefined) as { status?: unknown; account?: unknown; error?: unknown } | undefined;
+    const payload = await response.json().catch(() => undefined) as { status?: unknown; account?: unknown; activeChanged?: unknown; error?: unknown } | undefined;
     const status = payload?.status;
     // retry transient failures through the polling loop
     if (!response.ok || status !== 'pending' && status !== 'succeeded' && status !== 'failed') return undefined;
     // reject malformed completed accounts
     if (payload?.account !== undefined && !isCodexAccount(payload.account)) return undefined;
-    return { status, ...(payload?.account === undefined ? {} : { account: payload.account }), ...(typeof payload?.error === 'string' ? { error: payload.error } : {}) };
+    // the server signals only an actual active credential replacement
+    if (payload?.activeChanged !== undefined && payload.activeChanged !== true) return undefined;
+    return { status, ...(payload?.account === undefined ? {} : { account: payload.account }), ...(payload?.activeChanged === true ? { activeChanged: true as const } : {}), ...(typeof payload?.error === 'string' ? { error: payload.error } : {}) };
   }, []);
   // cancel one abandoned account login
   const cancelCodexAccountLogin = useCallback(async (id: string): Promise<boolean> => {
@@ -13194,7 +13480,7 @@ function App() {
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;
   // expose settings without a manual server update bypass
-  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, serverName: serverInfo.name, serverUrl: serverInfo.url, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, renameServer, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshDavo, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, openServerUpdate, reloadClient, renameClient, renameServer, renameCodexAccount, resetCodexAccount, serverInfo.name, serverInfo.url, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, state, switchCodexAccount, disableDavo, refreshDavo]);
+  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, serverName: serverInfo.name, serverUrl: serverInfo.url, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, renameServer, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshDavo, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, reloadClient, renameClient, renameServer, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverInfo.name, serverInfo.url, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, state, switchCodexAccount, disableDavo, refreshDavo]);
   // resolve server preferences once for every runtime consumer
   const runtimePreferences = useMemo(() => serverPreferences(sessionInfo), [sessionInfo]);
   // share the current launch settings with every flyout

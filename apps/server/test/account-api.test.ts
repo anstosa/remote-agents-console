@@ -2,12 +2,13 @@ import argon2 from 'argon2';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { stated } from './helpers/agent.js';
 import { testWorktree } from './helpers/config.js';
 import { AuthService } from '../src/auth/service.js';
-import { UnsupportedAccountOperationError } from '../src/accounts/index.js';
+import { ControlService } from '../src/auth/control.js';
+import { AccountConflictError, InvalidAccountOrderError, UnsupportedAccountOperationError } from '../src/accounts/index.js';
 import type { ValidatedConfig } from '../src/config/schema.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
 
@@ -37,6 +38,10 @@ describe('Codex account API', () => {
     const events: string[] = [];
     let coraClosed = false;
     let coraResumed = false;
+    let markResumeStarted!: () => void;
+    let releaseResume!: () => void;
+    const resumeStarted = new Promise<void>(resolve => { markResumeStarted = resolve; });
+    const resumeGate = new Promise<void>(resolve => { releaseResume = resolve; });
     const discovery = {
       // expose the replacement only after the resume handoff
       dashboard: async () => ({ generation: coraResumed ? 2 : 1, places: [], adapters: {}, agents: [coraResumed ? secondCora : firstCora, workingOwen, scratch], projects: [] }),
@@ -51,6 +56,11 @@ describe('Codex account API', () => {
       switchAccount: async (id: string) => { events.push(`switch:${id}`); return { id, label: 'Work', active: true }; },
       // return one refreshed post-reset snapshot
       consumeRateLimitReset: async (id: string) => ({ outcome: 'reset' as const, account: { id, label: 'Personal', active: true, limits: { primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1_900_000_000 }, rateLimitResetCredits: { availableCount: 1 } } } }),
+      // model active impact from the selected synthetic id
+      removeAccount: async (id: string, _version: string, guards: { beforeWrite?: () => void; beginActiveRemoval?: () => () => void }) => {
+        const release = id === 'account-2' ? guards.beginActiveRemoval?.() : undefined;
+        try { guards.beforeWrite?.(); events.push(`remove:${id}`); } finally { release?.(); }
+      },
       startAddAccount: async () => { throw new Error('unused'); },
       status: async () => ({ status: 'failed', error: 'unused' } as const),
       cancelAddAccount: async () => false,
@@ -60,7 +70,7 @@ describe('Codex account API', () => {
       launch: async () => false,
       launchHome: async () => false,
       // expose a new agent after the selected account is active
-      resume: async (id: string) => { events.push(`resume:${id}`); coraResumed = true; return true; }
+      resume: async (id: string) => { markResumeStarted(); await resumeGate; events.push(`resume:${id}`); coraResumed = true; return true; }
     };
     app = await buildApp({ ...baseConfig }, {
       auth: new AuthService(hash, Buffer.alloc(32, 31).toString('base64url')),
@@ -82,10 +92,20 @@ describe('Codex account API', () => {
     expect(reset.statusCode).toBe(200);
     expect(reset.json()).toEqual({ outcome: 'reset', account: { id: 'account-1', label: 'Personal', active: true, primary: { usedPercent: 0, windowDurationMins: 300, resetsAt: 1_900_000_000 }, resetCount: 1 } });
 
-    const switched = await app.inject({ method: 'POST', url: '/api/codex/accounts/switch', headers, payload: { id: 'account-2' } });
+    const switching = app.inject({ method: 'POST', url: '/api/codex/accounts/switch', headers, payload: { id: 'account-2' } });
+    await resumeStarted;
+    const version = 'd'.repeat(64);
+    const inactiveLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-1', headers: { ...headers, 'if-match': '"' + version + '"' } });
+    expect(inactiveLogout.statusCode).toBe(200);
+    expect(inactiveLogout.json()).toEqual({ activeChanged: false });
+    const activeLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-2', headers: { ...headers, 'if-match': '"' + version + '"' } });
+    expect(activeLogout.statusCode).toBe(409);
+    expect(activeLogout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
+    releaseResume();
+    const switched = await switching;
     expect(switched.statusCode).toBe(200);
     expect(switched.json()).toEqual({ account: { id: 'account-2', label: 'Work', active: true }, restarts: [{ worktreeId: 'cora', status: 'restarted' }, { worktreeId: 'owen', status: 'skipped', error: 'The worktree is not idle.' }] });
-    expect(events).toEqual(['switch:account-2', 'close:agent-cora-1', 'resume:cora']);
+    expect(events).toEqual(['switch:account-2', 'close:agent-cora-1', 'remove:account-1', 'resume:cora']);
   }, 15_000);
 
   it('starts and reports a device-code account login without exposing credentials', async () => {
@@ -174,6 +194,11 @@ describe('Codex account API', () => {
     expect(renamed.body).not.toContain('must-not-leak');
     expect(received).toEqual([{ id: 'account-1', label: 'Production key' }]);
 
+    const orderNamedSlot = await app.inject({ method: 'PATCH', url: '/api/codex/accounts/order', headers, payload: { label: 'Order slot' } });
+    expect(orderNamedSlot.statusCode).toBe(200);
+    expect(orderNamedSlot.json()).toEqual({ account: { id: 'order', label: 'Order slot', active: true, authMode: 'apikey', email: 'hidden@example.com' } });
+    expect(received).toEqual([{ id: 'account-1', label: 'Production key' }, { id: 'order', label: 'Order slot' }]);
+
     const missing = await app.inject({ method: 'PATCH', url: '/api/codex/accounts/missing', headers, payload: { label: 'Missing' } });
     expect(missing.statusCode).toBe(404);
     expect(missing.json()).toEqual({ error: 'Account not found.' });
@@ -181,6 +206,181 @@ describe('Codex account API', () => {
     expect(failed.statusCode).toBe(503);
     expect(failed.json()).toEqual({ error: 'Unable to rename account.' });
     expect(failed.body).not.toContain('private detail');
+  }, 15_000);
+
+  it('moves and locally logs out saved accounts through controlled mutations', async () => {
+    const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    const logoutVersion = 'a'.repeat(64);
+    const orders: unknown[] = [];
+    const removals: Array<{ id: string; version: string }> = [];
+    const invalidate = vi.fn();
+    const accounts = {
+      // expose only the opaque confirmation version
+      listAccounts: async () => [{ id: 'account-1', label: 'Personal', active: true, logoutVersion, privateIdentity: 'must-not-leak' }],
+      // model bounded adjacent moves
+      moveAccount: async (raw: unknown, beforeWrite?: () => void) => {
+        // reject malformed commands at the service boundary
+        if (raw === null || typeof raw !== 'object' || !('id' in raw) || !('neighborId' in raw) || !('direction' in raw)) throw new InvalidAccountOrderError('Invalid account order');
+        const command = raw as { id: unknown; neighborId: unknown; direction: unknown };
+        // model stale and operational failures separately
+        if (command.id === 'stale') throw new AccountConflictError('Account order changed');
+        if (command.id === 'failed') throw new Error('private order detail');
+        beforeWrite?.();
+        orders.push(raw);
+        return command.direction === 'up' ? [String(command.id), String(command.neighborId)] : [String(command.neighborId), String(command.id)];
+      },
+      // model local removal outcomes without provider interaction
+      removeAccount: async (id: string, version: string, guards: { beforeWrite?: () => void; beginActiveRemoval?: () => () => void; onActiveChanged?: () => void }) => {
+        // model one missing slot and one storage failure
+        if (id === 'missing') throw new Error('Account not found');
+        if (id === 'stale') throw new AccountConflictError('Account changed');
+        if (id === 'failed') throw new Error('private storage detail');
+        const active = id === 'active' || id === 'active-failed';
+        const release = active ? guards.beginActiveRemoval?.() : undefined;
+        try {
+          guards.beforeWrite?.();
+          // report active changes before later cleanup can fail
+          if (active) guards.onActiveChanged?.();
+          if (id === 'active-failed') throw new Error('private cleanup detail');
+          removals.push({ id, version });
+        } finally {
+          release?.();
+        }
+      },
+      close: async () => {}
+    };
+    app = await buildApp(baseConfig, { auth: new AuthService(hash, Buffer.alloc(32, 36).toString('base64url')), accounts: accounts as never, launchOptions: { invalidate } as never });
+    const headers = await login(app);
+    const quotedVersion = '"' + logoutVersion + '"';
+
+    const listed = await app.inject({ method: 'GET', url: '/api/codex/accounts', headers: { host: headers.host, cookie: headers.cookie } });
+    expect(listed.json()).toEqual({ accounts: [{ id: 'account-1', label: 'Personal', active: true, logoutVersion }] });
+    expect(listed.body).not.toContain('must-not-leak');
+
+    const moved = await app.inject({ method: 'PUT', url: '/api/codex/accounts/order', headers, payload: { id: 'account-2', neighborId: 'account-1', direction: 'up' } });
+    expect(moved.statusCode).toBe(200);
+    expect(moved.json()).toEqual({ ids: ['account-2', 'account-1'] });
+    expect(orders).toEqual([{ id: 'account-2', neighborId: 'account-1', direction: 'up' }]);
+    const malformed = await app.inject({ method: 'PUT', url: '/api/codex/accounts/order', headers, payload: { id: 'account-2' } });
+    expect(malformed.statusCode).toBe(400);
+    expect(malformed.json()).toEqual({ error: 'Invalid account order.' });
+    const staleMove = await app.inject({ method: 'PUT', url: '/api/codex/accounts/order', headers, payload: { id: 'stale', neighborId: 'account-1', direction: 'up' } });
+    expect(staleMove.statusCode).toBe(409);
+    expect(staleMove.json()).toEqual({ error: 'Account order changed. Review the current order and try again.' });
+    const failedMove = await app.inject({ method: 'PUT', url: '/api/codex/accounts/order', headers, payload: { id: 'failed', neighborId: 'account-1', direction: 'up' } });
+    expect(failedMove.statusCode).toBe(503);
+    expect(failedMove.json()).toEqual({ error: 'Unable to reorder accounts.' });
+    expect(failedMove.body).not.toContain('private order detail');
+
+    const invalidDelete = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/bad.name', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(invalidDelete.statusCode).toBe(400);
+    const missingVersion = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-2', headers });
+    expect(missingVersion.statusCode).toBe(400);
+    const unquotedVersion = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-2', headers: { ...headers, 'if-match': logoutVersion } });
+    expect(unquotedVersion.statusCode).toBe(400);
+    const removed = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-2', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json()).toEqual({ activeChanged: false });
+    expect(invalidate).not.toHaveBeenCalled();
+    const active = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(active.statusCode).toBe(200);
+    expect(active.json()).toEqual({ activeChanged: true });
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith('codex');
+    const staleDelete = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/stale', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(staleDelete.statusCode).toBe(409);
+    expect(staleDelete.json()).toEqual({ error: 'Account changed' });
+    const missing = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/missing', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(missing.statusCode).toBe(404);
+    expect(missing.json()).toEqual({ error: 'Account not found.' });
+    const failed = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/failed', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(failed.statusCode).toBe(503);
+    expect(failed.json()).toEqual({ error: 'Unable to log out account.' });
+    expect(failed.body).not.toContain('private storage detail');
+    const partial = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active-failed', headers: { ...headers, 'if-match': quotedVersion } });
+    expect(partial.statusCode).toBe(503);
+    expect(partial.json()).toEqual({ error: 'Unable to log out account.', activeChanged: true });
+    expect(partial.body).not.toContain('private cleanup detail');
+    expect(invalidate).toHaveBeenCalledTimes(2);
+    expect(removals).toEqual([{ id: 'account-2', version: logoutVersion }, { id: 'active', version: logoutVersion }]);
+  }, 15_000);
+
+  it('requires current controller authority for account order and logout effects', async () => {
+    const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    const control = new ControlService();
+    const moveEffects: unknown[] = [];
+    const logoutEffects: string[] = [];
+    const accounts = {
+      listAccounts: async () => [],
+      // record only authorized effects
+      moveAccount: async (raw: unknown, beforeWrite?: () => void) => { beforeWrite?.(); moveEffects.push(raw); return ['account-2', 'account-1']; },
+      // record only authorized effects
+      removeAccount: async (id: string, _version: string, guards: { beforeWrite?: () => void }) => { guards.beforeWrite?.(); logoutEffects.push(id); },
+      close: async () => {}
+    };
+    app = await buildApp(baseConfig, { auth: new AuthService(hash, Buffer.alloc(32, 37).toString('base64url')), control, accounts: accounts as never });
+    const headers = await login(app);
+    const secondary = await login(app);
+    const version = 'b'.repeat(64);
+    const quotedVersion = '"' + version + '"';
+    const movePayload = { id: 'account-2', neighborId: 'account-1', direction: 'up' };
+
+    // reject every admission boundary
+    for (const mutation of [
+      { method: 'PUT' as const, url: '/api/codex/accounts/order', headers: { ...headers, host: 'other.example.com' }, payload: movePayload, expected: 403 },
+      { method: 'PUT' as const, url: '/api/codex/accounts/order', headers: { host: headers.host, origin: headers.origin, 'x-csrf-token': headers['x-csrf-token'] }, payload: movePayload, expected: 401 },
+      { method: 'PUT' as const, url: '/api/codex/accounts/order', headers: { host: headers.host, cookie: headers.cookie, 'x-csrf-token': headers['x-csrf-token'] }, payload: movePayload, expected: 403 },
+      { method: 'PUT' as const, url: '/api/codex/accounts/order', headers: { host: headers.host, origin: headers.origin, cookie: headers.cookie }, payload: movePayload, expected: 403 },
+      { method: 'PUT' as const, url: '/api/codex/accounts/order', headers: secondary, payload: movePayload, expected: 423 },
+      { method: 'DELETE' as const, url: '/api/codex/accounts/account-2', headers: { ...headers, host: 'other.example.com', 'if-match': quotedVersion }, expected: 403 },
+      { method: 'DELETE' as const, url: '/api/codex/accounts/account-2', headers: { host: headers.host, origin: headers.origin, 'x-csrf-token': headers['x-csrf-token'], 'if-match': quotedVersion }, expected: 401 },
+      { method: 'DELETE' as const, url: '/api/codex/accounts/account-2', headers: { host: headers.host, cookie: headers.cookie, 'x-csrf-token': headers['x-csrf-token'], 'if-match': quotedVersion }, expected: 403 },
+      { method: 'DELETE' as const, url: '/api/codex/accounts/account-2', headers: { host: headers.host, origin: headers.origin, cookie: headers.cookie, 'if-match': quotedVersion }, expected: 403 },
+      { method: 'DELETE' as const, url: '/api/codex/accounts/account-2', headers: { ...secondary, 'if-match': quotedVersion }, expected: 423 }
+    ]) {
+      const response = await app.inject({ method: mutation.method, url: mutation.url, headers: mutation.headers, ...(mutation.payload === undefined ? {} : { payload: mutation.payload }) });
+      expect(response.statusCode).toBe(mutation.expected);
+    }
+    expect(moveEffects).toEqual([]);
+    expect(logoutEffects).toEqual([]);
+  }, 15_000);
+
+  it('rejects account effects queued by a displaced controller', async () => {
+    const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    let releaseMove!: () => void;
+    let startMove!: () => void;
+    let releaseLogout!: () => void;
+    let startLogout!: () => void;
+    const moveGate = new Promise<void>(resolve => { releaseMove = resolve; });
+    const moveStarted = new Promise<void>(resolve => { startMove = resolve; });
+    const logoutGate = new Promise<void>(resolve => { releaseLogout = resolve; });
+    const logoutStarted = new Promise<void>(resolve => { startLogout = resolve; });
+    const effects: string[] = [];
+    const accounts = {
+      listAccounts: async () => [],
+      // defer until another controller takes ownership
+      moveAccount: async (_raw: unknown, beforeWrite?: () => void) => { startMove(); await moveGate; beforeWrite?.(); effects.push('move'); return ['account-2', 'account-1']; },
+      // defer until another controller takes ownership
+      removeAccount: async (_id: string, _version: string, guards: { beforeWrite?: () => void }) => { startLogout(); await logoutGate; guards.beforeWrite?.(); effects.push('logout'); },
+      close: async () => {}
+    };
+    app = await buildApp(baseConfig, { auth: new AuthService(hash, Buffer.alloc(32, 38).toString('base64url')), accounts: accounts as never });
+    const first = await login(app);
+    const second = await login(app);
+    const moving = app.inject({ method: 'PUT', url: '/api/codex/accounts/order', headers: first, payload: { id: 'account-2', neighborId: 'account-1', direction: 'up' } });
+    await moveStarted;
+    const takeover = await app.inject({ method: 'POST', url: '/api/auth/take-control', headers: second, payload: { deviceName: 'Second controller' } });
+    expect(takeover.statusCode).toBe(200);
+    releaseMove();
+    expect((await moving).statusCode).toBe(423);
+
+    const third = await login(app);
+    const loggingOut = app.inject({ method: 'DELETE', url: '/api/codex/accounts/account-2', headers: { ...second, 'if-match': '"' + 'c'.repeat(64) + '"' } });
+    await logoutStarted;
+    const nextTakeover = await app.inject({ method: 'POST', url: '/api/auth/take-control', headers: third, payload: { deviceName: 'Third controller' } });
+    expect(nextTakeover.statusCode).toBe(200);
+    releaseLogout();
+    expect((await loggingOut).statusCode).toBe(423);
+    expect(effects).toEqual([]);
   }, 15_000);
 
   it('saves a bounded api-key account through the controlling session without exposing the key', async () => {
