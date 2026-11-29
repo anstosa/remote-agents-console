@@ -9,7 +9,7 @@ import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { adapterFor } from '../src/adapters/registry.js';
 import type { AgentKind } from '../src/adapters/types.js';
 import { stated } from './helpers/agent.js';
-import { codexComposerWithAuxiliary, codexComposerWithFooter, codexGoalFooters } from './helpers/codex-composer.js';
+import { codexComposerWithAuxiliary, codexComposerWithFooter, codexGoalFooters, codexUsageLimitedGoalFooter } from './helpers/codex-composer.js';
 
 const socket = { fingerprint: 'socket', path: '/tmp/sock', device: 1, inode: 1 };
 
@@ -107,15 +107,17 @@ describe('failed queue submission recovery', () => {
   });
 
   // goal chrome must not veto either initial submission or a swallowed-key retry
-  it.each([...codexGoalFooters, 'standalone'])('submits and retries drafts above the goal footer %s', async auxiliary => {
+  it.each([...codexGoalFooters, codexUsageLimitedGoalFooter, 'standalone'])('submits and retries drafts above the goal footer %s', async auxiliary => {
     const standalone = auxiliary === 'standalone';
     const { agent, queue, history, scope, notes, drain, cleanup } = await fixture(standalone ? 'omx' : 'codex');
     const prompt = standalone ? '/goal resume' : 'retry the goal draft';
-    let composer = prompt;
+    let composer = '';
+    let pastes = 0;
     const sent: string[][] = [];
     const discovery = { worktreesNow: () => [], target: async () => ({ agent, socket }) };
     const tmux = {
-      pastePrompt: async () => true,
+      // submit retries must reuse this paste
+      pastePrompt: async () => { pastes += 1; composer = prompt; return true; },
       // reproduce a standalone native goal badge without a workspace row
       capture: async () => standalone
         ? `› ${composer || 'Ask Codex to do anything'}\n\n        \x1b[38;5;5m${composer ? 'Goal paused (/goal resume)' : 'Pursuing goal (1s)'}\x1b[0m`
@@ -131,6 +133,7 @@ describe('failed queue submission recovery', () => {
     const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
     try {
       await settlePolling(service.submit(agent.id, prompt));
+      expect(pastes).toBe(1);
       expect(sent).toEqual([['Enter'], ['Enter']]);
       expect(composer).toBe('');
       await expect(queue.list(scope)).resolves.toEqual([]);

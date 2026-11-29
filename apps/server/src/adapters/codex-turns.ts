@@ -29,14 +29,16 @@ const composerContextWarningLine = new RegExp(String.raw`^ {2,}(?:\d+% context l
 const styledComposerWarningKey = / · \x1b\[1m(?:\x1b\[38;2;\d+;\d+;\d+m)?[^\s\x1b]+\x1b\[(?:0|22)m(?:\x1b\[38;2;\d+;\d+;\d+m)?(?: to view)?(?:\x1b\[39m)?\s*$/u;
 // filled working composers expose queue hints beside context counters or warnings
 const composerQueueLine = new RegExp(String.raw`^ {2}(?:\S+ to queue(?: message)?(?: · Plan mode)?|Plan mode)(?:\s{2,}(?:(?:\d+% context left|[\d.,]+[kKmMbB]? used)(?: · ${warningNotice.source})?|${warningNotice.source}))?\s*$`, 'u');
+// usage exhaustion is native chrome without offering an immediate resume action
+const usageLimitedGoalBadge = /Goal hit usage limits \(\/goal resume\)/u;
 // goal badges can share the right side with context or warnings
-const composerGoalBadge = /(?:Pursuing goal \(\d+[dhms](?: \d+[dhms])*\)|(?<resume>Goal (?:paused|stalled) \(\/goal resume\)))(?: · IDE(?: context)?)?(?: · (?:\d+% context left|[\d.,]+[kKmMbB]? used))?(?: · ⚠ \d+(?: warnings? · \S+ to view| · \S+)?)?\s*$/u;
+const composerGoalBadge = new RegExp(String.raw`(?:Pursuing goal \(\d+[dhms](?: \d+[dhms])*\)|(?<resume>Goal (?:paused|stalled) \(\/goal resume\))|${usageLimitedGoalBadge.source})(?: · IDE(?: context)?)?(?: · (?:\d+% context left|[\d.,]+[kKmMbB]? used))?(?: · ⚠ \d+(?: warnings? · \S+ to view| · \S+)?)?\s*$`, 'u');
 // native left hints can leave a one-column gap before the badge
 const composerGoalLine = new RegExp(String.raw`^ {2,}(?:(?:(?:← for agents · )?\S+ for shortcuts|← for agents|\S+ to queue(?: message)?(?: · Plan mode)?|Plan mode) +)?${composerGoalBadge.source}`, 'u');
 // a badge can also sit to the right of the workspace status on the same row
 const composerInlineGoalBadge = new RegExp(` +${composerGoalBadge.source}`, 'u');
 // codex paints the goal label magenta even without a workspace status row
-const styledComposerGoalBadge = /\x1b\[(?:35|38;5;5)m(?:Goal (?:paused|stalled) \(\/goal resume\)|Pursuing goal \()/u;
+const styledComposerGoalBadge = new RegExp(String.raw`\x1b\[(?:35|38;5;5)m(?:Goal (?:paused|stalled) \(\/goal resume\)|Pursuing goal \(|${usageLimitedGoalBadge.source})`, 'u');
 // narrow panes wrap the native agent label below the workspace status
 const composerAgentLabelContinuation = /^ {2}\[default\]\s*$/u;
 // choice editors can replace the composer and paint their own keyboard footer

@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { codexDraftState, codexGoalResumeAvailable, codexOwnsDraft } from '../../src/adapters/codex-turns.js';
 import { codexNewConversation } from '../../src/adapters/codex-new-conversation.js';
-import { codexComposerWithAuxiliary, codexComposerWithFooter, codexGoalFooters } from '../helpers/codex-composer.js';
+import { codexComposerWithAuxiliary, codexComposerWithFooter, codexGoalFooters, codexUsageLimitedGoalFooter } from '../helpers/codex-composer.js';
 
 // reproduce the single-dot animation that Codex draws over blank composer cells
 const sparkleDots = [...'⠁⠂⠄⠈⠐⠠⡀⢀'];
@@ -97,7 +97,7 @@ describe('Codex draft observation', () => {
   });
 
   // goal badges remain native chrome even while the draft hides shortcut hints
-  it.each(codexGoalFooters)('owns a draft above the goal footer %s', auxiliary => {
+  it.each([...codexGoalFooters, codexUsageLimitedGoalFooter])('owns a draft above the goal footer %s', auxiliary => {
     // cover wide footers and narrow wrapped agent labels
     for (const wrapped of [false, true]) {
       const pane = codexComposerWithAuxiliary('owned draft', auxiliary, wrapped);
@@ -105,6 +105,16 @@ describe('Codex draft observation', () => {
       expect(codexOwnsDraft(pane, 'owned draft ')).toBe(true);
       expect(codexOwnsDraft(pane.replace('owned draft', 'owned draft plus edits'), 'owned draft ')).toBe(false);
     }
+  });
+
+  // require native styling before discarding a standalone usage-limit badge
+  it('distinguishes standalone usage-limit chrome from the same authored text', () => {
+    const prompt = 'original draft';
+    const raw = codexUsageLimitedGoalFooter.replace(/\x1b\[[0-9;]+m/gu, '');
+    expect(codexOwnsDraft(`› ${prompt}\n\n${codexUsageLimitedGoalFooter}`, prompt)).toBe(true);
+    expect(codexOwnsDraft(`› ${prompt}\n\n${raw}`, prompt)).toBe(false);
+    expect(codexDraftState(codexComposerWithAuxiliary('', codexUsageLimitedGoalFooter), prompt)).toBe('cleared');
+    expect(codexGoalResumeAvailable(codexComposerWithAuxiliary('', codexUsageLimitedGoalFooter))).toBe(false);
   });
 
   // goal-like authored text cannot hide arbitrary operator additions
