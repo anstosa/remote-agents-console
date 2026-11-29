@@ -19,6 +19,9 @@ export const codexGoalFooters = [
   '  tab to queue message · Plan mode                         Goal stalled (/goal resume) · ⚠ 2 warnings · f2 to view'
 ] as const;
 
+// match the styled goal footer captured in the ferry and weather panes
+export const codexUsageLimitedGoalFooter = '                         \x1b[38;5;5mGoal hit usage limits (/goal resume)\x1b[38;2;135;140;164m · ⚠ \x1b[38;2;196;167;103m5 warnings\x1b[38;2;135;140;164m · \x1b[1m\x1b[38;2;205;214;244mf2\x1b[0m\x1b[38;2;135;140;164m to view\x1b[39m';
+
 // reproduce native workspace anchoring and its optional wrapped agent label
 export const codexComposerWithAuxiliary = (composer: string, auxiliary: string, wrapped = false): string => [
   `› ${composer || 'Ask Codex to do anything'}`,
