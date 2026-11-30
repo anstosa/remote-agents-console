@@ -1,6 +1,6 @@
 export type PullRequestIssues = { mergeConflicts?: boolean; failingChecks?: boolean; unresolvedComments?: boolean };
 export type PullRequestCheckStatus = 'passed' | 'pending' | 'failed';
-export type PullRequestSummary = { number: number; title: string; status: 'draft' | 'open' | 'merged'; url: string; baseBranch?: string; checks?: PullRequestCheckStatus; issues?: PullRequestIssues; unresolvedThreads?: number };
+export type PullRequestSummary = { number: number; title: string; status: 'draft' | 'open' | 'merged'; url: string; repository?: string; baseBranch?: string; checks?: PullRequestCheckStatus; issues?: PullRequestIssues; unresolvedThreads?: number };
 
 const statusLabel = { draft: 'Draft', open: 'Open', merged: 'Merged' } as const;
 type IssueName = keyof PullRequestIssues;
