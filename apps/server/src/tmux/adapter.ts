@@ -175,6 +175,12 @@ export class TmuxAdapter {
     return health;
   }
 
+  // allow bounded input recovery to wait for the exact socket's next eligible scan
+  paneInventoryRetryAt(socket: SocketRef): number | undefined {
+    const health = this.paneHealth.get(socket.path);
+    return health?.fingerprint === socket.fingerprint && health.status === 'unavailable' ? health.retryAt : undefined;
+  }
+
   // reap sockets missing from discovery, including identities replaced at the same path
   retainSockets(sockets: readonly SocketRef[]): void {
     this.commands?.retainSockets(sockets);
@@ -650,13 +656,19 @@ export class TmuxAdapter {
    * being read as Meta, and a key following `Escape` waits so the same does not
    * happen across the pair (Claude's interrupt is `Escape` then `C-c`).
    */
-  async sendKeys(socket: SocketRef, pane: string, keys: readonly TmuxKey[]): Promise<boolean> {
+  async sendKeys(socket: SocketRef, pane: string, keys: readonly TmuxKey[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }): Promise<boolean> {
+    // distinguish a rejected write from a command with an ambiguous outcome
+    const veto = () => { guard?.onVeto?.(); return false; };
     // require one writable pane
-    if (!paneId.test(pane) || keys.length === 0) return false;
-    if (!await this.preparePaneInput(socket, pane)) return false;
+    if (!paneId.test(pane) || keys.length === 0) return veto();
+    // do not prepare modes on a socket already known to have changed
+    if (guard !== undefined && !await socketIsCurrent(socket)) return veto();
+    if (!await this.preparePaneInput(socket, pane).catch(() => false)) return veto();
     // preserve adapter key ordering
     for (let index = 0; index < keys.length; index += 1) {
       const key = keys[index]!;
+      // do not inject after mode preparation or a previous key invalidates the target
+      if (guard !== undefined && (!await guard.authorize().catch(() => false) || !await socketIsCurrent(socket))) return index === 0 ? veto() : false;
       // stop after the first rejected key
       if ((await run(this.binary, ['-S', socket.path, 'send-keys', '-t', pane, key])).code !== 0) return false;
       // prevent one escape chord

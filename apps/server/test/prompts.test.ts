@@ -957,7 +957,7 @@ it('dispatches a prompt queued behind a Codex turn that completes only in the ro
   const tmux = {
     // a native-Codex pane: a prompt and a working bullet, but never a completion boundary
     pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, prompt: string) => { pasted.push(prompt.trimEnd()); composer = `› ${prompt}`; return true; },
-    capture: async () => composer || '› Ready',
+    capture: async () => composer || '› ',
     sendKeys: async () => { composer = ''; return true; }
   };
   const history = {
@@ -1010,7 +1010,7 @@ it('fails a rollout-tracked turn that the log records as aborted', async () => {
   const tmux = {
     // keep pre-submit input separate from native activity output
     pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, prompt: string) => { pasted.push(prompt.trimEnd()); composer = `› ${prompt}`; return true; },
-    capture: async () => composer || '› Ready',
+    capture: async () => composer || '› ',
     sendKeys: async () => { composer = ''; return true; }
   };
   const view = { ...codexAdapter, completion: { baseline: async () => ({ rollout: 'rollout.jsonl', ordinal: 0 }), since: async (baseline: { ordinal: number }) => ({ kind: 'aborted' as const, ordinal: baseline.ordinal + 3 }) } };
@@ -1053,7 +1053,7 @@ it('passes a reset instant into the baseline capture and records the fresh-threa
   const tmux = {
     // keep pre-submit input separate from native activity output
     pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, prompt: string) => { pasted.push(prompt.trimEnd()); composer = `› ${prompt}`; return true; },
-    capture: async () => composer || '› Ready',
+    capture: async () => composer || '› ',
     sendKeys: async () => { composer = ''; return true; }
   };
   const history = {
@@ -1341,7 +1341,7 @@ it.each(['codex', 'omx'])('answers %s hook review only through explicit current 
   // changed review content and completed menus invalidate the old click
   capture = capture.replace('2 hooks', '3 hooks');
   await expect(service.answerQuestion(hookAgent.id, id, 1)).resolves.toBe(false);
-  capture = '› Ask Codex to do anything';
+  capture = '› \x1b[2mAsk Codex to do anything\x1b[0m';
   await expect(service.answerQuestion(hookAgent.id, id, 1)).resolves.toBe(false);
   expect(sent).toHaveLength(3);
 });

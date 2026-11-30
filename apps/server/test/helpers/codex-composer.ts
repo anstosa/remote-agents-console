@@ -1,6 +1,6 @@
 // reproduce a filled native composer rather than an empty placeholder frame
 export const codexComposerWithFooter = (composer: string, warnings = true): string => [
-  `› ${composer || 'Ask Codex to do anything'}`,
+  `› ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}`,
   '',
   '  \x1b[38;2;246;226;183mGPT-6.1-Sol xhigh fast\x1b[39m · \x1b[38;2;171;223;167m~/weather\x1b[39m · \x1b[38;2;143;179;239mfeat/adjustment-maintenance-final-export-boundary\x1b[39m · Main [default]',
   // filled composers hide shortcuts but retain right-aligned native warnings
@@ -24,7 +24,7 @@ export const codexUsageLimitedGoalFooter = '                         \x1b[38;5;5
 
 // reproduce native workspace anchoring and its optional wrapped agent label
 export const codexComposerWithAuxiliary = (composer: string, auxiliary: string, wrapped = false): string => [
-  `› ${composer || 'Ask Codex to do anything'}`,
+  `› ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}`,
   '',
   `  GPT-6.2-Sol xhigh Fast · ~/weather · main · Main${wrapped ? '' : ' [default]'}`,
   ...(wrapped ? ['  [default]'] : []),

@@ -33,6 +33,8 @@ const composerRenderPollMs = 50;
 const composerRenderStableMs = 100;
 // recover slow native submission without keeping failed queues in flight indefinitely
 const submissionAcceptGraceMs = 4_000;
+// cover control and fallback timeouts, initial cooldown and one fresh probe
+const submissionInventoryGraceMs = 18_000;
 // space retries by elapsed time even when terminal captures are slow
 const submissionRetryDelaysMs = [300, 400, 800, 1_000, 1_000] as const;
 const updateAdvisorComposerAttempts = 100;
@@ -61,8 +63,17 @@ export const reportsOwnState = (adapter: AdapterView) => adapter.stateSource !==
 export type TmuxTarget = NonNullable<Awaited<ReturnType<DiscoveryService['target']>>> & { processId?: number };
 // bind destructive restart to this target and its resolved conversation
 export type RestartPaneTarget = TmuxTarget & { conversation: string };
+// distinguish an unavailable observation from proof of a different native target
+type SubmissionTargetObservation = TmuxTarget | 'missing' | 'replaced';
+type SubmissionRecovery = { gaps: number; recipient?: string };
+type SubmissionWait = { until: number; inventoryUntil?: number };
+// bound discovery normally, with a separate cap for one eligible inventory probe
+const beforeSubmitWait = (ms: number): SubmissionWait => {
+  const now = Date.now();
+  return { until: now + ms, inventoryUntil: now + submissionInventoryGraceMs };
+};
 // retain a failed native draft until clearing succeeds or ownership is lost
-export type FailedDraft = { agentId: string; target: TmuxTarget; prompt: string; submission: Adapter['submission'] };
+export type FailedDraft = { agentId: string; target: TmuxTarget; prompt: string; submission: Adapter['submission']; recovery?: SubmissionRecovery };
 // the pane marks a Turn's completion is read past: the last completed turn on screen and the rollout position
 export type TurnMark = { baselineCompletion?: string; rolloutBaseline?: CompletionBaseline };
 // what the Turn feed is watching: the prompt it waits on, whether it was seen starting, and its marks
@@ -304,8 +315,9 @@ export class TmuxTransport implements AgentTransport {
     const observeDraft = adapter.submission.observeDraft;
     // adapters without draft observation retain best-effort tmux delivery
     const settle = durable && submission === 'queue' && observeDraft !== undefined && typeof this.tmux.capture === 'function' && this.resets !== undefined;
+    const recovery: SubmissionRecovery = { gaps: 0 };
     // retain cleanup coordinates through every post-paste failure
-    const failedDraft = settle ? { agentId, target: first, prompt: composed.text, submission: adapter.submission } : undefined;
+    const failedDraft = settle ? { agentId, target: first, prompt: composed.text, submission: adapter.submission, recovery } : undefined;
     const buffer = `rac-${randomBytes(18).toString('base64url')}`;
     // keep the server-owned prompt out of the startup shell
     if (submission === 'confirmed-enter' && !await this.waitForUpdateAdvisorReady(agentId, first)) {
@@ -318,12 +330,19 @@ export class TmuxTransport implements AgentTransport {
       await removeStagedAttachments(workspace, staged);
       return { status: 'refused' };
     }
+    // pin the native recipient before the paste, including the codex child of omx
+    if (settle && first.processId !== undefined) recovery.recipient = await this.discovery.submissionRecipient?.(agentId, first.agent.kind, first.processId).catch(() => undefined);
+    // recipient discovery can outlast the pane snapshot
+    if (settle && !this.submissionProcessCurrent(agentId, first)) {
+      await removeStagedAttachments(workspace, staged);
+      return { status: 'refused' };
+    }
     // a rejected paste does not establish ownership of pre-existing native text
     if (!await this.tmux.pastePrompt(pasteTarget.socket, pasteTarget.agent.pane.paneId, buffer, composed.text)) {
       await removeStagedAttachments(workspace, staged);
       return { status: 'refused' };
     }
-    const second = await this.submissionTarget(agentId, first).catch(() => undefined);
+    const second = await this.submissionTarget(agentId, first, true, settle ? beforeSubmitWait(submissionAcceptGraceMs) : undefined, recovery).catch(() => undefined);
     // never adopt a new process after the paste
     if (!second) {
       await removeStagedAttachments(workspace, staged);
@@ -340,8 +359,8 @@ export class TmuxTransport implements AgentTransport {
     if (settle) {
       rendering(attachmentPrompt);
       // retain durable work instead of submitting an unrendered draft
-      if (!await this.waitForComposerRender(agentId, second, composed.text, observeDraft)) {
-        await this.clearFailedDraft(agentId, second, composed.text, adapter.submission);
+      if (!await this.waitForComposerRender(agentId, second, composed.text, observeDraft, recovery)) {
+        await this.clearFailedDraft(agentId, second, composed.text, adapter.submission, recovery);
         return { status: 'held', failedDraft };
       }
     }
@@ -368,7 +387,9 @@ export class TmuxTransport implements AgentTransport {
     // retain durable ownership when the final proof fails; a recorded intent no longer holds
     const abortBeforeKeys = (): Delivery => ({ status: 'held', failedDraft, ...(calendarIntent === undefined ? {} : { intended: true as const }) });
     // refresh after every settle/baseline delay so key selection reflects send-time state
-    let submitTarget = await this.submissionTarget(agentId, second).catch(() => undefined);
+    // let a transient discovery gap recover without giving up the already-pasted draft
+    const submitWait = settle ? beforeSubmitWait(submissionAcceptGraceMs) : undefined;
+    let submitTarget = await this.submissionTarget(agentId, second, true, submitWait, recovery).catch(() => undefined);
     // never submit through a replacement pane or native question
     if (!submitTarget || agentAttentionState(submitTarget.agent) === 'question') {
       return abortBeforeKeys();
@@ -380,14 +401,17 @@ export class TmuxTransport implements AgentTransport {
       if (captured === undefined || observeDraft(captured, composed.text) !== 'visible' || adapter.submission.ownsDraft?.(captured, composed.text) === false) {
         return abortBeforeKeys();
       }
-      submitTarget = await this.submissionTarget(agentId, second).catch(() => undefined);
+      submitTarget = await this.submissionTarget(agentId, second, true, submitWait, recovery).catch(() => undefined);
       // captures may outlive the original native process or reveal a new question
       if (!submitTarget || agentAttentionState(submitTarget.agent) === 'question') {
         return abortBeforeKeys();
       }
       const latestCapture = await this.tmux.capture(submitTarget.socket, submitTarget.agent.pane.paneId).catch(() => undefined);
+      // a slow final capture cannot extend the pre-submit window
+      if (submitWait !== undefined && Date.now() >= submitWait.until) return abortBeforeKeys();
       // lifecycle scans can outlast the draft and must not authorize stale input
-      if (latestCapture === undefined || observeDraft(latestCapture, composed.text) !== 'visible' || adapter.submission.ownsDraft?.(latestCapture, composed.text) === false || !this.submissionProcessCurrent(agentId, second) || agentAttentionState(submitTarget.agent) === 'question') {
+      if (latestCapture === undefined || observeDraft(latestCapture, composed.text) !== 'visible' || !this.submissionProcessCurrent(agentId, second)
+        || !this.firstKeyOwnsDraft(adapter.submission, latestCapture, composed.text, recovery)) {
         return abortBeforeKeys();
       }
     }
@@ -399,11 +423,24 @@ export class TmuxTransport implements AgentTransport {
     const resetBefore = paneSnapshot(submitTarget.agent);
     // arm and submit Claude in one ordered tmux batch after exact draft ownership
     const submittedWithArm = calendarIntent?.arm === undefined ? undefined : await this.tmux.armAndSendKeys(submitTarget.socket, submitTarget.agent.pane.paneId, calendarIntent.arm, keys).catch(() => false);
-    let submitted = submittedWithArm ?? await this.tmux.sendKeys(submitTarget.socket, submitTarget.agent.pane.paneId, keys).catch(() => false);
+    // use the final validated target at the adapter's input boundary
+    const deliveryTarget = submitTarget;
+    let vetoed = false;
+    const submittedKeys = async () => {
+      // preserve the original calling convention for non-queued sends such as advisors
+      if (!settle) return await this.tmux.sendKeys(deliveryTarget.socket, deliveryTarget.agent.pane.paneId, keys);
+      return await this.tmux.sendKeys(deliveryTarget.socket, deliveryTarget.agent.pane.paneId, keys, {
+        authorize: () => this.submissionInputCurrent(agentId, deliveryTarget, recovery, submitWait?.until),
+        onVeto: () => { vetoed = true; }
+      });
+    };
+    let submitted = submittedWithArm ?? await submittedKeys().catch(() => false);
+    // an empty composer cannot acknowledge a key that was never sent
+    if (vetoed) return abortBeforeKeys();
     // share the reset clock with its readiness boundary
     const acceptUntil = reset ? submittedAt + conversationResetGraceMs : Date.now() + submissionAcceptGraceMs;
     // inspect ambiguous transport failures too before abandoning a pasted draft
-    if (settle) submitted = await this.waitForSubmissionAccepted(agentId, submitTarget, composed, adapter.submission, adapter.completion, rolloutBaseline, attachmentPrompt, acceptUntil);
+    if (settle) submitted = await this.waitForSubmissionAccepted(agentId, submitTarget, composed, adapter.submission, adapter.completion, rolloutBaseline, attachmentPrompt, acceptUntil, recovery);
     // confirm the server-owned prompt left the composer
     if (submitted && submission === 'confirmed-enter') submitted = await this.waitForUpdateAdvisorStart(agentId, submitTarget, attachmentPrompt);
     // clear stale prose questions after delivery
@@ -501,14 +538,17 @@ export class TmuxTransport implements AgentTransport {
 
   // wait (briefly) for a pasted interactive prompt to render on the validated pane,
   // so the submit key is not swallowed by a composer that has not yet caught up
-  private async waitForComposerRender(agentId: string, target: TmuxTarget, prompt: string, observeDraft: (capture: string, prompt: string) => SubmissionDraftState): Promise<boolean> {
+  private async waitForComposerRender(agentId: string, target: TmuxTarget, prompt: string, observeDraft: (capture: string, prompt: string) => SubmissionDraftState, recovery: SubmissionRecovery): Promise<boolean> {
     let renderedSince: number | undefined;
-    const renderUntil = Date.now() + composerRenderAttempts * composerRenderPollMs;
+    const wait = beforeSubmitWait(composerRenderAttempts * composerRenderPollMs);
     // poll within the bounded render window
-    for (let attempt = 0; attempt < composerRenderAttempts && Date.now() < renderUntil; attempt += 1) {
-      const current = await this.submissionTarget(agentId, target, false).catch(() => undefined);
+    for (let attempt = 0; attempt < composerRenderAttempts && Date.now() < wait.until; attempt += 1) {
+      const gaps = recovery.gaps;
+      const current = await this.submissionTarget(agentId, target, false, wait, recovery).catch(() => undefined);
       // never render-gate a replacement pane or native question
       if (current === undefined || agentAttentionState(current.agent) === 'question') return false;
+      // time without a target is not evidence of continuous composer rendering
+      if (gaps !== recovery.gaps) renderedSince = undefined;
       const captured = await this.tmux.capture(current.socket, current.agent.pane.paneId).catch(() => undefined);
       const rendered = captured !== undefined && observeDraft(captured, prompt) === 'visible';
       // retain only uninterrupted live-composer rendering
@@ -521,38 +561,50 @@ export class TmuxTransport implements AgentTransport {
   }
 
   // acknowledge a cleared composer or fresh exact structured receipt
-  private async waitForSubmissionAccepted(agentId: string, target: TmuxTarget, composed: Submission, submission: Adapter['submission'], completion: Adapter['completion'] | undefined, baseline: CompletionBaseline | undefined, receiptPrompt: string, acceptUntil: number): Promise<boolean> {
+  private async waitForSubmissionAccepted(agentId: string, target: TmuxTarget, composed: Submission, submission: Adapter['submission'], completion: Adapter['completion'] | undefined, baseline: CompletionBaseline | undefined, receiptPrompt: string, acceptUntil: number, recovery: SubmissionRecovery): Promise<boolean> {
     const acceptAttempts = Math.ceil((acceptUntil - Date.now()) / composerRenderPollMs);
+    // after any discovery interruption, only a verified empty live composer can acknowledge delivery
+    const receipt = async (): Promise<boolean> =>
+      recovery.gaps === 0 && baseline !== undefined && completion?.accepted !== undefined
+        && await completion.accepted(baseline, receiptPrompt).catch(() => false);
+    // a failed recipient check on an empty redraw is terminal for acceptance
+    const confirmEmpty = async (): Promise<boolean> => {
+      const accepted = await this.submissionInputCurrent(agentId, target, recovery);
+      if (!accepted) recovery.gaps += 1;
+      return accepted;
+    };
     let retryIndex = 0;
     let retryAt = Date.now() + submissionRetryDelaysMs[0];
     let draft: SubmissionDraftState | undefined;
     // poll within the acceptance deadline and retry only visible server-owned drafts
     for (let attempt = 0; attempt < acceptAttempts && Date.now() < acceptUntil; attempt += 1) {
-      const current = await this.submissionTarget(agentId, target, false).catch(() => undefined);
-      // read the original pane without writing when discovery temporarily loses it
-      const observed = current ?? target;
-      const captured = await this.tmux.capture(observed.socket, observed.agent.pane.paneId).catch(() => undefined);
+      const current = await this.submissionTarget(agentId, target, false, undefined, recovery).catch(() => undefined);
+      // a discovery miss after a key is not a safe opportunity to submit again
+      if (current === undefined) return false;
+      // an uninterrupted receipt can acknowledge a turn that has opened a native question
+      if (agentAttentionState(current.agent) === 'question') return await receipt();
+      const captured = await this.tmux.capture(current.socket, current.agent.pane.paneId).catch(() => undefined);
       draft = captured === undefined ? undefined : submission.observeDraft!(captured, composed.text);
       const retryDue = Date.now() >= retryAt;
       // advance from this observation rather than bunching up missed retry slots
       if (retryDue) retryAt = Date.now() + (submissionRetryDelaysMs[++retryIndex] ?? Infinity);
       // bound rollout reads while checking before retries and final recovery
-      const checkReceipt = draft === 'cleared' || attempt === 0 || retryDue || attempt === acceptAttempts - 1;
-      // preserve original whitespace when checking hidden or stale composer frames
-      if (checkReceipt && baseline !== undefined && completion?.accepted !== undefined && await completion.accepted(baseline, receiptPrompt).catch(() => false)) return true;
-      // revalidate the native process before trusting an empty composer
-      if (draft === 'cleared') return await this.submissionTarget(agentId, target).catch(() => undefined) !== undefined || target.processId === undefined && current === undefined;
-      // lost targets and native questions never authorize additional keys
-      if (current === undefined || agentAttentionState(current.agent) === 'question') return false;
+      if ((draft === 'cleared' || attempt === 0 || retryDue || attempt === acceptAttempts - 1) && await receipt()) return true;
+      if (draft === 'cleared') {
+        const confirmed = await this.submissionTarget(agentId, target, true, undefined, recovery).catch(() => undefined);
+        // only an exact recipient can acknowledge a cleared composer
+        return confirmed !== undefined && agentAttentionState(confirmed.agent) !== 'question'
+          && await confirmEmpty();
+      }
       // let an in-flight snapshot finish without extending recovery
       if (Date.now() >= acceptUntil) break;
       // recover submit keys swallowed while the previous turn finishes
-      if (retryDue && draft === 'visible' && captured !== undefined && submission.ownsDraft?.(captured, composed.text) === true) {
-        const retryTarget = await this.submissionTarget(agentId, target).catch(() => undefined);
+      if (recovery.gaps === 0 && retryDue && draft === 'visible' && captured !== undefined && this.recoveryOwnsDraft(submission, captured, composed.text, recovery) === true) {
+        const retryTarget = await this.submissionTarget(agentId, target, true, undefined, recovery).catch(() => undefined);
+        // an expired scan enters verified cleanup rather than another submit attempt
+        if (Date.now() >= acceptUntil) break;
         // revalidate before every side effect
         if (retryTarget === undefined || agentAttentionState(retryTarget.agent) === 'question') return false;
-        // a slow identity scan cannot extend the retry deadline
-        if (Date.now() >= acceptUntil) break;
         const latestCapture = await this.tmux.capture(retryTarget.socket, retryTarget.agent.pane.paneId).catch(() => undefined);
         // terminal captures also consume the bounded acceptance window
         if (Date.now() >= acceptUntil) break;
@@ -560,65 +612,151 @@ export class TmuxTransport implements AgentTransport {
         if (!this.submissionProcessCurrent(agentId, target) || agentAttentionState(retryTarget.agent) === 'question') return false;
         const latestDraft = latestCapture === undefined ? 'unknown' : submission.observeDraft!(latestCapture, composed.text);
         // native acceptance during discovery needs no second submit key
-        if (latestDraft === 'cleared') return true;
+        if (latestDraft === 'cleared') return await confirmEmpty();
         // require fresh content proof after the potentially slow identity read
-        if (latestCapture === undefined || latestDraft !== 'visible' || submission.ownsDraft?.(latestCapture, composed.text) !== true || !this.submissionProcessCurrent(agentId, target)) continue;
+        if (latestCapture === undefined || latestDraft !== 'visible' || this.recoveryOwnsDraft(submission, latestCapture, composed.text, recovery) !== true || !this.submissionProcessCurrent(agentId, target)) continue;
         const keys = agentAttentionState(retryTarget.agent) === 'finished' ? composed.idleKeys ?? composed.keys : composed.keys;
         // inspect again after transport failure rather than immediately giving up
-        await this.tmux.sendKeys(retryTarget.socket, retryTarget.agent.pane.paneId, keys).catch(() => false);
+        let vetoed = false;
+        await this.tmux.sendKeys(retryTarget.socket, retryTarget.agent.pane.paneId, keys, {
+          authorize: () => this.submissionInputCurrent(agentId, target, recovery, acceptUntil),
+          onVeto: () => { vetoed = true; }
+        }).catch(() => false);
+        // a veto cannot be treated as an ambiguous delivery or an eligible retry
+        if (vetoed) { recovery.gaps += 1; return false; }
         // give the native composer the full interval after the actual retry key
         retryAt = Date.now() + (submissionRetryDelaysMs[retryIndex] ?? Infinity);
       }
       await new Promise(resolve => setTimeout(resolve, composerRenderPollMs));
     }
     // inspect the final redraw unless a slow capture already exceeded the deadline
-    if (Date.now() <= acceptUntil + composerRenderPollMs) {
-      const current = await this.submissionTarget(agentId, target).catch(() => undefined);
-      // never recover through a replacement pane
-      if (current === undefined) return false;
+    const current = await this.submissionTarget(agentId, target, true, undefined, recovery).catch(() => undefined);
+    // a missing or replaced target cannot authorize a late rollout receipt
+    if (current === undefined) return false;
+    // only the original live pane can supply a final redraw
+    if (Date.now() <= acceptUntil + composerRenderPollMs && agentAttentionState(current.agent) !== 'question') {
       const captured = await this.tmux.capture(current.socket, current.agent.pane.paneId).catch(() => undefined);
       draft = captured === undefined ? undefined : submission.observeDraft!(captured, composed.text);
       // a last-moment native acceptance must not become an undelivered note
-      if (draft === 'cleared') return this.submissionProcessCurrent(agentId, target);
+      if (draft === 'cleared') return await confirmEmpty();
     }
     // trust a late structured receipt before clearing a stale composer frame
-    if (baseline !== undefined && completion?.accepted !== undefined && await completion.accepted(baseline, receiptPrompt).catch(() => false)) return true;
+    if (await receipt()) return true;
     // hidden frames cannot authorize clearing and need no extra terminal reads
-    if (draft === 'visible') await this.clearFailedDraft(agentId, target, composed.text, submission);
+    if (draft === 'visible') await this.clearFailedDraft(agentId, target, composed.text, submission, recovery);
     return false;
   }
 
-  // retain the original pane identity through recovery
-  private async submissionTarget(agentId: string, expected: TmuxTarget, force = true): Promise<TmuxTarget | undefined> {
-    const current = await this.discovery.target(agentId, force);
-    // reject replaced sockets, panes, and agent kinds
-    return current !== undefined && current.socket.fingerprint === expected.socket.fingerprint
-      && current.agent.pane.paneId === expected.agent.pane.paneId && current.agent.kind === expected.agent.kind
-      && this.submissionProcessCurrent(agentId, expected)
-      ? { ...current, ...(expected.processId === undefined ? {} : { processId: expected.processId }) } : undefined;
+  // retain the original pane identity through bounded discovery gaps
+  private async submissionTarget(agentId: string, expected: TmuxTarget, force = true, wait?: SubmissionWait, recovery?: SubmissionRecovery): Promise<TmuxTarget | undefined> {
+    // wait only while the original target remains unproven rather than disproven
+    const maxAttempts = wait === undefined ? 1 : Math.ceil(((wait.inventoryUntil ?? wait.until) - Date.now()) / composerRenderPollMs);
+    for (let attempt = 0; attempt < maxAttempts && (wait === undefined || Date.now() < wait.until); attempt += 1) {
+      const observed = await this.observeSubmissionTarget(agentId, expected, force).catch(error => {
+        // preserve the one-shot failure contract for cleanup and non-durable delivery
+        if (wait === undefined) {
+          if (recovery !== undefined) recovery.gaps += 1;
+          throw error;
+        }
+        return 'missing' as const;
+      });
+      // return only an on-time exact target; a known replacement stops immediately
+      if (observed !== 'missing') return observed === 'replaced' || wait !== undefined && Date.now() >= wait.until ? undefined : observed;
+      // track discontinuity even when a later observation recovers the same pane
+      if (recovery !== undefined) recovery.gaps += 1;
+      // keep non-durable and cleanup discovery one-shot
+      if (wait === undefined) return undefined;
+      const backoff = (this.tmux.paneInventoryRetryAt?.(expected.socket) ?? 0) - Date.now();
+      // wait through at most one inventory cooldown and skip ineligible forced scans
+      if (backoff > 0) {
+        // once the eligible probe failed, do not follow later exponential cooldowns
+        if (wait.inventoryUntil === undefined || Date.now() + backoff >= wait.inventoryUntil) return undefined;
+        wait.until = wait.inventoryUntil;
+        delete wait.inventoryUntil;
+      }
+      // a late negative observation cannot justify more polling without an eligible probe
+      if (Date.now() >= wait.until) return undefined;
+      const delay = Math.min(wait.until - Date.now(), Math.max(composerRenderPollMs, backoff));
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+    return undefined;
   }
 
-  // reject observed process changes without another slow scan after inspecting input
+  // classify one discovery read without treating a lack of evidence as a replacement
+  private async observeSubmissionTarget(agentId: string, expected: TmuxTarget, force: boolean): Promise<SubmissionTargetObservation> {
+    const current = await this.discovery.target(agentId, force);
+    // reject positively observed replacement sockets, panes, and agent kinds
+    if (current !== undefined && (current.socket.fingerprint !== expected.socket.fingerprint || current.socket.path !== expected.socket.path
+      || current.agent.pane.paneId !== expected.agent.pane.paneId || current.agent.kind !== expected.agent.kind)) return 'replaced';
+    const processId = this.discovery.agentProcessId?.(agentId);
+    const expectedKey = expected.agent.recoveryProcessKey;
+    const key = current?.agent.recoveryProcessKey;
+    // same pid and pane do not prove that a reused process is the original one
+    if (expectedKey !== undefined && key !== undefined && expectedKey !== key) return 'replaced';
+    // a different recognized process is not a temporary missing observation
+    if (expected.processId !== undefined && processId !== undefined && processId !== expected.processId) return 'replaced';
+    // never return an unverified target to a caller that may send keys
+    if (current !== undefined && (expected.processId === undefined || processId === expected.processId)
+      && (expectedKey === undefined || key === expectedKey)) {
+      return { ...current, ...(expected.processId === undefined ? {} : { processId: expected.processId }) };
+    }
+    const listing = this.tmux.paneSnapshotsNow?.().get(expected.socket.path);
+    // a complete inventory can prove the original pane departed
+    if (listing?.status === 'available' && !listing.panes.some(pane => pane.paneId === expected.agent.pane.paneId && pane.dead !== true)) return 'replaced';
+    return 'missing';
+  }
+
+  // reject published lifetime and question changes without another full discovery refresh
   private submissionProcessCurrent(agentId: string, expected: TmuxTarget): boolean {
-    return expected.processId === undefined || this.discovery.agentProcessId?.(agentId) === expected.processId;
+    const observed = this.discovery.submissionSnapshot?.(agentId);
+    return (expected.processId === undefined || this.discovery.agentProcessId?.(agentId) === expected.processId)
+      && (expected.agent.recoveryProcessKey === undefined || observed?.recoveryProcessKey === expected.agent.recoveryProcessKey)
+      && observed?.attention !== 'question';
+  }
+
+  // recheck the original input recipient after tmux prepares the pane to accept a key
+  private async submissionInputCurrent(agentId: string, target: TmuxTarget, recovery: SubmissionRecovery, until = Infinity): Promise<boolean> {
+    // do not spend the deadline verifying a target already known to have changed
+    if (Date.now() >= until || !this.submissionProcessCurrent(agentId, target)) return false;
+    // revalidate a pinned recipient; recovery cannot fall back to an unproven recipient
+    if ((recovery.gaps > 0 || recovery.recipient !== undefined) && this.discovery.submissionRecipient !== undefined) {
+      if (recovery.recipient === undefined || target.processId === undefined
+        || await this.discovery.submissionRecipient(agentId, target.agent.kind, target.processId) !== recovery.recipient) return false;
+    }
+    return Date.now() < until && this.submissionProcessCurrent(agentId, target);
+  }
+
+  // prefer strict adapter evidence after losing track of native input
+  private recoveryOwnsDraft(submission: Adapter['submission'], capture: string, prompt: string, recovery: SubmissionRecovery): boolean | undefined {
+    return recovery.gaps > 0 && submission.ownsRecoveredDraft !== undefined
+      ? submission.ownsRecoveredDraft(capture, prompt) : submission.ownsDraft?.(capture, prompt);
+  }
+
+  // only uninterrupted first delivery may trust an otherwise unchanged collapsed label
+  private firstKeyOwnsDraft(submission: Adapter['submission'], capture: string, prompt: string, recovery: SubmissionRecovery): boolean {
+    const owned = this.recoveryOwnsDraft(submission, capture, prompt, recovery);
+    return recovery.gaps > 0 ? owned === true : owned !== false;
   }
 
   // clear a held delivery's draft before its queue is saved; true once nothing of it remains
   async clearDraft(draft: FailedDraft): Promise<boolean> {
-    return await this.clearFailedDraft(draft.agentId, draft.target, draft.prompt, draft.submission);
+    return await this.clearFailedDraft(draft.agentId, draft.target, draft.prompt, draft.submission, draft.recovery);
   }
 
   // remove only an observed server-owned draft without interrupting native work
-  private async clearFailedDraft(agentId: string, expected: TmuxTarget, prompt: string, submission: Adapter['submission']): Promise<boolean> {
+  private async clearFailedDraft(agentId: string, expected: TmuxTarget, prompt: string, submission: Adapter['submission'], recovery: SubmissionRecovery = { gaps: 0 }): Promise<boolean> {
     // adapters must explicitly describe safe clearing
     if (submission.clearDraft === undefined || submission.observeDraft === undefined) return true;
     // retry one swallowed clear only after observing the same live draft again
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const current = await this.submissionTarget(agentId, expected).catch(() => null);
+      const current = await this.observeSubmissionTarget(agentId, expected, true).catch(() => null);
       // transient discovery errors cannot prove that the draft disappeared
-      if (current === null) return false;
+      if (current === null) { recovery.gaps += 1; return false; }
+      // a proven replacement no longer holds the original draft
+      if (current === 'replaced') return true;
       // preserve native questions and replacement panes
-      if (current === undefined) {
+      if (current === 'missing') {
+        recovery.gaps += 1;
         const snapshots = this.tmux.paneSnapshotsNow?.();
         const processId = this.discovery.agentProcessId?.(agentId);
         // a recognized replacement cannot retain the old native draft's ownership
@@ -631,6 +769,11 @@ export class TmuxTransport implements AgentTransport {
       }
       // an unanswered native question cannot authorize cleanup
       if (agentAttentionState(current.agent) === 'question') return false;
+      // a different proven foreground recipient releases the old draft without writing
+      if (recovery.recipient !== undefined && current.processId !== undefined && this.discovery.submissionRecipient !== undefined) {
+        const recipient = await this.discovery.submissionRecipient(agentId, current.agent.kind, current.processId).catch(() => undefined);
+        if (recipient !== undefined && recipient !== recovery.recipient) return true;
+      }
       const captured = await this.tmux.capture(current.socket, current.agent.pane.paneId).catch(() => undefined);
       // matching scrollback or an unknown composer cannot authorize deletion
       if (captured === undefined) return false;
@@ -638,13 +781,13 @@ export class TmuxTransport implements AgentTransport {
       // transient redraws keep cleanup pending rather than pretending it completed
       if (draft === 'unknown') return false;
       // a cleared composer needs no ownership proof or additional keys
-      if (draft === 'cleared') return true;
-      const owned = submission.ownsDraft?.(captured, prompt);
+      if (draft === 'cleared' || draft === 'different') return true;
+      const owned = this.recoveryOwnsDraft(submission, captured, prompt, recovery);
       // hidden paste contents and missing ownership observers keep cleanup pending
       if (owned === undefined) return false;
       // preserve operator-modified drafts without deleting their text
       if (!owned) return true;
-      const clearTarget = await this.submissionTarget(agentId, expected).catch(() => undefined);
+      const clearTarget = await this.submissionTarget(agentId, expected, true, undefined, recovery).catch(() => undefined);
       // revalidate after capture before injecting a destructive key
       if (clearTarget === undefined || agentAttentionState(clearTarget.agent) === 'question') return false;
       const latestCapture = await this.tmux.capture(clearTarget.socket, clearTarget.agent.pane.paneId).catch(() => undefined);
@@ -652,15 +795,15 @@ export class TmuxTransport implements AgentTransport {
       if (latestCapture === undefined) return false;
       const latestDraft = submission.observeDraft(latestCapture, prompt);
       // native acceptance or manual clearing needs no destructive key
-      if (latestDraft === 'cleared') return true;
-      const latestOwned = submission.ownsDraft?.(latestCapture, prompt);
+      if (latestDraft === 'cleared' || latestDraft === 'different') return true;
+      const latestOwned = this.recoveryOwnsDraft(submission, latestCapture, prompt, recovery);
       // keep hidden input pending until its ownership becomes provable
       if (latestDraft !== 'visible' || latestOwned === undefined) return false;
       // leave an operator edit untouched even if it arrived during discovery
       if (!latestOwned) return true;
       // account for identity or question changes observed during the final capture
       if (!this.submissionProcessCurrent(agentId, expected) || agentAttentionState(clearTarget.agent) === 'question') return false;
-      await this.tmux.sendKeys(clearTarget.socket, clearTarget.agent.pane.paneId, submission.clearDraft).catch(() => false);
+      await this.tmux.sendKeys(clearTarget.socket, clearTarget.agent.pane.paneId, submission.clearDraft, { authorize: () => this.submissionInputCurrent(agentId, expected, recovery) }).catch(() => false);
       await new Promise(resolve => setTimeout(resolve, composerRenderPollMs));
     }
     // verify the native redraw even after the final clearing attempt

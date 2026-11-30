@@ -20,6 +20,18 @@ const capturedFooters = JSON.parse(readFileSync(new URL('../fixtures/codex/queue
 // retain the actual failed filled-composer frame rather than translating a placeholder
 const failedFilledComposer = JSON.parse(readFileSync(new URL('../fixtures/codex/filled-composer-warning.json', import.meta.url), 'utf8')) as { prompt: string; lines: string[] };
 
+describe('Codex submission acknowledgement', () => {
+  // RGB or palette operands and reset dim state never turn typed words into a placeholder
+  it.each(['\x1b[38;2;246;226;183m', '\x1b[38;5;2m', '\x1b[2m\x1b[22m', '\x1b[2m\x1b[0m'])('preserves a user-authored placeholder lookalike after %j', style => {
+    expect(codexDraftState(capture(`› ${style}Ask Codex to do anything\x1b[0m`), 'another prompt')).toBe('different');
+  });
+
+  // positive dim evidence acknowledges the native placeholder even under a goal badge
+  it('acknowledges native dim text with truecolor and explicit resets', () => {
+    expect(codexDraftState(capture('› \x1b[2;38;2;136;135;138mAsk Codex to do anything\x1b[22;39m'), 'another prompt')).toBe('cleared');
+  });
+});
+
 // verify the resume command follows native footer layouts, not conversation text
 describe('Codex goal resume badge', () => {
   // exercise a wrapped native agent label and a plain footer
@@ -186,7 +198,7 @@ describe('Codex draft observation', () => {
     expect(codexDraftState(pane, 'owned draft ')).toBe('visible');
     expect(codexOwnsDraft(pane, 'owned draft ')).toBe(true);
     expect(codexOwnsDraft(pane.replace('owned draft', 'owned draft plus edits'), 'owned draft ')).toBe(false);
-    expect(codexDraftState(pane, '[default]')).toBe('cleared');
+    expect(codexDraftState(pane, '[default]')).toBe('different');
   });
 
   // arbitrary authored continuations and missing separators must retain exact ownership checks
@@ -213,8 +225,8 @@ describe('Codex draft observation', () => {
     const pane = codexComposerWithFooter(prompt, warnings);
     expect(codexDraftState(pane, `${prompt} `)).toBe('visible');
     expect(codexOwnsDraft(pane, `${prompt} `)).toBe(true);
-    expect(codexDraftState(pane, 'GPT-6.1-Sol')).toBe('cleared');
-    expect(codexDraftState(pane, '? for shortcuts')).toBe('cleared');
+    expect(codexDraftState(pane, 'GPT-6.1-Sol')).toBe('different');
+    expect(codexDraftState(pane, '? for shortcuts')).toBe('different');
     expect(codexOwnsDraft(codexComposerWithFooter(`${prompt} plus operator edits`, warnings), `${prompt} `)).toBe(false);
   });
 
@@ -302,7 +314,7 @@ describe('Codex draft observation', () => {
 
   // acknowledge submission even while the empty composer animates
   it.each(sparkleDots)('recognizes a cleared composer with %s after its marker', dot => {
-    expect(codexDraftState(capture(animated(`›${dot}Ask Codex to do anything`)), 'review, commit, and push ')).toBe('cleared');
+    expect(codexDraftState(capture(animated(`›${dot}\x1b[2mAsk Codex to do anything\x1b[0m`)), 'review, commit, and push ')).toBe('cleared');
   });
 
   // reset readiness must share the submission parser's decorative-blank handling
@@ -328,8 +340,8 @@ describe('Codex draft observation', () => {
     const rows = Array.from({ length: Math.ceil(path.length / width) }, (_value, index) => `  ${path.slice(index * width, (index + 1) * width)}`);
     const composer = ['› Review this attachment.', '', '  Attached files:', ...rows].join('\n');
     expect(codexDraftState(capture(composer), prompt)).toBe('visible');
-    expect(codexDraftState(capture(composer), prompt.replace('final', 'other'))).toBe('cleared');
-    expect(codexDraftState(capture(composer), prompt.replace('notes', 'no tes'))).toBe('cleared');
+    expect(codexDraftState(capture(composer), prompt.replace('final', 'other'))).toBe('different');
+    expect(codexDraftState(capture(composer), prompt.replace('notes', 'no tes'))).toBe('different');
   });
 
   // preserve filename spaces and Unicode through multiple visual wraps
@@ -337,15 +349,15 @@ describe('Codex draft observation', () => {
     const path = '@node_modules/.remote-agent-console/attachments/abcdefghijklmnop/weather 🌤 notes.txt';
     const composer = ['› Read this.', '', '  Attached files:', '  @node_modules/.remote-agent-console/attach', '  ments/abcdefghijklmnop/weather', '  🌤 notes.txt'].join('\n');
     expect(codexDraftState(capture(composer), `Read this.\n\nAttached files:\n${path} `)).toBe('visible');
-    expect(codexDraftState(capture(composer), `Read this.\n\nAttached files:\n${path.replace('notes', 'other')} `)).toBe('cleared');
+    expect(codexDraftState(capture(composer), `Read this.\n\nAttached files:\n${path.replace('notes', 'other')} `)).toBe('different');
   });
 
   // distinguish terminal wrapping from authored spaces within tokens
   it('matches wrapped short tokens without accepting different text', () => {
     expect(codexDraftState(capture('› abc\n  def'), 'abcdef ')).toBe('visible');
-    expect(codexDraftState(capture('› abc def'), 'abcdef ')).toBe('cleared');
-    expect(codexDraftState(capture('› abc\n  deg'), 'abcdef ')).toBe('cleared');
-    expect(codexDraftState(capture('› abcdef'), 'abc def ')).toBe('cleared');
+    expect(codexDraftState(capture('› abc def'), 'abcdef ')).toBe('different');
+    expect(codexDraftState(capture('› abc\n  deg'), 'abcdef ')).toBe('different');
+    expect(codexDraftState(capture('› abcdef'), 'abc def ')).toBe('different');
   });
 
   // recognize the same animated blanks in collapsed paste labels and shell mode
@@ -359,8 +371,8 @@ describe('Codex draft observation', () => {
   // retain literal Braille and regex punctuation supplied by the user
   it('does not erase prompt characters or interpret them as regex syntax', () => {
     expect(codexDraftState(capture(`${animated('›⠁Explain⠂')}⠁⠂⠄⠈⠐⠠⡀⢀${animated('⠐and⠠[a-z]+.')}`), 'Explain ⠁⠂⠄⠈⠐⠠⡀⢀ and [a-z]+.')).toBe('visible');
-    expect(codexDraftState(capture(animated('›⠁Explain⠂and⠠[a-z]+.')), 'Explain ⠁⠂⠄⠈⠐⠠⡀⢀ and [a-z]+.')).toBe('cleared');
-    expect(codexDraftState(capture(animated('›⠁Explain⠂aaaa')), 'Explain [a-z]+.')).toBe('cleared');
+    expect(codexDraftState(capture(animated('›⠁Explain⠂and⠠[a-z]+.')), 'Explain ⠁⠂⠄⠈⠐⠠⡀⢀ and [a-z]+.')).toBe('different');
+    expect(codexDraftState(capture(animated('›⠁Explain⠂aaaa')), 'Explain [a-z]+.')).toBe('different');
     expect(codexDraftState(capture(`${animated('›⠁')}⠂literal${animated('⠄text')}`), '⠂literal text')).toBe('visible');
     expect(codexDraftState(capture(animated('›⠁Explain⠂🌤️⠄weather')), 'Explain 🌤️ weather')).toBe('visible');
   });
@@ -371,13 +383,13 @@ describe('Codex draft observation', () => {
     expect(codexDraftState(capture(animated(`›⠁${prompt}`)), prompt)).toBe('visible');
     const shortPrompt = `😀${'x'.repeat(63)}`;
     expect(codexDraftState(capture(animated(`›⠁${shortPrompt}`)), shortPrompt)).toBe('visible');
-    expect(codexDraftState(capture(animated(`›⠁Unrelated ${shortPrompt}`)), shortPrompt)).toBe('cleared');
+    expect(codexDraftState(capture(animated(`›⠁Unrelated ${shortPrompt}`)), shortPrompt)).toBe('different');
   });
 
   // never substitute arbitrary characters or match old output and footer text
   it('keeps unrelated content out of the live draft', () => {
-    expect(codexDraftState(capture(animated('›⠁review,xcommit, and push')), 'review, commit, and push')).toBe('cleared');
-    expect(codexDraftState(capture(animated('›⠁Ask Codex to do anything')), 'gpt-6-astra')).toBe('cleared');
+    expect(codexDraftState(capture(animated('›⠁review,xcommit, and push')), 'review, commit, and push')).toBe('different');
+    expect(codexDraftState(capture(animated('›⠁\x1b[2mAsk Codex to do anything\x1b[0m')), 'gpt-6-astra')).toBe('cleared');
     expect(codexDraftState(animated('›⠁review, commit, and push\n\n• Working'), 'review, commit, and push')).toBe('unknown');
     expect(codexDraftState(capture('›xreview, commit, and push'), 'review, commit, and push')).toBe('unknown');
   });
@@ -394,7 +406,7 @@ describe('Codex draft observation', () => {
     ['reset style', '\x1b[48;2;30;30;30;38;2;20;20;20m\x1b[0m']
   ])('preserves Braille with %s', (_name, style) => {
     const composer = `${style}› a⠁b\x1b[0m`;
-    expect(codexDraftState(capture(composer), 'a b')).toBe('cleared');
+    expect(codexDraftState(capture(composer), 'a b')).toBe('different');
     expect(codexDraftState(capture(composer), 'a⠁b')).toBe('visible');
   });
 
@@ -402,6 +414,6 @@ describe('Codex draft observation', () => {
   it('normalizes only decorated cells across style transitions', () => {
     const composer = '\x1b[48;2;240;241;242;38;2;1;2;3;1m› a\x1b[22m⠁b⠂c\x1b[39m⠄d\x1b[0m';
     expect(codexDraftState(capture(composer), 'a b c⠄d')).toBe('visible');
-    expect(codexDraftState(capture(composer), 'a b c d')).toBe('cleared');
+    expect(codexDraftState(capture(composer), 'a b c d')).toBe('different');
   });
 });

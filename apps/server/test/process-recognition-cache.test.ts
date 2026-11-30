@@ -1,17 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-const { files, readFile } = vi.hoisted(() => ({ files: new Map<string, string>(), readFile: vi.fn() }));
+const { files, tasks, readFile, readdir } = vi.hoisted(() => ({ files: new Map<string, string>(), tasks: new Map<string, string[]>(), readFile: vi.fn(), readdir: vi.fn() }));
 // count proc reads without mocking recognition or tree traversal
-vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>(), readFile }));
+vi.mock('node:fs/promises', async original => ({ ...await original<typeof import('node:fs/promises')>(), readFile, readdir }));
 import { ProcInspector } from '../src/discovery/processes.js';
 
 const proc = '/proc-fixture';
 let now = 10_000;
 // model the kernel stat layout including names containing spaces or parentheses
-function processNode(pid: number, parentPid: number, comm: string, argv = [comm], children: number[] = [], startTime = '100'): void {
+function processNode(pid: number, parentPid: number, comm: string, argv = [comm], children: number[] = [], startTime = '100', tty = false): void {
   const fields = ['S', String(parentPid), ...Array<string>(17).fill('0'), startTime];
+  // optionally place the whole synthetic lineage in one foreground terminal group
+  if (tty) { fields[2] = '100'; fields[4] = '34816'; fields[5] = '100'; }
   files.set(`${proc}/${pid}/stat`, `${pid} (${comm}) ${fields.join(' ')}\n`);
   files.set(`${proc}/${pid}/comm`, `${comm}\n`);
   files.set(`${proc}/${pid}/cmdline`, `${argv.join('\0')}\0`);
+  tasks.set(`${proc}/${pid}/task`, [String(pid)]);
   files.set(`${proc}/${pid}/task/${pid}/children`, children.join(' '));
 }
 // opt in only for polling callers
@@ -24,6 +27,8 @@ beforeEach(() => {
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   vi.stubEnv('RAC_HOST_PROC', proc);
   files.clear();
+  tasks.clear();
+  readdir.mockReset().mockImplementation(async (path: string) => tasks.get(path) ?? []);
   readFile.mockReset().mockImplementation(async (path: string) => {
     const value = files.get(path);
     // exited or inaccessible processes behave like missing proc files
@@ -37,6 +42,49 @@ beforeEach(() => {
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
 describe('established agent recognition', () => {
+  // a stable omx wrapper can outlive the codex process that owns terminal input
+  it('tracks the native codex lifetime without replacing OMX dashboard recognition', async () => {
+    processNode(100, 1, 'MainThread', ['node', '/usr/bin/omx', '--direct'], [101], '100', true);
+    processNode(101, 100, 'MainThread', ['node', '/usr/bin/codex'], [102], '100', true);
+    processNode(102, 101, 'codex', ['codex'], [], '100', true);
+    const inspector = new ProcInspector();
+    expect(await recognize(inspector)).toMatchObject({ kind: 'omx', pid: 100, startTime: '100' });
+    await expect(inspector.recognizeAgent(100, { foregroundNative: 'codex' })).resolves.toMatchObject({ kind: 'codex', pid: 102, startTime: '100' });
+    processNode(102, 101, 'codex', ['codex'], [], '200', true);
+    await expect(inspector.recognizeAgent(100, { foregroundNative: 'codex' })).resolves.toMatchObject({ kind: 'codex', pid: 102, startTime: '200' });
+    expect(await recognize(inspector)).toMatchObject({ kind: 'omx', pid: 100, startTime: '100' });
+  });
+
+  // a native process below another native process can make terminal ownership ambiguous
+  it('withholds native input proof for nested foreground Codex processes', async () => {
+    processNode(100, 1, 'bash', ['bash'], [101], '100', true);
+    processNode(101, 100, 'codex', ['codex'], [102], '101', true);
+    processNode(102, 101, 'codex', ['codex'], [], '102', true);
+    await expect(new ProcInspector().recognizeAgent(100, { foregroundNative: 'codex' })).resolves.toBeUndefined();
+  });
+
+  // the dashboard can recognize an agent without proving which sibling owns input
+  it('withholds pane input proof when the discovered Codex has a foreground sibling', async () => {
+    processNode(100, 1, 'bash', ['bash'], [101, 102], '100', true);
+    processNode(101, 100, 'codex', ['codex'], [], '101', true);
+    processNode(102, 100, 'codex', ['codex'], [], '102', true);
+    const inspector = new ProcInspector();
+    await expect(inspector.recognizeAgent(100)).resolves.toMatchObject({ kind: 'codex', pid: 102 });
+    await expect(inspector.recognizeAgent(100, { foregroundNative: 'codex', inputAncestor: 102 })).resolves.toBeUndefined();
+  });
+
+  // a non-leader thread can start an otherwise invisible native process
+  it.each(['competing foreground', 'unreadable stat'] as const)('rejects a %s process started by another task', async state => {
+    processNode(100, 1, 'bash', ['bash'], [101], '100', true);
+    processNode(101, 100, 'codex', ['codex'], [], '101', true);
+    processNode(102, 101, 'codex', ['codex'], [], '102', true);
+    tasks.set(`${proc}/101/task`, ['101', '111']);
+    files.set(`${proc}/101/task/111/children`, '102');
+    // unreadable stat data cannot rule the second native candidate out
+    if (state === 'unreadable stat') files.delete(`${proc}/102/stat`);
+    await expect(new ProcInspector().recognizeAgent(100, { foregroundNative: 'codex' })).resolves.toBeUndefined();
+  });
+
   // the common shallow case must not pay more proc reads across an expiry window
   it.each([false, true])('avoids read overhead for shallow trees with direct agent %s', async direct => {
     // direct agents need no descendant cache at all
