@@ -104,7 +104,24 @@ for (const width of [1280, 390]) {
     await worker.uncheck();
     await pane.uncheck();
     await expect.poll(storedChoices).toEqual([['worker-1', false], ['pane-1', false]]);
-    await dialog.getByRole('button', { name: 'Close cleanup' }).click();
+    // dismiss only from the backdrop, without submitting cleanup
+    await dialog.getByRole('heading', { name: 'Cleanup' }).click();
+    await expect(dialog).toBeVisible();
+    const card = await dialog.locator(':scope > div').boundingBox();
+    // cross the card's top edge without pressing a control
+    if (card === null) throw new Error('Cleanup card is not visible');
+    const x = card.x + card.width / 2;
+    // keep the dialog open when either endpoint is inside the card
+    for (const offset of [4, -4]) {
+      await page.mouse.move(x, card.y + offset);
+      await page.mouse.down();
+      await page.mouse.move(x, card.y - offset);
+      await page.mouse.up();
+      await expect(dialog).toBeVisible();
+    }
+    await dialog.click({ position: { x: 4, y: 4 } });
+    await expect(dialog).toHaveCount(0);
+    expect(submissions).toBe(0);
     await expect(more).toBeFocused();
     await expect(more.locator('.cleanup-summary-count')).toHaveText('3');
     await more.click();
@@ -113,6 +130,7 @@ for (const width of [1280, 390]) {
     await expect(worker).not.toBeChecked();
     await expect(pane).not.toBeChecked();
     await dialog.getByRole('button', { name: 'Close cleanup' }).click();
+    await expect(more).toBeFocused();
     await page.reload();
     await expect(more.locator('.cleanup-summary-count')).toHaveText('3');
     await more.click();
