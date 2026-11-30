@@ -185,7 +185,7 @@ const isStyledStandaloneFooter = (lines: readonly string[], row: number, styledR
   lines[row - 1]?.trim() === '' && style.test(styledRow ?? '');
 
 // locate the live prompt or shell composer, excluding matching scrollback
-function activeComposer(lines: string[], styledRows?: readonly string[]): { index: number; draft: string } | undefined {
+function activeComposer(lines: string[], styledRows?: readonly string[]): { index: number; draft: string; singleLine: boolean } | undefined {
   let finalVisibleRow = lines.length - 1;
   // locate the terminal footer row above trailing space
   while (finalVisibleRow >= 0 && !lines[finalVisibleRow]!.trim()) finalVisibleRow -= 1;
@@ -227,17 +227,56 @@ function activeComposer(lines: string[], styledRows?: readonly string[]): { inde
     // inspect only a live composer
     if (submitted) continue;
     // retain visual wraps separately from authored spaces
-    return { index, draft: draft.join('\n') };
+    // only one blank row immediately above recognized chrome is a layout separator
+    const separator = footerStart < lines.length && draft.length > 1 && draft.at(-1) === '';
+    return { index, draft: draft.join('\n'), singleLine: draft.length === (separator ? 2 : 1) };
   }
   return undefined;
 }
 
+// track dim styling across the placeholder instead of matching an SGR color operand
+function dimComposerPlaceholder(row: string): boolean {
+  let dim = false;
+  let prior = 0;
+  let phrase = 'AskCodextodoanything';
+  // ignore the marker and cells that only separate placeholder words
+  const consume = (fragment: string): boolean => {
+    const letters = plainTerminalText(fragment).replace(/[\s›]/gu, '');
+    if (letters === '') return true;
+    if (!dim || !phrase.startsWith(letters)) return false;
+    phrase = phrase.slice(letters.length);
+    return true;
+  };
+  // extended colors carry operands that are not independent style commands
+  for (const match of row.matchAll(/\x1b\[([0-9;:]*)m/gu)) {
+    if (!consume(row.slice(prior, match.index))) return false;
+    prior = match.index + match[0].length;
+    const codes = (match[1] || '0').split(';');
+    // apply dim and reset while leaving palette and RGB operands uninterpreted
+    for (let index = 0; index < codes.length; index += 1) {
+      const field = codes[index]!;
+      const code = Number(field);
+      if (code === 38 || code === 48 || code === 58) {
+        const mode = Number(codes[index + 1]);
+        index += mode === 2 ? 4 : mode === 5 ? 2 : 0;
+      } else if (code === 2) dim = true;
+      else if (code === 0 || code === 22) dim = false;
+    }
+  }
+  return consume(row.slice(prior)) && phrase === '';
+}
+
 // read the draft independently of the rendered output above it
-const activeComposerFromCapture = (value: string): string | undefined => {
-  const rows = withoutComposerSparkles(value).split('\n');
+const activeComposerFromCapture = (value: string): { draft: string; placeholder: boolean; singleLine: boolean } | undefined => {
+  // tmux terminates the capture itself with a newline, not an extra pane row
+  const rows = withoutComposerSparkles(value).replace(/\n$/u, '').split('\n');
   // only a recent inverse-styled native selector may hide a background composer
   if (inverseStyledChoiceLayout(rows.slice(-questionLayoutLookbehindRows))) return undefined;
-  return activeComposer(rows.map(plainTerminalText), rows)?.draft;
+  const composer = activeComposer(rows.map(plainTerminalText), rows);
+  // require native dim styling so authored placeholder text cannot acknowledge a submit
+  if (composer === undefined) return undefined;
+  const placeholder = composer.draft.trim() === 'Ask Codex to do anything' && dimComposerPlaceholder(rows[composer.index]!);
+  return { draft: composer.draft, placeholder, singleLine: composer.singleLine };
 };
 
 // detect the command in live composer chrome rather than in captured replies
@@ -329,9 +368,10 @@ const maxOwnershipWrapCharacters = 512;
 
 // require complete content proof before retrying or deleting native input
 export function codexOwnsDraft(capture: string, prompt: string): boolean | undefined {
-  const composer = activeComposerFromCapture(capture);
+  const active = activeComposerFromCapture(capture);
   // hidden composers and native selection dialogs do not authorize input
-  if (composer === undefined) return false;
+  if (active === undefined || active.placeholder) return false;
+  const composer = active.draft;
   const normalizedComposer = composer.replace(/\s+/gu, ' ').trim().replace(/^!\s*/u, '!');
   const normalizedPrompt = prompt.replace(/\s+/gu, ' ').trim().replace(/^!\s*/u, '!');
   // identical-length replacements cannot be distinguished by collapsed labels
@@ -349,11 +389,25 @@ export function codexOwnsDraft(capture: string, prompt: string): boolean | undef
   return new RegExp(`^${wrappedPattern}$`, 'u').test(wrappedComposer);
 }
 
+// require literal visible bytes after an interruption; wraps and collapsed pastes lose evidence
+export function codexOwnsRecoveredDraft(capture: string, prompt: string): boolean | undefined {
+  const active = activeComposerFromCapture(capture);
+  // neither hidden input nor native placeholder chrome proves ownership
+  if (active === undefined || active.placeholder) return false;
+  const draft = active.draft.replace(/\n+$/u, '').replace(/ +$/u, '');
+  // terminal padding is indistinguishable from trailing input; do not recover shell or escape-sensitive text
+  if (!active.singleLine || /^!|\\[ ]*$/u.test(prompt) || /[\t\r\n]/u.test(prompt) || draft.includes(codexCollapsedPasteLabel(prompt))) return undefined;
+  return draft === prompt.replace(/ +$/u, '');
+}
+
 // classify whether one exact Codex draft is still live after a paste or keypress
 export function codexDraftState(capture: string, prompt: string): SubmissionDraftState {
-  const composer = activeComposerFromCapture(capture);
+  const active = activeComposerFromCapture(capture);
   // a transition without a structurally valid composer is inconclusive
-  if (composer === undefined) return 'unknown';
+  if (active === undefined) return 'unknown';
+  const composer = active.draft;
+  // only an empty composer or native placeholder can acknowledge a submitted draft
+  if (active.placeholder || composer.trim() === '') return 'cleared';
   const normalizedComposer = composer.replace(/\s+/gu, ' ').trim().replace(/^!\s*/u, '!');
   const normalizedPrompt = prompt.replace(/\s+/gu, ' ').trim().replace(/^!\s*/u, '!');
   // keep the visible tail on Unicode character boundaries
@@ -372,7 +426,7 @@ export function codexDraftState(capture: string, prompt: string): SubmissionDraf
   const wrappedPattern = [...witness].map(character => character === ' ' ? '\\s+' : character.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('(?: *\n *)?');
   // keep short drafts anchored and long drafts tied to their exact visible tail
   const wrappedComposer = composer.replace(/[^\S\n]+/gu, ' ').trim().replace(/^!\s*/u, '!');
-  return new RegExp(`${short ? '^' : ''}${wrappedPattern}`, 'u').test(wrappedComposer) ? 'visible' : 'cleared';
+  return new RegExp(`${short ? '^' : ''}${wrappedPattern}`, 'u').test(wrappedComposer) ? 'visible' : 'different';
 }
 
 // a request failure or cancellation banner on the active (latest) turn

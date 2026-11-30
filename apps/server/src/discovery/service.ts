@@ -631,6 +631,23 @@ export class DiscoveryService {
     return this.agentPids.get(id);
   }
 
+  // expose the last published lifetime and attention without starting another scan
+  submissionSnapshot(id: string): Pick<Agent, 'recoveryProcessKey' | 'attention'> | undefined {
+    return this.snapshot.find(agent => agent.id === id);
+  }
+
+  // prove the terminal recipient's live lifetime, not only the omx wrapper
+  async submissionRecipient(agentId: string, kind: AgentKind, pid: number): Promise<string | undefined> {
+    // only Codex-family adapters observe and recover native drafts
+    if (!codexFamily(kind)) return undefined;
+    const panePid = this.paneProcessId(agentId);
+    // examine the whole pane, not only the recognized launcher and its descendants
+    if (panePid === undefined || this.agentProcessId(agentId) !== pid) return undefined;
+    const process = await this.processes.recognizeAgent(panePid, { foregroundNative: 'codex', inputAncestor: pid });
+    // dashboard-only recognition cannot prove an input recipient
+    return process?.kind === 'codex' && process.startTime !== undefined ? recoveryProcessKey('codex', process.pid, process.startTime) : undefined;
+  }
+
   // preserve target generations across identical scans and advance every observed replacement
   private publishReplyTargets(candidates: ReadonlyMap<string, Omit<TmuxReplySuggestionTarget, 'generation'>>): void {
     const published = new Map<string, TmuxReplySuggestionTarget>();

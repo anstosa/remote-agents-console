@@ -22,7 +22,7 @@ export type AttentionState = 'working' | 'finished' | 'question';
 export type TmuxKey = 'Enter' | 'Tab' | 'Escape' | 'C-c' | 'Up' | 'Down' | 'M-Enter' | 'M-Up' | 'S-Left';
 
 export type SubmissionMode = 'prompt' | 'shell';
-export type SubmissionDraftState = 'visible' | 'cleared' | 'unknown';
+export type SubmissionDraftState = 'visible' | 'cleared' | 'different' | 'unknown';
 // `keys` queues behind active work; `idleKeys` may use the Agent's direct submit path
 export type Submission = { text: string; keys: TmuxKey[]; idleKeys?: TmuxKey[] };
 export type Conversation = { id: string; title?: string };
@@ -286,6 +286,8 @@ export interface Adapter {
     observeDraft?(capture: string, prompt: string): SubmissionDraftState;
     /** require exact draft ownership before recovery keys; undefined keeps recovery pending */
     ownsDraft?(capture: string, prompt: string): boolean | undefined;
+    /** stricter content proof after losing discovery of the pane */
+    ownsRecoveredDraft?(capture: string, prompt: string): boolean | undefined;
     /** clear an observed failed draft without submitting or interrupting work */
     readonly clearDraft?: readonly TmuxKey[];
     /**

@@ -120,7 +120,7 @@ describe('failed queue submission recovery', () => {
       pastePrompt: async () => { pastes += 1; composer = prompt; return true; },
       // reproduce a standalone native goal badge without a workspace row
       capture: async () => standalone
-        ? `› ${composer || 'Ask Codex to do anything'}\n\n        \x1b[38;5;5m${composer ? 'Goal paused (/goal resume)' : 'Pursuing goal (1s)'}\x1b[0m`
+        ? `› ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}\n\n        \x1b[38;5;5m${composer ? 'Goal paused (/goal resume)' : 'Pursuing goal (1s)'}\x1b[0m`
         : codexComposerWithAuxiliary(composer, auxiliary, true),
       // swallow the first key and acknowledge the next submit exactly once
       sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => {
@@ -831,38 +831,380 @@ describe('failed queue submission recovery', () => {
     } finally { await cleanup(); }
   });
 
-  // a failed post-paste scan must reserve cleanup rather than allow repasting
-  it('holds a pasted draft through its first forced discovery failure', async () => {
-    const { agent, queue, scope, notes, drain, cleanup } = await fixture();
-    let pasted = 0;
-    let unavailable = true;
+  // transient discovery gaps must not discard a pasted prompt or reset command
+  it.each([
+    ['post-paste throw', 'before:forced:1'], ['post-paste missing', 'before:forced:1'],
+    ['render', 'before:cached:1'], ['render interruption', 'before:cached:2'], ['before-key', 'before:forced:2'], ['final-key', 'before:forced:3'], ['resume-gap', 'before:forced:2'],
+    ['after-key', 'after:cached:1'], ['retry-key', 'after:forced:1'],
+    ['stale-acknowledge', 'after:cached:1'], ['acknowledge', 'after:cached:1'], ['acknowledge-scan', 'after:forced:1']
+  ] as const)('recovers pasted OMX input when discovery misses during %s', async (stage, missAt) => {
+    const { agent, queue, history, scope, notes, drain, cleanup } = await fixture('omx');
+    const ordinary = stage.startsWith('post-paste') || stage === 'before-key' || stage === 'final-key' || stage === 'resume-gap';
+    const prompt = ordinary ? 'How are edits to the plate map saved?' : '/clear';
+    const afterKey = missAt.startsWith('after');
+    const swallowsFirstKey = stage === 'after-key' || stage === 'retry-key' || stage === 'stale-acknowledge';
     let composer = '';
+    const pastes: string[] = [];
+    let missedAt: string | undefined;
+    let unavailableUntil = 0;
+    let firstKeyAt = 0;
+    let staleCapture = false;
+    const lookupCounts = new Map<string, number>();
+    let pid: number | undefined = 123;
     const sent: string[][] = [];
     const discovery = {
       worktreesNow: () => [],
-      // fail one scan immediately after the native paste lands
+      agentProcessId: () => pid,
+      // simulate a transient discovery gap in the selected delivery stage
       target: async (_id: string, force = false) => {
-        // retain the queue and cleanup descriptor through the failed scan
-        if (force && pasted > 0 && unavailable) { unavailable = false; throw new Error('post-paste scan unavailable'); }
+        // model a longer recognition gap during native resume
+        if (Date.now() < unavailableUntil) return undefined;
+        // count actual discovery requests independently of composer polling
+        if (pastes.length > 0) {
+          const phase = `${sent.length === 0 ? 'before' : 'after'}:${force ? 'forced' : 'cached'}`;
+          const ordinal = (lookupCounts.get(phase) ?? 0) + 1;
+          lookupCounts.set(phase, ordinal);
+          const lookup = `${phase}:${ordinal}`;
+          // simulate unavailable discovery without changing the native pane
+          if (lookup === missAt) {
+            missedAt = lookup;
+            pid = undefined;
+            unavailableUntil = Date.now() + (stage === 'resume-gap' ? 3_250 : stage === 'render interruption' ? 250 : 0);
+            // exercise an exceptional scan separately from absent recognition
+            if (stage === 'post-paste throw') throw new Error('post-paste scan unavailable');
+            return undefined;
+          }
+        }
+        pid = 123;
         return { agent, socket };
       }
     };
     const tmux = {
-      // count any accidental duplicate paste after failed discovery
-      pastePrompt: async () => { pasted += 1; composer = 'pasted before scan failure'; return true; },
-      capture: async () => `› ${composer}`,
-      // only cleanup may run after the failed delivery
-      sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); composer = ''; return true; }
+      // count pastes to detect replay after a discovery gap
+      pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string) => { pastes.push(text); composer = text; return true; },
+      // an empty frame seen during discovery loss is not a receipt
+      capture: async () => {
+        // return one stale redraw before revealing the original draft again
+        if (stage === 'stale-acknowledge' && missedAt !== undefined && !staleCapture) {
+          staleCapture = true;
+          return codexComposerWithFooter('');
+        }
+        return codexComposerWithFooter(composer);
+      },
+      // swallow the first key only in the retry variants
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => {
+        firstKeyAt ||= Date.now();
+        sent.push(keys);
+        // the same original composer acknowledges the successful submit
+        if (!swallowsFirstKey || sent.length === 2) composer = '';
+        return true;
+      }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
+    try {
+      await settlePolling(service.submit(agent.id, prompt));
+      expect(missedAt).toBe(missAt);
+      expect(pastes).toEqual([`${prompt} `]);
+      expect(sent).toEqual([['Enter']]);
+      // discovery gaps must not count toward live render stability
+      if (stage === 'render interruption') expect(firstKeyAt - unavailableUntil).toBeGreaterThanOrEqual(100);
+      expect(notes).toEqual([]);
+      await expect(queue.list(scope)).resolves.toEqual(afterKey ? [expect.objectContaining({ text: prompt })] : []);
+      await expect(history.list(scope)).resolves.toEqual(!ordinary || afterKey ? [] : [expect.objectContaining({ text: prompt })]);
+      // only an accepted reset should establish a durable boundary
+      await expect(queue.resets.get(scope)).resolves.toEqual(ordinary || afterKey ? undefined : expect.objectContaining({ agentId: agent.id }));
+    } finally { await cleanup(); }
+  });
+
+  // recovery may not consume edits or a new native recipient behind the same wrapper
+  it.each(['collapsed', 'whitespace', 'trailing line break', 'shell trailing edit', 'replacement child', 'child lost after preparation', 'veto with empty composer'] as const)('preserves a recovered draft with %s', async change => {
+    const { agent, queue, history, scope, drain, notes, cleanup } = await fixture('omx');
+    const prompt = change === 'collapsed' ? 'x'.repeat(1_200) : change === 'shell trailing edit' ? '!printf a\\' : change === 'veto with empty composer' ? '/clear' : 'git diff --name-only';
+    const target = { ...agent, recoveryProcessKey: 'wrapper-lifetime' };
+    const pastes: string[] = [];
+    const sent: string[][] = [];
+    let missed = false;
+    let prepared = false;
+    let composer = '';
+    const discovery = {
+      worktreesNow: () => [],
+      agentProcessId: () => 123,
+      submissionSnapshot: () => target,
+      // simulate replacement of the codex child without replacing the omx wrapper
+      submissionRecipient: async () => change === 'replacement child' && missed ? 'different-child'
+        : (change === 'child lost after preparation' || change === 'veto with empty composer') && prepared ? undefined : 'original-child',
+      // hide one scan after pasting, then reveal the same wrapper
+      target: async () => {
+        // edit the composer while no snapshot is available
+        if (pastes.length > 0 && !missed) {
+          missed = true;
+          composer = change === 'collapsed' ? '[Pasted Content 1201 chars]'
+            : change === 'whitespace' ? 'git  diff --name-only' : change === 'trailing line break' || change === 'shell trailing edit' ? `${composer}${change === 'trailing line break' ? '\n' : ' '}` : composer;
+          return undefined;
+        }
+        return { agent: target, socket };
+      }
+    };
+    const tmux = {
+      // keep the actual bytes even if the draft is edited later
+      pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string) => { pastes.push(text); composer = text; return true; },
+      capture: async () => composer.startsWith('!') ? `! ${composer.slice(1)}` : codexComposerWithFooter(composer),
+      // simulate the interval between the final capture and the key
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }) => {
+        prepared = true;
+        // only inject after the final guard authorizes the native recipient
+        if (guard !== undefined && !await guard.authorize()) {
+          guard.onVeto?.();
+          // a later empty redraw cannot acknowledge a vetoed key
+          if (change === 'veto with empty composer') { composer = ''; prepared = false; }
+          return false;
+        }
+        sent.push(keys);
+        return true;
+      }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
+    try {
+      await settlePolling(service.submit(agent.id, prompt));
+      expect(missed).toBe(true);
+      expect(pastes).toEqual([prompt.startsWith('!') ? prompt : `${prompt} `]);
+      expect(sent).toEqual([]);
+      await expect(queue.list(scope)).resolves.toMatchObject([{ text: prompt }]);
+      await expect(history.list(scope)).resolves.toEqual([]);
+      await expect(queue.resets.get(scope)).resolves.toBeUndefined();
+      // a verified new child releases the queue without receiving a clear key
+      if (change === 'replacement child') {
+        await settlePolling(service.observe(agent));
+        expect(sent).toEqual([]);
+        expect(notes).toEqual([prompt]);
+        await expect(queue.list(scope)).resolves.toEqual([]);
+      }
+    } finally { await cleanup(); }
+  });
+
+  // a live target returned too late cannot authorize a submit key
+  it.each([
+    ['post-paste', 1], ['before-key', 2], ['final-key', 3]
+  ] as const)('holds /clear after a late successful %s scan', async (_stage, lateScan) => {
+    const { agent, queue, scope, notes, drain, cleanup } = await fixture('omx');
+    let pasted = 0;
+    let forced = 0;
+    let delayed = false;
+    const sent: string[][] = [];
+    const discovery = {
+      worktreesNow: () => [],
+      agentProcessId: () => 123,
+      // finish an exact identity lookup after its delivery deadline
+      target: async (_id: string, force = false) => {
+        // count only forced scans after the paste
+        if (pasted > 0 && force && ++forced === lateScan) {
+          delayed = true;
+          vi.setSystemTime(Date.now() + 5_000);
+        }
+        return { agent, socket };
+      }
+    };
+    const tmux = {
+      // retain the original draft to detect duplicate pastes
+      pastePrompt: async () => { pasted += 1; return true; },
+      capture: async () => codexComposerWithFooter('/clear'),
+      // record any unsafe submit after the deadline
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); return true; }
     };
     const service = new PromptService(discovery as never, tmux as never, undefined, queue, drain);
     try {
-      await settlePolling(service.submit(agent.id, 'pasted before scan failure'));
-      expect(sent).toEqual([]);
-      await settlePolling(service.observe(agent));
+      await settlePolling(service.submit(agent.id, '/clear'));
+      expect(delayed).toBe(true);
       expect(pasted).toBe(1);
-      expect(sent).toEqual([['C-c']]);
-      expect(notes).toEqual(['pasted before scan failure']);
-      await expect(queue.list(scope)).resolves.toEqual([]);
+      expect(sent).toEqual([]);
+      expect(notes).toEqual([]);
+      await expect(queue.list(scope)).resolves.toMatchObject([{ text: '/clear' }]);
+    } finally { await cleanup(); }
+  });
+
+  // a post-key gap cannot acknowledge from a late receipt or trigger another key
+  it.each(['final scan', 'retry scan', 'cwd fallback', 'deferred baseline'] as const)('holds instead of accepting a late receipt across a %s gap', async stage => {
+    const { agent, history, queue, scope, drain, notes, cleanup } = await fixture();
+    const prompt = 'keep the exact receipt';
+    const sent: string[][] = [];
+    const pastes: string[] = [];
+    let sentAt = Infinity;
+    let failedRetryScan = false;
+    const discovery = {
+      worktreesNow: () => [],
+      paneProcessId: () => 123,
+      agentProcessId: () => 123,
+      // cover both a late final miss and receipt arrival while revalidating a retry
+      target: async (_id: string, force = false) => {
+        // lose discovery until the acceptance window closes
+        if (stage !== 'retry scan' && sent.length > 0) return undefined;
+        // pause the first retry lookup while acceptance reaches the rollout
+        if (stage === 'retry scan' && sent.length > 0 && force && !failedRetryScan) {
+          failedRetryScan = true;
+          return undefined;
+        }
+        return { agent, socket };
+      }
+    };
+    const base = adapterFor('codex')!;
+    const adapter = { ...base, completion: {
+      ...base.completion!,
+      baseline: async () => stage === 'deferred baseline' ? { cwd: agent.home, resetAt: Date.now(), ordinal: 2 }
+        : { rollout: '/test/rollout.jsonl', ordinal: 2 },
+      // expose the first receipt only after the selected scan lost its target
+      accepted: vi.fn(async () => failedRetryScan || Date.now() - sentAt >= 3_999)
+    } };
+    const tmux = {
+      pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string) => { pastes.push(text); return true; },
+      // retain the old owned frame even after receipt arrival
+      capture: async () => codexComposerWithFooter(pastes[0] ?? ''),
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); sentAt = Date.now(); return true; }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain, () => adapter);
+    try {
+      await settlePolling(service.submit(agent.id, prompt));
+      expect(pastes).toEqual([`${prompt} `]);
+      expect(sent).toEqual([['Enter']]);
+      expect(notes).toEqual([]);
+      await expect(history.list(scope)).resolves.toEqual([]);
+      await expect(queue.list(scope)).resolves.toEqual([expect.objectContaining({ text: prompt })]);
+      expect(adapter.completion.accepted.mock.calls.length).toBeLessThanOrEqual(2);
+    } finally { await cleanup(); }
+  });
+
+  // recovery must still refuse a replaced process, native question or edited draft
+  it.each(['replacement', 'question', 'edit', 'leading edit', 'foreign draft', 'authored placeholder', 'same PID, new lifetime'] as const)('does not resubmit when a discovery gap reveals a %s', async change => {
+    const { agent, queue, history, scope, notes, drain, cleanup } = await fixture();
+    const prompt = 'preserve the original draft';
+    const target = { ...agent, recoveryProcessKey: 'original-lifetime' };
+    let composer = prompt;
+    let missed = false;
+    let pid: number | undefined = 123;
+    const sent: string[][] = [];
+    const discovery = {
+      worktreesNow: () => [],
+      agentProcessId: () => pid,
+      submissionSnapshot: () => pid === undefined ? undefined : target,
+      // reveal the intervening change after one unavailable observation
+      target: async () => {
+        // the first key was swallowed and discovery briefly lost the pane
+        if (sent.length > 0 && !missed) { missed = true; pid = undefined; return undefined; }
+        // the next observation may no longer authorize the old draft
+        if (missed) {
+          pid = change === 'replacement' ? 456 : 123;
+          target.attention = change === 'question' ? 'question' : 'finished';
+          target.recoveryProcessKey = change === 'same PID, new lifetime' ? 'replacement-lifetime' : 'original-lifetime';
+          const edits: Partial<Record<typeof change, string>> = { edit: `${prompt} plus operator edits`, 'leading edit': `prepend ${prompt}`, 'foreign draft': 'another draft', 'authored placeholder': 'Ask Codex to do anything' };
+          composer = edits[change] ?? prompt;
+        }
+        return { agent: { ...target }, socket };
+      }
+    };
+    const tmux = {
+      pastePrompt: async () => true,
+      capture: async () => codexComposerWithFooter(composer),
+      // keep the draft visible after a swallowed submit
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); return true; }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
+    try {
+      await settlePolling(service.submit(agent.id, prompt));
+      expect(missed).toBe(true);
+      expect(sent).toEqual([['Enter']]);
+      await expect(queue.list(scope)).resolves.toMatchObject([{ text: prompt }]);
+      await expect(history.list(scope)).resolves.toEqual([]);
+      expect(notes).toEqual([]);
+      // the replacement releases the old claim to Notes without receiving input
+      if (change === 'same PID, new lifetime') {
+        await settlePolling(service.observe(agent));
+        expect(notes).toEqual([prompt]);
+        expect(sent).toEqual([['Enter']]);
+        await expect(queue.list(scope)).resolves.toEqual([]);
+      }
+    } finally { await cleanup(); }
+  });
+
+  // structured receipt checks must not weaken the original target or retry fence
+  it.each(['final replacement', 'replacement during final capture', 'retry veto with receipt', 'retry veto without baseline', 'retry empty with receipt', 'retry empty without baseline', 'question', 'question after a gap'] as const)('settles the exact original input safely through %s', async state => {
+    const { agent, history, queue, scope, drain, cleanup } = await fixture('omx');
+    const prompt = 'verify the original target';
+    const sent: string[][] = [];
+    let pasted = false;
+    let missed = false;
+    let vetoed = false;
+    let inRetryGuard = false;
+    let retryEmpty = false;
+    let rejectedEmpty = false;
+    let replacedPid = false;
+    let sentAt = Infinity;
+    const question = state.startsWith('question');
+    const discovery = {
+      worktreesNow: () => [],
+      paneProcessId: () => 123,
+      agentProcessId: () => replacedPid ? 456 : 123,
+      // lose native proof just before a retry rather than losing the wrapper
+      submissionRecipient: async () => {
+        // lose proof when acknowledging the cleared retry redraw, then restore it
+        if (retryEmpty && !rejectedEmpty) { rejectedEmpty = true; return undefined; }
+        return inRetryGuard ? undefined : 'original-native';
+      },
+      target: async (_id: string, force = false) => {
+        // interrupt the original draft only in the recovered-question case
+        if (state === 'question after a gap' && pasted && !missed) { missed = true; return undefined; }
+        // replace the pane only on the final acceptance scan
+        if (state === 'final replacement' && force && Date.now() - sentAt >= 4_000) {
+          return { agent: { ...agent, pane: { ...agent.pane, paneId: '%2' } }, socket };
+        }
+        // change the redraw only after the retry's fresh target lookup
+        if (state.startsWith('retry empty') && force && sent.length > 0) retryEmpty = true;
+        return { agent, socket };
+      }
+    };
+    const base = adapterFor('omx')!;
+    const adapter = { ...base, submission: {
+      ...base.submission,
+      // keep the final-scan case from exiting early through ordinary retries
+      ownsDraft: (capture: string, text: string) => state.includes('replacement') && sent.length > 0 ? undefined : base.submission.ownsDraft!(capture, text)
+    }, completion: {
+      ...base.completion!,
+      baseline: async () => state.endsWith('without baseline') ? undefined : { rollout: '/test/rollout.jsonl', ordinal: 2 },
+      // the receipt appears after the point where the target can no longer authorize it
+      accepted: async () => (question && sent.length > 0) || vetoed || rejectedEmpty || replacedPid
+        || state === 'final replacement' && Date.now() - sentAt >= 4_000
+    } };
+    const tmux = {
+      pastePrompt: async () => { pasted = true; return true; },
+      capture: async () => {
+        // publish a recycled pid only once the final verification has started capturing
+        if (state === 'replacement during final capture' && Date.now() - sentAt >= 4_000) { replacedPid = true; return codexComposerWithFooter(''); }
+        return codexComposerWithFooter(retryEmpty && !rejectedEmpty ? '' : prompt);
+      },
+      sendKeys: async (_socket: unknown, _pane: string, keys: string[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }) => {
+        inRetryGuard = sent.length > 0;
+        // once a retry is vetoed, restore native proof and leave a matching receipt available
+        if (guard !== undefined && !await guard.authorize()) {
+          guard.onVeto?.();
+          vetoed = true;
+          inRetryGuard = false;
+          return false;
+        }
+        sent.push(keys);
+        sentAt = Date.now();
+        // an uninterrupted exact receipt remains usable through a native question
+        if (question) agent.attention = 'question';
+        return true;
+      }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain, () => adapter);
+    try {
+      await settlePolling(service.submit(agent.id, prompt));
+      expect(sent).toEqual([['Enter']]);
+      expect(vetoed).toBe(state.startsWith('retry veto'));
+      expect(rejectedEmpty).toBe(state.startsWith('retry empty'));
+      expect(replacedPid).toBe(state === 'replacement during final capture');
+      expect(missed).toBe(state === 'question after a gap');
+      await expect(queue.list(scope)).resolves.toEqual(state === 'question' ? [] : [expect.objectContaining({ text: prompt })]);
+      await expect(history.list(scope)).resolves.toEqual(state === 'question' ? [expect.objectContaining({ text: prompt })] : []);
     } finally { await cleanup(); }
   });
 

@@ -1,9 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 const { run } = vi.hoisted(() => ({ run: vi.fn() }));
 vi.mock('../src/tmux/command.js', async original => ({ ...await original<typeof import('../src/tmux/command.js')>(), run, socketIsCurrent: vi.fn().mockResolvedValue(true) }));
 import { socketIsCurrent } from '../src/tmux/command.js';
 import { TmuxAdapter } from '../src/tmux/adapter.js';
 import { DiscoveryService } from '../src/discovery/service.js';
+import { PromptService } from '../src/prompts/service.js';
+import { QueuedPromptService } from '../src/prompts/queue.js';
+import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { WorktreeCommandService } from '../src/worktree-commands/service.js';
 import { testConfig, testWorktree } from './helpers/config.js';
 import { processInspector, socketFinder } from './helpers/discovery-stubs.js';
@@ -15,6 +22,88 @@ const row = (dead = '0', status = '', cwd = '/worktree', keyBinding = '') => ['%
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllEnvs(); run.mockReset(); vi.mocked(socketIsCurrent).mockReset().mockResolvedValue(true); });
 
 describe('shared pane snapshots', () => {
+  // recheck socket identity after mode preparation rather than trusting its starting path
+  it('refuses guarded input when the socket changes after preparing the pane', async () => {
+    const adapter = new TmuxAdapter();
+    const authorize = vi.fn(async () => true);
+    vi.mocked(socketIsCurrent).mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+    run.mockResolvedValueOnce({ code: 0, stdout: '0\t\n', stderr: '' });
+    await expect(adapter.sendKeys(socket, '%1', ['Enter'], { authorize })).resolves.toBe(false);
+    expect(authorize).toHaveBeenCalledOnce();
+    expect(run).toHaveBeenCalledOnce();
+    expect(run.mock.calls[0]?.[1]).toContain('display-message');
+  });
+
+  // recovery uses the production inventory cooldown without repeating ineligible scans
+  it.each(['slow success', 'slow persistent', 'fast persistent'] as const)('rechecks a pasted prompt after the first inventory cooldown (%s)', async mode => {
+    vi.useFakeTimers();
+    const slow = mode !== 'fast persistent';
+    const persistent = mode !== 'slow success';
+    const home = await mkdtemp(join(tmpdir(), 'rac-inventory-submit-'));
+    const prompt = 'recover through inventory backoff';
+    const adapter = new TmuxAdapter({
+      // force the production fallback after an unsuccessful control reader
+      listPanes: async () => {
+        if (slow && pastes.length > 0 && inventories.length === 0) vi.setSystemTime(Date.now() + 2_000);
+        // the eligible probe spends time both attaching and listing before falling back
+        if (slow && inventories.length === 1) vi.setSystemTime(Date.now() + 1_800 + 2_000);
+        return undefined;
+      },
+      retainSockets: vi.fn(), closeAll: vi.fn()
+    });
+    const recognizeAgent = async (pid: number) => ({ kind: 'codex' as const, pid, wrapped: false, startTime: '777' });
+    const discovery = new DiscoveryService(socketFinder([socket]), adapter, { recognizeAgent });
+    const history = new PromptHistoryService(join(home, 'history.json'));
+    const queue = new QueuedPromptService(join(home, 'queue.json'));
+    const service = new PromptService(discovery, adapter, history, queue);
+    const id = `${socket.fingerprint}:%1`;
+    const pastes: string[] = [];
+    const submitted: number[] = [];
+    const inventories: number[] = [];
+    let composer = '';
+    const ok = { code: 0, stdout: '', stderr: '' };
+    // drive real discovery and input code with a fake tmux command boundary
+    run.mockImplementation(async (_binary: string, args: string[], input?: string) => {
+      // the probe workspace is not a git checkout
+      if (_binary === '/usr/bin/git') return { ...ok, code: 1 };
+      // fail the first post-paste inventory and optionally its only eligible probe
+      if (args.includes('list-panes')) {
+        if (pastes.length > 0) {
+          inventories.push(Date.now());
+          if (inventories.length === 1 || persistent) {
+            // a fast second failure must still exhaust the one-probe allowance
+            if (slow) vi.setSystemTime(Date.now() + 2_000);
+            return { ...ok, code: 1, stderr: 'temporarily unavailable', timedOut: true };
+          }
+          // a successful fallback can use almost its full command budget
+          if (inventories.length === 2) vi.setSystemTime(Date.now() + 1_800);
+        }
+        return { ...ok, stdout: row('0', '', home).replace('\tprocess\t', '\t\t') };
+      }
+      // emulate one idle pane that acknowledges Enter by clearing the composer
+      if (args.includes('display-message')) return { ...ok, stdout: '0\t\n' };
+      if (args.includes('load-buffer')) pastes.push(input ?? '');
+      if (args.includes('paste-buffer')) composer = pastes.at(-1) ?? '';
+      if (args.includes('send-keys') && args.at(-1) === 'Enter') { submitted.push(Date.now()); composer = ''; }
+      if (args.includes('capture-pane')) return { ...ok, stdout: `› ${composer}\n` };
+      return ok;
+    });
+    try {
+      let done = false;
+      const operation = service.submit(id, prompt).finally(() => { done = true; });
+      // yield to file persistence while driving the cooldown and render timers
+      while (!done) { await setImmediate(); await vi.runOnlyPendingTimersAsync(); }
+      await expect(operation).resolves.toBe(true);
+      expect(pastes).toEqual([`${prompt} `]);
+      expect(inventories[1]! - inventories[0]!).toBe(slow ? 10_800 : 5_000);
+      expect(submitted).toHaveLength(persistent ? 0 : 1);
+      // a persistent failure must not follow exponential backoff or enter the draft
+      if (persistent) expect(inventories).toHaveLength(2);
+      await expect(queue.list(`agent:${id}`)).resolves.toEqual(persistent ? [expect.objectContaining({ text: prompt })] : []);
+      await expect(history.list(`agent:${id}`)).resolves.toEqual(persistent ? [] : [expect.objectContaining({ text: prompt })]);
+    } finally { await rm(home, { recursive: true, force: true }); }
+  });
+
   // successful listings are reused only by explicit dashboard snapshot readers
   it('uses persistent reads and keeps each list call fresh', async () => {
     const commands = { listPanes: vi.fn().mockResolvedValue(row()), retainSockets: vi.fn(), closeAll: vi.fn() };

@@ -1,4 +1,6 @@
 import { readFile, readdir } from 'node:fs/promises';
+import { basename } from 'node:path';
+import { nodeProgramName } from '../adapters/program-names.js';
 import { recognizeProcess } from '../adapters/registry.js';
 import type { AgentKind } from '../adapters/types.js';
 import { parseProcStat, sameLiveProcStat, type ProcStat } from '../domain/proc-stat.js';
@@ -12,7 +14,7 @@ export interface HostProcessInspector { listProcesses(): Promise<HostProcess[]>;
 // bwrap/srt sandbox wrapper was seen on the way to it (a generic cross-check).
 export type RecognizedAgent = { kind: AgentKind; pid: number; startTime?: string; wrapped: boolean };
 
-export type RecognitionOptions = { reusePositive?: boolean };
+export type RecognitionOptions = { reusePositive?: boolean; foregroundNative?: 'codex'; inputAncestor?: number };
 export interface ProcessInspector { recognizeAgent(pid: number, options?: RecognitionOptions): Promise<RecognizedAgent | undefined>; }
 type ProcessCommand = Pick<HostProcess, 'pid' | 'comm' | 'cmdline'> & { stat?: ProcStat };
 type Recognition = { agent?: RecognizedAgent; path?: HostProcess[] };
@@ -27,6 +29,8 @@ export class ProcInspector implements ProcessInspector {
 
   // only polling callers opt in; lifecycle and cleanup reads stay fresh by default
   async recognizeAgent(root: number, options: RecognitionOptions = {}): Promise<RecognizedAgent | undefined> {
+    // a targeted descendant read cannot reuse or replace the pane's dashboard recognition
+    if (options.foregroundNative !== undefined) return (await this.walk(root, options.foregroundNative, options.inputAncestor)).agent;
     // invalidate both cached and pending publications before a lifecycle scan
     if (!options.reusePositive) {
       this.established.delete(root);
@@ -111,10 +115,11 @@ export class ProcInspector implements ProcessInspector {
   }
 
   // walk one pane tree, asking every registered Adapter (registry order) per process
-  private async walk(root: number): Promise<Recognition> {
+  private async walk(root: number, foregroundNative?: 'codex', inputAncestor = root): Promise<Recognition> {
     // carry wrapper-ancestry per path, so `wrapped` reflects this agent's own ancestors, not a sibling branch's
     const pending: Array<{ pid: number; wrappedAbove: boolean; path: ProcessCommand[] }> = [{ pid: root, wrappedAbove: false, path: [] }];
     const seen = new Set<number>();
+    let recipient: RecognizedAgent | undefined;
     // retain the existing traversal bound and stack order
     while (pending.length && seen.size < 256) {
       const { pid, wrappedAbove, path } = pending.pop()!;
@@ -123,32 +128,64 @@ export class ProcInspector implements ProcessInspector {
       seen.add(pid);
       try {
         const stat = await this.readStat(pid);
+        // unknown tty or lineage data cannot prove there is only one recipient
+        if (foregroundNative !== undefined && stat === undefined) return {};
         // dead processes cannot represent a live dashboard agent
         if (stat?.live === false) continue;
         const comm = stat?.comm ?? (await readFile(`${this.procRoot}/${pid}/comm`, 'utf8')).trim();
         const cmdline = await readFile(`${this.procRoot}/${pid}/cmdline`, 'utf8');
-        const adapter = recognizeProcess({ comm, argv: cmdline.split('\0').filter(Boolean) });
+        const argv = cmdline.split('\0').filter(Boolean);
+        const adapter = recognizeProcess({ comm, argv });
         const lineage = [...path, { pid, comm, cmdline, stat }];
         // keep the command evidence only along the winning ancestor path
-        if (adapter !== undefined) {
+        // skip launcher shims when proving the native terminal recipient
+        const native = foregroundNative !== undefined && adapter?.kind === foregroundNative
+          && !nodeProgramName.test(basename(argv[0] ?? '')) && stat?.foreground === true && stat.tty === (path[0]?.stat ?? stat).tty;
+        if (adapter !== undefined && (foregroundNative === undefined || native)) {
           const identified = await this.identifyPath(lineage);
           // continue to other candidates if the observed lineage changed
           if (identified === undefined) continue;
           const agent = { kind: adapter.kind, pid, wrapped: wrappedAbove };
-          // publish a lifetime only when both reads prove a coherent path
-          if (identified === 'unproven') return { agent };
-          return { agent: { ...agent, startTime: identified.at(-1)!.startTime }, path: identified };
+          // verify the recipient is still in the same foreground group and reject ambiguity
+          if (foregroundNative !== undefined) {
+            if (identified === 'unproven' || stat === undefined || recipient !== undefined) return {};
+            // a foreground sibling outside the discovered agent makes pane input ambiguous
+            if (!identified.some(node => node.pid === inputAncestor)) return {};
+            const after = await this.readStat(pid);
+            if (after === undefined || !sameLiveProcStat(stat, after) || after.foreground !== true || after.tty !== stat.tty) return {};
+            recipient = { ...agent, startTime: after.startTime };
+          } else {
+            // publish a lifetime only when both reads prove a coherent path
+            if (identified === 'unproven') return { agent };
+            return { agent: { ...agent, startTime: identified.at(-1)!.startTime }, path: identified };
+          }
         }
         const wrappedBelow = wrappedAbove || sandboxWrapper.test(comm);
-        const children = (await readFile(`${this.procRoot}/${pid}/task/${pid}/children`, 'utf8')).trim().split(/\s+/).filter(Boolean).map(Number);
+        const taskRoot = `${this.procRoot}/${pid}/task`;
+        const tids = foregroundNative === undefined ? [String(pid)] : await readdir(taskRoot);
+        // bound the proof and include children started by non-leader threads
+        if (tids.length === 0 || tids.length > 256) return {};
+        const children = new Set<number>();
+        // combine stable child lists before walking process descendants
+        for (const tid of tids) {
+          // an invalid task entry is not complete foreground evidence
+          if (!/^\d+$/u.test(tid)) return {};
+          const childrenText = await readFile(`${taskRoot}/${tid}/children`, 'utf8');
+          // deduplicate children visible through more than one task
+          for (const child of childrenText.trim().split(/\s+/u).filter(Boolean).map(Number)) children.add(child);
+        }
         // descendants share their already-read ancestor commands
         for (const child of children) {
           // ignore malformed child ids
           if (Number.isInteger(child) && child > 0) pending.push({ pid: child, wrappedAbove: wrappedBelow, path: lineage });
         }
-      } catch { /* exited/unreadable is not an agent */ }
+      } catch {
+        // incomplete child traversal cannot establish unique foreground input
+        if (foregroundNative !== undefined) return {};
+      }
     }
-    return {};
+    // an incomplete walk cannot rule out another foreground recipient
+    return pending.length === 0 && recipient !== undefined ? { agent: recipient } : {};
   }
 
   async listProcesses(): Promise<HostProcess[]> {

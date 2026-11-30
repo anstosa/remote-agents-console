@@ -139,7 +139,7 @@ describe('interactive submit settle', () => {
       // retain the complete staged prompt
       pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string) => { pasted.push(text); return true; },
       // reproduce Codex's narrow composer and its acceptance redraw
-      capture: async () => submitted ? '› Ask Codex to do anything' : [
+      capture: async () => submitted ? '› \x1b[2mAsk Codex to do anything\x1b[0m' : [
         '› Review this attachment.', '', '  Attached files:',
         '  @node_modules/.remote-agent-console/attachments/',
         `  ${pasted[0]!.split('/attachments/')[1]!.trim()}`, '',
@@ -185,7 +185,7 @@ describe('interactive submit settle', () => {
       // accept the durable bracketed paste
       pastePrompt: async () => true,
       // preserve the exact narrow footer seen in ferry and weather
-      capture: async () => composerWithWrappedFooter(submitted ? 'Ask Codex to do anything' : draft),
+      capture: async () => composerWithWrappedFooter(submitted ? '\x1b[2mAsk Codex to do anything\x1b[0m' : draft),
       // expose native acceptance through the empty composer
       sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); submitted = true; return true; }
     };
@@ -354,7 +354,7 @@ describe('interactive submit settle', () => {
       pastePrompt: async () => true,
       // render blank composer rows exactly like Codex
       capture: async () => submitted
-        ? ['› First paragraph.', '', '  alpha · beta', '', '  Reply exactly MULTI_DONE.', '', '• Working', '', '› Ask Codex to do anything'].join('\n')
+        ? ['› First paragraph.', '', '  alpha · beta', '', '  Reply exactly MULTI_DONE.', '', '• Working', '', '› \x1b[2mAsk Codex to do anything\x1b[0m'].join('\n')
         : ['› First paragraph.', '', '  alpha · beta', '', '  Reply exactly MULTI_DONE.', '', '  gpt-5.6-sol · ~/remoteagents · main'].join('\n'),
       // accept the queued prompt
       sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); submitted = true; return true; }
@@ -397,7 +397,7 @@ describe('interactive submit settle', () => {
           '• Working',
           '',
           composerRow(`    ${second}             ${third}`),
-          composerRow(`›${first}Ask${second}Codex${third}to do${first}anything`),
+          composerRow(`›${first}\x1b[2mAsk Codex to do anything\x1b[22m`),
           composerRow(`       ${third} ${first}`),
           '  gpt-6-astra xhigh fast · ~/weather · main'
         ].join('\n');
@@ -678,7 +678,7 @@ describe('interactive submit settle', () => {
       pastePrompt: async () => true,
       // render Codex's real shell-mode marker and footer
       capture: async () => submitted
-        ? ['• You ran git status', '', '› Ask Codex to do anything', '', '  gpt-5.6-sol · /tmp'].join('\n')
+        ? ['• You ran git status', '', '› \x1b[2mAsk Codex to do anything\x1b[0m', '', '  gpt-5.6-sol · /tmp'].join('\n')
         : ['! git status', '', '  gpt-5.6-sol · /tmp                                      Shell mode'].join('\n'),
       // accept the rendered shell command
       sendKeys: async (_socket: unknown, _pane: string, keys: string[]) => { sent.push(keys); submitted = true; return true; }

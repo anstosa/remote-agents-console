@@ -91,7 +91,7 @@ describe('clear then queue', () => {
       capture: async () => {
         // hide the composer beyond ordinary acknowledgement without pinning poll counts
         if (resetAt !== undefined && Date.now() - resetAt < 1_500) return '';
-        return `${loading ? 'model: loading\n' : ''}› ${composer || 'Ask Codex to do anything'}`;
+        return `${loading ? 'model: loading\n' : ''}› ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}`;
       },
       // execute the reset once without starting a model turn
       sendKeys: async (_s: unknown, _p: string, keys: string[]) => {
@@ -260,7 +260,7 @@ describe('clear then queue', () => {
       // retain the exact draft until the submit key
       pastePrompt: async (_s: unknown, _p: string, _b: string, prompt: string) => { pasted.push(prompt.trimEnd()); composer = prompt; return true; },
       // advance deterministic render time without faking filesystem work
-      capture: async () => { vi.setSystemTime(Date.now() + 100); return `${loading ? 'model: loading\n' : ''}› ${composer || 'Ask Codex to do anything'}`; },
+      capture: async () => { vi.setSystemTime(Date.now() + 100); return `${loading ? 'model: loading\n' : ''}› ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}`; },
       // a reset briefly looks busy without producing a model turn
       sendKeys: async () => { loading = composer.trim() === command; composer = ''; agent.attention = 'working'; return true; }
     };
@@ -420,22 +420,23 @@ describe('clear then queue', () => {
     const { agent, cleanup, drain, history, queue, saved } = await createResetFixture();
     const pasted: string[] = [];
     let composer = '';
-    let reset = false;
+    let unavailable = false;
     // keep discovery unavailable only after accepting the reset
-    const discovery = { worktreesNow: () => [], target: async () => reset && failure === 'missing' ? undefined : { agent, socket } };
+    const discovery = { worktreesNow: () => [], target: async () => unavailable ? undefined : { agent, socket } };
     const tmux = {
       // retain the reset draft for acknowledgement
       pastePrompt: async (_s: unknown, _p: string, _b: string, prompt: string) => { pasted.push(prompt.trimEnd()); composer = prompt; return true; },
       // leave an empty composer visible beneath a loading header
       capture: async () => { vi.setSystemTime(Date.now() + 100); return `model: loading\n› ${composer}`; },
       // acknowledge the reset but never finish loading
-      sendKeys: async () => { reset = true; composer = ''; return true; }
+      sendKeys: async () => { composer = ''; return true; }
     };
     const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
     try {
       await queue.enqueue(`agent:${agent.id}`, '/clear');
       await queue.enqueue(`agent:${agent.id}`, 'recover this prompt');
       await service.observe(agent);
+      unavailable = failure === 'missing';
       vi.setSystemTime(Date.now() + 11_000);
       await service.observe(agent);
       await service.observe(agent);
