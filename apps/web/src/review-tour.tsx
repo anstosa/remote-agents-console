@@ -48,7 +48,7 @@ type FindingTriage = { state: 'kept'; commentId: string } | { state: 'noted'; no
 type GeneralNote = { finding: GeneralFinding; note: string };
 // The reviewed branch's open or draft pull request, which an All PR or Since my review tour can post
 // its feedback to.
-export type ReviewPullRequest = { number: number; url: string };
+export type ReviewPullRequest = { number: number; url: string; repository?: string };
 // What one post to the pull request did with an inline comment: a line comment, a file-level one
 // quoting its lines (`reason` says why its lines were not placed), or failed; `location` names where
 // the comment sat when posted, so the summary can list it after the comment is edited or deleted.
@@ -232,7 +232,8 @@ function errorMessage(failure: ReviewFailure, status: number, agent: string): st
   // explain stale client contracts
   if (code === 'invalid_request') return 'The tour request was rejected. Refresh the console and try again.';
   if (code === 'conflicted_unavailable') return 'Resolve merge conflicts before generating a tour.';
-  if (code === 'no_pull_request') return 'This Worktree’s branch has no open pull request to re-review.';
+  // this comparison fetches its base from origin, not the fork's parent
+  if (code === 'no_pull_request') return 'Since my review requires an open pull request targeting this Worktree’s origin repository.';
   if (code === 'no_submitted_review') return 'You have not submitted a review on this pull request yet; a draft review does not count.';
   if (code === 'reviewed_commit_unreachable') return 'The commit you reviewed could not be fetched from origin.';
   if (code === 'head_behind_pull_request') return sinceReviewHeadText;
@@ -560,18 +561,23 @@ export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTou
   // read the pull request's description from the GitHub module's detail of it; without one the
   // overview is only the tour's
   useEffect(() => {
+    // clear a previous repository's same-number description before the next read
+    setPullRequestDescription(undefined);
+    // skip reads without one complete local route
     if (pullRequestNumber === undefined || projectId === undefined) return;
     let active = true;
     void (async () => {
-      const response = await request(`/api/projects/${encodeURIComponent(projectId)}/github/pulls/${pullRequestNumber}`, undefined, false);
+      const repository = pullRequest?.repository === undefined ? '' : `?repository=${encodeURIComponent(pullRequest.repository)}`;
+      const response = await request(`/api/projects/${encodeURIComponent(projectId)}/github/pulls/${pullRequestNumber}${repository}`, undefined, false);
       const description = ((await responseBody(response)).pullRequest as { description?: { author?: unknown; body?: unknown; url?: unknown } } | undefined)?.description;
+      // ignore stale, failed or malformed detail reads
       if (!active || !response.ok || typeof description?.author !== 'string' || typeof description.body !== 'string' || typeof description.url !== 'string') return;
       // a pull request template's HTML comments are hidden on GitHub too
       const body = description.body.replace(/<!--[\s\S]*?-->/gu, '').trim();
       if (body !== '') setPullRequestDescription({ author: description.author, body, url: description.url });
     })();
     return () => { active = false; };
-  }, [projectId, pullRequestNumber, request]);
+  }, [projectId, pullRequest?.repository, pullRequestNumber, request]);
 
   // fold the step's notes into the drawer by the panel's own width; a hidden panel keeps its layout
   useLayoutEffect(() => {
@@ -1084,7 +1090,8 @@ export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTou
   const failedReplies = postableReplies.filter(reply => pullRequestPost?.replies[reply.threadId]?.result === 'failed');
   const pendingReplies = unpostedReplies.length - failedReplies.length;
   const allPosted = unpostedSections.length === 0 && unpostedComments.length === 0 && unpostedReplies.length === 0;
-  const canPost = (launch.scope === 'pr' || launch.scope === 'since-review') && pullRequest !== undefined;
+  // draft posting is origin-scoped until its server contract carries repository identity
+  const canPost = (launch.scope === 'pr' || launch.scope === 'since-review') && pullRequest !== undefined && pullRequest.repository === undefined;
   // Post feedback to the pull request as the operator's draft review: everything not yet posted, or
   // with `retry` only the failed comments. The server de-duplicates, so a repeat is harmless.
   const postToPullRequest = async (retry = false) => {

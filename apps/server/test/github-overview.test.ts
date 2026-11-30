@@ -139,14 +139,28 @@ describe('the Overview', () => {
   });
 
   it('maps an upstream pull request to the worktree holding its real local-fork head', async () => {
+    const parent = { owner: 'advplyr', name: 'audiobookshelf' };
     const worktrees = [testWorktree({ id: 'audio-head', projectId: 'anstosa-audiobookshelf', label: 'audio-head', path: '/w/audio-head', branch: 'ansel/continueSerialPodcasts', main: false })];
     const { service } = polled({
       'anstosa/audiobookshelf': { forkOf: 'advplyr/audiobookshelf' },
-      'advplyr/audiobookshelf': { pulls: [{ number: 4978, branch: 'ansel/continueSerialPodcasts', head: 'anstosa/audiobookshelf', mine: true }] }
+      'advplyr/audiobookshelf': { pulls: [
+        { number: 4978, branch: 'ansel/continueSerialPodcasts', head: 'anstosa/audiobookshelf', mine: true },
+        { number: 4979, branch: 'ansel/continueSerialPodcasts', mine: true, closes: [12] },
+        { number: 4980, branch: 'ansel/continueSerialPodcasts', head: 'anstosa/audiobookshelf', closes: [11, { number: 13, repository: 'stranger/audiobookshelf' }] },
+        { number: 4981, branch: 'ansel/continueSerialPodcasts', head: 'stranger/audiobookshelf', closes: [13] }
+      ], issues: [
+        { number: 11, title: 'Fork branch closes this' },
+        { number: 12, title: 'Parent branch closes this' },
+        { number: 13, title: 'Another fork closes this' }
+      ] }
     }, { repositories: ['anstosa/audiobookshelf'], worktrees: () => worktrees });
     await service.repositoryParent({ owner: 'anstosa', name: 'audiobookshelf' });
 
-    expect((await service.overview()).mine[0]?.destination).toEqual({ kind: 'worktree', worktreeId: 'audio-head', label: 'audio-head' });
+    const holder = { kind: 'worktree', worktreeId: 'audio-head', label: 'audio-head' };
+    expect((await service.overview()).mine.map(item => [item.number, item.destination])).toEqual([[4978, holder], [4979, undefined]]);
+    const panel = await service.panel(parent);
+    expect(panel.other.map(item => [item.number, item.destination])).toEqual([[4980, holder], [4981, undefined]]);
+    expect(panel.issues.map(item => [item.number, item.destination])).toEqual([[11, holder], [12, undefined], [13, undefined]]);
   });
 
   it('reads only the searches when nothing read them yet, answers at once after a minute while refreshing behind, and reads now on Refresh', async () => {

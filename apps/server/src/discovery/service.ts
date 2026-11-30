@@ -881,7 +881,7 @@ export class DiscoveryService {
   private async pullRequestOf(meta: GitMeta, branch: string | undefined): Promise<PullRequestSummary | undefined> {
     if (!branch) return undefined;
     const repository = await this.github.repositoryAt(meta.workspace);
-    return repository === undefined ? undefined : (await this.github.branch(repository, branch, meta.publication?.published ?? false, meta.publication === undefined ? {} : { remoteHead: meta.publication.remoteHead })).pullRequest;
+    return repository === undefined ? undefined : (await this.github.branch(repository, branch, meta.publication?.published ?? false, { includeUpstream: true, remoteHead: meta.publication?.remoteHead })).pullRequest;
   }
 
   private async discoverWorktrees(): Promise<{ worktrees: Worktree[]; stale: Map<string, string[]>; pins: Record<string, boolean>; projects: readonly Project[] | undefined }> {
@@ -1044,9 +1044,10 @@ export class DiscoveryService {
   }
 
   // cache the pull request-aware base without slowing live pane scans
-  private async gitPrComparisonForBase(meta: GitMeta, branch: string | undefined, baseBranch: string | undefined, defaultBranch?: string): Promise<GitComparisonSummary | undefined> {
-    // incomplete PR metadata has the same fallbacks as the Git snapshot
-    if (baseBranch === undefined) return meta.gitPrStatus;
+  private async gitPrComparisonForBase(meta: GitMeta, branch: string | undefined, pullRequest: PullRequestSummary | undefined, defaultBranch?: string): Promise<GitComparisonSummary | undefined> {
+    const baseBranch = pullRequest?.baseBranch;
+    // the parent base name does not identify a ref on origin
+    if (baseBranch === undefined || pullRequest?.repository !== undefined) return meta.gitPrStatus;
     const preferredBase = baseBranch.startsWith('origin/') || baseBranch.startsWith('refs/') ? baseBranch : `origin/${baseBranch}`;
     const comparisons = this.gitPrComparisons.get(meta) ?? new Map<string, Promise<GitComparisonSummary | undefined>>();
     this.gitPrComparisons.set(meta, comparisons);
@@ -1164,7 +1165,7 @@ export class DiscoveryService {
       messageQuestionStates.set(agent.id, messageQuestionState);
       const branch = meta.branch ?? agent.branch;
       const pullRequest = await timed(steps, 'discovery.agent.pullRequest', () => this.pullRequestOf(meta, branch));
-      const gitPrStatus = await timed(steps, 'discovery.agent.prComparison', () => this.gitPrComparisonForBase(meta, branch, pullRequest?.baseBranch, defaultBranch));
+      const gitPrStatus = await timed(steps, 'discovery.agent.prComparison', () => this.gitPrComparisonForBase(meta, branch, pullRequest, defaultBranch));
       const details = worktree === undefined
         ? { ...agent, branch, ...(gitPrStatus === undefined ? {} : { gitPrStatus }), ...(meta.gitUpstream === undefined ? {} : { gitUpstream: meta.gitUpstream }) }
         : { ...agent, branch, ...(meta.gitStatus === undefined ? {} : { gitStatus: meta.gitStatus }), ...(gitPrStatus === undefined ? {} : { gitPrStatus }), ...(meta.gitUpstream === undefined ? {} : { gitUpstream: meta.gitUpstream }), home: worktree.identity, projectId: worktree.projectId, worktreeId: worktree.id, ...(worktree.newTask === undefined ? {} : { newTaskConfigured: true }), ...(worktree.projectUrl === undefined ? {} : { projectUrl: worktree.projectUrl, projectProxied: worktree.projectPort !== undefined }) };
@@ -1189,7 +1190,7 @@ export class DiscoveryService {
       if (activeWorktreeIds.has(worktree.id)) return base;
       const meta = await timed(steps, 'discovery.worktree.gitMeta', () => metadataFor(worktree.identity, worktree.defaultBranch));
       const pullRequest = await timed(steps, 'discovery.worktree.pullRequest', () => this.pullRequestOf(meta, meta.branch));
-      const gitPrStatus = await timed(steps, 'discovery.worktree.prComparison', () => this.gitPrComparisonForBase(meta, meta.branch, pullRequest?.baseBranch, worktree.defaultBranch));
+      const gitPrStatus = await timed(steps, 'discovery.worktree.prComparison', () => this.gitPrComparisonForBase(meta, meta.branch, pullRequest, worktree.defaultBranch));
       return { ...base, ...(meta.gitStatus === undefined ? {} : { gitStatus: meta.gitStatus }), ...(gitPrStatus === undefined ? {} : { gitPrStatus }), ...(meta.gitUpstream === undefined ? {} : { gitUpstream: meta.gitUpstream }), ...(pullRequest === undefined ? {} : { pullRequest }) };
     })));
     const byProject = new Map<string, DashboardWorktree[]>();

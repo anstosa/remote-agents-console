@@ -145,7 +145,9 @@ type RepositoryEntry = Entry & { repository: GithubRepository; open?: Pull[]; is
 // checkout); `complete` is false when GitHub has more than it gave, or gave one it could not read
 // `remoteHeads` are the commits its remote ref has named lately (null for none), across every
 // checkout of the branch, so two clones fetched at different times do not read as a push
-type BranchEntry = Entry & { repository: GithubRepository; name: string; published: boolean; remoteHeads?: (string | null)[]; readAt?: number; pulls?: Pull[]; complete?: boolean };
+// `headRepository` scopes a parent lookup to the specific fork the branch belongs to
+type BranchEntry = Entry & { repository: GithubRepository; name: string; headRepository?: GithubRepository; published: boolean; remoteHeads?: (string | null)[]; readAt?: number; pulls?: Pull[]; complete?: boolean };
+type BranchReadOptions = { wait?: boolean; remoteHead?: string | null; includeUpstream?: boolean };
 // one repository in one GraphQL read: its lists, and the branches to look up
 type Plan = { repository: GithubRepository; list: boolean; branches: BranchEntry[] };
 type OriginEntry = { expiresAt?: number; pending: Promise<GithubRepository | undefined> };
@@ -229,7 +231,7 @@ export function forkCheckoutNumber(branch: string): number | undefined {
 // what every read takes of a pull request; the open lists and a waiting read of one branch also
 // count its threads and the issues it closes
 const pullFields = 'number title url updatedAt author{login} state isDraft baseRefName headRefName headRefOid headRepository{nameWithOwner} isCrossRepository viewerDidAuthor mergeable statusCheckRollup{state}';
-const fullPullFields = `${pullFields} reviewThreads(first:100){nodes{isResolved isOutdated}} closingIssuesReferences(first:10){nodes{number}}`;
+const fullPullFields = `${pullFields} reviewThreads(first:100){nodes{isResolved isOutdated}} closingIssuesReferences(first:10){nodes{number repository{nameWithOwner}}}`;
 // one pull request's detail, with `pullFields` so its version compares with the lists'; the newest
 // threads and comments, so the last speaker is right on a long thread
 const commentFields = 'id author{login __typename} editor{login} body createdAt url viewerDidAuthor';
@@ -281,7 +283,9 @@ function positive(value: unknown): number | undefined {
 }
 
 const repositoryKey = ({ owner, name }: GithubRepository): string => `${owner.toLowerCase()}/${name.toLowerCase()}`;
-const branchKey = (repository: GithubRepository, name: string): string => `${repositoryKey(repository)}:${name}`;
+// an upstream branch cache entry includes the exact fork it matches
+const branchKey = (repository: GithubRepository, name: string, headRepository?: GithubRepository): string =>
+  `${repositoryKey(repository)}:${headRepository === undefined ? '' : `${repositoryKey(headRepository)}:`}${name}`;
 const apiUrl = (repository: GithubRepository, path: string): string => `https://api.github.com/repos/${repositoryPath(repository)}/${path}`;
 
 // parse github's canonical owner/name response
@@ -310,7 +314,7 @@ function checkStatus(rollup: unknown): PullRequestCheckStatus {
 }
 
 // one well-formed pull request
-function readPull(value: unknown): Pull | undefined {
+function readPull(value: unknown, repository: GithubRepository): Pull | undefined {
   const [number, title, state, branch, headSha] = [positive(at(value, 'number')), at(value, 'title'), at(value, 'state'), at(value, 'headRefName'), at(value, 'headRefOid')];
   const url = githubUrl(at(value, 'url'));
   if (number === undefined || typeof title !== 'string' || url === undefined || (state !== 'OPEN' && state !== 'CLOSED' && state !== 'MERGED') || typeof branch !== 'string' || typeof headSha !== 'string' || !/^[a-f0-9]{40}$/iu.test(headSha)) return undefined;
@@ -331,7 +335,8 @@ function readPull(value: unknown): Pull | undefined {
     conflicts: at(value, 'mergeable') === 'CONFLICTING',
     checks: checkStatus(at(value, 'statusCheckRollup')),
     ...(Array.isArray(threads) ? { unresolvedThreads: threads.filter(thread => at(thread, 'isResolved') === false && at(thread, 'isOutdated') !== true).length } : {}),
-    ...(Array.isArray(closing) ? { closingIssues: closing.map(issue => positive(at(issue, 'number'))).filter((issue): issue is number => issue !== undefined) } : {})
+    // an issue number identifies an issue only within this base repository
+    ...(Array.isArray(closing) ? { closingIssues: closing.filter(issue => String(at(issue, 'repository', 'nameWithOwner')).toLowerCase() === repositoryKey(repository)).map(issue => positive(at(issue, 'number'))).filter((issue): issue is number => issue !== undefined) } : {})
   };
 }
 
@@ -379,7 +384,7 @@ function readQuery(plans: readonly Plan[], full: boolean, overview: boolean): { 
     ] : [];
     plan.branches.forEach((branch, position) => {
       const variable = `b${index}_${position}`;
-      const fork = forkCheckoutNumber(branch.name);
+      const fork = forkCheckoutIdentity(branch.name)?.number;
       const selected = full ? fullPullFields : pullFields;
       variables[variable] = fork ?? branch.name;
       declared.push(`$${variable}:${fork === undefined ? 'String' : 'Int'}!`);
@@ -510,15 +515,15 @@ function viewerRequests(results: unknown[]): RepositoryReviewRequest[] {
 }
 
 // a branch's pull requests as one alias gave them
-function readBranch(value: unknown, fork: boolean): { pulls: Pull[]; complete: boolean } {
+function readBranch(value: unknown, repository: GithubRepository, fork: boolean): { pulls: Pull[]; complete: boolean } {
   // a fork checkout's pull request by number: none at all is a complete answer
   if (fork) {
     if (value === null || value === undefined) return { pulls: [], complete: true };
-    const pull = readPull(value);
+    const pull = readPull(value, repository);
     return { pulls: pull === undefined ? [] : [pull], complete: pull !== undefined };
   }
   const listed = nodes(value);
-  const pulls = listed.map(readPull).filter((pull): pull is Pull => pull !== undefined);
+  const pulls = listed.map(pull => readPull(pull, repository)).filter((pull): pull is Pull => pull !== undefined);
   const total = at(value, 'totalCount');
   return { pulls, complete: pulls.length === listed.length && Number.isInteger(total) && (total as number) <= listed.length };
 }
@@ -828,7 +833,8 @@ export class GithubService {
       ...(item.author === undefined ? {} : { author: item.author }), ...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt })
     });
     const row = (pull: Pull, holder?: OverviewDestination): PanelItem => {
-      const found = holder ?? destination(name, [{ number: pull.number, branch: pull.branch, onOrigin: pull.headOnOrigin }]);
+      // retain the fork identity when matching a PR absent from the overview
+      const found = holder ?? destination(name, [{ number: pull.number, branch: pull.branch, onOrigin: pull.headOnOrigin, headRepository: pull.headRepository }]);
       return placed({
         ...fields(pull), ...(pull.draft ? { draft: true as const } : {}), ...(pull.mine && pull.state === 'open' ? { checks: pull.checks } : {}),
         ...(pull.state === 'open' ? {} : { state: pull.state }), ...(found === undefined ? {} : { destination: found })
@@ -843,7 +849,8 @@ export class GithubService {
     return {
       mine: [...mine, ...rest.filter(pull => pull.mine).map(pull => row(pull))], reviews, other: rest.filter(pull => !pull.mine).map(pull => row(pull)), done,
       assigned, issues: (entry.issues ?? []).filter(issue => !listedIssues.has(issue.number)).map(issue => {
-        const closers = open.filter(pull => pull.closingIssues?.includes(issue.number)).map(pull => ({ number: pull.number, branch: pull.branch, onOrigin: pull.headOnOrigin }));
+        // resolve a linked PR through the same head identity as its own row
+        const closers = open.filter(pull => pull.closingIssues?.includes(issue.number)).map(pull => ({ number: pull.number, branch: pull.branch, onOrigin: pull.headOnOrigin, headRepository: pull.headRepository }));
         const found = destination(name, closers, issue.number);
         return placed({ ...fields(issue), ...(found === undefined ? {} : { destination: found }) });
       }),
@@ -857,10 +864,20 @@ export class GithubService {
   // the branch's summary picks
   private async finished(repository: GithubRepository): Promise<{ worktree: Worktree; pull: Pull }[]> {
     const key = repositoryKey(repository);
-    const projects = new Set((await this.projectRepositories()).filter(found => repositoryKey(found.repository) === key).map(found => found.project.id));
+    const origins = new Map((await this.projectRepositories()).filter(found => repositoryKey(found.repository) === key).map(found => [found.project.id, found.origin]));
     const open = this.repositories.get(key)?.open ?? [];
+    // use the same base and head identity that registered each branch
     return this.worktrees().flatMap(worktree => {
-      const branch = worktree.branch === undefined || !projects.has(worktree.projectId) ? undefined : this.branches.get(branchKey(repository, worktree.branch));
+      const origin = origins.get(worktree.projectId);
+      // skip unregistered projects and detached checkouts
+      if (origin === undefined || worktree.branch === undefined) return [];
+      const originKey = repositoryKey(origin);
+      const fork = forkCheckoutIdentity(worktree.branch);
+      // a numbered checkout has only one base, even when several repositories share its number
+      if (fork !== undefined && (fork.repository ?? originKey) !== key) return [];
+      const headRepository = fork === undefined && originKey !== key ? origin : undefined;
+      const branch = this.branches.get(branchKey(repository, worktree.branch, headRepository));
+      // do not fall back to a same-name branch from a different repository
       if (branch === undefined) return [];
       const held = [...open, ...branch.pulls ?? []].filter(pull => this.holds(branch, pull));
       const last = held.some(pull => pull.state === 'open') ? undefined : held.find(pull => pull.state === 'merged') ?? held[0];
@@ -922,7 +939,8 @@ export class GithubService {
         const fork = forkCheckoutIdentity(worktree.branch!);
         // legacy fork branches belong only to their live origin; contextual ones carry the base
         const forkMatch = fork?.number === head.number && (fork.repository === repository.toLowerCase() || fork.repository === undefined && repositoryKey(origin) === repository.toLowerCase());
-        return forkMatch || ((head.onOrigin || localHead) && worktree.branch === head.branch);
+        // a head on the base itself can only match a checkout of that base
+        return forkMatch || ((localHead || head.onOrigin && repositoryKey(origin) === repository.toLowerCase()) && worktree.branch === head.branch);
       })).map(({ worktree }) => worktree);
       const ownWorktrees = own.map(({ worktree }) => worktree);
       const byIssue = issue === undefined ? [] : ownWorktrees.filter(worktree => worktree.issue === issue && !byHead.includes(worktree));
@@ -961,15 +979,47 @@ export class GithubService {
    * keeps what the last reader said. A read waits on GitHub only when asked to (`wait`), and then
    * only if its data is older than a minute. `remoteHead`, the commit the branch's remote ref
    * names (null for none), refreshes the repository when it moves, as after a push.
+   * `includeUpstream` also looks for a PR in GitHub's verified direct fork parent.
    */
-  async branch(repository: GithubRepository, name: string, published?: boolean, { wait = false, remoteHead }: { wait?: boolean; remoteHead?: string | null } = {}): Promise<BranchSummary> {
-    const entry = this.branchEntry(repository, name);
-    entry.readAt = this.now();
+  async branch(repository: GithubRepository, name: string, published?: boolean, options: BranchReadOptions = {}): Promise<BranchSummary> {
+    const key = repositoryKey(repository);
+    const fork = forkCheckoutIdentity(name);
+    // a contextual checkout names its base, never an origin PR with the same number
+    const origin = fork?.repository === undefined || fork.repository === key
+      ? await this.branchSummary(repository, name, published, options)
+      : {};
+    // origin-only callers (including review and update operations) keep their existing scope
+    if (!options.includeUpstream || (fork !== undefined && (fork.repository === undefined || fork.repository === key))) return origin;
+    // a waiting consumer that already found an open origin PR needs no parent lookup
+    if (options.wait && origin.pullRequest !== undefined && origin.pullRequest.status !== 'merged') return origin;
+    // dashboard reads never wait for lineage over the network
+    const parent = options.wait
+      ? await this.repositoryParent(repository).catch(() => undefined)
+      : this.knownRepositoryParent(repository);
+    const parentKey = parent === undefined ? undefined : repositoryKey(parent);
+    // match only an authenticated parent, and only the named one for a contextual checkout
+    if (parent === undefined || parentKey === key || (fork !== undefined && fork.repository !== parentKey)) return origin;
+    const upstream = await this.branchSummary(parent, name, published, options, fork === undefined ? repository : undefined);
+    const pullRequest = upstream.pullRequest;
+    // prefer an open origin PR, then an open upstream PR, then a historical result
+    if (pullRequest === undefined || (origin.pullRequest !== undefined && (origin.pullRequest.status !== 'merged' || pullRequest.status === 'merged'))) return origin;
+    return { ...upstream, pullRequest: { ...pullRequest, repository: `${parent.owner}/${parent.name}` } };
+  }
+
+  // register and read a branch in one base repository, optionally scoped to a particular fork
+  private async branchSummary(repository: GithubRepository, name: string, published: boolean | undefined, { wait = false, remoteHead }: BranchReadOptions, headRepository?: GithubRepository): Promise<BranchSummary> {
+    const entry = this.branchEntry(repository, name, headRepository);
+    // retain the last reader's publication hint when a caller does not know it
     if (published !== undefined) entry.published = published;
+    // a first waiting upstream read may not have a dashboard publication hint yet
+    else if (wait && headRepository !== undefined && entry.readAt === undefined) entry.published = true;
+    entry.readAt = this.now();
+    // refresh both sides of a published branch when the remote ref changes
     if (remoteHead !== undefined && !(entry.remoteHeads ?? []).includes(remoteHead)) {
       if (entry.remoteHeads !== undefined) this.background(this.refreshRepository(repository));
       entry.remoteHeads = [remoteHead, ...(entry.remoteHeads ?? [])].slice(0, maxRemoteHeads);
     }
+    // waiting callers need fresh data
     if (wait) await this.refreshBranch(entry);
     return this.summaryOf(entry);
   }
@@ -1387,7 +1437,7 @@ export class GithubService {
   // unpublished branches are never looked up by name, unless one held a pull request when it was
   // (its merge then pruned the remote ref); a fork checkout is looked up by number
   private polledByName(entry: BranchEntry): boolean {
-    return entry.published || forkCheckoutNumber(entry.name) !== undefined || (entry.pulls ?? []).some(pull => this.holds(entry, pull));
+    return entry.published || forkCheckoutIdentity(entry.name) !== undefined || (entry.pulls ?? []).some(pull => this.holds(entry, pull));
   }
 
   private stale(entry: Entry): boolean {
@@ -1401,15 +1451,15 @@ export class GithubService {
     return entry;
   }
 
-  private branchEntry(repository: GithubRepository, name: string): BranchEntry {
-    const key = branchKey(repository, name);
+  private branchEntry(repository: GithubRepository, name: string, headRepository?: GithubRepository): BranchEntry {
+    const key = branchKey(repository, name, headRepository);
     const found = this.branches.get(key);
     if (found !== undefined) return found;
     // drop branches nobody read or looked up for ten minutes on each miss
     for (const [other, entry] of this.branches) {
       if (!this.tracked(entry) && entry.refreshing === undefined && Math.max(entry.readAt ?? 0, entry.fetchedAt ?? 0) + trackMs <= this.now()) this.branches.delete(other);
     }
-    const entry: BranchEntry = { repository, name, published: false };
+    const entry: BranchEntry = { repository, name, headRepository, published: false };
     this.branches.set(key, entry);
     return entry;
   }
@@ -1487,9 +1537,9 @@ export class GithubService {
         const [open, issues] = [at(node, 'open'), at(node, 'issues')];
         // a list GitHub withheld (named in `errors`) is not an empty one
         if (open === null || typeof open !== 'object' || issues === null || typeof issues !== 'object') this.failed([{ ...plan, branches: [] }], { kind: 'failing', message: graphqlError(payload, readAction).message });
-        else this.store(this.repositoryEntry(plan.repository), started, { open: nodes(open).map(readPull).filter((pull): pull is Pull => pull !== undefined), issues: nodes(issues).flatMap(readIssue) });
+        else this.store(this.repositoryEntry(plan.repository), started, { open: nodes(open).map(pull => readPull(pull, plan.repository)).filter((pull): pull is Pull => pull !== undefined), issues: nodes(issues).flatMap(readIssue) });
       }
-      plan.branches.forEach((entry, position) => this.store(entry, started, readBranch(at(node, `b${position}`), forkCheckoutNumber(entry.name) !== undefined)));
+      plan.branches.forEach((entry, position) => this.store(entry, started, readBranch(at(node, `b${position}`), plan.repository, forkCheckoutIdentity(entry.name) !== undefined)));
     });
   }
 
@@ -1517,10 +1567,13 @@ export class GithubService {
     }
   }
 
-  // whether a pull request is this branch's: from its head on origin, or by number for a fork checkout
+  // whether a pull request is this branch's: from the exact head repository, or by number for a fork checkout
   private holds(entry: BranchEntry, pull: Pull): boolean {
-    const fork = forkCheckoutNumber(entry.name);
-    return fork === undefined ? pull.headOnOrigin && pull.branch === entry.name : pull.number === fork;
+    const fork = forkCheckoutIdentity(entry.name);
+    // contextual branches are bound to their base repository
+    if (fork !== undefined) return pull.number === fork.number && (fork.repository === undefined || fork.repository === repositoryKey(entry.repository));
+    // a same-name branch in the parent or another fork is not this checkout's head
+    return pull.branch === entry.name && (entry.headRepository === undefined ? pull.headOnOrigin : pull.headRepository?.toLowerCase() === repositoryKey(entry.headRepository));
   }
 
   // the branch's pull request from the newer of its own lookup and its repository's open list:
@@ -1531,7 +1584,7 @@ export class GithubService {
     const own = (entry.pulls ?? []).filter(pull => this.holds(entry, pull));
     const ownNewer = entry.fetchedAt !== undefined && (listed?.fetchedAt === undefined || entry.fetchedAt >= listed.fetchedAt);
     // a lookup GitHub cut short may have missed the branch's own pull request among forks' of the same name
-    const pulls = ownNewer && entry.complete === true ? own : [...listedOpen, ...own.filter(pull => pull.state !== 'open')];
+    const pulls = ownNewer && entry.complete === true ? own : [...listedOpen, ...own.filter(pull => ownNewer || pull.state !== 'open')];
     const chosen = pulls.find(pull => pull.state === 'open') ?? pulls.find(pull => pull.state === 'merged');
     // a lookup by name does not count threads; the open list does
     const counted = chosen?.unresolvedThreads === undefined ? listedOpen.find(pull => pull.number === chosen?.number) : undefined;
@@ -1635,7 +1688,7 @@ function readReviewers(node: unknown, head: string): PullRequestReviewer[] {
 
 // one pull request's detail as GitHub gave it; undefined for none, or one that is not well formed
 function readDetail(repository: GithubRepository, node: unknown): { data: PullRequestDetail; versions: string[] } | undefined {
-  const pull = readPull(node);
+  const pull = readPull(node, repository);
   if (pull === undefined) return undefined;
   const threads = nodes(at(node, 'reviewThreads')).flatMap((thread): PullRequestReviewThread[] => {
     // a thread longer than the page of its latest comments still opens with its first

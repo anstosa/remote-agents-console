@@ -8,6 +8,32 @@ const repo = { owner: 'octo', name: 'repo' };
 const rows = (panel: GithubPanel, group: Exclude<keyof GithubPanel, 'fetchedAt' | 'problem'>) => panel[group].map(item => item.number);
 
 describe('the GitHub panel\'s lists', () => {
+  it('finds a finished upstream PR for the exact fork branch, not a same-name base branch', async () => {
+    const fork = { owner: 'octo', name: 'fork' };
+    const holder = { kind: 'worktree', worktreeId: 'fork-patch', label: 'Fork patch' };
+    const worktrees = [
+      testWorktree({ id: 'fork-patch', projectId: 'octo-fork', branch: 'patch', label: 'Fork patch', sha: sha('a'), main: false }),
+      testWorktree({ id: 'fork-other', projectId: 'octo-fork', branch: 'other', sha: sha('a'), main: false })
+    ];
+    const { service } = polled({
+      'octo/fork': { forkOf: 'octo/repo' },
+      'octo/repo': { pulls: [
+        { number: 1, branch: 'patch', head: 'octo/fork', state: 'MERGED' },
+        { number: 2, branch: 'patch', state: 'MERGED' },
+        { number: 3, branch: 'other', state: 'MERGED' }
+      ] }
+    }, { repositories: ['octo/fork'], worktrees: () => worktrees });
+    // cache the parent's own branches as a reader of that repository might
+    await service.branch(repo, 'patch', true, { wait: true });
+    await service.branch(repo, 'other', true, { wait: true });
+    await service.branch(fork, 'patch', true, { wait: true, includeUpstream: true });
+    await service.branch(fork, 'other', true, { wait: true, includeUpstream: true });
+
+    expect((await service.panel(repo)).done).toMatchObject([{ number: 1, destination: holder }]);
+    expect((await service.pullRequestDetail(repo, 1)).pullRequest?.destination).toEqual(holder);
+    expect((await service.pullRequestDetail(repo, 2)).pullRequest?.destination).toBeUndefined();
+  });
+
   it('groups one repository\'s Pull requests and Issues by how they relate to me, each row labelled with the Worktree holding it', async () => {
     const worktrees = [
       testWorktree({ id: 'main', projectId: 'octo-repo', label: 'repo', path: '/src/octo/repo', branch: 'main', main: true }),
