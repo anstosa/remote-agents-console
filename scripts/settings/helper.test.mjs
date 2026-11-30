@@ -918,14 +918,28 @@ test("native installer creates desired source before publishing descriptor", asy
   }
   const previousStateHome = process.env.XDG_STATE_HOME;
   const previousConfigHome = process.env.XDG_CONFIG_HOME;
-  process.env.XDG_STATE_HOME = resolve(repository, "state");
+  process.env.XDG_STATE_HOME = resolve(repository, "state[qa]@WATCH_DIRECTORY_CHANGES@");
   process.env.XDG_CONFIG_HOME = resolve(repository, "xdg-config");
-  const runner = async (command, args) => ({
-    code: 0,
-    stdout: Buffer.from(command === "loginctl" ? "yes\n" : ""),
-    stderr: Buffer.alloc(0),
-    args
-  });
+  const unitDirectory = resolve(process.env.XDG_CONFIG_HOME, "systemd/user");
+  const watcherPath = resolve(unitDirectory, "remote-agent-settings-apply.path");
+  const servicePath = resolve(unitDirectory, "remote-agent-settings-apply.service");
+  const reloadedUnits = [];
+  // capture the installed watcher when the manager reloads
+  const runner = async (command, args) => {
+    // observe the unit at activation rather than after installation
+    if (command === "systemctl" && args.includes("daemon-reload")) {
+      reloadedUnits.push({
+        watcher: readFileSync(watcherPath, "utf8"),
+        service: readFileSync(servicePath, "utf8")
+      });
+    }
+    return {
+      code: 0,
+      stdout: Buffer.from(command === "loginctl" ? "yes\n" : ""),
+      stderr: Buffer.alloc(0),
+      args
+    };
+  };
   try {
     const installed = await installSettingsApplier({
       repository,
@@ -946,17 +960,31 @@ test("native installer creates desired source before publishing descriptor", asy
     installedDescriptor.sources["icon-heart"] = { path: resolve(icons, "heart.svg"), serverPath: resolve(icons, "heart.svg"), kind: "svg", optional: true, apply: "rac-restart" };
     installedDescriptor.sources["icon-potato"] = { path: resolve(icons, "potato.svg"), serverPath: resolve(icons, "potato.svg"), kind: "svg", optional: true, apply: "live" };
     atomicWriteFile(installedDescriptorPath, `${JSON.stringify(installedDescriptor, null, 2)}\n`, 0o600);
-    const repaired = await installSettingsApplier({
+    const repair = {
       repository,
       kind: "systemd",
       installationId: installed.installationId,
       environmentFile: env,
       recoveryBinDirectory: resolve(repository, "bin"),
       runner
-    });
+    };
+    const repaired = await installSettingsApplier(repair);
     const persisted = JSON.parse(readFileSync(installedDescriptorPath, "utf8"));
     assert.equal(Object.keys(persisted.sources).some((id) => id.startsWith("icon-")), false);
     assert.equal(Object.keys(repaired.descriptor.sources).some((id) => id.startsWith("icon-")), false);
+    // simulate the old watcher with an already-current descriptor
+    atomicWriteFile(watcherPath, `[Path]\nDirectoryNotEmpty=${installed.controlRoot}/queued\n`);
+    reloadedUnits.length = 0;
+    await installSettingsApplier(repair);
+    assert.equal(reloadedUnits.length, 1);
+    const escapedRoot = installed.controlRoot.replace("[qa]", "\\[qa\\]");
+    assert.deepEqual(reloadedUnits[0].watcher.match(/^(?:Path\w+|DirectoryNotEmpty)=.*$/gm), [
+      `PathExistsGlob=${escapedRoot}/queued/*.json`,
+      `PathExistsGlob=${escapedRoot}/claimed/*.json`,
+      `PathChanged=${installed.controlRoot}/queued`,
+      `PathChanged=${installed.controlRoot}/claimed`
+    ]);
+    assert.ok(reloadedUnits[0].service.includes(` --control-root ${installed.controlRoot}\n`));
   } finally {
     if (previousStateHome === undefined) delete process.env.XDG_STATE_HOME;
     else process.env.XDG_STATE_HOME = previousStateHome;

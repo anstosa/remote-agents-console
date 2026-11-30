@@ -568,15 +568,31 @@ function readFileMode(path) {
 function renderApplierUnits({ repository, controlRoot, node }) {
   const unitDirectory = resolve(process.env.XDG_CONFIG_HOME || resolve(homedir(), ".config"), "systemd/user");
   mkdirSync(unitDirectory, { recursive: true, mode: 0o700 });
-  const replacements = {
+  // escape only the literal prefix for the existence probe
+  const watchRoot = controlRoot.replaceAll("%", "%%");
+  const watchGlobRoot = watchRoot.replace(/[\\*?[\]{}]/gu, "\\$&");
+  // add literal event watches only where escaped globs cannot watch arrivals
+  const watchDirectoryChanges = watchGlobRoot === watchRoot ? "" : `PathChanged=${watchRoot}/queued\nPathChanged=${watchRoot}/claimed`;
+  const serviceReplacements = {
     "@REPOSITORY@": repository,
     "@CONTROL_ROOT@": controlRoot,
     "@NODE@": node
   };
+  const watcherReplacements = {
+    "@WATCH_GLOB_ROOT@": watchGlobRoot,
+    "@WATCH_DIRECTORY_CHANGES@": watchDirectoryChanges
+  };
+  // publish both fixed units before activation
   for (const name of ["remote-agent-settings-apply.path", "remote-agent-settings-apply.service"]) {
     let template = readFileSync(resolve(repository, "systemd", `${name}.in`), "utf8");
-    for (const [token, value] of Object.entries(replacements)) {
-      template = template.replaceAll(token, value);
+    // expand watcher tokens without rescanning literal paths
+    if (name.endsWith(".path")) {
+      template = template.replace(/@WATCH_(?:GLOB_ROOT|DIRECTORY_CHANGES)@/gu, (token) => watcherReplacements[token]);
+    } else {
+      // preserve the exact service render recognized by checkout handover
+      for (const [token, value] of Object.entries(serviceReplacements)) {
+        template = template.replaceAll(token, value);
+      }
     }
     atomicWriteFile(resolve(unitDirectory, name), template, 0o600);
   }
