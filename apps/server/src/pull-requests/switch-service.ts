@@ -571,7 +571,7 @@ export class PullRequestSwitchService {
   // the pull request of the branch checked out at one folder, refreshed when over a minute old
   async pullRequestAt(checkout: string, branch: string): Promise<PullRequestSummary | undefined> {
     const repository = await this.github.repositoryAt(checkout);
-    return repository === undefined ? undefined : (await this.github.branch(repository, branch, undefined, { wait: true })).pullRequest;
+    return repository === undefined ? undefined : (await this.github.branch(repository, branch, undefined, { wait: true, includeUpstream: true })).pullRequest;
   }
 
   async switch(worktreeId: string, number: number, context?: GithubPullMutationContext): Promise<BranchSwitchResult> {

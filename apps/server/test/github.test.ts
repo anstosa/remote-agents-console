@@ -328,6 +328,52 @@ describe('a repository\'s open pull requests and issues', () => {
 });
 
 describe('a branch\'s pull request summary', () => {
+  it('polls for the fork branch in its verified parent and keeps the match after a merge prunes the branch', async () => {
+    let state: 'OPEN' | 'MERGED' = 'OPEN';
+    const { service, calls, timers, clock } = polled(() => ({
+      'octo/repo': { forkOf: 'base/project', pulls: [{ number: 7, branch: 'other-patch', state: 'MERGED' }] },
+      'base/project': { pulls: [
+        { number: 7, branch: 'patch', head: 'Octo/Repo', state, draft: true, checks: 'FAILURE' },
+        { number: 8, branch: 'patch', head: 'octo/unrelated' },
+        { number: 9, branch: 'patch' }
+      ] }
+    }));
+    const options = { includeUpstream: true };
+    await service.repositoryParent(octo);
+    await service.branch(octo, 'patch', true, options);
+    service.watch();
+    await timers.fire();
+
+    expect(calls.slice(1).map(asked)).toEqual([{ repositories: ['octo/repo', 'base/project'], lists: 2, branches: ['patch', 'patch'] }]);
+    await expect(service.branch(octo, 'patch', true, options)).resolves.toMatchObject({
+      pullRequest: { number: 7, repository: 'base/project', url: 'https://github.com/base/project/pull/7', status: 'draft', checks: 'failed' }
+    });
+    state = 'MERGED';
+    clock.now = 60_000;
+    await service.branch(octo, 'patch', false, options);
+    await timers.fire();
+    await expect(service.branch(octo, 'patch', false, options)).resolves.toMatchObject({ pullRequest: { number: 7, repository: 'base/project', status: 'merged' } });
+    expect(asked(calls.at(-1)!).branches).toEqual(['patch']);
+  });
+
+  it('does not confuse same-name heads or same-number PRs on a waiting upstream lookup', async () => {
+    const { service } = polled({
+      'octo/repo': { forkOf: 'base/project', pulls: [{ number: 7, title: 'Origin PR', branch: 'separate' }] },
+      'base/project': { pulls: [
+        { number: 7, title: 'Upstream PR', branch: 'patch', head: 'octo/repo' },
+        { number: 8, branch: 'other', head: 'octo/another-fork' }
+      ] },
+      'unrelated/project': { pulls: [{ number: 7, branch: 'patch', head: 'octo/repo' }] }
+    });
+    const options = { includeUpstream: true, wait: true };
+
+    await expect(service.branch(octo, 'patch', undefined, options)).resolves.toMatchObject({ pullRequest: { number: 7, repository: 'base/project', title: 'Upstream PR' } });
+    await expect(service.branch(octo, 'other', true, options)).resolves.not.toHaveProperty('pullRequest');
+    await expect(service.branch(octo, 'separate', true, options)).resolves.toMatchObject({ pullRequest: { number: 7, title: 'Origin PR' } });
+    await expect(service.branch(octo, `rac/pr/base/project/7/${sha('a').slice(0, 12)}`, false, options)).resolves.toMatchObject({ pullRequest: { number: 7, repository: 'base/project' } });
+    await expect(service.branch(octo, `rac/pr/unrelated/project/7/${sha('a').slice(0, 12)}`, false, options)).resolves.not.toHaveProperty('pullRequest');
+  });
+
   it('never asks GitHub for a read that does not wait, however old its data', async () => {
     const { service, calls, clock } = polled({ 'octo/repo': {} });
     await expect(service.branch(octo, 'feature', true)).resolves.toEqual({});

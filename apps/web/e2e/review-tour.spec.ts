@@ -2484,6 +2484,24 @@ test('shows the pull request description on an All PR tour overview', async ({ p
   await expect(working.dialog.locator('.review-tour-pr-description')).toHaveCount(0);
 });
 
+// upstream PR numbers are not interchangeable with the fork's own PR numbers
+test('reads an upstream PR description without offering origin-only draft posting', async ({ page }) => {
+  const repository = 'upstream/repo';
+  const pullRequest = { ...openPullRequest, repository, url: `https://github.com/${repository}/pull/123` };
+  const detail = { pullRequest: { description: { author: 'octocat', body: 'The upstream description.', url: pullRequest.url } } };
+  const described = page.waitForRequest(request => new URL(request.url()).pathname === '/api/projects/repo/github/pulls/123');
+  const { dialog } = await openPostTour(page, { pullRequest, detail, start: false });
+
+  expect(new URL((await described).url()).searchParams.get('repository')).toBe(repository);
+  await expect(dialog.locator('.review-tour-pr-description')).toContainText('The upstream description.');
+  await dialog.getByRole('button', { name: 'Start tour' }).click();
+  await dialog.getByLabel('Feedback for this change').fill('Route reads well.');
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Review summary' }).click();
+  await expect(dialog.getByRole('button', { name: 'Send change request' })).toBeVisible();
+  await expect(dialog.getByRole('button', { name: 'Post to PR #123' })).toHaveCount(0);
+});
+
 test('offers Post to PR on an All PR tour only for a branch with an open or draft pull request', async ({ page }) => {
   for (const [options, offered] of [[{ pullRequest: null }, false], [{ scope: 'working' as const }, false], [{ pullRequest: { ...openPullRequest, status: 'merged' } }, false], [{ pullRequest: { ...openPullRequest, status: 'draft' } }, true]] as const) {
     await page.unrouteAll({ behavior: 'ignoreErrors' });

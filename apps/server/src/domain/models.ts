@@ -22,7 +22,8 @@ export type Pane = { paneId: string; sessionId: string; sessionName?: string; wi
 export type PaneListingSnapshot = { status: 'available'; panes: readonly Pane[] } | { status: 'unavailable' };
 export type PullRequestIssues = { mergeConflicts?: boolean; failingChecks?: boolean; unresolvedComments?: boolean };
 export type PullRequestCheckStatus = 'passed' | 'pending' | 'failed';
-export type PullRequestSummary = { number: number; title: string; status: 'draft' | 'open' | 'merged'; url: string; baseBranch?: string; checks?: PullRequestCheckStatus; issues?: PullRequestIssues; unresolvedThreads?: number };
+// repository names the base when it differs from the checkout origin
+export type PullRequestSummary = { number: number; title: string; status: 'draft' | 'open' | 'merged'; url: string; repository?: string; baseBranch?: string; checks?: PullRequestCheckStatus; issues?: PullRequestIssues; unresolvedThreads?: number };
 // One comment on a Pull request as the console reads it from GitHub; `bot` is a GitHub App author,
 // `mine` the viewer, `editedBy` whoever other than its author edited it last, and a `pending` one
 // (a Review thread's only) sits in the viewer's unsubmitted Draft review
