@@ -120,6 +120,15 @@ last-known-healthy recovery used by the host recovery command. Recovery retains
 the saved settings so they can be corrected and retried. Cloudflare-only
 operations do not arm the RAC watchdog.
 
+To refresh an existing host settings watcher, first update the deployed checkout
+to a revision containing the watcher fix. If the console updater is blocked,
+fast-forward from the host with `git pull --ff-only`. Then run
+`scripts/install-settings-applier.sh compose` from that checkout, or use
+`scripts/install-settings-applier.sh systemd` for a native installation. Run
+as the original service user with the same `XDG_STATE_HOME` and
+`XDG_CONFIG_HOME` settings used for installation. Rebuilding the console
+container alone does not refresh the host unit.
+
 ### Add Cloudflare remote access from Settings
 
 Start RAC locally first, then open **Settings → Cloudflare**. Token onboarding is
