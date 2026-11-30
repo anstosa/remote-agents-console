@@ -10988,6 +10988,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const [cleanupError, setCleanupError] = useState('');
   const cleanupTriggerRef = useRef<HTMLButtonElement | null>(null);
   const cleanupDialogRef = useRef<HTMLDivElement | null>(null);
+  const cleanupBackdropPressed = useRef(false);
   // focus the dialog before the next keyboard gesture
   useLayoutEffect(() => {
     if (cleanupOpen) cleanupDialogRef.current?.focus({ preventScroll: true });
@@ -11311,6 +11312,21 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     void dismissNotification('runtime-cleanup');
     window.requestAnimationFrame(() => cleanupTriggerRef.current?.focus());
   }, []);
+  // record only a primary press on the idle backdrop
+  const startCleanupBackdropPress = (event: React.PointerEvent<HTMLDivElement>) => {
+    cleanupBackdropPressed.current = event.isPrimary && event.button === 0 && !cleanupLoading && event.target === event.currentTarget;
+  };
+  // discard interrupted gestures
+  const cancelCleanupBackdropPress = () => { cleanupBackdropPressed.current = false; };
+  // use the release location because click targets can be retargeted to a common ancestor
+  const clickCleanupBackdrop = (event: React.MouseEvent<HTMLDivElement>) => {
+    const pressed = cleanupBackdropPressed.current;
+    cancelCleanupBackdropPress();
+    const backdrop = event.currentTarget;
+    // keep cross-boundary gestures and pending cleanup inside the dialog
+    if (pressed && !cleanupLoading && event.target === backdrop
+      && backdrop.ownerDocument.elementFromPoint(event.clientX, event.clientY) === backdrop) closeCleanup();
+  };
   // refresh suggestions without replacing manual checkbox choices
   const openCleanup = useCallback(async () => {
     setCleanupOpen(true);
@@ -12320,7 +12336,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     'merged-branch': 'Merged branch',
     'closed-pr-branch': 'Closed PR branch'
   };
-  const cleanupDialog = !cleanupOpen ? null : createPortal(<div ref={cleanupDialogRef} tabIndex={-1} className="dialog cleanup-dialog" role="dialog" aria-modal="true" aria-labelledby="cleanup-title"><div><header className="cleanup-header"><div><h2 id="cleanup-title">Cleanup</h2><p>Select items to clean up. Unchecked items stay in this list.</p></div><button className="cleanup-close" type="button" aria-label="Close cleanup" disabled={cleanupLoading} onClick={closeCleanup}><PanelIcon path={panelIcons.close} /></button></header>{cleanupLoading && cleanupKind === 'loading' ? <CleanupSkeletons /> : cleanupTargets.length === 0 ? cleanupError ? null : <p className="cleanup-empty">No cleanup targets remain.</p> : <fieldset className="cleanup-targets" disabled={cleanupLoading}><legend className="sr-only">Cleanup targets</legend>{cleanupTargets.map(target => <label key={target.id} className="cleanup-target"><input type="checkbox" checked={cleanupChecked.has(target.id)} onChange={event => { /* persist only an explicit checkbox choice */ changeCleanupChoice(target.id, event.target.checked); }} /><span><strong><small>{cleanupKindLabel[target.kind]}</small>{target.label}</strong><span>{target.detail}</span></span></label>)}</fieldset>}{cleanupPreferenceWarning && <p className="cleanup-error" role="alert">{cleanupPreferenceWarning}</p>}{cleanupError && <p className="cleanup-error" role="alert">{cleanupError}</p>}<footer className="cleanup-actions"><span>{cleanupLoading && cleanupKind === 'loading' ? <Skeleton style={{ width: '7rem' }} /> : cleanupTargets.length === 0 ? 'Nothing selected' : `${cleanupChecked.size} of ${cleanupTargets.length} selected`}</span><button type="button" className={cleanupLoading && cleanupKind === 'working' ? 'progress-border progress-red' : undefined} aria-busy={cleanupLoading || undefined} disabled={cleanupLoading || cleanupChecked.size === 0 || cleanupError === 'Unable to load cleanup targets.'} onClick={() => void resolveCleanup()}><ProgressRing busy={cleanupLoading && cleanupKind === 'working'} />{cleanupLoading && cleanupKind === 'working' ? 'Working…' : 'Cleanup'}</button></footer></div></div>, document.body);
+  const cleanupDialog = !cleanupOpen ? null : createPortal(<div ref={cleanupDialogRef} tabIndex={-1} className="dialog cleanup-dialog" role="dialog" aria-modal="true" aria-labelledby="cleanup-title" onPointerDownCapture={startCleanupBackdropPress} onPointerCancelCapture={cancelCleanupBackdropPress} onClick={clickCleanupBackdrop}><div><header className="cleanup-header"><div><h2 id="cleanup-title">Cleanup</h2><p>Select items to clean up. Unchecked items stay in this list.</p></div><button className="cleanup-close" type="button" aria-label="Close cleanup" disabled={cleanupLoading} onClick={closeCleanup}><PanelIcon path={panelIcons.close} /></button></header>{cleanupLoading && cleanupKind === 'loading' ? <CleanupSkeletons /> : cleanupTargets.length === 0 ? cleanupError ? null : <p className="cleanup-empty">No cleanup targets remain.</p> : <fieldset className="cleanup-targets" disabled={cleanupLoading}><legend className="sr-only">Cleanup targets</legend>{cleanupTargets.map(target => <label key={target.id} className="cleanup-target"><input type="checkbox" checked={cleanupChecked.has(target.id)} onChange={event => { /* persist only an explicit checkbox choice */ changeCleanupChoice(target.id, event.target.checked); }} /><span><strong><small>{cleanupKindLabel[target.kind]}</small>{target.label}</strong><span>{target.detail}</span></span></label>)}</fieldset>}{cleanupPreferenceWarning && <p className="cleanup-error" role="alert">{cleanupPreferenceWarning}</p>}{cleanupError && <p className="cleanup-error" role="alert">{cleanupError}</p>}<footer className="cleanup-actions"><span>{cleanupLoading && cleanupKind === 'loading' ? <Skeleton style={{ width: '7rem' }} /> : cleanupTargets.length === 0 ? 'Nothing selected' : `${cleanupChecked.size} of ${cleanupTargets.length} selected`}</span><button type="button" className={cleanupLoading && cleanupKind === 'working' ? 'progress-border progress-red' : undefined} aria-busy={cleanupLoading || undefined} disabled={cleanupLoading || cleanupChecked.size === 0 || cleanupError === 'Unable to load cleanup targets.'} onClick={() => void resolveCleanup()}><ProgressRing busy={cleanupLoading && cleanupKind === 'working'} />{cleanupLoading && cleanupKind === 'working' ? 'Working…' : 'Cleanup'}</button></footer></div></div>, document.body);
   // the Agent the active tab's switcher shows
   const agent = currentAgentOf(item);
   const activeWorktreeId = item?.worktree?.id ?? agent?.worktreeId;

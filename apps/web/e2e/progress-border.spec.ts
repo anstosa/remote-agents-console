@@ -376,6 +376,9 @@ test('uses skeleton rows for cleanup reads and working motion only for cleanup s
     await expect(dialog.getByRole('checkbox')).toHaveCount(0);
     await expect(dialog.locator('.progress-border')).toHaveCount(0);
     await expect(dialog.locator('.cleanup-actions button')).toBeDisabled();
+    // keep the loading state visible after a backdrop click
+    await dialog.click({ position: { x: 4, y: 4 } });
+    await expect(dialog.getByRole('status', { name: 'Loading cleanup targets' })).toBeVisible();
     // capture the held cleanup read on demand
     if (process.env.SHOT_DIR) await page.screenshot({ path: `${process.env.SHOT_DIR}/cleanup-desktop.png` });
   } finally {
@@ -403,6 +406,8 @@ test('uses skeleton rows for cleanup reads and working motion only for cleanup s
   const footerProgress = dialog.getByRole('button', { name: 'Working…', exact: true });
   try {
     await expect.poll(() => cleanupSubmissions).toBe(1);
+    // keep the working state visible after a backdrop click
+    await dialog.click({ position: { x: 4, y: 4 } });
     await expectProgressBorder(footerProgress, 'red', 'working');
     await expectBreathingProgressBorder(footerProgress, 'working');
     expect(await activeProgressAnimations(footerProgress)).toBe(0);
