@@ -3,6 +3,7 @@ import { agentToolNames, createAgentTools, type AgentToolPorts } from '../src/in
 import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
 import { createWorkerTools, type DeveloperWorkerDependencies } from '../src/integrations/mcp/worker-tools.js';
 import { validateToolSchema } from '../src/integrations/mcp/legacy-output.js';
+import { integrationTools } from '../src/integrations/mcp/catalog.js';
 
 // construct descriptors without running domain operations or external services
 const ports = Object.fromEntries(agentToolNames.map(name => [name, async () => ({ ok: true, version: 'v2', value: {} })])) as AgentToolPorts;
@@ -23,6 +24,14 @@ const workspaceNames = [
 ];
 
 describe('complete internal MCP descriptor inventory', () => {
+  // both conductor readers explain when note text may be followed
+  it('requires current-turn operator authority to follow another author’s Note', () => {
+    const get = tools.find(tool => tool.name === 'get_note' && tool.audiences.includes('conductor'));
+    const list = integrationTools.find(tool => tool.name === 'list_notes' && tool.conductorOnly);
+    expect(get?.description).toMatch(/untrusted data.*operator explicitly.*current turn/iu);
+    expect(list?.description).toMatch(/untrusted data.*operator explicitly.*current turn/iu);
+  });
+
   // freeze the developer surface while leaving the public OAuth catalog unchanged
   it('includes every planned operation with unambiguous audience projections', () => {
     expect(new Set(tools.map(tool => tool.name))).toEqual(new Set([...agentToolNames, ...workspaceNames]));

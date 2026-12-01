@@ -110,6 +110,36 @@ describe('workspace MCP contracts', () => {
 });
 
 describe('workspace MCP bounded reads', () => {
+  // preserve the realtime worktree scope while redacting full note reads
+  it('redacts operator Note text and refuses directory Places for Realtime', async () => {
+    const worktree = { id: 'project-a:/repo', projectId: 'project-a', label: 'Repo', identity: '/repo' };
+    const directory = { id: 'project-b:/directory', projectId: 'project-b', label: 'Directory', home: '/directory' };
+    const note = { id: 'operator-note', text: 'API_KEY=x\n'.repeat(2_000) };
+    const tools = createWorkspaceTools({
+      // only the real worktree may back a realtime note call
+      resolveWorktree: async (id: string) => id === worktree.id ? worktree : undefined,
+      resolvePlace: async () => directory,
+      noteKey: async () => 'note-key',
+      notes: { resolve: async () => ({ key: 'note-key', note }), list: async () => [note] }
+    } as unknown as WorkspaceToolsDependencies);
+    const principal = { authentication: 'realtime' as const, subjectId: 'davo', audience: 'realtime', scopes: ['logs:read' as const] };
+    const get = tools.find(tool => tool.name === 'get_note')!;
+    const list = tools.find(tool => tool.name === 'list_notes')!;
+    const listed = await list.execute({ worktree_id: worktree.id }, principal);
+    expect(listed).toMatchObject({ ok: true, value: { notes: [{ id: note.id, mine: true }] } });
+    const result = await get.execute({ worktree_id: worktree.id, note_id: note.id }, principal);
+    expect(result).toMatchObject({ ok: true, value: { mine: true, note: { id: note.id } } });
+    // validate the published shape including the post-redaction size cap
+    if (!result.ok) throw new Error('expected a visible worktree note');
+    const { text } = (result.value as { note: { text: string } }).note;
+    expect(text).toContain('API_KEY=[REDACTED]');
+    expect(text).not.toContain('API_KEY=x');
+    expect(text).toContain('[Note text truncated after redaction]');
+    expect(get.output?.safeParse(result.value).success).toBe(true);
+    expect(await get.execute({ worktree_id: directory.id, note_id: note.id }, principal)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(await list.execute({ worktree_id: directory.id }, principal)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+  });
+
   // page Note attachments before issuing short-lived capabilities
   it('binds attachment cursors and mints capabilities only for returned rows', async () => {
     let now = 1_000;
@@ -117,7 +147,8 @@ describe('workspace MCP bounded reads', () => {
     const attachments = Array.from({ length: 4 }, (_value, index) => ({ name: `attachment-${index}.txt`, data: 'YQ==' }));
     const tools = createWorkspaceTools({
       now: () => now,
-      resolveWorktree: async worktreeId => ({ id: worktreeId, projectId: 'project-a', label: 'Worktree' }),
+      // resolve the attachment's workspace independently of git
+      resolvePlace: async (id: string) => ({ id, projectId: 'project-a', label: 'Workspace', home: '/place' }),
       noteKey: async () => 'note-key',
       notes: {
         // resolve every bounded fixture Note
@@ -153,7 +184,8 @@ describe('workspace MCP bounded reads', () => {
     const options = Array.from({ length: 100 }, (_value, index) => ({ target: { worktreeId: `${String(index).padStart(3, '0')}-${'w'.repeat(236)}` }, label: 'l'.repeat(240), available: false, reason: 'r'.repeat(240) }));
     const tools = createWorkspaceTools({
       now: () => 1_000,
-      resolveWorktree: async worktreeId => ({ id: worktreeId, projectId: 'project-a', label: 'Worktree' }),
+      // resolve the note's workspace independently of git
+      resolvePlace: async (id: string) => ({ id, projectId: 'project-a', label: 'Workspace', home: '/place' }),
       noteKey: async () => 'note-key',
       notes: { resolve: async (_key: string, noteId: string) => ({ key: 'note-key', note: { id: noteId, text: '' } }) },
       scheduleTargets: async () => options

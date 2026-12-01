@@ -2871,17 +2871,73 @@ describe('the Conductor\'s dispatches', () => {
     expect(reports()[1]).toContain(`The review you started for Agent ${target} failed (generation_failed).`);
     await app.close();
   });
-  it('writes, schedules and deletes Notes in its own directory Project, named by its placeId', async () => {
+  // use the same directory place for legacy and rich note tools
+  it('reads, writes, schedules, runs and deletes its Notes in its own directory Project', async () => {
     const fake = fakeAgent();
-    const { app, conductor, call, dashboardAgent } = await conducting(fake);
+    const { app, conductor, call, dashboardAgent, queued, tick } = await conducting(fake);
     const place = (await dashboardAgent(conductor)).placeId as string;
     const created = await call('create_note', { worktree_id: place, title: 'Plan', text: 'Check CI' });
     expect(created).toMatchObject({ ok: true, data: { note_id: expect.any(String) } });
     const id = created.data.note_id as string;
     expect((await call('list_notes', { worktree_id: place }, false)).data.notes).toEqual(expect.arrayContaining([expect.objectContaining({ id, title: 'Plan', text: 'Check CI', mine: true })]));
+    expect(await call('get_note', { worktree_id: place, note_id: id }, false)).toMatchObject({ ok: true, data: { note: { id, text: 'Check CI' }, mine: true } });
     expect(await call('update_note', { worktree_id: place, note_id: id, text: 'Check CI twice' })).toMatchObject({ ok: true });
     expect(await call('schedule_note', { worktree_id: place, note_id: id, cron: '0 9 * * *', enabled: false })).toMatchObject({ ok: true });
+    // queue the run behind the turn that requested it
+    fake.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+    await tick();
+    expect(await call('run_note_now', { worktree_id: place, note_id: id, target: { kind: 'conductor' } })).toMatchObject({ ok: true, data: { run_id: conductor, state: 'running' } });
+    expect(fake.delivered).toEqual([]);
+    expect(await queued(conductor)).toEqual([expect.objectContaining({ label: 'run', text: expect.stringMatching(/^\[RAC run\][^\n]*Plan[^\n]*\n\nCheck CI twice$/u) })]);
     expect(await call('delete_note', { worktree_id: place, note_id: id })).toMatchObject({ ok: true });
+    await app.close();
+  });
+  // preserve readable locked notes without granting ownership or cross-workspace access
+  it('reads a locked operator Note without granting Conductor change or run access', async () => {
+    const fake = fakeAgent();
+    const { app, headers, conductor, call, dashboardAgent } = await conducting(fake);
+    const place = (await dashboardAgent(conductor)).placeId as string;
+    const url = `/api/worktrees/${encodeURIComponent(place)}/notes`;
+    const body = 'Check the queue\n' + 'x'.repeat(19_000);
+    const text = `${body}\nAPI_KEY=test-secret-value`;
+    const created = await app.inject({ method: 'POST', url, headers, payload: { title: 'Daily Briefing', text } });
+    expect(created.statusCode).toBe(201);
+    const noteId = created.json().id as string;
+    expect((await app.inject({ method: 'PUT', url: `${url}/${noteId}/lock`, headers, payload: { locked: true } })).statusCode).toBe(200);
+
+    const locator = { worktree_id: place, note_id: noteId };
+    expect(await call('get_note', locator, false)).toMatchObject({ ok: true, data: { note: { id: noteId, text: `${body}\nAPI_KEY=[REDACTED]`, locked: true }, mine: false } });
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects.find((project: { id: string }) => project.id !== 'home').worktrees[0].id as string;
+    expect(await call('get_note', { ...locator, worktree_id: worktree }, false)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(await call('get_note', { ...locator, worktree_id: 'proj:elsewhere' }, false)).toMatchObject({ ok: false, error: { code: 'not_found' } });
+    expect(await call('remove_note_schedule', locator)).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await call('run_note_now', { ...locator, target: { kind: 'conductor' } })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(fake.delivered).toEqual([]);
+    expect((await app.inject({ method: 'GET', url, headers })).json().notes).toEqual([expect.objectContaining({ id: noteId, locked: true, text })]);
+    await app.close();
+  });
+  // simulate the operator claiming a note after the initial read
+  it('refuses Run now if the operator claims the Note before dispatch', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rac-note-claim-'));
+    dirs.push(dir);
+    const notes = new WorktreeNoteService(join(dir, 'notes.json'));
+    const fake = fakeAgent();
+    const { app, headers, conductor, call, dashboardAgent, queued } = await conducting(fake, { deps: { notes } });
+    const place = (await dashboardAgent(conductor)).placeId as string;
+    const noteId = (await call('create_note', { worktree_id: place, title: 'Plan', text: 'Check CI' })).data.note_id as string;
+    const resolve = notes.resolve.bind(notes);
+    // return the old snapshot only after the browser claim commits
+    vi.spyOn(notes, 'resolve').mockImplementationOnce(async (key, id) => {
+      const snapshot = await resolve(key, id);
+      expect(snapshot?.note.source).toBe('conductor');
+      const claimed = await app.inject({ method: 'PUT', url: `/api/worktrees/${encodeURIComponent(place)}/notes/${noteId}/lock`, headers, payload: { locked: true } });
+      expect(claimed.statusCode).toBe(200);
+      return snapshot;
+    });
+
+    expect(await call('run_note_now', { worktree_id: place, note_id: noteId, target: { kind: 'conductor' } })).toMatchObject({ ok: false, error: { code: 'forbidden' } });
+    expect(await queued(conductor)).toEqual([]);
+    expect(fake.delivered).toEqual([]);
     await app.close();
   });
   it('writes Notes in its scope, edits and deletes only its own, and one the operator saves becomes the operator\'s', async () => {

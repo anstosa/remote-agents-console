@@ -5551,17 +5551,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       },
       github,
       notes,
-      noteKey: worktree => placeSaveKey(worktree.id),
+      noteKey: placeSaveKey,
       // C schedules can target only the configured Conductor; D uses configured operator targets
-      scheduleTargets: async (_worktree, principal) => principal.authentication === 'conductor'
+      scheduleTargets: async (_place, principal) => principal.authentication === 'conductor'
         ? [{ target: { conductor: true }, label: 'Conductor', available: config.conductor !== undefined }]
         : [...discovery.worktreesNow().filter(worktree => worktree.available && config.projects.some(project => project.id === worktree.projectId)).map(worktree => ({ target: { worktreeId: worktree.id }, label: worktree.label, available: true })), ...config.projects.filter(project => project.mode === 'directory' && project.available).map(project => ({ target: { projectId: project.id }, label: project.label, available: true })), { target: { scratch: true }, label: 'Scratch', available: true }, ...(config.conductor === undefined ? [] : [{ target: { conductor: true as const }, label: 'Conductor', available: true }])],
       previewSchedule: async cron => (previewRuns(cron, new Date(), 3) ?? []).map(date => date.toISOString()),
       // existing schedule validation retains kinds, models, cron and target policy
-      buildSchedule: async (_worktree, note, input, principal) => buildSchedule({ ...input, kind: 'conductor' in input.target ? config.conductor?.kind : note.schedule?.kind ?? config.defaultAgent ?? 'codex', ...(note.schedule?.model === undefined ? {} : { model: note.schedule.model }), ...(note.schedule?.effort === undefined ? {} : { effort: note.schedule.effort }) }),
+      buildSchedule: async (note, input) => buildSchedule({ ...input, kind: 'conductor' in input.target ? config.conductor?.kind : note.schedule?.kind ?? config.defaultAgent ?? 'codex', ...(note.schedule?.model === undefined ? {} : { model: note.schedule.model }), ...(note.schedule?.effort === undefined ? {} : { effort: note.schedule.effort }) }),
       // Run now uses the same per-Note concurrency and deletion lock as scheduled runs
-      runNoteNow: async (worktree, note, target) => {
-        const key = await placeSaveKey(worktree.id);
+      runNoteNow: async (place, note, target, principal) => {
+        const key = await placeSaveKey(place.id);
         // absent save roots cannot dispatch a Note
         if (key === undefined) return { runId: randomBytes(18).toString('base64url'), state: 'failed' };
         const resolved = await notes.resolve(key, note.id);
@@ -5575,6 +5575,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
           const latest = await notes.resolve(key, note.id);
           // reload the Note after claiming its run slot
           if (latest === undefined) return { runId: randomBytes(18).toString('base64url'), state: 'failed' };
+          // authorize the exact snapshot that will be dispatched
+          if (principal.authentication === 'conductor' && latest.note.source !== 'conductor') return 'forbidden';
           const outcome = 'conductor' in target ? await runForConductor(latest.note) : await runOnce({ text: latest.note.text, attachments: latest.note.attachments ?? [], kind: latest.note.schedule?.kind ?? config.defaultAgent, target });
           return { runId: 'agentId' in outcome && outcome.agentId !== undefined ? outcome.agentId : randomBytes(18).toString('base64url'), state: outcome.status === 'delivered' ? 'running' : outcome.status };
         } finally { scheduleRunsInFlight.delete(flight); }
