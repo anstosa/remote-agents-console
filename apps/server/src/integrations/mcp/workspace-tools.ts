@@ -1,7 +1,7 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import type { IntegrationPrincipal, IntegrationScope } from '../auth/index.js';
-import { redactIntegrationText } from '../text.js';
+import { noteTextAuthority, redactIntegrationText } from '../text.js';
 import type { GithubService } from '../../github/service.js';
 import { githubRepository, type GithubRepository } from '../../github/github.js';
 import type { HostFilesOwnerContext, HostFilesPlace, OperationResult } from '../../host-files/contracts.js';
@@ -20,6 +20,7 @@ import { declaredProcesses } from '../../domain/stack-processes.js';
 import type { PullRequestSwitchService } from '../../pull-requests/switch-service.js';
 import type { WorktreeManagementService } from '../../worktrees/management.js';
 import type { Worktree } from '../../domain/models.js';
+import { worktreePlace } from '../../places/places.js';
 import type { DavoWatchOwner, Watches } from '../../watches/service.js';
 import { developerFailure, developerIdSchema, developerIdentifier, developerPageProperties, developerPageShape, developerRequestId, developerRequestSchema, developerSuccess, developerTool, type DeveloperResult, type DeveloperTool } from './developer-tool.js';
 import { legacyOutput } from './legacy-output.js';
@@ -49,11 +50,12 @@ export type WorkspaceToolsDependencies = {
   pruneFacts: (projectId: string) => Promise<{ ids: string[]; blockers: string[] }>;
   github: GithubService;
   notes: WorktreeNoteService;
-  noteKey: (worktree: Worktree) => Promise<string | undefined>;
-  scheduleTargets: (worktree: Worktree, principal: IntegrationPrincipal) => Promise<ScheduleTargetOption[]>;
+  // resolve notes at the same place identity as the legacy list
+  noteKey: (placeId: string) => Promise<string | undefined>;
+  scheduleTargets: (place: WorkspacePlace, principal: IntegrationPrincipal) => Promise<ScheduleTargetOption[]>;
   previewSchedule: (cron: string, target: ScheduleTarget) => Promise<string[]>;
-  buildSchedule: (worktree: Worktree, note: WorktreeNote, input: { cron: string; enabled: boolean; target: ScheduleTarget }, principal: IntegrationPrincipal) => Promise<Schedule | string>;
-  runNoteNow: (worktree: Worktree, note: WorktreeNote, target: ScheduleTarget, principal: IntegrationPrincipal) => Promise<{ runId: string; state: 'launched' | 'running' | 'skipped' | 'failed' }>;
+  buildSchedule: (note: WorktreeNote, input: { cron: string; enabled: boolean; target: ScheduleTarget }) => Promise<Schedule | string>;
+  runNoteNow: (place: WorkspacePlace, note: WorktreeNote, target: ScheduleTarget, principal: IntegrationPrincipal) => Promise<{ runId: string; state: 'launched' | 'running' | 'skipped' | 'failed' } | 'forbidden'>;
   buttons: ButtonActionService;
   buttonCatalog: ConfiguredButtonCatalog;
   canInvokeActionTarget: (target: AgentTarget, principal: IntegrationPrincipal) => Promise<boolean>;
@@ -66,6 +68,7 @@ const repository = z.string().min(3).max(300).regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-
 const branch = z.string().min(1).max(255).refine(value => !value.includes('\0'));
 const request = { request_id: developerRequestId };
 const idJson = developerIdSchema;
+const maxNoteTextLength = 30_000;
 const opaqueJson = { type: 'string', minLength: 20, maxLength: 16_384 };
 // reserve the largest permitted capability in attachment page accounting
 const attachmentCapabilityBudget = 'x'.repeat(16_384);
@@ -416,10 +419,13 @@ function registerNotes(ctx: RegistryContext): void {
   const target = scheduleTargetSchema();
   const targetJson = scheduleTargetJson();
   const noteInput = { worktree_id: developerIdentifier, note_id: developerIdentifier };
-  const noteProperties = { worktree_id: idJson, note_id: idJson };
-  read({ name: 'get_note', title: 'Get Note', description: 'Read one visible Note without attachment bodies.', scopes: scopes('logs:read'), schema: z.object(noteInput).strict(), inputSchema: objectSchema(noteProperties, ['worktree_id', 'note_id']), output: z.object({ note: noteOutput.output, mine: z.boolean() }).strict(), dataSchema: objectSchema({ note: noteOutput.dataSchema, mine: { type: 'boolean' } }, ['note', 'mine']), execute: async (value, principal) => {
+  const noteProperties = { worktree_id: { ...idJson, description: 'Exact Worktree ID. Conductor may also use a non-Worktree Place ID from list_agents (placeId).' }, note_id: idJson };
+  // keep single-note reads aligned with each audience's listing
+  read({ name: 'get_note', title: 'Get Note', description: `Read one visible Note without attachment bodies. ${noteTextAuthority}`, scopes: scopes('logs:read'), schema: z.object(noteInput).strict(), inputSchema: objectSchema(noteProperties, ['worktree_id', 'note_id']), output: z.object({ note: noteOutput.output, mine: z.boolean() }).strict(), dataSchema: objectSchema({ note: noteOutput.dataSchema, mine: { type: 'boolean' } }, ['note', 'mine']), execute: async (value, principal) => {
     const resolved = await resolveNote(deps, value.worktree_id as string, value.note_id as string, principal);
-    return { note: noteView(resolved.note), mine: principal.authentication === 'conductor' && resolved.note.source === 'conductor' };
+    const conductor = principal.authentication === 'conductor';
+    const conductorOwned = resolved.note.source === 'conductor';
+    return { note: { ...noteView(resolved.note), text: integrationNoteText(resolved.note.text) }, mine: conductor ? conductorOwned : !conductorOwned };
   } });
   mutation({ name: 'set_note_lock', title: 'Set Note lock', description: 'Set operator deletion lock state.', scopes: scopes('notes:write'), audiences: ['realtime'], schema: z.object({ ...noteInput, locked: z.boolean() }).strict(), properties: { ...noteProperties, locked: { type: 'boolean' } }, required: ['worktree_id', 'note_id', 'locked'], output: z.object({ note: noteOutput.output }).strict(), dataSchema: objectSchema({ note: noteOutput.dataSchema }, ['note']), execute: async (value, principal) => {
     requireDavo(principal);
@@ -498,7 +504,7 @@ function registerNotes(ctx: RegistryContext): void {
   } });
   read({ name: 'list_schedule_targets', title: 'List schedule targets', description: 'List current role-filtered destinations for one Note.', scopes: scopes('status:read'), schema: z.object({ ...noteInput, ...developerPageShape }).strict(), inputSchema: objectSchema({ ...noteProperties, ...developerPageProperties }, ['worktree_id', 'note_id']), ...scheduleTargetPageOutput, execute: async (value, principal) => {
     const at = await resolveNote(deps, value.worktree_id as string, value.note_id as string, principal);
-    const options = await deps.scheduleTargets(at.worktree, principal);
+    const options = await deps.scheduleTargets(at.place, principal);
     const limit = (value.limit as number | undefined) ?? 50;
     const items = options.map(option => ({ target: scheduleTargetView(option.target), label: option.label.slice(0, 240), available: option.available, ...(option.reason === undefined ? {} : { reason: option.reason.slice(0, 240) }) }));
     const binding = { worktree_id: value.worktree_id, note_id: value.note_id };
@@ -514,8 +520,8 @@ function registerNotes(ctx: RegistryContext): void {
   mutation({ name: 'set_note_schedule', title: 'Set Note schedule', description: 'Set one validated role-owned Note schedule.', scopes: scopes('notes:write'), schema: z.object({ ...noteInput, cron: z.string().min(1).max(200), enabled: z.boolean(), target }).strict(), properties: { ...noteProperties, cron: stringJson(1, 200), enabled: { type: 'boolean' }, target: targetJson }, required: ['worktree_id', 'note_id', 'cron', 'enabled', 'target'], output: z.object({ schedule: scheduleOutput.output }).strict(), dataSchema: objectSchema({ schedule: scheduleOutput.dataSchema }, ['schedule']), execute: async (value, principal) => {
     const at = await mutableNoteAt(deps, value.worktree_id as string, value.note_id as string, principal);
     const targetValue = fromScheduleTarget(value.target);
-    await requireScheduleTarget(deps, at.worktree, targetValue, principal);
-    const schedule = await deps.buildSchedule(at.worktree, at.note, { cron: value.cron as string, enabled: value.enabled as boolean, target: targetValue }, principal);
+    await requireScheduleTarget(deps, at.place, targetValue, principal);
+    const schedule = await deps.buildSchedule(at.note, { cron: value.cron as string, enabled: value.enabled as boolean, target: targetValue });
     if (typeof schedule === 'string') throw failure('invalid_request', schedule);
     const note = await deps.notes.setSchedule(at.key, value.note_id as string, schedule, principal.authentication === 'conductor' ? 'conductor' : 'operator');
     if (note === undefined || note.schedule === undefined) throw failure('invalid_state', 'Schedule could not be set');
@@ -527,11 +533,15 @@ function registerNotes(ctx: RegistryContext): void {
     if (note === undefined) throw failure('not_found', 'Note unavailable');
     return { removed: true };
   } });
+  // retain run authorization and project the domain receipt to the wire contract
   mutation({ name: 'run_note_now', title: 'Run Note now', description: 'Launch one explicit role-allowed Note target.', scopes: scopes('notes:write'), risk: 'operational', destructive: false, openWorld: true, schema: z.object({ ...noteInput, target }).strict(), properties: { ...noteProperties, target: targetJson }, required: ['worktree_id', 'note_id', 'target'], output: z.object({ run_id: developerIdentifier, state: z.enum(['launched', 'running', 'skipped', 'failed']) }).strict(), dataSchema: objectSchema({ run_id: idJson, state: { enum: ['launched', 'running', 'skipped', 'failed'] } }, ['run_id', 'state']), execute: async (value, principal) => {
     const at = await mutableNoteAt(deps, value.worktree_id as string, value.note_id as string, principal);
     const targetValue = fromScheduleTarget(value.target);
-    await requireScheduleTarget(deps, at.worktree, targetValue, principal);
-    return await deps.runNoteNow(at.worktree, at.note, targetValue, principal);
+    await requireScheduleTarget(deps, at.place, targetValue, principal);
+    const outcome = await deps.runNoteNow(at.place, at.note, targetValue, principal);
+    // translate a claim that happened after the preflight
+    if (outcome === 'forbidden') throw failure('forbidden', 'Conductor may run only its own Notes');
+    return { run_id: outcome.runId, state: outcome.state };
   } });
 }
 
@@ -876,28 +886,36 @@ function removalBlockers(worktree: Worktree, facts: { main: boolean; locked: boo
   return blockers;
 }
 
-// resolve one Note persistence key and scoped Worktree
-async function noteAt(deps: WorkspaceToolsDependencies, worktreeId: string, principal: IntegrationPrincipal): Promise<{ worktree: Worktree; key: string }> {
-  const worktree = await requiredWorktree(deps, worktreeId, principal);
-  const key = await deps.noteKey(worktree);
+// resolve one note key only after authorizing the place
+async function noteAt(deps: WorkspaceToolsDependencies, placeId: string, principal: IntegrationPrincipal): Promise<{ place: WorkspacePlace; key: string }> {
+  // realtime retains its worktree-only note scope
+  const place = principal.authentication === 'conductor' ? await requiredPlace(deps, placeId, principal) : worktreePlace(await requiredWorktree(deps, placeId, principal));
+  const key = await deps.noteKey(place.id);
   if (key === undefined) throw failure('not_found', 'Note store unavailable');
-  return { worktree, key };
+  return { place, key };
 }
 
 // resolve one readable Note
-async function resolveNote(deps: WorkspaceToolsDependencies, worktreeId: string, noteId: string, principal: IntegrationPrincipal): Promise<{ worktree: Worktree; key: string; note: WorktreeNote }> {
-  const at = await noteAt(deps, worktreeId, principal);
+async function resolveNote(deps: WorkspaceToolsDependencies, placeId: string, noteId: string, principal: IntegrationPrincipal): Promise<{ place: WorkspacePlace; key: string; note: WorktreeNote }> {
+  const at = await noteAt(deps, placeId, principal);
   const resolved = await deps.notes.resolve(at.key, noteId);
   if (resolved === undefined) throw failure('not_found', 'Note unavailable');
   return { ...at, note: resolved.note };
 }
 
 // resolve one role-mutable Note
-async function mutableNoteAt(deps: WorkspaceToolsDependencies, worktreeId: string, noteId: string, principal: IntegrationPrincipal): Promise<{ worktree: Worktree; key: string; note: WorktreeNote }> {
-  const at = await resolveNote(deps, worktreeId, noteId, principal);
+async function mutableNoteAt(deps: WorkspaceToolsDependencies, placeId: string, noteId: string, principal: IntegrationPrincipal): Promise<{ place: WorkspacePlace; key: string; note: WorktreeNote }> {
+  const at = await resolveNote(deps, placeId, noteId, principal);
   // Conductor may mutate only Notes it created and the operator has not claimed
   if (principal.authentication === 'conductor' && at.note.source !== 'conductor') throw failure('forbidden', 'Conductor may change only its own Notes');
   return at;
+}
+
+// keep redaction expansion within the note contract
+function integrationNoteText(text: string): string {
+  const redacted = redactIntegrationText(text);
+  const omitted = '\n[Note text truncated after redaction]';
+  return redacted.length <= maxNoteTextLength ? redacted : redacted.slice(0, maxNoteTextLength - omitted.length).replace(/[\uD800-\uDBFF]$/u, '') + omitted;
 }
 
 // project one Note without stored attachment bodies
@@ -951,8 +969,8 @@ function fromScheduleTarget(value: unknown): ScheduleTarget {
 }
 
 // validate one target against current role-filtered options
-async function requireScheduleTarget(deps: WorkspaceToolsDependencies, worktree: Worktree, target: ScheduleTarget, principal: IntegrationPrincipal): Promise<void> {
-  const options = await deps.scheduleTargets(worktree, principal);
+async function requireScheduleTarget(deps: WorkspaceToolsDependencies, place: WorkspacePlace, target: ScheduleTarget, principal: IntegrationPrincipal): Promise<void> {
+  const options = await deps.scheduleTargets(place, principal);
   const serialized = JSON.stringify(scheduleTargetView(target));
   const found = options.find(option => JSON.stringify(scheduleTargetView(option.target)) === serialized);
   if (found === undefined || !found.available) throw failure('forbidden', found?.reason ?? 'Schedule target unavailable');
@@ -1156,7 +1174,7 @@ function exactScheduleOutput(): { output: z.ZodTypeAny; dataSchema: Record<strin
 // define the exact body-free Note contract
 function exactNoteOutput(): { output: z.ZodTypeAny; dataSchema: Record<string, unknown> } {
   const schedule = exactScheduleOutput();
-  return { output: z.object({ id: developerIdentifier, title: z.string().min(1).max(120).optional(), text: z.string().max(30_000), locked: z.boolean(), all_workspaces: z.boolean(), attachment_count: z.number().int().nonnegative(), attachment_bytes: z.number().int().min(0).max(25 * 1024 * 1024), schedule: schedule.output.optional() }).strict(), dataSchema: objectSchema({ id: idJson, title: stringJson(1, 120), text: stringJson(0, 30_000), locked: { type: 'boolean' }, all_workspaces: { type: 'boolean' }, attachment_count: { type: 'integer', minimum: 0 }, attachment_bytes: { type: 'integer', minimum: 0, maximum: 25 * 1024 * 1024 }, schedule: schedule.dataSchema }, ['id', 'text', 'locked', 'all_workspaces', 'attachment_count', 'attachment_bytes']) };
+  return { output: z.object({ id: developerIdentifier, title: z.string().min(1).max(120).optional(), text: z.string().max(maxNoteTextLength), locked: z.boolean(), all_workspaces: z.boolean(), attachment_count: z.number().int().nonnegative(), attachment_bytes: z.number().int().min(0).max(25 * 1024 * 1024), schedule: schedule.output.optional() }).strict(), dataSchema: objectSchema({ id: idJson, title: stringJson(1, 120), text: stringJson(0, maxNoteTextLength), locked: { type: 'boolean' }, all_workspaces: { type: 'boolean' }, attachment_count: { type: 'integer', minimum: 0 }, attachment_bytes: { type: 'integer', minimum: 0, maximum: 25 * 1024 * 1024 }, schedule: schedule.dataSchema }, ['id', 'text', 'locked', 'all_workspaces', 'attachment_count', 'attachment_bytes']) };
 }
 
 // define one capability-only Note attachment
@@ -1238,8 +1256,8 @@ function registerLegacyDavoNotes(ctx: RegistryContext): void {
     const at = await resolveNote(deps, value.worktree_id as string, value.note_id as string, principal);
     // legacy input never chooses a target, so it may update only an existing explicit one
     if (at.note.schedule === undefined) throw failure('invalid_state', 'Use set_note_schedule to choose an explicit target');
-    await requireScheduleTarget(deps, at.worktree, at.note.schedule.target, principal);
-    const schedule = await deps.buildSchedule(at.worktree, at.note, { cron: value.cron as string, enabled: value.enabled as boolean, target: at.note.schedule.target }, principal);
+    await requireScheduleTarget(deps, at.place, at.note.schedule.target, principal);
+    const schedule = await deps.buildSchedule(at.note, { cron: value.cron as string, enabled: value.enabled as boolean, target: at.note.schedule.target });
     if (typeof schedule === 'string') throw failure('invalid_request', schedule);
     const updated = await deps.notes.setSchedule(at.key, at.note.id, schedule);
     if (updated === undefined) throw failure('not_found', 'Note unavailable');
