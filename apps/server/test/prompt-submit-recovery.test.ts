@@ -836,13 +836,17 @@ describe('failed queue submission recovery', () => {
     ['post-paste throw', 'before:forced:1'], ['post-paste missing', 'before:forced:1'],
     ['render', 'before:cached:1'], ['render interruption', 'before:cached:2'], ['before-key', 'before:forced:2'], ['final-key', 'before:forced:3'], ['resume-gap', 'before:forced:2'],
     ['after-key', 'after:cached:1'], ['retry-key', 'after:forced:1'],
-    ['stale-acknowledge', 'after:cached:1'], ['acknowledge', 'after:cached:1'], ['acknowledge-scan', 'after:forced:1']
+    ['stale-acknowledge', 'after:cached:1'], ['acknowledge', 'after:cached:1'], ['acknowledge-scan', 'after:forced:1'],
+    ['acknowledge-cooldown', 'after:cached:1'], ['acknowledge-throw', 'after:forced:1'],
+    ['acknowledge-replaced-child', 'after:cached:1'], ['acknowledge-question', 'after:cached:1'],
+    ['acknowledge-timeout', 'after:cached:1']
   ] as const)('recovers pasted OMX input when discovery misses during %s', async (stage, missAt) => {
     const { agent, queue, history, scope, notes, drain, cleanup } = await fixture('omx');
     const ordinary = stage.startsWith('post-paste') || stage === 'before-key' || stage === 'final-key' || stage === 'resume-gap';
     const prompt = ordinary ? 'How are edits to the plate map saved?' : '/clear';
     const afterKey = missAt.startsWith('after');
     const swallowsFirstKey = stage === 'after-key' || stage === 'retry-key' || stage === 'stale-acknowledge';
+    const accepted = !afterKey || ['acknowledge', 'acknowledge-scan', 'acknowledge-cooldown', 'acknowledge-throw'].includes(stage);
     let composer = '';
     const pastes: string[] = [];
     let missedAt: string | undefined;
@@ -855,6 +859,8 @@ describe('failed queue submission recovery', () => {
     const discovery = {
       worktreesNow: () => [],
       agentProcessId: () => pid,
+      // prove the native child as well as the persistent OMX wrapper
+      submissionRecipient: async () => pid !== 123 ? undefined : missedAt && stage === 'acknowledge-replaced-child' ? 'replacement-native' : 'original-native',
       // simulate a transient discovery gap in the selected delivery stage
       target: async (_id: string, force = false) => {
         // model a longer recognition gap during native resume
@@ -869,9 +875,11 @@ describe('failed queue submission recovery', () => {
           if (lookup === missAt) {
             missedAt = lookup;
             pid = undefined;
-            unavailableUntil = Date.now() + (stage === 'resume-gap' ? 3_250 : stage === 'render interruption' ? 250 : 0);
+            unavailableUntil = Date.now() + (stage === 'resume-gap' ? 3_250 : stage === 'render interruption' ? 250 : stage === 'acknowledge-cooldown' ? 5_000 : stage === 'acknowledge-timeout' ? 15_000 : 0);
             // exercise an exceptional scan separately from absent recognition
-            if (stage === 'post-paste throw') throw new Error('post-paste scan unavailable');
+            if (stage === 'post-paste throw' || stage === 'acknowledge-throw') throw new Error('scan unavailable');
+            // a recovered question cannot acknowledge an empty composer
+            if (stage === 'acknowledge-question') agent.attention = 'question';
             return undefined;
           }
         }
@@ -880,6 +888,8 @@ describe('failed queue submission recovery', () => {
       }
     };
     const tmux = {
+      // expose the temporary inventory cooldown within the reset deadline
+      paneInventoryRetryAt: () => stage === 'acknowledge-cooldown' ? unavailableUntil : 0,
       // count pastes to detect replay after a discovery gap
       pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string) => { pastes.push(text); composer = text; return true; },
       // an empty frame seen during discovery loss is not a receipt
@@ -902,17 +912,19 @@ describe('failed queue submission recovery', () => {
     };
     const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
     try {
-      await settlePolling(service.submit(agent.id, prompt));
+      const tracked = await settlePolling(service.submitTracked(agent.id, prompt));
+      expect(tracked).toBeDefined();
+      expect(service.requestStatus(tracked!.requestId)).toMatchObject({ state: accepted ? ordinary ? 'running' : 'complete' : 'failed', submitted: accepted });
       expect(missedAt).toBe(missAt);
       expect(pastes).toEqual([`${prompt} `]);
       expect(sent).toEqual([['Enter']]);
       // discovery gaps must not count toward live render stability
       if (stage === 'render interruption') expect(firstKeyAt - unavailableUntil).toBeGreaterThanOrEqual(100);
       expect(notes).toEqual([]);
-      await expect(queue.list(scope)).resolves.toEqual(afterKey ? [expect.objectContaining({ text: prompt })] : []);
-      await expect(history.list(scope)).resolves.toEqual(!ordinary || afterKey ? [] : [expect.objectContaining({ text: prompt })]);
+      await expect(queue.list(scope)).resolves.toEqual(accepted ? [] : [expect.objectContaining({ text: prompt })]);
+      await expect(history.list(scope)).resolves.toEqual(ordinary && accepted ? [expect.objectContaining({ text: prompt })] : []);
       // only an accepted reset should establish a durable boundary
-      await expect(queue.resets.get(scope)).resolves.toEqual(ordinary || afterKey ? undefined : expect.objectContaining({ agentId: agent.id }));
+      await expect(queue.resets.get(scope)).resolves.toEqual(ordinary || !accepted ? undefined : expect.objectContaining({ agentId: agent.id }));
     } finally { await cleanup(); }
   });
 
