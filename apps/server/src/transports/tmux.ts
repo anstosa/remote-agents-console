@@ -440,7 +440,7 @@ export class TmuxTransport implements AgentTransport {
     // share the reset clock with its readiness boundary
     const acceptUntil = reset ? submittedAt + conversationResetGraceMs : Date.now() + submissionAcceptGraceMs;
     // inspect ambiguous transport failures too before abandoning a pasted draft
-    if (settle) submitted = await this.waitForSubmissionAccepted(agentId, submitTarget, composed, adapter.submission, adapter.completion, rolloutBaseline, attachmentPrompt, acceptUntil, recovery);
+    if (settle) submitted = await this.waitForSubmissionAccepted(agentId, submitTarget, composed, adapter.submission, adapter.completion, rolloutBaseline, attachmentPrompt, acceptUntil, recovery, reset && codexFamily(first.agent.kind));
     // confirm the server-owned prompt left the composer
     if (submitted && submission === 'confirmed-enter') submitted = await this.waitForUpdateAdvisorStart(agentId, submitTarget, attachmentPrompt);
     // clear stale prose questions after delivery
@@ -561,7 +561,10 @@ export class TmuxTransport implements AgentTransport {
   }
 
   // acknowledge a cleared composer or fresh exact structured receipt
-  private async waitForSubmissionAccepted(agentId: string, target: TmuxTarget, composed: Submission, submission: Adapter['submission'], completion: Adapter['completion'] | undefined, baseline: CompletionBaseline | undefined, receiptPrompt: string, acceptUntil: number, recovery: SubmissionRecovery): Promise<boolean> {
+  private async waitForSubmissionAccepted(agentId: string, target: TmuxTarget, composed: Submission, submission: Adapter['submission'], completion: Adapter['completion'] | undefined, baseline: CompletionBaseline | undefined, receiptPrompt: string, acceptUntil: number, recovery: SubmissionRecovery, recoverReset: boolean): Promise<boolean> {
+    // a reset may briefly disappear from discovery while its new composer loads
+    const resetWait = recoverReset ? { until: acceptUntil, inventoryUntil: acceptUntil } : undefined;
+    const initialGaps = recovery.gaps;
     const acceptAttempts = Math.ceil((acceptUntil - Date.now()) / composerRenderPollMs);
     // after any discovery interruption, only a verified empty live composer can acknowledge delivery
     const receipt = async (): Promise<boolean> =>
@@ -569,7 +572,12 @@ export class TmuxTransport implements AgentTransport {
         && await completion.accepted(baseline, receiptPrompt).catch(() => false);
     // a failed recipient check on an empty redraw is terminal for acceptance
     const confirmEmpty = async (): Promise<boolean> => {
-      const accepted = await this.submissionInputCurrent(agentId, target, recovery);
+      // corroborate an empty redraw after discovery loss with fresh native input evidence
+      if (recoverReset && recovery.gaps > initialGaps) {
+        const captured = await this.tmux.capture(target.socket, target.agent.pane.paneId).catch(() => undefined);
+        if (captured === undefined || submission.observeDraft!(captured, composed.text) !== 'cleared') return false;
+      }
+      const accepted = await this.submissionInputCurrent(agentId, target, recovery, recoverReset ? acceptUntil : undefined);
       if (!accepted) recovery.gaps += 1;
       return accepted;
     };
@@ -578,7 +586,7 @@ export class TmuxTransport implements AgentTransport {
     let draft: SubmissionDraftState | undefined;
     // poll within the acceptance deadline and retry only visible server-owned drafts
     for (let attempt = 0; attempt < acceptAttempts && Date.now() < acceptUntil; attempt += 1) {
-      const current = await this.submissionTarget(agentId, target, false, undefined, recovery).catch(() => undefined);
+      const current = await this.submissionTarget(agentId, target, false, resetWait, recovery).catch(() => undefined);
       // a discovery miss after a key is not a safe opportunity to submit again
       if (current === undefined) return false;
       // an uninterrupted receipt can acknowledge a turn that has opened a native question
@@ -591,7 +599,7 @@ export class TmuxTransport implements AgentTransport {
       // bound rollout reads while checking before retries and final recovery
       if ((draft === 'cleared' || attempt === 0 || retryDue || attempt === acceptAttempts - 1) && await receipt()) return true;
       if (draft === 'cleared') {
-        const confirmed = await this.submissionTarget(agentId, target, true, undefined, recovery).catch(() => undefined);
+        const confirmed = await this.submissionTarget(agentId, target, true, resetWait, recovery).catch(() => undefined);
         // only an exact recipient can acknowledge a cleared composer
         return confirmed !== undefined && agentAttentionState(confirmed.agent) !== 'question'
           && await confirmEmpty();
@@ -600,7 +608,7 @@ export class TmuxTransport implements AgentTransport {
       if (Date.now() >= acceptUntil) break;
       // recover submit keys swallowed while the previous turn finishes
       if (recovery.gaps === 0 && retryDue && draft === 'visible' && captured !== undefined && this.recoveryOwnsDraft(submission, captured, composed.text, recovery) === true) {
-        const retryTarget = await this.submissionTarget(agentId, target, true, undefined, recovery).catch(() => undefined);
+        const retryTarget = await this.submissionTarget(agentId, target, true, resetWait, recovery).catch(() => undefined);
         // an expired scan enters verified cleanup rather than another submit attempt
         if (Date.now() >= acceptUntil) break;
         // revalidate before every side effect
@@ -613,6 +621,8 @@ export class TmuxTransport implements AgentTransport {
         const latestDraft = latestCapture === undefined ? 'unknown' : submission.observeDraft!(latestCapture, composed.text);
         // native acceptance during discovery needs no second submit key
         if (latestDraft === 'cleared') return await confirmEmpty();
+        // recovering observation cannot authorize another reset key
+        if (recovery.gaps > 0) continue;
         // require fresh content proof after the potentially slow identity read
         if (latestCapture === undefined || latestDraft !== 'visible' || this.recoveryOwnsDraft(submission, latestCapture, composed.text, recovery) !== true || !this.submissionProcessCurrent(agentId, target)) continue;
         const keys = agentAttentionState(retryTarget.agent) === 'finished' ? composed.idleKeys ?? composed.keys : composed.keys;
@@ -642,8 +652,8 @@ export class TmuxTransport implements AgentTransport {
     }
     // trust a late structured receipt before clearing a stale composer frame
     if (await receipt()) return true;
-    // hidden frames cannot authorize clearing and need no extra terminal reads
-    if (draft === 'visible') await this.clearFailedDraft(agentId, target, composed.text, submission, recovery);
+    // hidden frames or interrupted reset observations must defer native cleanup
+    if (draft === 'visible' && !(recoverReset && recovery.gaps > initialGaps)) await this.clearFailedDraft(agentId, target, composed.text, submission, recovery);
     return false;
   }
 
