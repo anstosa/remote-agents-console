@@ -453,8 +453,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const failure = error as { code?: unknown; statusCode?: number; message?: string };
     // expose only fixed launch validation codes
     if (error instanceof LaunchOptionsError) return reply.code(error.statusCode).send({ error: error.code });
-    // redact parser errors before settings endpoint wrappers can run
-    if (request.url.startsWith('/api/settings')) return reply.code(failure.statusCode === 413 ? 413 : 400).send({ error: 'invalid_settings_request' });
+    // redact parser errors before settings and power endpoint wrappers can run
+    if (request.url.startsWith('/api/settings') || request.url.split('?', 1)[0] === '/api/server/power') return reply.code(failure.statusCode === 413 ? 413 : 400).send({ error: 'invalid_settings_request' });
     // normalize review parser failures
     if ((request.url.includes('/review-tour') || request.url.includes('/code-review')) && (failure.code === 'FST_ERR_CTP_BODY_TOO_LARGE' || failure.code === 'FST_ERR_CTP_INVALID_JSON_BODY' || error instanceof SyntaxError)) return reply.code(400).send({ status: 'error', error: { code: 'invalid_request', retryable: false } });
     return reply.code(failure.statusCode ?? 500).send({ error: failure.message ?? 'internal error' });

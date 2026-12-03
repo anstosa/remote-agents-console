@@ -292,6 +292,132 @@ test('leads the empty console tab row with the server selector', async ({ page }
   await expect(menu.locator('button.server-menu-item')).toHaveAttribute('aria-current', 'page');
 });
 
+test('offers fixed server power actions and reports a failed rebuild without implying a restart', async ({ page }) => {
+  const server = { name: 'X1 Carbon', url: 'https://x1carbon.santosa.dev', icon: 'potato', remotes: [] };
+  const submitted: string[] = [];
+  let operation: { id: string; action: 'restart' | 'rebuild'; state: 'failed'; phase: 'building' | 'restarting'; error: string } | undefined;
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // provide the minimal authenticated empty console
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', server } });
+    if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [], projects: [] } });
+    if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    // retain the latest durable power operation across flyout closure
+    if (path === '/api/server/power' && request.method() === 'GET') return route.fulfill({ json: { restartAvailable: true, rebuildAvailable: true, ...(operation === undefined ? {} : { operation }) } });
+    if (path === '/api/server/power' && request.method() === 'POST') {
+      const body = request.postDataJSON() as { action: 'restart' | 'rebuild' };
+      submitted.push(body.action);
+      operation = { id: `${body.action}-operation-000001`, action: body.action, state: 'failed', phase: body.action === 'rebuild' ? 'building' : 'restarting', error: 'apply-failed' };
+      // keep the action-specific fullscreen copy observable before terminal failure
+      await new Promise(resolve => setTimeout(resolve, 300));
+      return route.fulfill({ json: operation });
+    }
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+
+  await page.goto('/');
+  const selector = page.getByRole('button', { name: 'Switch server (X1 Carbon)' });
+  await expect(selector).toBeVisible();
+  await selector.click();
+  const serverMenu = page.getByRole('group', { name: 'Remote Agents servers' });
+  // both actions are directly available alongside the existing server controls
+  await expect(serverMenu.getByRole('button', { name: 'Rename Server' })).toBeVisible();
+  await expect(serverMenu.getByRole('button', { name: 'Restart', exact: true })).toBeEnabled();
+  await expect(serverMenu.getByRole('button', { name: 'Rebuild', exact: true })).toBeEnabled();
+  await expect(serverMenu.getByRole('button', { name: 'Server power' })).toHaveCount(0);
+  await expect(page.locator('.flyout-menu')).toHaveCount(1);
+  await serverMenu.getByRole('button', { name: 'Rebuild', exact: true }).click();
+  await expect(page.getByText('Preparing rebuild')).toBeVisible();
+  await expect.poll(() => submitted).toEqual(['rebuild']);
+  await expect(page.getByText('Preparing rebuild')).toHaveCount(0);
+
+  await selector.click();
+  await expect(page.getByRole('alert')).toHaveText('Rebuild failed. The running server was not restarted.');
+  await serverMenu.getByRole('button', { name: 'Restart', exact: true }).click();
+  await expect(page.getByText('Preparing restart')).toBeVisible();
+  await expect.poll(() => submitted).toEqual(['rebuild', 'restart']);
+  await expect(page.getByText('Preparing restart')).toHaveCount(0);
+  await selector.click();
+  await expect(page.getByRole('alert')).toHaveText('Server restart failed.');
+});
+
+test('replaces transient power status errors with fresh durable failure details', async ({ page }) => {
+  const server = { name: 'X1 Carbon', url: 'https://x1carbon.santosa.dev', icon: 'potato', remotes: [] };
+  let reads = 0;
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // provide the minimal authenticated empty console
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', server } });
+    // keep the dashboard empty for this status-only scenario
+    if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [], projects: [] } });
+    // disable push setup for this focused scenario
+    if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    // recover from one transport failure with the exact terminal host result
+    if (path === '/api/server/power' && request.method() === 'GET') {
+      reads += 1;
+      // fail only the first status read
+      if (reads === 1) return route.fulfill({ status: 503, json: { error: 'unavailable' } });
+      return route.fulfill({ json: { restartAvailable: true, rebuildAvailable: true, operation: { id: 'rebuild-operation-failure-001', action: 'rebuild', state: 'failed', phase: 'building', error: 'server-rebuild-failed' } } });
+    }
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+
+  await page.goto('/');
+  const selector = page.getByRole('button', { name: 'Switch server (X1 Carbon)' });
+  await selector.click();
+  await expect(page.getByRole('alert')).toHaveText('Server power status is unavailable.');
+  await page.keyboard.press('Escape');
+  await selector.click();
+  await expect.poll(() => reads).toBeGreaterThan(1);
+  await expect(page.getByRole('alert')).toHaveText('Rebuild failed. The running server was not restarted.');
+});
+
+test('shows each durable server power phase and success result', async ({ page }) => {
+  const server = { name: 'X1 Carbon', url: 'https://x1carbon.santosa.dev', icon: 'potato', remotes: [] };
+  let operation: { id: string; action: 'restart' | 'rebuild'; state: 'queued' | 'running' | 'complete'; phase?: 'building' | 'restarting' } = { id: 'rebuild-operation-progress-001', action: 'rebuild', state: 'queued' };
+  let powerReads = 0;
+  let failNextPowerRead = false;
+  await page.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    // provide the minimal authenticated empty console
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', server } });
+    // keep the dashboard empty for this status-only scenario
+    if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [], projects: [] } });
+    // disable push setup for this focused scenario
+    if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    // return the mutable durable operation for each poll
+    if (path === '/api/server/power') {
+      powerReads += 1;
+      // preserve the last known active phase through one transport outage
+      if (failNextPowerRead) { failNextPowerRead = false; return route.fulfill({ status: 503, json: { error: 'unavailable' } }); }
+      return route.fulfill({ json: { restartAvailable: true, rebuildAvailable: true, operation } });
+    }
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+
+  await page.goto('/');
+  const selector = page.getByRole('button', { name: 'Switch server (X1 Carbon)' });
+  await selector.click();
+  const powerState = page.getByRole('group', { name: 'Current server details' }).locator('.server-menu-power-state');
+  await expect(powerState).toHaveText('Preparing server action…');
+  const readsBeforeFailure = powerReads;
+  failNextPowerRead = true;
+  await expect.poll(() => powerReads).toBeGreaterThan(readsBeforeFailure);
+  await expect(powerState).toHaveText('Preparing server action…');
+  operation = { ...operation, state: 'running', phase: 'building' };
+  await expect(powerState).toHaveText('Rebuilding server…', { timeout: 4_000 });
+  operation = { ...operation, phase: 'restarting' };
+  await expect(powerState).toHaveText('Restarting server…', { timeout: 4_000 });
+  operation = { ...operation, state: 'complete' };
+  await expect(powerState).toHaveText('Server rebuilt and restarted successfully.', { timeout: 4_000 });
+  await page.keyboard.press('Escape');
+  operation = { id: 'restart-operation-progress-001', action: 'restart', state: 'complete' };
+  await selector.click();
+  await expect(powerState).toHaveText('Server restarted successfully.');
+});
+
 test('rolls the most urgent remote attention onto the closed selector', async ({ page }) => {
   const remotes = [{ name: 'Framework', url: 'https://framework.santosa.dev' }, { name: 'Homelab', url: 'https://homelab.santosa.dev' }];
   const server = { name: 'X1 Carbon', url: 'https://x1carbon.santosa.dev', icon: 'potato', remotes };

@@ -287,6 +287,10 @@ export function readRequest(path, descriptor) {
   if (request.kind === "restart" && !request.targets?.length) {
     throw safeError("invalid-request");
   }
+  // constrain server power operations to their fixed identity envelope
+  if (["server-restart", "server-rebuild"].includes(request.kind) && Object.keys(request).length !== 4) {
+    throw safeError("invalid-request");
+  }
   // validate the fixed Cloudflare control union
   if (request.kind === "cloudflare") {
     validateCloudflareRequest(request, descriptor);

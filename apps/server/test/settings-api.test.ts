@@ -25,6 +25,8 @@ function settingsDouble() {
     save: vi.fn(async () => await snapshot(true)),
     reveal: vi.fn(async () => ({ value: 'selected secret', revisionId: 'opaque-app', leaseId: 'opaque-disclosure-lease', expiresAt: '2026-10-10T20:00:00.000Z' })),
     remask: vi.fn(async () => ({ ok: true as const })),
+    powerStatus: vi.fn(async () => ({ restartAvailable: true, rebuildAvailable: true })),
+    power: vi.fn(async (action: 'restart' | 'rebuild') => ({ id: 'server_power_operation', action, state: 'queued' as const })),
     restart: vi.fn(async () => ({ id: 'settings_restart_operation', state: 'queued' as const })),
     cloudflareStatus: vi.fn(async () => ({ supported: true, mode: 'unconfigured' as const, enabled: false, tokenPresent: false, serviceUrl: 'http://remote-agent-console:8787' })),
     configureCloudflare: vi.fn(async () => ({ operation: { id: 'cloudflare_setup_operation', state: 'queued' as const, kind: 'cloudflare' as const } })),
@@ -48,6 +50,32 @@ async function login(app: FastifyInstance) {
 }
 
 describe('settings browser API authorization', () => {
+  // authorize only the controlling browser and exact fixed action
+  it('guards server power mutations and exposes authenticated status', async () => {
+    const service = settingsDouble();
+    const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    const app = await buildApp(config, { auth: new AuthService(hash, Buffer.alloc(32, 40).toString('base64url')), settings: service as never });
+    apps.push(app);
+    const browser = await login(app);
+    const observer = await login(app);
+    const headers = { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: browser.cookie, 'x-csrf-token': browser.csrf };
+    expect((await app.inject({ method: 'GET', url: '/api/server/power', headers })).json()).toEqual({ restartAvailable: true, rebuildAvailable: true });
+    expect((await app.inject({ method: 'GET', url: '/api/server/power', headers: { host: 'agents.example.com' } })).statusCode).toBe(401);
+    expect((await app.inject({ method: 'POST', url: '/api/server/power', headers, payload: { action: 'rebuild', command: 'other' } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'POST', url: '/api/server/power', headers: { ...headers, 'x-csrf-token': 'invalid' }, payload: { action: 'restart' } })).statusCode).toBe(403);
+    expect((await app.inject({ method: 'POST', url: '/api/server/power', headers: { ...headers, cookie: observer.cookie, 'x-csrf-token': observer.csrf }, payload: { action: 'restart' } })).statusCode).toBe(423);
+    // parser failures precede the endpoint wrapper and must be bounded too
+    const malformed = await app.inject({ method: 'POST', url: '/api/server/power?source=flyout', headers: { ...headers, 'content-type': 'application/json' }, payload: '{"action":"private-parser-sentinel"' });
+    expect(malformed.statusCode).toBe(400);
+    expect(malformed.json()).toEqual({ error: 'invalid_settings_request' });
+    const oversized = await app.inject({ method: 'POST', url: '/api/server/power', headers, payload: { action: 'restart', extra: 'x'.repeat(2_097_152) } });
+    expect(oversized.statusCode).toBe(413);
+    expect(oversized.json()).toEqual({ error: 'invalid_settings_request' });
+    expect(service.power).not.toHaveBeenCalled();
+    expect((await app.inject({ method: 'POST', url: '/api/server/power', headers, payload: { action: 'rebuild' } })).statusCode).toBe(202);
+    expect(service.power).toHaveBeenCalledExactlyOnceWith('rebuild');
+  });
+
   // bind established live preference routes to the controlling browser session
   it('passes controller identity through legacy name, default, and voice writes', async () => {
     const service = settingsDouble();

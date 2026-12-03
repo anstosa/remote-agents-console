@@ -15,7 +15,9 @@ export const REQUEST_KINDS = new Set([
   "recover",
   "cloudflare",
   "agents-stop",
-  "recovery-resources"
+  "recovery-resources",
+  "server-restart",
+  "server-rebuild"
 ]);
 export const TARGETS = new Set(["rac", "cloudflared"]);
 export const SOURCE_KINDS = new Set([

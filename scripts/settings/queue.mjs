@@ -80,8 +80,8 @@ export async function drainQueue(descriptor, options = {}) {
 export function removeObsoleteOperationArtifacts(descriptor, options = {}) {
   const root = descriptor.controlRoot;
   const retained = new Set([...listRequests(resolve(root, "queued")), ...listRequests(resolve(root, "claimed"))].map(name => REQUEST_NAME.exec(name)[1]));
-  // retain the current user-visible receipt and pending recovery identity
-  for (const name of ["latest.json", "latest-deploy.json", "pending.json"]) {
+  // retain current user-visible pointers and pending recovery identity
+  for (const name of ["latest.json", "latest-deploy.json", "latest-power.json", "pending.json"]) {
     try {
       const record = readJsonFile(resolve(root, name), MAX_REQUEST_BYTES);
       for (const id of [record.id, record.recoveryId]) if (/^[A-Za-z0-9_-]{20,64}$/u.test(id ?? "")) retained.add(id);
@@ -176,6 +176,8 @@ export async function processClaim(path, descriptor, options = {}) {
   const statusPath = resolve(descriptor.controlRoot, "status", `${fileId}.json`);
   const existing = existsSync(statusPath) ? readJsonFile(statusPath, MAX_REQUEST_BYTES * 2) : undefined;
   let restart = restartProgress(existing?.restart);
+  // retain only the last public phase for replayed server power failures
+  let powerPhase = ["building", "restarting"].includes(existing?.phase) ? existing.phase : undefined;
   if (existing && TERMINAL.has(existing.state)) {
     if (existing.privateRecord?.requestDigest !== digest) {
       atomicWriteFile(resolve(descriptor.controlRoot, "journal", `${fileId}-rejected.json`), `${JSON.stringify({
@@ -201,6 +203,11 @@ export async function processClaim(path, descriptor, options = {}) {
       throw safeError("invalid-request");
     }
     request = candidate;
+    // publish the exact validated power identity before status or lifecycle work
+    if (["server-restart", "server-rebuild"].includes(request.kind)) {
+      atomicWriteFile(resolve(descriptor.controlRoot, "latest-power.json"), `${JSON.stringify({ id: request.id, kind: request.kind, state: "queued" })}\n`, 0o600);
+      options.afterPowerPointer?.();
+    }
     writeStatus(descriptor, request.id, "running", request.kind, { phase: "claimed", restart, requestDigest: digest });
     const recoveredReceipt = recoverClaimedTransaction(descriptor, request);
     if (recoveredReceipt) {
@@ -216,6 +223,8 @@ export async function processClaim(path, descriptor, options = {}) {
     const operationOptions = {
       ...options,
       onPhase: (phase) => {
+        // remember only fixed server power phases for terminal failure context
+        powerPhase = ["server-restart", "server-rebuild"].includes(request.kind) && ["building", "restarting"].includes(phase) ? phase : powerPhase;
         writeStatus(descriptor, request.id, "running", request.kind, { phase, restart, requestDigest: digest });
         options.onPhase?.(phase);
       },
@@ -248,6 +257,7 @@ export async function processClaim(path, descriptor, options = {}) {
     });
   } catch (error) {
     writeStatus(descriptor, fileId, "failed", request?.kind ?? "unknown", {
+      phase: ["server-restart", "server-rebuild"].includes(request?.kind) ? powerPhase : undefined,
       error: safeCode(error),
       errorMetadata: migrationErrorMetadata(error, request),
       cloudflare: error?.cloudflare,
@@ -285,8 +295,8 @@ export function writeStatus(descriptor, id, state, kind, details = {}) {
     ...(details.restart ? { restart: details.restart } : {})
   };
   atomicWriteFile(resolve(descriptor.controlRoot, "status", `${id}.json`), `${JSON.stringify(status)}\n`, 0o600);
-  // telemetry and unvalidated claims must not replace a settings receipt pointer
-  if (!durable) return;
+  // telemetry, power operations and unvalidated claims must not replace a settings receipt pointer
+  if (!durable || ["server-restart", "server-rebuild"].includes(kind)) return;
   const latest = {
     version: PROTOCOL_VERSION,
     id,

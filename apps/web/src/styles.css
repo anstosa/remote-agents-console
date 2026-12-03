@@ -277,8 +277,14 @@ main { max-width: 1100px; margin: auto; padding: var(--edge); }
 .server-menu-actions { display: flex; flex-wrap: wrap; gap: .35rem; margin-top: .35rem; }
 .server-menu .server-menu-actions > button { width: auto; min-height: 1.8rem; border: 1px solid var(--surface-2); border-radius: var(--control-radius); padding: .3rem .55rem; color: var(--blue); font: 700 .65rem var(--font-mono); }
 .server-menu .server-menu-actions > button:hover { border-color: var(--blue); background: var(--surface-0); }
+.server-menu .server-menu-actions > .server-menu-power { display: inline-flex; align-items: center; gap: .32rem; color: var(--yellow); }
+.server-menu .server-menu-actions > .server-menu-power:not(:disabled):hover { border-color: var(--yellow); }
+.server-menu-power svg { width: .85rem; height: .85rem; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .server-menu .server-menu-actions > .server-menu-update { border-color: var(--mauve); background: color-mix(in srgb, var(--mauve) 12%, transparent); color: var(--mauve); }
 .server-menu .server-menu-actions > .server-menu-update:hover { background: var(--mauve); color: var(--crust); }
+.server-menu-details > .server-menu-power-state { color: var(--yellow); }
+.server-menu-details > .server-menu-power-state.failed { color: var(--red); }
+.server-menu-details > .server-menu-power-state.success { color: var(--green); }
 .server-menu > .more-menu-divider { margin: .2rem .4rem; }
 .server-menu > .server-menu-item { display: flex; width: 100%; align-items: center; gap: .55rem; border: 0; border-radius: calc(var(--control-radius) - 2px); padding: .55rem .65rem; background: transparent; color: var(--subtext-0); font: 700 .75rem var(--font-mono); text-align: left; text-decoration: none; white-space: nowrap; }
 .server-menu > .server-menu-item[aria-current='page'] { background: var(--surface-0); color: var(--text); box-shadow: inset 2px 0 var(--blue); }
