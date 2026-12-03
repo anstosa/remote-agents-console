@@ -19,11 +19,12 @@ async function expectFlyoutAboveToasts(page: Page, toastRegion: Locator, reload:
   await page.setViewportSize({ width, height: 900 });
   await page.locator('.tabs .server-selector').click();
   const flyout = page.getByRole('group', { name: 'Remote Agents servers', exact: true });
-  const rename = flyout.getByRole('button', { name: 'Rename Server', exact: true });
-  await expect(rename).toBeVisible();
-  const bounds = await rename.boundingBox();
+  const currentServer = flyout.getByRole('button', { name: 'Remote Agents — Idle', exact: true });
+  await expect(currentServer).toBeVisible();
+  await expect(currentServer).toHaveAttribute('aria-current', 'page');
+  const bounds = await currentServer.boundingBox();
   // require a real flyout control for the overlap probe
-  if (bounds === null) throw new Error('Server rename control has no layout bounds');
+  if (bounds === null) throw new Error('Current server control has no layout bounds');
   const point = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
   // force overlap without overriding either production stacking layer
   const positioning = await page.addStyleTag({ content: `.toast-region { top: ${point.y - 16}px !important; left: 8px !important; right: auto !important; width: min(24rem, calc(100vw - 1.2rem)) !important; }` });
@@ -32,8 +33,8 @@ async function expectFlyoutAboveToasts(page: Page, toastRegion: Locator, reload:
     return point.x > toast.left && point.x < toast.right && point.y > toast.top && point.y < toast.bottom;
   }, point)).toBe(true);
   await expect.poll(() => flyout.evaluate((element, point) => element.contains(document.elementFromPoint(point.x, point.y)), point)).toBe(true);
-  await expect(rename).toBeEnabled();
-  await rename.click({ trial: true });
+  await expect(currentServer).toBeEnabled();
+  await currentServer.click({ trial: true });
   await page.screenshot({ path: `/tmp/flyout-above-toast-${width}.png`, fullPage: true });
   await positioning.evaluate(element => element.remove());
 

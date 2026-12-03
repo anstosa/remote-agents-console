@@ -189,7 +189,7 @@ test('shows and switches the configured server on authentication and output scre
   await expect(details.getByText(revision.sha.slice(0, 7))).toBeVisible();
   await expect(details.locator('time')).toHaveAttribute('datetime', revision.committedAt);
   await expect(details).toContainText('Up to date');
-  await expect(details.getByRole('button', { name: 'Rename Server' })).toBeVisible();
+  await expect(details.getByRole('button', { name: 'Rename Server' })).toHaveCount(0);
   await expect(details.getByRole('button', { name: 'View upstream update' })).toHaveCount(0);
   const current = menu.locator('button.server-menu-item');
   const remote = menu.locator('a.server-menu-item');
@@ -288,8 +288,94 @@ test('leads the empty console tab row with the server selector', async ({ page }
   await lead.getByRole('button', { name: 'Switch server (X1 Carbon)' }).click();
   const menu = page.getByRole('group', { name: 'Remote Agents servers' });
   await expect(menu.locator('.server-menu-item')).toHaveCount(1);
-  await expect(menu.getByRole('group', { name: 'Current server details' }).getByRole('button', { name: 'Rename Server' })).toBeVisible();
   await expect(menu.locator('button.server-menu-item')).toHaveAttribute('aria-current', 'page');
+});
+
+test('renames the current server through Settings and publishes the saved name immediately', async ({ page }) => {
+  let serverName = 'X1 Carbon';
+  let revision = 1;
+  const validations: unknown[] = [];
+  const saves: Array<{ changes: Array<{ sourceId: string; patches?: Array<{ op: string; path: string[]; value?: unknown }> }> }> = [];
+  // build one authoritative settings snapshot around the current server identity
+  const settingsSnapshot = () => ({
+    version: 1,
+    revisionId: `snapshot-r${revision}`,
+    sources: [{
+      id: 'app',
+      label: 'Application config',
+      format: 'json',
+      exists: true,
+      writable: true,
+      protected: false,
+      tracked: false,
+      revisionId: `app-r${revision}`,
+      apply: 'live',
+      value: { name: serverName },
+      schema: { type: 'object', properties: { name: { type: 'string', label: 'Server name', apply: 'live' } } }
+    }],
+    status: { pending: false, targets: [], effective: 'known', restartAvailable: true }
+  });
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // publish the live server name both at startup and after a Settings save
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', server: { name: serverName, url: 'https://x1carbon.santosa.dev', icon: 'potato', remotes: [] } } });
+    // expose one empty authenticated console
+    if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [], projects: [] } });
+    // disable optional push registration
+    if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    // keep settings restart state settled
+    if (path === '/api/settings/status') return route.fulfill({ json: settingsSnapshot().status });
+    // load the editable application source
+    if (path === '/api/settings' && request.method() === 'GET') return route.fulfill({ json: settingsSnapshot() });
+    // accept the staged name before committing it
+    if (path === '/api/settings/validate' && request.method() === 'POST') {
+      validations.push(request.postDataJSON());
+      return route.fulfill({ json: { valid: true, issues: [], warnings: [] } });
+    }
+    // project the committed root name into the next settings and session reads
+    if (path === '/api/settings' && request.method() === 'PATCH') {
+      const body = request.postDataJSON() as { changes: Array<{ sourceId: string; patches?: Array<{ op: string; path: string[]; value?: unknown }> }> };
+      saves.push(body);
+      const namePatch = body.changes.flatMap(change => change.patches ?? []).find(patch => patch.op === 'set' && patch.path.length === 1 && patch.path[0] === 'name');
+      // accept only the textual rename this test submitted
+      if (typeof namePatch?.value === 'string') serverName = namePatch.value.trim();
+      revision += 1;
+      return route.fulfill({ json: settingsSnapshot() });
+    }
+    return route.fulfill({ status: 404, json: { error: `not mocked: ${path}` } });
+  });
+
+  await page.goto('/');
+  const selector = page.getByRole('button', { name: 'Switch server (X1 Carbon)' });
+  await expect(selector).toBeVisible();
+  await page.getByRole('button', { name: 'Global settings', exact: true }).click();
+  const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: /^Application/u }).click();
+  const serverNameInput = settings.getByLabel('Server name', { exact: true });
+  await expect(serverNameInput).toHaveValue('X1 Carbon');
+  await expect(serverNameInput).toHaveAttribute('maxlength', '80');
+
+  await serverNameInput.fill('');
+  await settings.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect(settings.getByText('Server name must be between 1 and 80 visible characters.', { exact: true }).first()).toBeVisible();
+  expect(validations).toHaveLength(0);
+  expect(saves).toHaveLength(0);
+
+  await serverNameInput.fill('Discarded Server');
+  await settings.getByRole('button', { name: 'Discard changes', exact: true }).click();
+  const discard = page.getByRole('alertdialog', { name: 'Discard unsaved changes?' });
+  await discard.getByRole('button', { name: 'Discard changes', exact: true }).click();
+  await expect(serverNameInput).toHaveValue('X1 Carbon');
+  expect(saves).toHaveLength(0);
+
+  await serverNameInput.fill('  Lab Server  ');
+  await settings.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => validations.length).toBe(1);
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]!.changes).toEqual([expect.objectContaining({ sourceId: 'app', patches: [{ op: 'set', path: ['name'], value: '  Lab Server  ' }] })]);
+  await expect(page.getByRole('button', { name: 'Switch server (Lab Server)' })).toBeVisible();
+  await expect(serverNameInput).toHaveValue('Lab Server');
 });
 
 test('offers fixed server power actions and reports a failed rebuild without implying a restart', async ({ page }) => {
@@ -321,8 +407,6 @@ test('offers fixed server power actions and reports a failed rebuild without imp
   await expect(selector).toBeVisible();
   await selector.click();
   const serverMenu = page.getByRole('group', { name: 'Remote Agents servers' });
-  // both actions are directly available alongside the existing server controls
-  await expect(serverMenu.getByRole('button', { name: 'Rename Server' })).toBeVisible();
   await expect(serverMenu.getByRole('button', { name: 'Restart', exact: true })).toBeEnabled();
   await expect(serverMenu.getByRole('button', { name: 'Rebuild', exact: true })).toBeEnabled();
   await expect(serverMenu.getByRole('button', { name: 'Server power' })).toHaveCount(0);

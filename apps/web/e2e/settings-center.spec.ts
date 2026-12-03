@@ -687,7 +687,7 @@ async function setupSettings(
               },
             },
           },
-          name: { type: "string", label: "Configuration server name" },
+          name: { type: "string", label: "Configuration name" },
           defaultAgent: { type: "string", label: "Default agent" },
           fileOpenAction: {
             type: "enum",

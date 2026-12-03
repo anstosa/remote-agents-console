@@ -91,6 +91,8 @@ full header width below that row. Loading and unavailable states retain the same
 header contract on reachable pages.
 Application has one page title and a top-right Edit base file action, matching
 Docker's compact base-file placement without an inline editor-mode banner.
+Edit the server name in Application with the shared Save changes action; the
+server switcher retains only switching, status, updates and power actions.
 Multi-instance federation follows the configured remote-server list automatically;
 do not expose a separate toggle or search result for the derived feature.
 MCP has the one permission table, the caller matrix: capability groups that open
