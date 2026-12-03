@@ -47,6 +47,7 @@ import { collectRecoveryResources } from "./recovery-resources.mjs";
 // retain helper-only effective source proof data
 const EFFECTIVE_SOURCES = Symbol("effectiveSources");
 const HASH_PATTERN = /^[0-9a-f]{64}$/u;
+const CONTAINER_ID_PATTERN = /^[0-9a-f]{12,64}$/u;
 // the configuration-only migrations the server attests, by their first stage
 const APP_SOURCE_MIGRATIONS = new Set(["push-to-buttons-v1", "caller-matrix-v1"]);
 
@@ -73,6 +74,9 @@ export async function processOperation(descriptor, request, options = {}) {
       return stopAgents(descriptor, request, options);
     case "recovery-resources":
       return collectRecoveryResources(descriptor, request, options);
+    case "server-restart":
+    case "server-rebuild":
+      return operateServer(descriptor, request, options);
     case "cloudflare": {
       let nestedRestart;
       const cloudflareOptions = {
@@ -114,6 +118,238 @@ export async function processOperation(descriptor, request, options = {}) {
     default:
       throw safeError("invalid-request");
   }
+}
+
+// run one fixed server power operation without changing settings or source state
+async function operateServer(descriptor, request, options = {}) {
+  const journalPath = resolve(descriptor.controlRoot, "journal", `${request.id}.json`);
+  const context = { crashHook: false, journal: undefined, journalPath, ownsJournal: false };
+  try {
+    return await operateServerAttempt(descriptor, request, options, context);
+  } catch (error) {
+    // retain only a deliberate post-command crash seam for replay proof
+    if (!context.crashHook && context.ownsJournal && context.journal && existsSync(journalPath)) {
+      writePowerJournal(journalPath, { ...context.journal, phase: "rolled-back" });
+    }
+    throw error;
+  }
+}
+
+// execute or reconcile one request-bound server power attempt
+async function operateServerAttempt(descriptor, request, options, context) {
+  // reject direct callers that bypass the claimed request identity
+  if (!/^[A-Za-z0-9_-]{20,64}$/u.test(request.id ?? "") || request.generation !== descriptor.generation) {
+    throw safeError("invalid-request");
+  }
+  // native installations can restart but have no host build contract
+  if (descriptor.kind === "systemd" && request.kind === "server-rebuild") {
+    throw safeError("server-rebuild-unavailable");
+  }
+  const authorities = powerAuthorities(descriptor);
+  const allowedGenerations = authorities.map((authority) => authority.generation);
+  const journal = existsSync(context.journalPath)
+    ? readPowerJournal(context.journalPath, descriptor, request, allowedGenerations)
+    : undefined;
+  context.journal = journal;
+  context.ownsJournal = journal !== undefined;
+  // replay one already published terminal result without another mutation
+  if (journal?.phase === "complete") return {};
+  // retain terminal failure closure across claimed-request replay
+  if (journal?.phase === "rolled-back") throw safeError("server-power-failed");
+  // reconcile an interrupted post-boundary attempt only from boot and health proof
+  if (journal?.phase === "restarting") {
+    options.onPhase?.("restarting");
+    const boot = await provePowerBoot(descriptor, journal, authorities, options);
+    context.journal = { ...journal, phase: "complete", completedBoot: powerBootIdentity(boot) };
+    writePowerJournal(context.journalPath, context.journal);
+    return {};
+  }
+  const runner = options.runner ?? runBounded;
+  const prefix = descriptor.kind === "compose" ? composePrefix(descriptor.compose) : undefined;
+  const composeValidation = request.kind === "server-rebuild" ? await validateDeploymentGraph(descriptor, request.id, options) : undefined;
+  // finish the image build before crossing the service replacement boundary
+  if (request.kind === "server-rebuild") {
+    options.onPhase?.("building");
+    await requireSuccess(await runner("docker", [...prefix, "build", "remote-agent-console"], {
+      cwd: descriptor.compose.projectDirectory,
+      maxBytes: MAX_SOURCE_BYTES,
+      timeoutMs: options.buildTimeoutMs ?? 15 * 60_000
+    }), "server-rebuild-failed");
+    // reject dependency edits made while the image was building
+    verifyComposeDependencies(composeValidation.dependencySnapshot, descriptor);
+  }
+  const beforeContainer = descriptor.kind === "compose" ? await readPowerContainer(descriptor, runner) : undefined;
+  const prepared = powerJournalRecord(descriptor, request, allowedGenerations, beforeContainer);
+  writePowerJournal(context.journalPath, prepared);
+  context.journal = prepared;
+  context.ownsJournal = true;
+  options.onPhase?.("restarting");
+  // publish the ambiguous side-effect boundary before invoking the fixed command
+  context.journal = { ...prepared, phase: "restarting" };
+  writePowerJournal(context.journalPath, context.journal);
+  context.crashHook = true;
+  options.afterServerPowerBoundary?.();
+  context.crashHook = false;
+  // invoke only the installed runtime's fixed lifecycle command
+  if (descriptor.kind === "systemd") {
+    await requireSuccess(await runner("systemctl", ["--user", "restart", descriptor.native.unit], {
+      maxBytes: MAX_SOURCE_BYTES,
+      timeoutMs: options.applyTimeoutMs ?? 10 * 60_000
+    }), "server-restart-failed");
+  } else {
+    const action = request.kind === "server-restart"
+      ? [...prefix, "restart", "--no-deps", "remote-agent-console"]
+      : [...prefix, "up", "-d", "--no-build", "--wait", "--force-recreate", "--no-deps", "remote-agent-console"];
+    await requireSuccess(await runner("docker", action, {
+      cwd: descriptor.compose.projectDirectory,
+      maxBytes: MAX_SOURCE_BYTES,
+      timeoutMs: options.applyTimeoutMs ?? 10 * 60_000
+    }), "server-restart-failed");
+  }
+  context.crashHook = true;
+  options.afterServerPowerCommand?.();
+  context.crashHook = false;
+  const boot = await provePowerBoot(descriptor, context.journal, authorities, options);
+  context.journal = { ...context.journal, phase: "complete", completedBoot: powerBootIdentity(boot) };
+  writePowerJournal(context.journalPath, context.journal);
+  return {};
+}
+
+// select only the active and installer-authorized desired boot generations
+function powerAuthorities(descriptor) {
+  const desired = loadDesiredDescriptor(descriptor);
+  return desired.generation === descriptor.generation ? [descriptor] : [descriptor, desired];
+}
+
+// create the minimal pre-command replay record
+function powerJournalRecord(descriptor, request, allowedGenerations, beforeContainer) {
+  return {
+    version: PROTOCOL_VERSION,
+    id: request.id,
+    kind: request.kind,
+    generation: request.generation,
+    ...(descriptor.installationId === undefined ? {} : { installationId: descriptor.installationId }),
+    allowedGenerations,
+    ...(beforeContainer === undefined ? {} : { beforeContainer }),
+    beforeBoot: powerBootIdentity(readOptionalJson(resolve(descriptor.controlRoot, "boot.json"))),
+    phase: "prepared"
+  };
+}
+
+// reduce one boot attestation to its replay identity
+function powerBootIdentity(boot) {
+  // ignore malformed or legacy attestations as replay evidence
+  if (!Number.isSafeInteger(boot?.generation) || !/^[A-Za-z0-9_-]{20,64}$/u.test(boot?.bootNonce ?? "")) {
+    return undefined;
+  }
+  return { generation: boot.generation, bootNonce: boot.bootNonce };
+}
+
+// require a fresh authorized boot to answer on its local health endpoint
+async function provePowerBoot(descriptor, journal, authorities, options) {
+  const clock = options.proofClock ?? {
+    now: () => Date.now(),
+    setTimer: (callback, delay) => setTimeout(callback, delay),
+    clearTimer: (timer) => clearTimeout(timer)
+  };
+  const deadline = options.deadline ?? clock.now() + (options.healthTimeoutMs ?? 90_000);
+  // poll until a fresh healthy boot is available or the bounded deadline expires
+  while (clock.now() < deadline) {
+    // preserve cancellation as the owning operation's terminal cause
+    if (options.signal?.aborted) throw safeError("command-aborted");
+    const boot = readOptionalJson(resolve(descriptor.controlRoot, "boot.json"));
+    const identity = powerBootIdentity(boot);
+    const authority = identity === undefined ? undefined : authorities.find((candidate) => candidate.generation === identity.generation);
+    const fresh = boot?.version === PROTOCOL_VERSION && identity !== undefined && identity.bootNonce !== journal.beforeBoot?.bootNonce;
+    const runtime = authority && fresh ? await powerRuntimeProof(descriptor, journal, options) : undefined;
+    const healthy = authority && runtime
+      ? options.powerHealthProbe
+        ? await options.powerHealthProbe(authority, boot.listen)
+        : await probeRacHealth(authority, boot.listen, {
+          ...(runtime.containerId === undefined ? {} : { containerId: runtime.containerId }),
+          runner: options.runner ?? runBounded,
+          signal: options.signal,
+          remainingMs: deadline - clock.now()
+        })
+      : false;
+    // accept only the exact installed service's authorized fresh process
+    if (healthy) return boot;
+    await waitForProofPoll(clock, deadline, options.signal);
+  }
+  if (options.signal?.aborted) throw safeError("command-aborted");
+  throw safeError("health-proof-failed");
+}
+
+// read the fixed Compose service container selected by the installation
+async function readPowerContainer(descriptor, runner) {
+  const result = await runner("docker", [...composePrefix(descriptor.compose), "ps", "-q", "remote-agent-console"], {
+    cwd: descriptor.compose.projectDirectory,
+    maxBytes: 1024
+  });
+  const containerId = result.stdout.toString("utf8").trim();
+  // reject absent, duplicated or malformed service identities before the boundary
+  if (result.code !== 0 || !CONTAINER_ID_PATTERN.test(containerId)) {
+    throw safeError("server-power-failed");
+  }
+  return containerId;
+}
+
+// prove the fixed runtime transition without invoking another lifecycle command
+async function powerRuntimeProof(descriptor, journal, options) {
+  const runner = options.runner ?? runBounded;
+  // bind Compose restart to the same container and rebuild to a replacement
+  if (descriptor.kind === "compose") {
+    try {
+      const containerId = await readPowerContainer(descriptor, runner);
+      const expected = journal.kind === "server-restart"
+        ? containerId === journal.beforeContainer
+        : containerId !== journal.beforeContainer;
+      return expected ? { containerId } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const active = await runner("systemctl", ["--user", "is-active", "--quiet", descriptor.native.unit], {
+    maxBytes: 1024,
+    timeoutMs: options.applyTimeoutMs ?? 10 * 60_000
+  });
+  return active.code === 0 ? {} : undefined;
+}
+
+// read one exact request-bound server power journal
+function readPowerJournal(path, descriptor, request, allowedGenerations) {
+  const journal = readJsonFile(path, MAX_SOURCE_BYTES);
+  const permitted = new Set(["allowedGenerations", "beforeBoot", "beforeContainer", "completedBoot", "generation", "id", "installationId", "kind", "phase", "updatedAt", "version"]);
+  const beforeBoot = journal.beforeBoot === undefined || powerBootIdentity(journal.beforeBoot) !== undefined;
+  const completedBoot = journal.completedBoot === undefined || powerBootIdentity(journal.completedBoot) !== undefined;
+  const completionBound = journal.phase === "complete" ? powerBootIdentity(journal.completedBoot) !== undefined : journal.completedBoot === undefined;
+  const beforeContainer = descriptor.kind === "compose"
+    ? CONTAINER_ID_PATTERN.test(journal.beforeContainer ?? "")
+    : journal.beforeContainer === undefined;
+  // reject substituted identities, authority drift and schema extensions
+  if (
+    Object.keys(journal).some((key) => !permitted.has(key)) ||
+    journal.version !== PROTOCOL_VERSION ||
+    journal.id !== request.id ||
+    journal.kind !== request.kind ||
+    journal.generation !== request.generation ||
+    journal.installationId !== descriptor.installationId ||
+    !["prepared", "restarting", "complete", "rolled-back"].includes(journal.phase) ||
+    JSON.stringify(journal.allowedGenerations) !== JSON.stringify(allowedGenerations) ||
+    !beforeBoot ||
+    !beforeContainer ||
+    !completedBoot ||
+    !completionBound ||
+    !Number.isFinite(Date.parse(journal.updatedAt ?? ""))
+  ) {
+    throw safeError("journal-mismatch");
+  }
+  return journal;
+}
+
+// durably publish one content-free server power boundary record
+function writePowerJournal(path, journal) {
+  atomicWriteFile(path, `${JSON.stringify({ ...journal, updatedAt: new Date().toISOString() })}\n`, 0o600);
 }
 
 // return one source through ciphertext only

@@ -65,6 +65,67 @@ describe('Calendar token-key rotation settings', () => {
   });
 });
 
+describe('server power operations', () => {
+  // queue the two fixed actions independently of pending settings
+  it.each(['restart', 'rebuild'] as const)('queues %s and tracks the host receipt', async action => {
+    const current = await fixture();
+    expect(await current.service.powerStatus()).toEqual({ restartAvailable: true, rebuildAvailable: true });
+    const operation = await current.service.power(action);
+    expect(operation).toEqual({ id: expect.any(String), action, state: 'queued' });
+    expect(await current.service.power(action)).toEqual(operation);
+    expect(current.transport.records).toContainEqual({ request: { version: 1, id: operation.id, kind: `server-${action}`, generation: current.transport.descriptor.generation }, wait: false });
+    expect(current.transport.records.filter(record => record.request.kind === `server-${action}`)).toHaveLength(1);
+    await expect(current.service.power(action === 'restart' ? 'rebuild' : 'restart')).rejects.toMatchObject({ statusCode: 409 });
+    await writePrivate(join(current.controlRoot, 'status', `${operation.id}.json`), JSON.stringify({ version: 1, id: operation.id, kind: `server-${action}`, state: 'failed', error: 'build-failed' }));
+    expect(await current.service.powerStatus()).toMatchObject({ operation: { ...operation, state: 'failed', error: 'build-failed' } });
+    expect(await current.service.status()).not.toHaveProperty('operation');
+  });
+
+  // recover the helper-owned power receipt even if RAC loses the submission acknowledgement
+  it('recovers an accepted power operation after the submitting process loses its acknowledgement', async () => {
+    const current = await fixture();
+    let acceptedId: string | undefined;
+    // model the host claiming and settling before the API call returns
+    vi.spyOn(current.transport, 'request').mockImplementationOnce(async request => {
+      expect(request.kind).toBe('server-restart');
+      acceptedId = request.id;
+      await writePrivate(join(current.controlRoot, 'latest-power.json'), JSON.stringify({ id: request.id, kind: request.kind, state: 'running' }));
+      await writePrivate(join(current.controlRoot, 'status', `${request.id}.json`), JSON.stringify({ version: 1, id: request.id, kind: request.kind, state: 'complete' }));
+      throw new SettingsError('settings_helper_unavailable', 503);
+    });
+    await expect(current.service.power('restart')).rejects.toMatchObject({ statusCode: 503 });
+    const recovered = new SettingsService(current.config, { controlRoot: current.controlRoot, transport: current.transport, configPath: current.appPath, checkout: current.root });
+    expect(acceptedId).toMatch(/^[A-Za-z0-9_-]{32}$/u);
+    expect(await recovered.powerStatus()).toMatchObject({ operation: { id: acceptedId, action: 'restart', state: 'complete' } });
+  });
+
+  // expose native restart but not an unsupported native image rebuild
+  it('reports restart-only support for a systemd installation', async () => {
+    const current = await fixture();
+    current.transport.descriptor.kind = 'systemd';
+    expect(await current.service.powerStatus()).toEqual({ restartAvailable: true, rebuildAvailable: false });
+    await expect(current.service.power('rebuild')).rejects.toMatchObject({ statusCode: 503 });
+    await expect(current.service.power('restart')).resolves.toMatchObject({ action: 'restart', state: 'queued' });
+  });
+
+  // serialize power actions with pending settings application
+  it('does not queue power while a settings deployment is active', async () => {
+    const current = await fixture();
+    await writePrivate(join(current.controlRoot, 'latest-deploy.json'), JSON.stringify({ id: 'existing_settings_restart_0001', kind: 'restart', state: 'running' }));
+    expect(await current.service.powerStatus()).toEqual({ restartAvailable: false, rebuildAvailable: false });
+    await expect(current.service.power('restart')).rejects.toMatchObject({ statusCode: 409 });
+    expect(current.transport.records.some(record => record.request.kind === 'server-restart')).toBe(false);
+  });
+
+  // do not expose unsupported operations for installations without a host helper
+  it('reports unavailable power operations without a host installation', async () => {
+    const current = await fixture();
+    vi.spyOn(current.transport, 'installation').mockResolvedValue(undefined as never);
+    expect(await current.service.powerStatus()).toEqual({ restartAvailable: false, rebuildAvailable: false });
+    await expect(current.service.power('restart')).rejects.toMatchObject({ statusCode: 503 });
+  });
+});
+
 describe('simple Cloudflare connector setup', () => {
   // classify missing capability separately from installed decommission
   it('distinguishes transient tunnel unavailability from authoritative disablement', async () => {

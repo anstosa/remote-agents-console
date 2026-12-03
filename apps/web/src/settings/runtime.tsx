@@ -621,8 +621,25 @@ function restartPresentation(operation: SettingsOperation | undefined, reconnect
   return { label: 'Preparing restart', detail: 'RAC will check your saved settings before restarting. No action needed.' };
 }
 
+type ServerPowerProgress = { action: 'restart' | 'rebuild'; operation?: { state: 'queued' | 'running' | 'complete' | 'failed'; phase?: 'building' | 'restarting' } };
+
+// translate a manual host action without borrowing settings-specific copy
+function powerPresentation(power: ServerPowerProgress, reconnecting: boolean): { label: string; detail: string } {
+  const phase = power.operation?.phase;
+  // keep a successful build distinct from the restart that follows it
+  if (power.action === 'rebuild' && phase === 'building') return { label: 'Rebuilding server', detail: 'RAC is building a new server image. The running server stays online unless the build succeeds.' };
+  // only durable restart-phase evidence proves a rebuild completed
+  if (phase === 'restarting') return { label: 'Restarting server', detail: power.action === 'rebuild' ? 'The rebuild succeeded. RAC is restarting with the new image and will reconnect automatically.' : 'RAC is restarting the current service and will reconnect automatically.' };
+  // an outage without phase evidence cannot prove where a rebuild stopped
+  if (reconnecting) return { label: 'Reconnecting to server', detail: power.action === 'rebuild' ? 'Waiting for the host rebuild operation and the server connection to return.' : 'RAC is restarting the current service and will reconnect automatically.' };
+  // describe the queued action before durable phase progress arrives
+  return power.action === 'rebuild'
+    ? { label: 'Preparing rebuild', detail: 'RAC will build a new image, then restart only if that build succeeds.' }
+    : { label: 'Preparing restart', detail: 'RAC will restart the current service without rebuilding it.' };
+}
+
 // keep one fullscreen cover for explicit actions and durable restart progress
-export function ConsoleFullscreenLoader({ action, reconnecting, checkingRestartUi = false, onEntered }: { action?: FullscreenAction; reconnecting: boolean; checkingRestartUi?: boolean; onEntered: () => void }) {
+export function ConsoleFullscreenLoader({ action, reconnecting, checkingRestartUi = false, serverPower, onEntered }: { action?: FullscreenAction; reconnecting: boolean; checkingRestartUi?: boolean; serverPower?: ServerPowerProgress; onEntered: () => void }) {
   const runtime = useOptionalSettingsRuntime();
   const status = runtime?.status;
   const operation = status?.operation;
@@ -633,7 +650,7 @@ export function ConsoleFullscreenLoader({ action, reconnecting, checkingRestartU
   if (action === undefined && !serverRestart && !reconnecting) return null;
   const activeOperation = serverRestart ? operation : undefined;
   const progress = activeOperation?.restart;
-  const restartStep = checkingRestartUi ? { label: 'Checking for a UI update', detail: 'RAC is back online. This page will reload only if a newer version is available.' } : restartPresentation(activeOperation, reconnecting);
+  const restartStep = checkingRestartUi ? { label: 'Checking for a UI update', detail: 'RAC is back online. This page will reload only if a newer version is available.' } : serverPower === undefined ? restartPresentation(activeOperation, reconnecting) : powerPresentation(serverPower, reconnecting);
   const label = action === 'reload' ? 'Reloading UI' : reconnectingTunnel ? 'Reconnecting tunnel' : restarting ? restartStep.label : 'Reconnecting to console';
   return <FullscreenLoader label={label} onEntered={action === undefined ? undefined : onEntered} focusReturnKey={action} progressKind={restarting || reconnectingTunnel ? 'working' : 'loading'}>
     {restarting && <div className="fullscreen-restart-details">

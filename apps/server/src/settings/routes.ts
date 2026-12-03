@@ -6,7 +6,7 @@ import { SettingsError, type SettingsInput } from './contracts.js';
 import { safePath } from './patches.js';
 import type { SettingsService } from './service.js';
 
-export type SettingsRoutes = { service: Pick<SettingsService, 'snapshot' | 'status' | 'validate' | 'save' | 'reveal' | 'remask' | 'restart' | 'operation' | 'cloudflareStatus' | 'configureCloudflare' | 'tunnelHealth' | 'reconnectCloudflare'>; conductorModels: ConductorModelSource; session: (request: FastifyRequest, mutation?: boolean) => Session; controlled: (request: FastifyRequest, mutation?: boolean) => Session; isController: (sessionId: string) => boolean };
+export type SettingsRoutes = { service: Pick<SettingsService, 'snapshot' | 'status' | 'validate' | 'save' | 'reveal' | 'remask' | 'restart' | 'operation' | 'cloudflareStatus' | 'configureCloudflare' | 'tunnelHealth' | 'reconnectCloudflare' | 'powerStatus' | 'power'>; conductorModels: ConductorModelSource; session: (request: FastifyRequest, mutation?: boolean) => Session; controlled: (request: FastifyRequest, mutation?: boolean) => Session; isController: (sessionId: string) => boolean };
 // require one bounded exact JSON body
 function body(request: FastifyRequest, keys?: string[]): Record<string, unknown> {
   const value = request.body;
@@ -40,6 +40,15 @@ export async function registerSettingsRoutes(app: FastifyInstance, deps: Setting
     return snapshot;
   }));
   app.get('/api/settings/conductor/models', endpoint(async request => { deps.session(request); return { models: await deps.conductorModels.list() }; }));
+  // expose only the current installation's fixed power controls
+  app.get('/api/server/power', endpoint(async request => { deps.session(request); return await deps.service.powerStatus(); }));
+  app.post('/api/server/power', mutation, endpoint(async (request, reply) => {
+    deps.controlled(request, true);
+    const { action } = body(request, ['action']);
+    // reject all other actions before queuing host work
+    if (action !== 'restart' && action !== 'rebuild') throw new SettingsError('invalid_server_power_action');
+    return reply.code(202).send(await deps.service.power(action));
+  }));
   app.get('/api/settings/status', endpoint(async request => { deps.session(request); return await deps.service.status(); }));
   app.get('/api/settings/cloudflare', endpoint(async request => { deps.session(request); return await deps.service.cloudflareStatus(); }));
   app.get('/api/settings/cloudflare/health', endpoint(async request => { deps.session(request); return await deps.service.tunnelHealth(); }));

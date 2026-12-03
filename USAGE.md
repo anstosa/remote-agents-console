@@ -232,6 +232,12 @@ Conductor may run any of them, and Agents none. Upgrading a config that still ha
 the old MCP permission settings writes `runBy: [davo]` on each shell button that
 names no one; Davo can press them only once you allow its Invoke cell.
 
+Open the current server's flyout to restart RAC. **Restart** restarts the
+existing service without building an image. On a Compose installation, **Rebuild** builds the local checkout first, then
+recreates the RAC service with the new image only if the build succeeds.
+Neither action pulls an upstream revision or restarts the tunnel. These
+controls require the installed host settings applier.
+
 **Settings → Interface → Resource monitoring** is a server setting, off by
 default. Save and restart RAC to apply it to every browser connected to this
 server. Existing browser preferences are not carried over. The server flyout

@@ -1302,6 +1302,9 @@ const DashboardGenerationContext = createContext<{ generation?: number; notesRev
 type ServerUpdateState = 'queued' | 'running' | 'complete' | 'failed';
 type ServerUpdateAvailability = { available: boolean; commitCount?: number; targetSha?: string };
 type ServerRevision = { sha: string; committedAt: string };
+type ServerPowerAction = 'restart' | 'rebuild';
+type ServerPowerOperation = { id: string; action: ServerPowerAction; state: 'queued' | 'running' | 'complete' | 'failed'; phase?: 'building' | 'restarting'; error?: string };
+type ServerPowerStatus = { restartAvailable: boolean; rebuildAvailable: boolean; operation?: ServerPowerOperation };
 type AgentUpdateJob =
   | { id: string; kind: AgentKind; state: 'running' }
   | { id: string; kind: AgentKind; state: 'complete'; agent: AgentUpdateStatus }
@@ -1318,6 +1321,9 @@ type ClientSettings = {
   serverUpdateAvailable: boolean;
   serverUpdateVisible: boolean;
   serverUpdateMinimized: boolean;
+  serverPowerStatus?: ServerPowerStatus;
+  serverPowerLoading: boolean;
+  serverPowerError?: string;
   davo: DavoSettings;
   renameClient: (name: string) => Promise<string | undefined>;
   renameServer: (name: string) => Promise<string | undefined>;
@@ -1325,6 +1331,8 @@ type ClientSettings = {
   reloadClient: () => Promise<boolean>;
   openServerUpdate: () => void;
   checkForServerUpdate: () => void;
+  refreshServerPower: () => Promise<ServerPowerStatus | undefined>;
+  startServerPower: (action: ServerPowerAction) => Promise<void>;
   refreshDavo: () => Promise<void>;
   disableDavo: () => Promise<string | undefined>;
   codexAccounts: () => Promise<{ accounts?: CodexAccount[]; error?: string }>;
@@ -1504,6 +1512,20 @@ const isServerUpdatePreview = (value: unknown): value is ServerUpdatePreview => 
     && Array.isArray(advisory.reasons)
     && advisory.reasons.every(isServerUpdateAdvisoryReason);
 };
+// validate one fixed host lifecycle operation without accepting command data
+const isServerPowerOperation = (value: unknown): value is ServerPowerOperation => value !== null
+  && typeof value === 'object'
+  && /^[A-Za-z0-9_-]{20,64}$/u.test((value as ServerPowerOperation).id)
+  && ['restart', 'rebuild'].includes((value as ServerPowerOperation).action)
+  && ['queued', 'running', 'complete', 'failed'].includes((value as ServerPowerOperation).state)
+  && ((value as ServerPowerOperation).phase === undefined || ['building', 'restarting'].includes((value as ServerPowerOperation).phase!))
+  && ((value as ServerPowerOperation).error === undefined || typeof (value as ServerPowerOperation).error === 'string');
+// validate the current server's bounded power capabilities and durable operation
+const isServerPowerStatus = (value: unknown): value is ServerPowerStatus => value !== null
+  && typeof value === 'object'
+  && typeof (value as ServerPowerStatus).restartAvailable === 'boolean'
+  && typeof (value as ServerPowerStatus).rebuildAvailable === 'boolean'
+  && ((value as ServerPowerStatus).operation === undefined || isServerPowerOperation((value as ServerPowerStatus).operation));
 // validate one server switch target
 const isRemoteServer = (value: unknown): value is RemoteServer => value !== null && typeof value === 'object'
   && typeof (value as RemoteServer).name === 'string'
@@ -2937,6 +2959,40 @@ function DashboardResourceProvider({ enabled, children }: { enabled: boolean; ch
   return <DashboardResourceContext.Provider value={{ ...cache, setFlyoutOpen }}>{children}</DashboardResourceContext.Provider>;
 }
 
+// describe durable power failures without implying a restart followed a failed rebuild
+function serverPowerFailure(operation: ServerPowerOperation | undefined): string | undefined {
+  // omit terminal history that did not fail
+  if (operation?.state !== 'failed') return undefined;
+  // a build-phase failure proves the running service was never restarted
+  if (operation.action === 'rebuild' && operation.phase === 'building') return 'Rebuild failed. The running server was not restarted.';
+  // distinguish a successful build followed by a failed restart
+  if (operation.action === 'rebuild' && operation.phase === 'restarting') return 'Rebuild succeeded, but the server restart failed.';
+  // an interrupted operation without a phase cannot prove which boundary it reached
+  if (operation.action === 'rebuild') return 'Server rebuild failed.';
+  return 'Server restart failed.';
+}
+
+// order durable power state labels and local status errors
+function serverPowerStatusLabel(operation: ServerPowerOperation | undefined, error: string | undefined): string | undefined {
+  // keep known active work visible through a temporary status outage
+  if (operation?.state === 'queued' || operation?.state === 'running') {
+    // name the rebuild phase precisely
+    if (operation.phase === 'building') return 'Rebuilding server…';
+    // name the restart phase precisely
+    if (operation.phase === 'restarting') return 'Restarting server…';
+    return 'Preparing server action…';
+  }
+  // preserve a local submission or transport result until fresh status replaces it
+  if (error !== undefined) return error;
+  // an unused power control has no status to announce
+  if (operation === undefined) return undefined;
+  // keep failure wording owned by its boundary-aware classifier
+  if (operation.state === 'failed') return serverPowerFailure(operation);
+  // distinguish the two successful lifecycle outcomes
+  if (operation.state === 'complete') return operation.action === 'rebuild' ? 'Server rebuilt and restarted successfully.' : 'Server restarted successfully.';
+  return undefined;
+}
+
 // pick a server or manage the current server from one selector
 function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
   const server = useContext(ServerContext) ?? fallbackServerInfo();
@@ -2961,8 +3017,10 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
   // check upstream availability whenever the server menu opens
   useEffect(() => {
     // leave closed menus to background polling
-    if (open) settings?.checkForServerUpdate();
-  }, [open, settings?.checkForServerUpdate]);
+    if (!open) return;
+    settings?.checkForServerUpdate();
+    void settings?.refreshServerPower();
+  }, [open, settings?.checkForServerUpdate, settings?.refreshServerPower]);
   // refresh the deployed revision while the server menu is visible
   useEffect(() => {
     if (!open || settings === undefined) return;
@@ -3008,11 +3066,35 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
   const selectorDescription = gaugesLabel === '' ? shownLabel : `${shownLabel} · ${gaugesLabel}`;
   const selectorTitle = gaugesLabel === '' ? selectorLabel : `${selectorLabel} · ${gaugesLabel}`;
   const revisionLabel = revisionLoading ? 'Checking revision…' : revision === undefined ? 'Revision unavailable' : <><code>{revision.sha.slice(0, 7)}</code><time dateTime={revision.committedAt}>{updateCommitDate(revision.committedAt)}</time></>;
+  const powerOperation = settings?.serverPowerStatus?.operation;
+  const powerBusy = powerOperation?.state === 'queued' || powerOperation?.state === 'running';
+  const powerFailure = settings?.serverPowerError ?? serverPowerFailure(powerOperation);
+  const powerSucceeded = powerOperation?.state === 'complete';
+  const powerStatus = serverPowerStatusLabel(powerOperation, settings?.serverPowerError);
+  // keep an operation discovered after reload or from another browser current while this flyout is visible
+  useEffect(() => {
+    // terminal and closed views need no active polling
+    if (!open || !powerBusy || settings === undefined) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      await settings.refreshServerPower();
+      // sequence reads so a slow request cannot be invalidated by the next interval tick
+      if (!stopped) timer = window.setTimeout(() => { /* refresh durable server progress */ void poll(); }, 1_000);
+    };
+    timer = window.setTimeout(() => { /* let the opening read finish first */ void poll(); }, 1_000);
+    return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [open, powerBusy, settings?.refreshServerPower]);
   // close the selector before handing focus to an administration dialog
   const rename = () => { setOpen(false); settingsSplit?.renameServer(); };
   // close the selector before opening the update review
   const showUpdate = () => { setOpen(false); settings?.openServerUpdate(); };
-  return <><button ref={anchorRef} type="button" className={`server-switcher-button server-selector${updateAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-border progress-status-button progress-mauve' : ''}`} aria-busy={updateInProgress || undefined} aria-label={selectorLabel} aria-description={selectorDescription} title={selectorTitle} data-context-flyout aria-expanded={open} onClick={() => setOpen(value => !value)}><ProgressRing busy={updateInProgress} /><span className="flyout-caret" aria-hidden="true" /><img src={serverIconPath(server)} alt="" /><ServerResourceGauges averages={averages} /><span className="server-selector-name">{server.name}</span><svg className="server-selector-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg><i className={`server-switcher-attention ${shownAttention}`} aria-hidden="true" title={shownLabel} /></button>{open && <FlyoutPortal onDismiss={() => setOpen(false)}><div className="more-menu flyout-menu server-menu" ref={flyoutRef} style={style} role="group" aria-label="Remote Agents servers"><div className="server-menu-details" role="group" aria-label="Current server details"><small>CURRENT SERVER</small><strong>{settings?.serverName ?? server.name}</strong><span>{serverHostLabel(settings?.serverUrl ?? server.url)}</span><span className="server-menu-revision" role={revisionLoading ? 'status' : undefined} aria-busy={revisionLoading || undefined} aria-label={revisionLoading ? 'Loading server revision' : revision === undefined ? 'Server revision unavailable' : `Server revision ${revision.sha.slice(0, 7)}, committed ${updateCommitDate(revision.committedAt)}`}><span className={revisionLoading ? 'server-menu-revision-skeleton' : undefined}>{revisionLoading ? <><Skeleton /><Skeleton /></> : revisionLabel}</span></span><span className={`server-menu-update-state${updateAvailable ? ' available' : ''}`}>{updateLabel}</span>{settings !== undefined && <div className="server-menu-actions"><button type="button" aria-label="Rename Server" onClick={rename}>Rename</button>{updateAvailable && <button type="button" className={`server-menu-update${updateInProgress ? " progress-border progress-mauve" : " update-attention"}`} aria-busy={updateInProgress || undefined} aria-label={settings.serverUpdateMinimized ? 'Reopen server update' : 'View upstream update'} onClick={showUpdate}><ProgressRing busy={updateInProgress} />{settings.serverUpdateMinimized ? 'Reopen update' : 'View update'}</button>}</div>}</div>{resourceMonitoring && <ServerResources metrics={metrics} disks={disks} />}<hr className="more-menu-divider" />{targets.map(target => <ServerTargetLink key={target.url} target={target} current={target.url === server.url} className="server-menu-item" onSelectCurrent={() => setOpen(false)} />)}</div></FlyoutPortal>}{picking && <KeyPicker title="Servers" placeholder="Switch to a server" options={targets.map(target => ({ id: target.url, label: target.name, detail: instanceAttentionLabel(statuses[target.url] ?? 'idle'), current: target.url === server.url, onSelect: () => { if (target.url !== server.url) location.assign(target.url); } }))} onClose={() => setPicking(false)} />}</>;
+  // begin one fixed action after dismissing the flyout so the fullscreen handoff owns focus
+  const startPower = (action: ServerPowerAction) => {
+    setOpen(false);
+    void settings?.startServerPower(action);
+  };
+  return <><button ref={anchorRef} type="button" className={`server-switcher-button server-selector${updateAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-border progress-status-button progress-mauve' : ''}`} aria-busy={updateInProgress || undefined} aria-label={selectorLabel} aria-description={selectorDescription} title={selectorTitle} data-context-flyout aria-expanded={open} onClick={() => setOpen(value => !value)}><ProgressRing busy={updateInProgress} /><span className="flyout-caret" aria-hidden="true" /><img src={serverIconPath(server)} alt="" /><ServerResourceGauges averages={averages} /><span className="server-selector-name">{server.name}</span><svg className="server-selector-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg><i className={`server-switcher-attention ${shownAttention}`} aria-hidden="true" title={shownLabel} /></button>{open && <FlyoutPortal onDismiss={() => setOpen(false)}><div className="more-menu flyout-menu server-menu" ref={flyoutRef} style={style} role="group" aria-label="Remote Agents servers"><div className="server-menu-details" role="group" aria-label="Current server details"><small>CURRENT SERVER</small><strong>{settings?.serverName ?? server.name}</strong><span>{serverHostLabel(settings?.serverUrl ?? server.url)}</span><span className="server-menu-revision" role={revisionLoading ? 'status' : undefined} aria-busy={revisionLoading || undefined} aria-label={revisionLoading ? 'Loading server revision' : revision === undefined ? 'Server revision unavailable' : `Server revision ${revision.sha.slice(0, 7)}, committed ${updateCommitDate(revision.committedAt)}`}><span className={revisionLoading ? 'server-menu-revision-skeleton' : undefined}>{revisionLoading ? <><Skeleton /><Skeleton /></> : revisionLabel}</span></span><span className={`server-menu-update-state${updateAvailable ? ' available' : ''}`}>{updateLabel}</span>{powerStatus && <span className={`server-menu-power-state${powerFailure ? ' failed' : powerSucceeded ? ' success' : ''}`} role={powerFailure ? 'alert' : 'status'}>{powerStatus}</span>}{settings !== undefined && <div className="server-menu-actions"><button type="button" aria-label="Rename Server" onClick={rename}>Rename</button><button type="button" className="server-menu-power" title="Restart the current server without rebuilding" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.restartAvailable !== true} onClick={() => { /* restart the existing service */ startPower('restart'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8M20 4v4h-4" /></svg>Restart</button><button type="button" className="server-menu-power" title="Build first, then restart only on success" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.rebuildAvailable !== true} onClick={() => { /* rebuild before restarting */ startPower('rebuild'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4" /></svg>Rebuild</button>{updateAvailable && <button type="button" className={`server-menu-update${updateInProgress ? " progress-border progress-mauve" : " update-attention"}`} aria-busy={updateInProgress || undefined} aria-label={settings.serverUpdateMinimized ? 'Reopen server update' : 'View upstream update'} onClick={showUpdate}><ProgressRing busy={updateInProgress} />{settings.serverUpdateMinimized ? 'Reopen update' : 'View update'}</button>}</div>}</div>{resourceMonitoring && <ServerResources metrics={metrics} disks={disks} />}<hr className="more-menu-divider" />{targets.map(target => <ServerTargetLink key={target.url} target={target} current={target.url === server.url} className="server-menu-item" onSelectCurrent={() => setOpen(false)} />)}</div></FlyoutPortal>}{picking && <KeyPicker title="Servers" placeholder="Switch to a server" options={targets.map(target => ({ id: target.url, label: target.name, detail: instanceAttentionLabel(statuses[target.url] ?? 'idle'), current: target.url === server.url, onSelect: () => { if (target.url !== server.url) location.assign(target.url); } }))} onClose={() => setPicking(false)} />}</>;
 }
 
 // lead the tab row with the server selector and listening control
@@ -12802,6 +12884,14 @@ function App() {
   const [clientUpdateAvailable, setClientUpdateAvailable] = useState(false);
   const [checkingRestartUi, setCheckingRestartUi] = useState(false);
   const [serverUpdateAvailable, setServerUpdateAvailable] = useState(false);
+  const [serverPowerStatus, setServerPowerStatus] = useState<ServerPowerStatus>();
+  const [serverPowerLoading, setServerPowerLoading] = useState(false);
+  const [serverPowerError, setServerPowerError] = useState<string>();
+  const [serverPowerTracking, setServerPowerTracking] = useState(false);
+  const [serverPowerCoverAction, setServerPowerCoverAction] = useState<ServerPowerAction>();
+  const serverPowerRequest = useRef(0);
+  const serverPowerSubmitting = useRef(false);
+  const serverPowerIdentity = useRef<{ action: ServerPowerAction; previous?: string; tracked?: string; confirmBy: number } | undefined>(undefined);
   // order overlapping availability reads and terminal retry refreshes
   const serverUpdateAvailabilityRequest = useRef(0);
   // share the authenticated polling owner with the server flyout
@@ -13267,10 +13357,10 @@ function App() {
       if (response.ok) applySession(await response.json() as SessionInfo);
     } catch { /* keep the current screen while the reconnect overlay handles availability */ }
   }, [applySession]);
-  // refresh effective settings or replace this document after a proved local restart
-  const onRestartSettled = useCallback((restarted?: SettingsStatus) => {
+  // refresh effective state or replace this document after any proved local restart
+  const settleRestartCover = useCallback((restarted: boolean, moved = false) => {
     // a failed or cancelled restart and a move to a new address never reload this page
-    if (restarted === undefined || restarted.reconnectOrigin !== undefined || currentUiVersion === undefined) {
+    if (!restarted || moved || currentUiVersion === undefined) {
       finishFullscreenAction('restart');
       void refreshSession();
       return;
@@ -13287,6 +13377,115 @@ function App() {
       void reloadClient().then(reloaded => { if (!reloaded) void refreshSession(); });
     });
   }, [finishFullscreenAction, refreshSession, reloadClient]);
+  // adapt settings restart evidence to the shared restart-cover lifecycle
+  const onRestartSettled = useCallback((restarted?: SettingsStatus) => {
+    settleRestartCover(restarted !== undefined, restarted?.reconnectOrigin !== undefined);
+  }, [settleRestartCover]);
+  // finish only the exact power operation this browser submitted or recovered
+  const observeServerPower = useCallback((operation: ServerPowerOperation | undefined) => {
+    const identity = serverPowerIdentity.current;
+    // wait until submission has returned before interpreting durable status
+    if (identity === undefined || serverPowerSubmitting.current) return;
+    // recover an accepted response lost across the service restart
+    if (identity.tracked === undefined && operation !== undefined && operation.id !== identity.previous && operation.action === identity.action) identity.tracked = operation.id;
+    const matches = operation !== undefined && operation.id === identity.tracked && operation.action === identity.action;
+    // retain the cover through queued and running observations
+    if (matches && (operation.state === 'queued' || operation.state === 'running')) return;
+    // a newer latest operation means this browser can no longer prove its tracked result
+    if (identity.tracked !== undefined && !matches) {
+      serverPowerIdentity.current = undefined;
+      setServerPowerTracking(false);
+      setServerPowerCoverAction(undefined);
+      setServerPowerError("Couldn't confirm the server action because another action replaced its status.");
+      settleRestartCover(false);
+      return;
+    }
+    // give an acknowledgement lost during restart a bounded discovery window
+    if (identity.tracked === undefined && Date.now() < identity.confirmBy) return;
+    serverPowerIdentity.current = undefined;
+    setServerPowerTracking(false);
+    setServerPowerCoverAction(undefined);
+    // keep precise failure semantics available after the flyout reopens
+    if (!matches) setServerPowerError("Couldn't confirm the server action. Check its status before retrying.");
+    else if (operation.state === 'failed') setServerPowerError(serverPowerFailure(operation) ?? 'Server action failed.');
+    else setServerPowerError(undefined);
+    settleRestartCover(matches && operation.state === 'complete');
+  }, [settleRestartCover]);
+  // read the durable host action without turning a transient restart outage into a second overlay
+  const refreshServerPower = useCallback(async (): Promise<ServerPowerStatus | undefined> => {
+    const sequence = ++serverPowerRequest.current;
+    // show loading only for operator-opened reads, not every active poll
+    if (!serverPowerTracking) setServerPowerLoading(true);
+    const response = await monitorRequest('/api/server/power', { cache: 'no-store', signal: AbortSignal.timeout(8_000) });
+    const payload: unknown = response.ok ? await response.json().catch(() => undefined) : undefined;
+    // discard superseded responses and retain durable progress across temporary outages
+    if (sequence !== serverPowerRequest.current) return undefined;
+    setServerPowerLoading(false);
+    // preserve the previous operation while its server is unavailable
+    if (!response.ok || !isServerPowerStatus(payload)) {
+      if (!serverPowerTracking) setServerPowerError('Server power status is unavailable.');
+      return undefined;
+    }
+    setServerPowerStatus(payload);
+    // replace transient read errors with the exact durable result from this response
+    setServerPowerError(serverPowerFailure(payload.operation));
+    observeServerPower(payload.operation);
+    return payload;
+  }, [observeServerPower, serverPowerTracking]);
+  // start one fixed server action after the fullscreen cover has painted
+  const startServerPower = useCallback(async (powerAction: ServerPowerAction): Promise<void> => {
+    // serialize browser submissions and shared fullscreen actions
+    if (serverPowerSubmitting.current || serverPowerIdentity.current !== undefined) return;
+    setServerPowerError(undefined);
+    setServerPowerCoverAction(powerAction);
+    if (!await beginFullscreenAction('restart')) { setServerPowerCoverAction(undefined); return; }
+    const current = await refreshServerPower();
+    const available = powerAction === 'restart' ? current?.restartAvailable : current?.rebuildAvailable;
+    const busy = current?.operation?.state === 'queued' || current?.operation?.state === 'running';
+    // recheck host capability after the cover paints
+    if (!available || busy) {
+      setServerPowerError(busy ? 'Another server action is already running.' : `${powerAction === 'restart' ? 'Restart' : 'Rebuild'} is unavailable on this server.`);
+      setServerPowerCoverAction(undefined);
+      settleRestartCover(false);
+      return;
+    }
+    const identity: { action: ServerPowerAction; previous?: string; tracked?: string; confirmBy: number } = { action: powerAction, previous: current?.operation?.id, confirmBy: Date.now() + 15_000 };
+    serverPowerIdentity.current = identity;
+    serverPowerSubmitting.current = true;
+    setServerPowerTracking(true);
+    const response = await monitorRequest('/api/server/power', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: powerAction }), signal: AbortSignal.timeout(10_000) });
+    const payload: unknown = response.ok ? await response.json().catch(() => undefined) : undefined;
+    serverPowerSubmitting.current = false;
+    // an explicit client conflict is safe to surface without waiting for discovery
+    if (response.status >= 400 && response.status < 500) {
+      serverPowerIdentity.current = undefined;
+      setServerPowerTracking(false);
+      setServerPowerCoverAction(undefined);
+      setServerPowerError(response.status === 409 ? 'Another server action is already running.' : 'Server action was rejected.');
+      settleRestartCover(false);
+      return;
+    }
+    // correlate a valid acknowledgement; otherwise let durable polling recover it
+    if (isServerPowerOperation(payload) && payload.action === powerAction) {
+      identity.tracked = payload.id;
+      setServerPowerStatus(currentStatus => ({ restartAvailable: currentStatus?.restartAvailable ?? true, rebuildAvailable: currentStatus?.rebuildAvailable ?? true, operation: payload }));
+      observeServerPower(payload);
+    }
+  }, [beginFullscreenAction, observeServerPower, refreshServerPower, settleRestartCover]);
+  // poll only while a submitted power action must survive the service outage
+  useEffect(() => {
+    // ordinary flyout opens own their one-shot status read
+    if (!serverPowerTracking) return;
+    let stopped = false;
+    let timer: number | undefined;
+    const poll = async () => {
+      await refreshServerPower();
+      // begin the next read only after this one settles
+      if (!stopped) timer = window.setTimeout(() => { /* recover durable operation progress */ void poll(); }, 1_000);
+    };
+    void poll();
+    return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
+  }, [refreshServerPower, serverPowerTracking]);
   // return an expired session to login
   const handleUnauthorized = useCallback(() => {
     setSessionInfo(undefined);
@@ -13501,13 +13700,13 @@ function App() {
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;
   // expose settings without a manual server update bypass
-  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, serverName: serverInfo.name, serverUrl: serverInfo.url, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, renameServer, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshDavo, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, reloadClient, renameClient, renameServer, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverInfo.name, serverInfo.url, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, state, switchCodexAccount, disableDavo, refreshDavo]);
+  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, serverName: serverInfo.name, serverUrl: serverInfo.url, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, serverPowerStatus, serverPowerLoading, serverPowerError, refreshServerPower, startServerPower, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, renameServer, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshDavo, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, refreshServerPower, reloadClient, renameClient, renameServer, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverInfo.name, serverInfo.url, serverPowerError, serverPowerLoading, serverPowerStatus, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, startServerPower, state, switchCodexAccount, disableDavo, refreshDavo]);
   // resolve server preferences once for every runtime consumer
   const runtimePreferences = useMemo(() => serverPreferences(sessionInfo), [sessionInfo]);
   // share the current launch settings with every flyout
   // keep retry availability separate from provider and operation failures
   const agentLaunchSettings = useMemo(() => ({ statuses: agentUpdateStatuses, loading: agentVersionsLoading, updating: updatingAgent, versionCheckError: versionCheckError || undefined, refreshVersions: checkAgentVersions, retryVersions: versionCheckError ? checkAgentVersions : undefined, updateAgent: dispatchAgentUpdate }), [agentUpdateStatuses, agentVersionsLoading, updatingAgent, versionCheckError, checkAgentVersions, dispatchAgentUpdate]);
-  return <ServerPreferencesProvider value={runtimePreferences}><SettingsRuntimeProvider request={request} monitorRequest={monitorRequest} enabled={sessionInfo !== undefined} canMutate={state === 'ready'} beforeRestart={beforeRestart} onRestartSettled={onRestartSettled} beforeTunnelReconnect={beforeTunnelReconnect} onTunnelReconnectSettled={onTunnelReconnectSettled}><ServerContext.Provider value={serverInfo}><ServerStatusContext.Provider value={serverStatuses}><ClientSettingsContext.Provider value={clientSettings}><AgentLaunchSettingsContext.Provider value={agentLaunchSettings}>{screen}{state !== 'ready' && sessionInfo !== undefined && <><StandaloneSettingsRestartNotice /><StandaloneTunnelHealthNotice /></>}<ContextMenuHost /><ContextFlyoutEvents />{piUpdateTarget !== undefined && <PiUpdateDialog target={piUpdateTarget} request={request} onClose={closePiUpdate} onSubmitted={submittedPiUpdate} />}<ServerUpdateDialog open={serverUpdateOpen} minimized={serverUpdateMinimized} onMinimize={minimizeServerUpdate} onClose={closeServerUpdate} onUpdateFailed={refreshServerUpdateAfterFailure} /><ConsoleFullscreenLoader action={action} reconnecting={reconnecting} checkingRestartUi={checkingRestartUi} onEntered={fullscreenActionEntered} /></AgentLaunchSettingsContext.Provider></ClientSettingsContext.Provider></ServerStatusContext.Provider></ServerContext.Provider></SettingsRuntimeProvider></ServerPreferencesProvider>;
+  return <ServerPreferencesProvider value={runtimePreferences}><SettingsRuntimeProvider request={request} monitorRequest={monitorRequest} enabled={sessionInfo !== undefined} canMutate={state === 'ready'} beforeRestart={beforeRestart} onRestartSettled={onRestartSettled} beforeTunnelReconnect={beforeTunnelReconnect} onTunnelReconnectSettled={onTunnelReconnectSettled}><ServerContext.Provider value={serverInfo}><ServerStatusContext.Provider value={serverStatuses}><ClientSettingsContext.Provider value={clientSettings}><AgentLaunchSettingsContext.Provider value={agentLaunchSettings}>{screen}{state !== 'ready' && sessionInfo !== undefined && <><StandaloneSettingsRestartNotice /><StandaloneTunnelHealthNotice /></>}<ContextMenuHost /><ContextFlyoutEvents />{piUpdateTarget !== undefined && <PiUpdateDialog target={piUpdateTarget} request={request} onClose={closePiUpdate} onSubmitted={submittedPiUpdate} />}<ServerUpdateDialog open={serverUpdateOpen} minimized={serverUpdateMinimized} onMinimize={minimizeServerUpdate} onClose={closeServerUpdate} onUpdateFailed={refreshServerUpdateAfterFailure} /><ConsoleFullscreenLoader action={action} reconnecting={reconnecting} checkingRestartUi={checkingRestartUi} serverPower={serverPowerCoverAction === undefined ? undefined : { action: serverPowerCoverAction, ...(serverPowerIdentity.current?.tracked !== undefined && serverPowerStatus?.operation?.id === serverPowerIdentity.current.tracked ? { operation: serverPowerStatus.operation } : {}) }} onEntered={fullscreenActionEntered} /></AgentLaunchSettingsContext.Provider></ClientSettingsContext.Provider></ServerStatusContext.Provider></ServerContext.Provider></SettingsRuntimeProvider></ServerPreferencesProvider>;
 }
 // register without surfacing legacy or private-mode failures as unhandled rejections
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => undefined);

@@ -12,7 +12,7 @@ import { instanceIconDirectory, instanceIconFiles } from '../instance-icon.js';
 import { iconSourceLabel, iconSourceName, newIconRevision } from '../instance-icon-name.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
 import { readPlaceholderRuntime, resolvedEnvironmentFallback, type EnvironmentFallbackContext, type PlaceholderRuntime } from './fallbacks.js';
-import { SettingsError, settingsRestartProgress, type CloudflareStatus, type HostReceipt, type HostRequest, type Installation, type InstallationSource, type SettingsFallback, type SettingsInput, type SettingsIssue, type SettingsOperation, type SettingsSnapshot, type SettingsSource, type SettingsStatus, type SettingsTarget, type SettingsValidation, type TunnelHealth } from './contracts.js';
+import { SettingsError, settingsRestartProgress, type CloudflareStatus, type HostReceipt, type HostRequest, type Installation, type InstallationSource, type SettingsFallback, type SettingsInput, type SettingsIssue, type SettingsOperation, type SettingsSnapshot, type SettingsSource, type SettingsStatus, type SettingsTarget, type SettingsValidation, type ServerPowerAction, type ServerPowerOperation, type ServerPowerStatus, type TunnelHealth } from './contracts.js';
 import { credentialValues, hasEditorMarker, redactEditorSource, restoreEditorSource } from './editor-source.js';
 import { environment, partitionEnvironment, patchEnvironment, restoreManagedEnvironment } from './env.js';
 import { readBounded, writePrivate } from './files.js';
@@ -34,6 +34,7 @@ const inputSchema = z.object({ changes: z.array(z.object({ sourceId: z.string().
 const hostnameSchema = z.string().min(1).max(253).refine(value => value === value.trim() && value === value.toLowerCase() && isIP(value) === 0 && !/(?:^|\.)(?:localhost|local|internal|home|lan|test|invalid|example)$/u.test(value) && value.includes('.') && value.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/u.test(label)), 'invalid hostname');
 const connectorTokenSchema = z.string().trim().min(1).max(8192).refine(value => !/[\s\u0000-\u001f\u007f]/u.test(value) && !/^(?:docker|cloudflared|sudo|curl|wget)$/iu.test(value));
 const cloudflareInputSchema = z.discriminatedUnion('action', [z.object({ action: z.literal('connect'), token: connectorTokenSchema.optional() }).strict(), z.object({ action: z.literal('activate'), hostname: hostnameSchema }).strict()]);
+const powerRecordSchema = z.object({ id: z.string().regex(/^[A-Za-z0-9_-]{20,64}$/u), kind: z.enum(['server-restart', 'server-rebuild']), state: z.enum(['queued', 'running', 'complete', 'failed']), phase: z.string().optional(), error: z.string().regex(/^[a-z0-9_-]{1,80}$/u).optional() });
 const hostKindSchema = z.enum(['inspect', 'read', 'validate', 'commit', 'restart', 'reveal', 'reconcile', 'recover', 'cloudflare']);
 // accept only noncredentialed http service identities
 function safeServiceUrl(value: string): boolean { try { const url = new URL(value); return ['http:', 'https:'].includes(url.protocol) && url.username === '' && url.password === '' && url.pathname === '/' && url.search === '' && url.hash === ''; } catch { return false; } }
@@ -444,11 +445,62 @@ export class SettingsService {
     const cloudflareAction = z.enum(['connect', 'activate', 'reconnect']).safeParse(pointer.cloudflareAction);
     return { operation: current, kind: pointerKind.data, ...(cloudflareAction.success ? { cloudflareAction: cloudflareAction.data } : {}), ...(parsedCloudflare?.success ? { cloudflare: parsedCloudflare.data } : {}), ...(reconnectOrigin ? { reconnectOrigin } : {}) };
   }
+  // follow the separate power receipt without manufacturing a settings activation
+  private async powerOperation(): Promise<ServerPowerOperation | undefined> {
+    const pointer = await this.metadata<unknown>('latest-power.json');
+    // no request has been queued yet
+    if (pointer === undefined) return undefined;
+    const pointed = powerRecordSchema.safeParse(pointer);
+    // reject malformed or substituted operation identities
+    if (!pointed.success) throw new SettingsError('settings_metadata_invalid', 503);
+    const status = await this.metadata<unknown>(`status/${pointed.data.id}.json`);
+    const current = powerRecordSchema.safeParse(status ?? pointer);
+    // bind the receipt to its original action and id
+    if (!current.success || current.data.id !== pointed.data.id || current.data.kind !== pointed.data.kind) throw new SettingsError('settings_metadata_invalid', 503);
+    const { id, kind, state, phase, error } = current.data;
+    return { id, action: kind === 'server-rebuild' ? 'rebuild' : 'restart', state, ...(phase === 'building' || phase === 'restarting' ? { phase } : {}), ...(error === undefined ? {} : { error }) };
+  }
+
+  // report capabilities and durable progress independently of pending settings
+  async powerStatus(): Promise<ServerPowerStatus> {
+    const installation = await this.installation();
+    const operation = await this.powerOperation();
+    const deployment = await this.deployment();
+    const busy = deployment !== undefined && ['queued', 'running'].includes(deployment.operation.state);
+    return { restartAvailable: installation !== undefined && !busy, rebuildAvailable: installation?.kind === 'compose' && !busy, ...(operation === undefined ? {} : { operation }) };
+  }
+
+  // queue only a fixed lifecycle action for the installed RAC service
+  async power(action: ServerPowerAction): Promise<ServerPowerOperation> { return await this.serialized(async () => {
+    const installation = await this.installation();
+    // rebuild is supported only for Compose installations
+    if (installation === undefined || action === 'rebuild' && installation.kind !== 'compose') throw new SettingsError('server_power_unavailable', 503);
+    const active = await this.powerOperation();
+    // coalesce repeat submissions and reject a competing action
+    if (active !== undefined && ['queued', 'running'].includes(active.state)) {
+      if (active.action === action) return active;
+      // refuse a different action until host work settles
+      throw new SettingsError('settings_operation_in_progress', 409);
+    }
+    await this.ensureNoDeployment();
+    const id = randomBytes(24).toString('base64url');
+    const kind = action === 'rebuild' ? 'server-rebuild' : 'server-restart';
+    const operation: ServerPowerOperation = { id, action, state: 'queued' };
+    await this.transport.request({ version: 1, id, kind, generation: installation.generation }, false);
+    // the helper also publishes this identity before crossing the restart boundary
+    await writePrivate(join(this.controlRoot, 'latest-power.json'), JSON.stringify({ id, kind, state: 'queued' }));
+    this.leases.clear();
+    return operation;
+  }); }
+
   // refuse overlapping host mutations while one deployment owns the helper lock
   private async ensureNoDeployment(): Promise<void> {
     const current = await this.deployment();
     // keep all staged writes behind the active deployment
     if (current !== undefined && ['queued', 'running'].includes(current.operation.state)) throw new SettingsError('settings_operation_in_progress', 409);
+    const power = await this.powerOperation();
+    // keep settings writes behind a live server power operation
+    if (power !== undefined && ['queued', 'running'].includes(power.state)) throw new SettingsError('settings_operation_in_progress', 409);
   }
   // compare saved files with independently proved effective targets
   private async computeStatus(installation: Installation | undefined, documents: Map<string, Document>): Promise<SettingsStatus> {
@@ -610,6 +662,7 @@ export class SettingsService {
     if (deployment?.kind === 'cloudflare' && deployment.cloudflareAction === 'reconnect' && ['queued', 'running'].includes(deployment.operation.state)) return { operation: deployment.operation };
     // keep connector restart behind any other host mutation
     if (deployment !== undefined && ['queued', 'running'].includes(deployment.operation.state)) throw new SettingsError('settings_operation_in_progress', 409);
+    await this.ensureNoDeployment();
     const installation = await this.installation();
     // reject uninstalled and unmanaged connector modes
     if (!this.managedTunnel(installation) || installation === undefined) throw new SettingsError('cloudflare_reconnect_unavailable', 409);
@@ -909,7 +962,7 @@ export class SettingsService {
   // revoke only this browser's disclosure lease
   async remask(leaseId: string, sessionId: string): Promise<{ ok: true }> { if (this.leases.get(leaseId)?.sessionId === sessionId) this.leases.delete(leaseId); return { ok: true }; }
   // queue an explicit fixed restart that survives this process
-  async restart(): Promise<SettingsOperation> { return await this.serialized(async () => { const installation = await this.installation(); if (installation === undefined) throw new SettingsError('settings_applier_unavailable', 503); const documents = await this.documents(installation); const status = await this.computeStatus(installation, documents); if (status.operation !== undefined && ['queued', 'running'].includes(status.operation.state)) return status.operation; if (!status.pending) throw new SettingsError('settings_restart_not_pending', 409); const id = randomBytes(24).toString('base64url'); const operation: SettingsOperation = { id, state: 'queued' }; await this.transport.request({ version: 1, id, kind: 'restart', generation: installation.generation, targets: status.targets, sources: [...documents].filter(([id]) => Object.hasOwn(installation.sources, id)).map(([id, doc]) => ({ id, contentHash: doc.hash, existed: doc.existed })) }, false); await writePrivate(join(this.controlRoot, 'latest-deploy.json'), JSON.stringify({ ...operation, kind: 'restart' })); this.leases.clear(); return operation; }); }
+  async restart(): Promise<SettingsOperation> { return await this.serialized(async () => { const installation = await this.installation(); if (installation === undefined) throw new SettingsError('settings_applier_unavailable', 503); const documents = await this.documents(installation); const status = await this.computeStatus(installation, documents); if (status.operation !== undefined && ['queued', 'running'].includes(status.operation.state)) return status.operation; if (!status.pending) throw new SettingsError('settings_restart_not_pending', 409); await this.ensureNoDeployment(); const id = randomBytes(24).toString('base64url'); const operation: SettingsOperation = { id, state: 'queued' }; await this.transport.request({ version: 1, id, kind: 'restart', generation: installation.generation, targets: status.targets, sources: [...documents].filter(([id]) => Object.hasOwn(installation.sources, id)).map(([id, doc]) => ({ id, contentHash: doc.hash, existed: doc.existed })) }, false); await writePrivate(join(this.controlRoot, 'latest-deploy.json'), JSON.stringify({ ...operation, kind: 'restart' })); this.leases.clear(); return operation; }); }
   // return bounded redacted durable operation progress
   async operation(id: string): Promise<SettingsOperation | undefined> { if (!/^[A-Za-z0-9_-]{20,64}$/u.test(id)) throw new SettingsError('invalid_settings_operation'); const result = await this.metadata<SettingsOperation>(`status/${id}.json`); const restart = settingsRestartProgress(result?.restart); return result === undefined ? undefined : { id: result.id, state: result.state, ...(result.kind === 'cloudflare' ? { kind: result.kind } : {}), ...(result.phase ? { phase: result.phase } : {}), ...(result.error && /^[a-z0-9_-]{1,80}$/u.test(result.error) ? { error: result.error } : {}), ...(restart ? { restart } : {}) }; }
 }
