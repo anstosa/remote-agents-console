@@ -19,6 +19,7 @@ import { readBounded, writePrivate } from './files.js';
 import { applyPatch, atPath, safePath, validPatchValue } from './patches.js';
 import { applicationHash, contentHash, environmentProjection } from './proof.js';
 import { applyAuthoredProjectPatch } from './project-normalization.js';
+import { invalidServerNameMessage, normalizeSettingsServerName } from './server-name.js';
 import { applicationSettingsSchema, installationSettingsPresentationSchema } from './schema.js';
 import { HostSettingsTransport, installationSource, revealBinding, settingsControlRoot, validateInstallation, type SettingsTransport } from './transport.js';
 import { probeTunnelRoute, TunnelHealthMonitor, type TunnelProbe } from './tunnel-health.js';
@@ -817,8 +818,20 @@ export class SettingsService {
           // require valid structured truth instead of replacing an unreadable host file
           if (baselineValue === undefined && doc.existed) throw new SettingsError(doc.source.kind === 'installation' ? 'invalid_installation_settings' : 'invalid_application_json');
           let value: unknown = structuredClone(baselineValue ?? {});
-          // normalize only explicitly authored project values
-          for (const patch of change.patches) value = change.sourceId === 'app' ? applyAuthoredProjectPatch(value, patch) : applyPatch(value, patch);
+          // select the final explicit identity edit without changing raw-source semantics
+          const namePatch = change.sourceId === 'app' ? change.patches.filter(patch => patch.path.length === 1 && patch.path[0] === 'name').at(-1) : undefined;
+          // normalize only explicitly authored application values
+          for (const patch of change.patches) {
+            // validate the final name rather than an overwritten intermediate draft
+            if (patch === namePatch && patch.op === 'set') {
+              const name = normalizeSettingsServerName(patch.value);
+              // preserve field attribution in validate and save
+              if (name === undefined) throw new SettingsError('invalid_settings', 400, [{ sourceId: 'app', path: ['name'], code: 'invalid_server_name', message: invalidServerNameMessage }]);
+              value = applyPatch(value, { ...patch, value: name });
+            } else {
+              value = change.sourceId === 'app' ? applyAuthoredProjectPatch(value, patch) : applyPatch(value, patch);
+            }
+          }
           content = `${JSON.stringify(value, null, 2)}\n`;
         } else if (change.patches !== undefined) throw new SettingsError('invalid_settings_patch');
         // derive hidden profiles only after the exact revision and disclosure checks

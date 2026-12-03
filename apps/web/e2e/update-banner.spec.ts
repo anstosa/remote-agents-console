@@ -326,7 +326,6 @@ test('reloads a stale client without adding a settings action or animation', asy
   const server = page.getByRole('group', { name: 'Current server details' });
   await expect(server.getByText(revisionSha.slice(0, 7))).toBeVisible();
   await expect(server.locator('time')).toHaveAttribute('datetime', committedAt);
-  await expect(server.getByRole('button', { name: 'Rename Server' })).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(page.getByRole('group', { name: 'Remote Agents servers' })).toHaveCount(0);
   const settingsTrigger = page.getByRole('button', { name: /^Global settings/u });

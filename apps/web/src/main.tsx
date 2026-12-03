@@ -1314,8 +1314,6 @@ type ServerUpdateAdvisoryReason = { kind: 'config' | 'compose' | 'runtime' | 'de
 type ServerUpdatePreview = { available: boolean; rebuildRetryAvailable: boolean; baseSha: string; targetSha: string; fastForwardable: boolean; commitCount: number; commits: ServerUpdateCommit[]; commitsTruncated: boolean; filesTruncated: boolean; advisory: { required: boolean; reasons: ServerUpdateAdvisoryReason[] }; settingsImpact?: { pendingTargets: Array<'rac' | 'cloudflared'>; warning: string } };
 type ClientSettings = {
   deviceName: string;
-  serverName: string;
-  serverUrl: string;
   resourceMonitoring: boolean;
   clientUpdateAvailable: boolean;
   serverUpdateAvailable: boolean;
@@ -1326,14 +1324,13 @@ type ClientSettings = {
   serverPowerError?: string;
   davo: DavoSettings;
   renameClient: (name: string) => Promise<string | undefined>;
-  renameServer: (name: string) => Promise<string | undefined>;
   loadServerRevision: () => Promise<ServerRevision | undefined>;
   reloadClient: () => Promise<boolean>;
   openServerUpdate: () => void;
   checkForServerUpdate: () => void;
   refreshServerPower: () => Promise<ServerPowerStatus | undefined>;
   startServerPower: (action: ServerPowerAction) => Promise<void>;
-  refreshDavo: () => Promise<void>;
+  refreshLiveSettings: () => Promise<void>;
   disableDavo: () => Promise<string | undefined>;
   codexAccounts: () => Promise<{ accounts?: CodexAccount[]; error?: string }>;
   claudeAccounts: () => Promise<{ accounts?: CodexAccount[]; error?: string }>;
@@ -2091,7 +2088,7 @@ function ServerUpdateDialog({ open, minimized, onMinimize, onClose, onUpdateFail
 }
 
 // share the global settings panel with the active workspace split and tab trigger
-const ClientSettingsSplitContext = createContext<{ open: boolean; page: ReactNode; trigger: ReactNode; close: () => Promise<boolean>; renameServer: () => void } | null>(null);
+const ClientSettingsSplitContext = createContext<{ open: boolean; page: ReactNode; trigger: ReactNode; close: () => Promise<boolean> } | null>(null);
 
 // keep global notices below visible settings navigation and file actions
 const syncSettingsToastClearance = () => {
@@ -2183,15 +2180,15 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const [requestedSection, setRequestedSection] = useState<{ id: string; request: number; workspaceKey: string }>();
   const [accountsVisible, setAccountsVisible] = useState(false);
   const [editingAccounts, setEditingAccounts] = useState(false);
-  const [dialog, setDialog] = useState<'server' | 'account-login' | 'account-rename' | 'account-logout'>();
-  const [name, setName] = useState(settings.serverName);
+  const [dialog, setDialog] = useState<'account-login' | 'account-rename' | 'account-logout'>();
+  const [name, setName] = useState('');
   const [renamingAccount, setRenamingAccount] = useState<CodexAccount>();
   const [loggingOutAccount, setLoggingOutAccount] = useState<CodexAccount>();
   const logoutTriggerRef = useRef<HTMLButtonElement>(null);
   const editAccountsRef = useRef<HTMLButtonElement>(null);
   const [pending, setPending] = useState(false);
   // leave account confirmations and rename dialogs open until they settle
-  useUiReloadBlocker(dialog === 'server' || dialog === 'account-rename' || dialog === 'account-logout');
+  useUiReloadBlocker(dialog === 'account-rename' || dialog === 'account-logout');
   const [error, setError] = useState('');
   const [accounts, setAccounts] = useState<CodexAccount[]>([]);
   const [accountsLoading, setAccountsLoading] = useState(false);
@@ -2319,11 +2316,6 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const consumeSettingsSection = useCallback((request: number) => {
     setRequestedSection(current => current?.request === request && current.workspaceKey === workspaceKey ? undefined : current);
   }, [workspaceKey]);
-  // return server rename focus to its selector after the dialog closes
-  useEffect(() => {
-    if (dialog !== 'server') return;
-    return () => { window.requestAnimationFrame(() => document.querySelector<HTMLButtonElement>('.server-selector')?.focus()); };
-  }, [dialog]);
   // move focus into the page and restore the trigger on close
   useEffect(() => {
     // skip focus work while the page is closed
@@ -2377,12 +2369,6 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     const interval = window.setInterval(() => setAccountClock(Date.now()), 1_000);
     return () => window.clearInterval(interval);
   }, [accountsVisible]);
-  // start editing the current server name
-  const beginServerRename = () => {
-    setName(settings.serverName);
-    setError('');
-    setDialog('server');
-  };
   // edit a saved label without selecting the account
   const beginAccountRename = (account: CodexAccount) => {
     setRenamingAccount(account);
@@ -2687,7 +2673,7 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const submitRename = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     // prevent duplicate writes and missing targets
-    if (pending || (dialog !== 'server' && dialog !== 'account-rename')) return;
+    if (pending || dialog !== 'account-rename') return;
     const normalized = name.trim();
     // reject empty or control-bearing names locally
     if (!normalized || /[\u0000-\u001f\u007f-\u009f]/u.test(name)) {
@@ -2697,22 +2683,15 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     setPending(true);
     setError('');
     try {
-      // update only the saved account label
-      if (dialog === 'account-rename') {
-        // retain the editor if its target disappeared
-        if (renamingAccount === undefined) { setError('Account unavailable.'); return; }
-        const result = await settings.renameCodexAccount(renamingAccount.id, normalized);
-        // keep failed edits available for retry
-        if (result.account === undefined) { setError(result.error ?? 'Unable to rename account.'); return; }
-        const renamed = result.account;
-        // retain limits and selection from the current snapshot
-        setAccounts(current => current.map(account => account.id === renamed.id ? { ...account, label: renamed.label } : account));
-        setAccountMessage(`Renamed to ${renamed.label}.`);
-      } else {
-        const failure = await settings.renameServer(normalized);
-        // retain the editor after a failed rename
-        if (failure !== undefined) { setError(failure); return; }
-      }
+      // retain the editor if its target disappeared
+      if (renamingAccount === undefined) { setError('Account unavailable.'); return; }
+      const result = await settings.renameCodexAccount(renamingAccount.id, normalized);
+      // keep failed edits available for retry
+      if (result.account === undefined) { setError(result.error ?? 'Unable to rename account.'); return; }
+      const renamed = result.account;
+      // retain limits and selection from the current snapshot
+      setAccounts(current => current.map(account => account.id === renamed.id ? { ...account, label: renamed.label } : account));
+      setAccountMessage(`Renamed to ${renamed.label}.`);
       setDialog(undefined);
       setRenamingAccount(undefined);
     } catch {
@@ -2849,14 +2828,10 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     if (event.key === 'Escape' && !event.defaultPrevented && dialog === undefined) { event.preventDefault(); event.stopPropagation(); void closeSettings(); }
   };
   // render staged browser and file-backed settings through one shared workspace
-  const settingsPage = !open ? null : <ClientSettingsPage panelRef={pageRef} busy={false} hidden={settings.serverUpdateVisible} onKeyDown={pageKey} onClose={closeSettings}><SettingsCenter active={open} session={settingsSession} closeGuardRef={settingsCloseGuard} remoteServers={serverIdentity?.remotes} browser={{ deviceName: settings.deviceName, renameClient: settings.renameClient }} voice={settings.davo} onSaved={settings.refreshDavo} onSaveNotice={(tone, detail) => { /* share timed successes and persistent failures with the global toast stack */ onOperationFeedback({ tone, message: tone === 'success' ? 'Saved' : 'Settings save incomplete', detail }); }} requestedSection={requestedSection?.workspaceKey === workspaceKey ? requestedSection : undefined} onSectionSelected={consumeSettingsSection} /></ClientSettingsPage>;
-  const renameTarget = dialog === 'server' || dialog === 'account-rename' ? dialog : undefined;
-  let renameTitle = renamingAccount?.authMode === 'apikey' ? 'API key' : 'account';
-  let renameMaxLength = 120;
-  // retain the existing bound for server identity
-  if (renameTarget === 'server') { renameTitle = 'Server'; renameMaxLength = 80; }
-  // reuse the bounded name editor for accounts and console identities
-  const renameDialog = renameTarget === undefined ? null : createPortal(<div className="dialog client-rename-dialog" data-launch-submenu-dialog={renameTarget === 'account-rename' || undefined} role="dialog" aria-modal="true" aria-labelledby="settings-rename-title" onKeyDown={accountLoginKey}><div><header><div><small>{renameTarget === 'server' ? 'SERVER' : 'CODEX ACCOUNTS'}</small><h2 id="settings-rename-title">Rename {renameTitle}</h2></div><button type="button" aria-label={`Close rename ${renameTitle.toLowerCase()}`} disabled={pending} onClick={closeDialog}><PanelIcon path={panelIcons.close} /></button></header><form onSubmit={event => { /* save the edited name */ void submitRename(event); }}><label>{renameTitle} name<input autoFocus type="text" value={name} maxLength={renameMaxLength} autoComplete="off" disabled={pending} onChange={event => { /* retain the current draft */ setName(event.target.value); }} /></label>{error && <span className="auth-error" role="alert">{error}</span>}<footer><button type="button" disabled={pending} onClick={closeDialog}>Cancel</button><button type="submit" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !name.trim()}><ProgressRing busy={pending} />{pending ? 'Renaming…' : 'Save'}</button></footer></form></div></div>, document.body);
+  const settingsPage = !open ? null : <ClientSettingsPage panelRef={pageRef} busy={false} hidden={settings.serverUpdateVisible} onKeyDown={pageKey} onClose={closeSettings}><SettingsCenter active={open} session={settingsSession} closeGuardRef={settingsCloseGuard} remoteServers={serverIdentity?.remotes} browser={{ deviceName: settings.deviceName, renameClient: settings.renameClient }} voice={settings.davo} onSaved={settings.refreshLiveSettings} onSaveNotice={(tone, detail) => { /* share timed successes and persistent failures with the global toast stack */ onOperationFeedback({ tone, message: tone === 'success' ? 'Saved' : 'Settings save incomplete', detail }); }} requestedSection={requestedSection?.workspaceKey === workspaceKey ? requestedSection : undefined} onSectionSelected={consumeSettingsSection} /></ClientSettingsPage>;
+  const renameTitle = renamingAccount?.authMode === 'apikey' ? 'API key' : 'account';
+  // keep the bounded account label editor
+  const renameDialog = dialog !== 'account-rename' ? null : createPortal(<div className="dialog client-rename-dialog" data-launch-submenu-dialog role="dialog" aria-modal="true" aria-labelledby="settings-rename-title" onKeyDown={accountLoginKey}><div><header><div><small>CODEX ACCOUNTS</small><h2 id="settings-rename-title">Rename {renameTitle}</h2></div><button type="button" aria-label={`Close rename ${renameTitle.toLowerCase()}`} disabled={pending} onClick={closeDialog}><PanelIcon path={panelIcons.close} /></button></header><form onSubmit={event => { /* save the edited name */ void submitRename(event); }}><label>{renameTitle} name<input autoFocus type="text" value={name} maxLength={120} autoComplete="off" disabled={pending} onChange={event => { /* retain the current draft */ setName(event.target.value); }} /></label>{error && <span className="auth-error" role="alert">{error}</span>}<footer><button type="button" disabled={pending} onClick={closeDialog}>Cancel</button><button type="submit" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !name.trim()}><ProgressRing busy={pending} />{pending ? 'Renaming…' : 'Save'}</button></footer></form></div></div>, document.body);
   // make local removal explicit and default focus to the safe action
   const accountLogoutDialog = dialog !== 'account-logout' || loggingOutAccount === undefined ? null : createPortal(
     <div className="dialog client-rename-dialog" data-launch-submenu-dialog role="dialog" aria-modal="true" aria-labelledby="account-logout-title" aria-describedby="account-logout-description" onKeyDown={accountLoginKey}>
@@ -2909,7 +2884,7 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
   const accountMenus = { ...(accountsSection === null ? {} : { codex: { content: accountsSection, activeName: activeName(accounts), onBack: finishAccountEditing } }), ...(claudeAccountsSection === null ? {} : { claude: { content: claudeAccountsSection, activeName: activeName(claudeAccounts) } }) };
   // keep account mutations mounted while the launch flyout changes menu pages
   const accountsMenu = Object.keys(accountMenus).length === 0 ? undefined : { menus: accountMenus, onOpen: showAccounts, onClose: hideAccounts };
-  return <ClientSettingsSplitContext.Provider value={{ open, page: settingsPage, trigger, close: closeSettings, renameServer: beginServerRename }}><AgentAccountsMenuContext.Provider value={accountsMenu}>{children}</AgentAccountsMenuContext.Provider>{renameDialog}{accountLoginDialog}{accountLogoutDialog}</ClientSettingsSplitContext.Provider>;
+  return <ClientSettingsSplitContext.Provider value={{ open, page: settingsPage, trigger, close: closeSettings }}><AgentAccountsMenuContext.Provider value={accountsMenu}>{children}</AgentAccountsMenuContext.Provider>{renameDialog}{accountLoginDialog}{accountLogoutDialog}</ClientSettingsSplitContext.Provider>;
 }
 
 // place the global settings button at the end of the static tab row
@@ -2999,7 +2974,6 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
   const statuses = useContext(ServerStatusContext);
   const settings = useContext(ClientSettingsContext);
   const resourceMonitoring = settings?.resourceMonitoring === true;
-  const settingsSplit = useContext(ClientSettingsSplitContext);
   const [open, setOpen] = useState(false);
   const { metrics, disks, averages, setFlyoutOpen } = useContext(DashboardResourceContext)!;
   // the selector owns only whether its live flyout is visible, not the background cache
@@ -3033,7 +3007,7 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
       setRevisionLoading(false);
     });
     return () => { active = false; };
-  }, [open, settings?.loadServerRevision, settings?.serverUrl]);
+  }, [open, settings?.loadServerRevision, server.url]);
   // keep a remote's question or unread result visible while the menu is closed
   const remoteAttention = remoteAttentionOrder.find(attention => server.remotes.some(remote => statuses[remote.url] === attention));
   const remoteLabel = remoteAttention === undefined ? undefined : instanceAttentionLabel(remoteAttention);
@@ -3085,8 +3059,6 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
     timer = window.setTimeout(() => { /* let the opening read finish first */ void poll(); }, 1_000);
     return () => { stopped = true; if (timer !== undefined) window.clearTimeout(timer); };
   }, [open, powerBusy, settings?.refreshServerPower]);
-  // close the selector before handing focus to an administration dialog
-  const rename = () => { setOpen(false); settingsSplit?.renameServer(); };
   // close the selector before opening the update review
   const showUpdate = () => { setOpen(false); settings?.openServerUpdate(); };
   // begin one fixed action after dismissing the flyout so the fullscreen handoff owns focus
@@ -3094,7 +3066,7 @@ function ServerSelector({ workspaceKey }: { workspaceKey?: string }) {
     setOpen(false);
     void settings?.startServerPower(action);
   };
-  return <><button ref={anchorRef} type="button" className={`server-switcher-button server-selector${updateAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-border progress-status-button progress-mauve' : ''}`} aria-busy={updateInProgress || undefined} aria-label={selectorLabel} aria-description={selectorDescription} title={selectorTitle} data-context-flyout aria-expanded={open} onClick={() => setOpen(value => !value)}><ProgressRing busy={updateInProgress} /><span className="flyout-caret" aria-hidden="true" /><img src={serverIconPath(server)} alt="" /><ServerResourceGauges averages={averages} /><span className="server-selector-name">{server.name}</span><svg className="server-selector-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg><i className={`server-switcher-attention ${shownAttention}`} aria-hidden="true" title={shownLabel} /></button>{open && <FlyoutPortal onDismiss={() => setOpen(false)}><div className="more-menu flyout-menu server-menu" ref={flyoutRef} style={style} role="group" aria-label="Remote Agents servers"><div className="server-menu-details" role="group" aria-label="Current server details"><small>CURRENT SERVER</small><strong>{settings?.serverName ?? server.name}</strong><span>{serverHostLabel(settings?.serverUrl ?? server.url)}</span><span className="server-menu-revision" role={revisionLoading ? 'status' : undefined} aria-busy={revisionLoading || undefined} aria-label={revisionLoading ? 'Loading server revision' : revision === undefined ? 'Server revision unavailable' : `Server revision ${revision.sha.slice(0, 7)}, committed ${updateCommitDate(revision.committedAt)}`}><span className={revisionLoading ? 'server-menu-revision-skeleton' : undefined}>{revisionLoading ? <><Skeleton /><Skeleton /></> : revisionLabel}</span></span><span className={`server-menu-update-state${updateAvailable ? ' available' : ''}`}>{updateLabel}</span>{powerStatus && <span className={`server-menu-power-state${powerFailure ? ' failed' : powerSucceeded ? ' success' : ''}`} role={powerFailure ? 'alert' : 'status'}>{powerStatus}</span>}{settings !== undefined && <div className="server-menu-actions"><button type="button" aria-label="Rename Server" onClick={rename}>Rename</button><button type="button" className="server-menu-power" title="Restart the current server without rebuilding" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.restartAvailable !== true} onClick={() => { /* restart the existing service */ startPower('restart'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8M20 4v4h-4" /></svg>Restart</button><button type="button" className="server-menu-power" title="Build first, then restart only on success" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.rebuildAvailable !== true} onClick={() => { /* rebuild before restarting */ startPower('rebuild'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4" /></svg>Rebuild</button>{updateAvailable && <button type="button" className={`server-menu-update${updateInProgress ? " progress-border progress-mauve" : " update-attention"}`} aria-busy={updateInProgress || undefined} aria-label={settings.serverUpdateMinimized ? 'Reopen server update' : 'View upstream update'} onClick={showUpdate}><ProgressRing busy={updateInProgress} />{settings.serverUpdateMinimized ? 'Reopen update' : 'View update'}</button>}</div>}</div>{resourceMonitoring && <ServerResources metrics={metrics} disks={disks} />}<hr className="more-menu-divider" />{targets.map(target => <ServerTargetLink key={target.url} target={target} current={target.url === server.url} className="server-menu-item" onSelectCurrent={() => setOpen(false)} />)}</div></FlyoutPortal>}{picking && <KeyPicker title="Servers" placeholder="Switch to a server" options={targets.map(target => ({ id: target.url, label: target.name, detail: instanceAttentionLabel(statuses[target.url] ?? 'idle'), current: target.url === server.url, onSelect: () => { if (target.url !== server.url) location.assign(target.url); } }))} onClose={() => setPicking(false)} />}</>;
+  return <><button ref={anchorRef} type="button" className={`server-switcher-button server-selector${updateAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-border progress-status-button progress-mauve' : ''}`} aria-busy={updateInProgress || undefined} aria-label={selectorLabel} aria-description={selectorDescription} title={selectorTitle} data-context-flyout aria-expanded={open} onClick={() => setOpen(value => !value)}><ProgressRing busy={updateInProgress} /><span className="flyout-caret" aria-hidden="true" /><img src={serverIconPath(server)} alt="" /><ServerResourceGauges averages={averages} /><span className="server-selector-name">{server.name}</span><svg className="server-selector-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg><i className={`server-switcher-attention ${shownAttention}`} aria-hidden="true" title={shownLabel} /></button>{open && <FlyoutPortal onDismiss={() => setOpen(false)}><div className="more-menu flyout-menu server-menu" ref={flyoutRef} style={style} role="group" aria-label="Remote Agents servers"><div className="server-menu-details" role="group" aria-label="Current server details"><small>CURRENT SERVER</small><strong>{server.name}</strong><span>{serverHostLabel(server.url)}</span><span className="server-menu-revision" role={revisionLoading ? 'status' : undefined} aria-busy={revisionLoading || undefined} aria-label={revisionLoading ? 'Loading server revision' : revision === undefined ? 'Server revision unavailable' : `Server revision ${revision.sha.slice(0, 7)}, committed ${updateCommitDate(revision.committedAt)}`}><span className={revisionLoading ? 'server-menu-revision-skeleton' : undefined}>{revisionLoading ? <><Skeleton /><Skeleton /></> : revisionLabel}</span></span><span className={`server-menu-update-state${updateAvailable ? ' available' : ''}`}>{updateLabel}</span>{powerStatus && <span className={`server-menu-power-state${powerFailure ? ' failed' : powerSucceeded ? ' success' : ''}`} role={powerFailure ? 'alert' : 'status'}>{powerStatus}</span>}{settings !== undefined && <div className="server-menu-actions"><button type="button" className="server-menu-power" title="Restart the current server without rebuilding" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.restartAvailable !== true} onClick={() => { /* restart the existing service */ startPower('restart'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8M20 4v4h-4" /></svg>Restart</button><button type="button" className="server-menu-power" title="Build first, then restart only on success" disabled={settings.serverPowerLoading || powerBusy || settings.serverPowerStatus?.rebuildAvailable !== true} onClick={() => { /* rebuild before restarting */ startPower('rebuild'); }}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4Zm0 5 8 4 8-4M4 17l8 4 8-4" /></svg>Rebuild</button>{updateAvailable && <button type="button" className={`server-menu-update${updateInProgress ? " progress-border progress-mauve" : " update-attention"}`} aria-busy={updateInProgress || undefined} aria-label={settings.serverUpdateMinimized ? 'Reopen server update' : 'View upstream update'} onClick={showUpdate}><ProgressRing busy={updateInProgress} />{settings.serverUpdateMinimized ? 'Reopen update' : 'View update'}</button>}</div>}</div>{resourceMonitoring && <ServerResources metrics={metrics} disks={disks} />}<hr className="more-menu-divider" />{targets.map(target => <ServerTargetLink key={target.url} target={target} current={target.url === server.url} className="server-menu-item" onSelectCurrent={() => setOpen(false)} />)}</div></FlyoutPortal>}{picking && <KeyPicker title="Servers" placeholder="Switch to a server" options={targets.map(target => ({ id: target.url, label: target.name, detail: instanceAttentionLabel(statuses[target.url] ?? 'idle'), current: target.url === server.url, onSelect: () => { if (target.url !== server.url) location.assign(target.url); } }))} onClose={() => setPicking(false)} />}</>;
 }
 
 // lead the tab row with the server selector and listening control
@@ -12951,19 +12923,6 @@ function App() {
     applySession(await response.json() as SessionInfo);
     return undefined;
   }, [applySession]);
-  // rename the current server
-  const renameServer = useCallback(async (name: string): Promise<string | undefined> => {
-    const response = await request('/api/server/name', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) });
-    // surface the server validation message
-    if (!response.ok) {
-      const payload = await response.json().catch(() => undefined) as { error?: unknown } | undefined;
-      return typeof payload?.error === 'string' ? payload.error : 'Unable to rename this server.';
-    }
-    const payload = await response.json() as { server?: unknown };
-    // publish only validated identity
-    if (isServerInfo(payload.server)) setServerInfo(payload.server);
-    return undefined;
-  }, []);
   // load the current deployed commit for settings
   const loadServerRevision = useCallback(async (): Promise<ServerRevision | undefined> => {
     try {
@@ -13138,15 +13097,20 @@ function App() {
     // supersede pending displays with the verified terminal comparison
     announceAgentUpdates([updated], notificationFingerprintScope, updateNotificationOwners.current, () => true);
   }, [notificationFingerprintScope, updateAgent, updatingAgent]);
-  // refresh applied voice state only after the shared file transaction commits
-  const refreshDavo = useCallback(async () => {
+  // refresh applied server identity and voice after the shared file transaction commits
+  const refreshLiveSettings = useCallback(async () => {
     try {
       const response = await request('/api/auth/session', { cache: 'no-store' });
-      const payload = await response.json().catch(() => undefined) as { davo?: unknown } | undefined;
+      const payload = await response.json().catch(() => undefined) as { server?: unknown; davo?: unknown } | undefined;
       // retain known runtime state when a read is unavailable
-      if (!response.ok || !isDavoSettings(payload?.davo)) return;
-      const davo = payload.davo;
-      setSessionInfo(current => current === undefined ? current : { ...current, davo });
+      if (!response.ok) return;
+      // update the selector even on a console without voice settings
+      if (isServerInfo(payload?.server)) setServerInfo(payload.server);
+      // refresh only validated voice settings
+      if (isDavoSettings(payload?.davo)) {
+        const davo = payload.davo;
+        setSessionInfo(current => current === undefined ? current : { ...current, davo });
+      }
     } catch {
       // a failed runtime read must not turn a durable save into a failed write
     }
@@ -13167,9 +13131,9 @@ function App() {
     const saved = await request('/api/settings', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ changes: [{ sourceId: source.id, revisionId: source.revisionId, patches: [{ op: 'set', path, value: false, ...(revisionId === undefined ? {} : { revisionId }) }] }] }) });
     // never retry a failed or ambiguous commit automatically
     if (!saved.ok) return await settingsResponseError(saved, 'Unable to disable Davo.');
-    await refreshDavo();
+    await refreshLiveSettings();
     return undefined;
-  }, [refreshDavo]);
+  }, [refreshLiveSettings]);
   // open or restore one shared update review
   const openServerUpdate = useCallback(() => {
     setServerUpdateOpen(true);
@@ -13700,7 +13664,7 @@ function App() {
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;
   // expose settings without a manual server update bypass
-  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, serverName: serverInfo.name, serverUrl: serverInfo.url, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, serverPowerStatus, serverPowerLoading, serverPowerError, refreshServerPower, startServerPower, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, renameServer, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshDavo, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, refreshServerPower, reloadClient, renameClient, renameServer, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverInfo.name, serverInfo.url, serverPowerError, serverPowerLoading, serverPowerStatus, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, startServerPower, state, switchCodexAccount, disableDavo, refreshDavo]);
+  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, serverPowerStatus, serverPowerLoading, serverPowerError, refreshServerPower, startServerPower, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshLiveSettings, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, refreshServerPower, reloadClient, renameClient, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverPowerError, serverPowerLoading, serverPowerStatus, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, startServerPower, state, switchCodexAccount, disableDavo, refreshLiveSettings]);
   // resolve server preferences once for every runtime consumer
   const runtimePreferences = useMemo(() => serverPreferences(sessionInfo), [sessionInfo]);
   // share the current launch settings with every flyout

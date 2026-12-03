@@ -17,6 +17,8 @@ export function keyboardSettingsSchema(): SettingsSchema { return { type: 'recor
 export function applicationSettingsSchema(presentation: ApplicationSettingsPresentation = {}): SettingsSchema {
   const schema = settingsSchema(sourceSchema);
   schema.properties!.keys = keyboardSettingsSchema();
+  // expose server identity in the shared Application settings
+  Object.assign(schema.properties!.name!, { label: 'Server name', description: 'The display name shown in the server selector and to peer consoles.' });
   // explain the additional request cost at the source setting
   Object.assign(schema.properties!.replySuggestions!, {
     label: 'Reply suggestions',

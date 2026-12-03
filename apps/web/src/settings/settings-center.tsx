@@ -5,6 +5,7 @@ import { appendSettingsPatch, effectiveSettingsPatches, hasSettingsDraftChanges,
 import { settingsDefaultPatches } from './schema-defaults.js';
 import { applicationPreferences, type ApplicationPreferencePage } from './application-preferences.js';
 import { applyAuthoredProjectPatch } from '../../../server/src/settings/project-normalization.js';
+import { invalidServerNameMessage, normalizeSettingsServerName, serverNameMaxLength } from '../../../server/src/settings/server-name.js';
 import type { LaunchKindManifest, LaunchOptionsResponse } from '../../../server/src/launch/options-types.js';
 import { SettingsError } from '../../../server/src/settings/contracts.js';
 import { useBrowserSettingsDraft, useSettingsBrowserDraftState, type BrowserSettingsIdentity } from './browser-settings.js';
@@ -85,7 +86,7 @@ const pendingSourceFormats = { app: 'json', env: 'env', installation: 'installat
 // reuse the authoritative labels before the installation catalog arrives
 const pendingSourceNavigation: Pick<SettingsSource, 'id' | 'label' | 'format' | 'path'>[] = Object.entries(pendingSourceFormats).map(([id, format]) => ({ id, label: sourceLabels[id] ?? id, format }));
 // keep dedicated, derived and removed legacy controls out of the application field tree
-const dedicatedApplicationPaths = new Set(['name', 'defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
+const dedicatedApplicationPaths = new Set(['defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
 // keep dedicated source selectors with their application and tmux consumers
 const dedicatedInstallationPaths = new Set(['version', 'sources']);
 
@@ -1337,6 +1338,7 @@ function AdapterSettingsCard({ label, path, configured, unimplemented, disabled,
 function SchemaField({ source, schema: providedSchema, value, path, draft, disclosures, issues, disabled: inheritedDisabled, navigationDisabled: inheritedNavigationDisabled = inheritedDisabled, onPatch, onReveal, onRemask, onHideCollection, remoteServers = [], installationKind, renderAdapterEnvironment }: { source: SettingsSource; schema?: SettingsSchema; value: unknown; path: string[]; draft?: Draft; disclosures: Map<string, Disclosure>; issues: SettingsIssue[]; disabled: boolean; navigationDisabled?: boolean; onPatch: SetPatch; onReveal: (source: SettingsSource, path: string[]) => Promise<void>; onRemask: (key: string) => Promise<void>; onHideCollection?: HideCollection; remoteServers?: readonly RemoteServerDefaults[]; installationKind?: SettingsSnapshot['installationKind']; renderAdapterEnvironment?: (adapter: string) => ReactNode }) {
   const controlId = useId();
   const baseSchema = providedSchema ?? inferSchema(value);
+  const serverNameField = source.id === 'app' && path.length === 1 && path[0] === 'name';
   // leave existing file-managed proxy modes unchanged in the structured editor
   const fileOnlyPreview = source.id === 'app' && path[0] === 'projects' && (path.length === 3 || path.length === 5 && path[2] === 'worktreeOverrides') && path.at(-1) === 'externalUrl' && ['hostname', 'port'].some(key => valueAt(source.value, [...path.slice(0, -1), key]) !== undefined);
   const schema = fileOnlyPreview ? { ...baseSchema, placeholder: 'Managed in application file', description: 'This preview is managed in the application file. Use Application’s Edit base file action to change it.' } : baseSchema;
@@ -1504,7 +1506,7 @@ function SchemaField({ source, schema: providedSchema, value, path, draft, discl
   } else if (schema.multiline === true || (reviewField && path.at(-1) === 'prompt') || typeof effectiveValue === 'string' && effectiveValue.includes('\n')) {
     control = <textarea id={controlId} value={typeof scalarValue === 'string' ? scalarValue : ''} placeholder={placeholder} disabled={disabled} onChange={event => stagePatch(source, { op: 'set', path, value: event.target.value })} />;
   } else {
-    control = <input id={controlId} type="text" value={typeof scalarValue === 'string' ? scalarValue : ''} placeholder={placeholder} disabled={disabled} onChange={event => stagePatch(source, { op: 'set', path, value: event.target.value })} />;
+    control = <input id={controlId} type="text" value={typeof scalarValue === 'string' ? scalarValue : ''} placeholder={placeholder} maxLength={serverNameField ? serverNameMaxLength : undefined} disabled={disabled} onChange={event => stagePatch(source, { op: 'set', path, value: event.target.value })} />;
   }
   // custom policy presence never changes whether a launch is sandboxed
   if (consoleSandbox) return <section className="settings-schema-section settings-console-sandbox" data-settings-path={path.join('.')} data-settings-search-path={JSON.stringify(path)}><header><div><h3>{label}</h3>{schema.description && <p>{schema.description}</p>}</div><label className="client-settings-toggle"><input type="checkbox" role="switch" aria-label={`${path[1] === 'pi' ? 'Pi' : 'Claude Conductor'} sandbox policy overrides`} checked={value !== undefined} disabled={disabled} onChange={event => {
@@ -2367,6 +2369,15 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
     if (browserError !== undefined) {
       setIssues(current => [...current.filter(issue => issue.sourceId !== 'browser'), { sourceId: 'browser', path: ['deviceName'], code: 'invalid_browser_name', message: browserError }]);
       reportError(browserError);
+      return undefined;
+    }
+    // preserve the former rename editor's visible-name validation
+    const namePatch = submittedChanges.find(change => change.sourceId === 'app')?.patches?.filter(patch => patch.path.length === 1 && patch.path[0] === 'name').at(-1);
+    // reject invalid structured identity edits before submitting the file transaction
+    if (namePatch?.op === 'set' && normalizeSettingsServerName(namePatch.value) === undefined) {
+      const detail = invalidServerNameMessage;
+      setIssues(current => [...current.filter(issue => issue.sourceId !== 'app' || issue.path?.join('.') !== 'name'), { sourceId: 'app', path: ['name'], code: 'invalid_server_name', message: detail }]);
+      reportError(detail);
       return undefined;
     }
     // browser-only validation never submits an empty file transaction

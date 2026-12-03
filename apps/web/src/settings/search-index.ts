@@ -46,7 +46,6 @@ type SchemaVisitOptions = {
 };
 
 const applicationDedicatedPaths = new Set([
-  'name',
   'defaultAgent',
   'icon',
   'keys',
@@ -352,7 +351,7 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
   if (!options.rawSourceIds.has(source.id)) visitSchema(index, 'app', baseSchema, source.value, [], [], {
     includeSelf: false,
     label: 'Application',
-    keywordFor: path => applicationEnvironmentAliases[path.join('.')],
+    keywordFor: path => path.length === 1 && path[0] === 'name' ? 'rename server identity' : applicationEnvironmentAliases[path.join('.')],
     skip: path => applicationDedicatedPaths.has(path.join('.'))
   });
 }

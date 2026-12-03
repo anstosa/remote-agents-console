@@ -128,6 +128,17 @@ test('indexes Review descendants only while the application structured editor is
   expect(raw.filter(result => result.kind === 'field' && result.pageId === 'reviews')).toEqual([]);
 });
 
+// keep server identity discoverable only while its structured editor is rendered
+test('indexes the root server name for rename searches in structured Application settings', () => {
+  const application = source('app', 'json', applicationSettingsSchema(), { name: 'Lab Server' });
+  const structured = build([application]);
+  const serverName = fieldAt(structured, 'app', ['name']);
+
+  expect(serverName?.label).toBe('Server name');
+  expect(serverName?.keywords).toMatch(/\brename\b/iu);
+  expect(fieldAt(build([application], { rawSourceIds: new Set(['app']) }), 'app', ['name'])).toBeUndefined();
+});
+
 // route browser and application preferences to their dedicated pages
 test('indexes each preference under its owning page', () => {
   const application = source('app', 'json', applicationSettingsSchema(), {

@@ -687,7 +687,7 @@ async function setupSettings(
               },
             },
           },
-          name: { type: "string", label: "Configuration server name" },
+          name: { type: "string", label: "Configuration name" },
           defaultAgent: { type: "string", label: "Default agent" },
           fileOpenAction: {
             type: "enum",
@@ -11068,8 +11068,10 @@ test("merges browser controls and saves voice with file edits through one transa
   await nav.getByRole("button", { name: /^Application/u }).click();
   await expect(panel.getByLabel("Server name")).toHaveValue("Framework Draft");
 
-  // leave dedicated server, launcher and voice controls out of application fields
-  await expect(panel.locator('[data-settings-path="name"]')).toHaveCount(0);
+  // keep the server name in Application while routing launcher and voice controls elsewhere
+  await expect(
+    panel.locator('[data-settings-path="name"]').getByRole("textbox"),
+  ).toHaveValue("Framework");
   await expect(
     panel.locator('[data-settings-path="defaultAgent"]'),
   ).toHaveCount(0);

@@ -1365,6 +1365,40 @@ describe('settings save and validation', () => {
     await expect(stat(join(current.controlRoot, 'staging', current.transport.records[0]!.request.id))).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
+  // normalize only the authored server name before persistence and live publication
+  it.each([
+    ['  Lab Server  ', 'Lab Server'],
+    ['x'.repeat(80), 'x'.repeat(80)]
+  ])('persists and publishes the same normalized structured server name', async (value, expected) => {
+    const name = vi.fn();
+    const current = await fixture({ app: { publicOrigin: 'https://agents.example.com', name: 'Before' }, live: { name, defaultAgent: vi.fn(), davo: vi.fn() } });
+    const app = source(await current.service.snapshot(), 'app');
+    const input = { changes: [{ sourceId: 'app', revisionId: app.revisionId, patches: [{ op: 'set' as const, path: ['name'], value: '' }, { op: 'set' as const, path: ['editor'], value: '  nvim  ' }, { op: 'set' as const, path: ['name'], value }] }] };
+
+    expect(await current.service.validate(input)).toEqual({ valid: true, issues: [] });
+    const saved = await current.service.save(input);
+    const persisted = JSON.parse(await readFile(current.appPath, 'utf8'));
+    expect(persisted).toMatchObject({ name: expected, editor: '  nvim  ' });
+    expect(source(saved, 'app').value).toMatchObject({ name: expected });
+    expect(name).toHaveBeenCalledExactlyOnceWith(expected);
+  });
+
+  // reject invalid name edits consistently without publishing any candidate
+  it.each(['', '   ', 'Lab\u001fServer', 'Lab\u0085Server', 'x'.repeat(81)])('rejects invalid structured server name %j', async value => {
+    const name = vi.fn();
+    const current = await fixture({ app: { publicOrigin: 'https://agents.example.com', name: 'Before' }, live: { name, defaultAgent: vi.fn(), davo: vi.fn() } });
+    const app = source(await current.service.snapshot(), 'app');
+    const original = await readFile(current.appPath, 'utf8');
+    const input = { changes: [{ sourceId: 'app', revisionId: app.revisionId, patches: [{ op: 'set' as const, path: ['name'], value }] }] };
+    const issues = [{ sourceId: 'app', path: ['name'], code: 'invalid_server_name', message: 'Server name must be between 1 and 80 visible characters.' }];
+
+    expect(await current.service.validate(input)).toEqual({ valid: false, issues });
+    await expect(current.service.save(input)).rejects.toMatchObject({ code: 'invalid_settings', issues });
+    expect(await readFile(current.appPath, 'utf8')).toBe(original);
+    expect(current.transport.records).toHaveLength(0);
+    expect(name).not.toHaveBeenCalled();
+  });
+
   // reject a stale document edit and preserve the newer manual source bytes
   it('invalidates old source and field revisions after identical-byte relocation', async () => {
     const current = await fixture();
