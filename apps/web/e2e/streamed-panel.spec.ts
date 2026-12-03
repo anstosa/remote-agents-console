@@ -166,8 +166,12 @@ test('an exit shows the pane status and keeps the terminal mounted', async ({ pa
   await routeApi(page);
   await page.goto('/');
   await seedPaneSize(page, 'agent-1', 80, 24);
+  const log = page.getByLabel('Live log');
   await pushBytes(page, 'agent-1', 'live output\r\n');
+  // wait for the first terminal render before testing an exit
+  await expect(log).toContainText('live output');
+  await expect(log.locator('.xterm')).toBeVisible();
   await pushExit(page, 'agent-1', 'pane closed');
   await expect(page.locator('.streamed-terminal-status')).toHaveText('pane closed');
-  await expect(page.getByLabel('Live log').locator('.xterm')).toBeVisible();
+  await expect(log.locator('.xterm')).toBeVisible();
 });
