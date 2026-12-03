@@ -2550,6 +2550,37 @@ describe('the Conductor\'s dispatches', () => {
     return { ...console, conductor, call, worker, queued, history, tick };
   }
 
+  // structured completions must stay read after the browser reloads
+  it.each(['conductor', 'worker'] as const)('dismisses the exact unread completion of a structured %s', async role => {
+    const fake = fakeAgent();
+    const notifications = new AgentNotificationCoordinator(() => {}, 0);
+    const { app, headers, conductor, worker, tick, dashboardAgent } = await conducting(fake, { deps: { notifications } });
+    try {
+      const id = role === 'conductor' ? conductor : await worker();
+      // finish a real turn through the structured event stream
+      const finish = async () => {
+        expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt: 'Status?', attachments: [] } })).statusCode).toBe(204);
+        fake.emitTo(id, { type: 'turn', turn: { type: 'started' } });
+        await tick();
+        fake.emitTo(id, { type: 'turn', turn: { type: 'settled', message: 'Ready' } });
+        await tick();
+        await tick();
+        // obtain the authoritative completion from the dashboard
+        return await dashboardAgent(id);
+      };
+      // send the exact identity supplied to the browser
+      const dismiss = async (completionId: string) => await app.inject({ method: 'POST', url: `/api/agents/${id}/notifications/dismiss`, headers, payload: { completionId } });
+      const first = await finish();
+      expect(first).toMatchObject({ unread: true, completionId: expect.any(String) });
+      expect((await dismiss(first.completionId)).statusCode).toBe(204);
+      expect(await dashboardAgent(id)).toMatchObject({ unread: false });
+      expect((await dashboardAgent(id)).completionId).toBeUndefined();
+    } finally {
+      notifications.stop();
+      await app.close();
+    }
+  });
+
   it('queues a prompt from the Conductor, marked as its, and reports the Turn it started back to it with the answer', async () => {
     const fake = fakeAgent();
     const { app, conductor, call, worker, queued, history, tick } = await conducting(fake);
