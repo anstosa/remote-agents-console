@@ -1489,6 +1489,7 @@ function configureLegacyFederationFixture(
       multiInstance: { enabled },
       mcp: { endpoint: "https://mcp.example.test" },
     },
+    mcp: { tools: {} },
     remoteServers:
       remoteCount === 0 ? [] : [{ url: "https://remote.example.test/" }],
   };
@@ -1528,6 +1529,8 @@ function configureLegacyFederationFixture(
       },
     },
   };
+  // keep the current caller matrix available beside the obsolete metadata
+  schema.properties.mcp = applicationSettingsSchema().properties!.mcp!;
   schema.properties.remoteServers = {
     type: "array",
     label: "Remote servers",
@@ -1975,9 +1978,9 @@ for (const width of [320, 390, 1440]) {
         present: true,
         hasValue: true,
       },
-      mcp: { endpoint: "https://mcp.example.test" },
+      mcp: { tools: {} },
     };
-    application.content = `{"identity":{"name":"Framework"},"credential":"${protectedSourceMarker}","mcp":{"endpoint":"https://mcp.example.test"}}\n`;
+    application.content = `{"identity":{"name":"Framework"},"credential":"${protectedSourceMarker}","mcp":{"tools":{}}}\n`;
     application.hasProtectedContent = true;
     application.schema!.properties = {
       ...application.schema!.properties,
@@ -1986,13 +1989,7 @@ for (const width of [320, 390, 1440]) {
         label: "Application credential",
         protected: true,
       },
-      mcp: {
-        type: "object",
-        label: "Mcp",
-        properties: {
-          endpoint: { type: "string", label: "Mcp endpoint" },
-        },
-      },
+      mcp: applicationSettingsSchema().properties!.mcp!,
     };
     await settings
       .getByRole("button", { name: "Refresh files", exact: true })
@@ -2089,8 +2086,10 @@ for (const width of [320, 390, 1440]) {
         exact: true,
         level: 3,
       }),
-      panel.getByRole("heading", { name: "Mcp", exact: true, level: 3 }),
+      panel.getByRole("heading", { name: "Identity and network", exact: true, level: 3 }),
     ];
+    // current MCP configuration belongs only to the caller matrix page
+    await expect(panel.locator('[data-settings-path="mcp"]')).toHaveCount(0);
     const lightPurple = await page.evaluate(() => {
       const probe = document.createElement("span");
       probe.style.color = "var(--lavender)";
@@ -2106,9 +2105,9 @@ for (const width of [320, 390, 1440]) {
       );
     }
     const fieldLabel = panel
-      .locator('[data-settings-path="mcp.endpoint"] .settings-field-copy > label')
+      .locator('[data-settings-path="identity.name"] .settings-field-copy > label')
       .first();
-    await expect(fieldLabel).toHaveText("Mcp endpoint");
+    await expect(fieldLabel).toHaveText("Server name");
     expect(
       await fieldLabel.evaluate((element) => getComputedStyle(element).color),
     ).not.toBe(lightPurple);
@@ -2130,7 +2129,7 @@ for (const width of [320, 390, 1440]) {
       return route.fulfill({
         json: {
           value:
-            '{"identity":{"name":"Framework"},"credential":"synthetic-app-secret","mcp":{"endpoint":"https://mcp.example.test"}}\n',
+            '{"identity":{"name":"Framework"},"credential":"synthetic-app-secret","mcp":{"tools":{}}}\n',
           revisionId: body.revisionId,
           leaseId: "application-source-lease",
           expiresAt: new Date(Date.now() + 60_000).toISOString(),
@@ -2334,11 +2333,16 @@ for (const scenario of [
     await expect(
       application.getByRole("switch", { name: /multi instance/iu }),
     ).toHaveCount(0);
-    // dedicated MCP controls must not reappear beside remote-server settings
+    // neither legacy MCP nor the current caller matrix belongs beside remote-server settings
     await expect(application.locator('[data-settings-path="integrations.mcp"]')).toHaveCount(0);
+    await expect(application.locator('[data-settings-path="mcp"]')).toHaveCount(0);
     await selectSettingsSection(settings, "mcp", "MCP");
     const mcp = settings.getByRole("region", { name: "MCP settings content", exact: true });
     await expect(mcp.getByRole("heading", { name: "MCP", exact: true, level: 2 })).toBeVisible();
+    // declared metadata exposes the real matrix rather than the removed legacy fields
+    if (scenario.mode === "declared") {
+      await expect(mcp.getByRole("table", { name: "Console tools by caller", exact: true })).toBeVisible();
+    }
     await selectSettingsSection(settings, "app", "Application");
 
     const addRemote = application.getByRole("button", {
@@ -2384,6 +2388,8 @@ for (const scenario of [
       path: `/tmp/remoteagents-settings-auto-federation-search-${scenario.width}.png`,
     });
     await search.fill("federation");
+    await expect(results.getByRole("option")).toHaveCount(0);
+    await search.fill("mcp endpoint");
     await expect(results.getByRole("option")).toHaveCount(0);
     await search.fill("");
 

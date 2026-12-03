@@ -1895,8 +1895,11 @@ describe('a structured Agent across a console restart', () => {
     await vi.waitFor(() => expect(next.launches).toEqual([expect.objectContaining({ id, resume: conversation })]));
     expect(next.closed()).toBe(true);
     await vi.waitFor(async () => expect(await restarted.dashboardAgent(id)).toMatchObject({ structured: { lifecycle: 'live' } }));
-    await restarted.dashboardAgent(id);
-    expect(next.delivered).toEqual(['Second']);
+    // the launch report can make the agent live before the relaunch releases delivery
+    await vi.waitFor(async () => {
+      await restarted.dashboardAgent(id);
+      expect(next.delivered).toEqual(['Second']);
+    });
     // the old process's exit after its restart is not the Agent's: the Turn it finished keeps its answer
     const history = (await restarted.app.inject({ method: 'GET', url: `/api/agents/${id}/prompt-history`, headers: restarted.headers })).json().prompts;
     expect(history).toMatchObject([{ text: 'Second' }, { text: 'First', answer: 'First answered' }]);

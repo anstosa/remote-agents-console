@@ -251,9 +251,9 @@ test('indexes permanent lifecycle, Args, Environment & keys, and Updates control
   expect(JSON.stringify(results)).not.toContain('/private/tools/codex');
 });
 
-// ignore removed federation metadata regardless of its legacy saved value
+// ignore removed federation and MCP metadata regardless of the legacy saved value
 for (const enabled of [false, true]) {
-  test(`omits legacy Multi instance metadata with enabled=${enabled}`, () => {
+  test(`omits legacy Multi instance and MCP metadata with enabled=${enabled}`, () => {
     const application = source('app', 'json', {
       type: 'object',
       properties: {
@@ -268,6 +268,11 @@ for (const enabled of [false, true]) {
               properties: {
                 enabled: { type: 'boolean', label: 'Enable multi instance' }
               }
+            },
+            mcp: {
+              type: 'object',
+              label: 'Legacy MCP',
+              properties: { endpoint: { type: 'string', label: 'Mcp endpoint' } }
             },
             realtime: {
               type: 'object',
@@ -294,12 +299,13 @@ for (const enabled of [false, true]) {
     }, {
       integrations: {
         multiInstance: { enabled },
+        mcp: { endpoint: 'https://mcp.example.test' },
         realtime: { enabled: false, accent: 'plain' }
       },
       remoteServers: enabled ? [{ url: 'https://remote.example.test' }] : []
     });
     const results = build([application]);
-    const legacyResults = results.filter(result => result.path?.[0] === 'integrations' && result.path?.[1] === 'multiInstance');
+    const legacyResults = results.filter(result => result.path?.[0] === 'integrations' && ['multiInstance', 'mcp'].includes(result.path?.[1] ?? ''));
 
     expect(legacyResults).toEqual([]);
     expect(JSON.stringify(results)).not.toContain('Legacy federation setting from generated metadata.');

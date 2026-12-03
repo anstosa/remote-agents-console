@@ -62,6 +62,7 @@ const applicationDedicatedPaths = new Set([
   'googleCalendar',
   'proxy',
   'integrations.multiInstance',
+  'integrations.mcp',
   'integrations.enabled',
   'mcp',
   'agents',
