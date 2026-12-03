@@ -2795,10 +2795,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const completionId = body(request).completionId;
     // reject malformed identities; omitted identities leave completions unchanged
     if (completionId !== undefined && typeof completionId !== 'string') return reply.code(400).send({ error: 'invalid completion id' });
-    const target = await discovery.target((request.params as { id: string }).id);
+    const id = (request.params as { id: string }).id;
+    // structured agents have no discoverable terminal pane
+    const agent = await structuredAgents.agent(id) ?? (await discovery.target(id))?.agent;
     // reject agents that are no longer present
-    if (!target) return reply.code(404).send({ error: 'target unavailable' });
-    notifications.view(target.agent, completionId);
+    if (!agent) return reply.code(404).send({ error: 'target unavailable' });
+    notifications.view(agent, completionId);
     return reply.code(204).send();
   });
   // a Worktree's pull requests and local branches, whether or not an Agent runs there
