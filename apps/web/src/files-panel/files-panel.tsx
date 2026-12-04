@@ -164,7 +164,7 @@ function FavoriteMenuRow({ favorite, busy, onOpen, onAcknowledge }: { favorite: 
 }
 
 // the full host files panel for one place
-export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile }: { controller: FilesController; onOpenFile: (entry: FileEntry) => void | Promise<void>; onPreviewFile?: (entry: FileEntry) => void | Promise<void>; onEditFile?: (entry: FileEntry) => void | Promise<void> }) {
+export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, onCopyText }: { controller: FilesController; onOpenFile: (entry: FileEntry) => void | Promise<void>; onPreviewFile?: (entry: FileEntry) => void | Promise<void>; onEditFile?: (entry: FileEntry) => void | Promise<void>; onCopyText: (text: string) => Promise<void> }) {
   const phone = usePhoneLayout();
   const openFolder = useContext(OpenFolderContext);
   const expanded = usePanelExpand('files')?.expanded === true;
@@ -466,6 +466,18 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile }
     setNotice(failure === undefined ? { tone: 'status', text: `Downloaded ${prepared.filename}.` } : resultMessage(failure));
   };
 
+  // copy host paths separately from the file operation clipboard
+  const copyPaths = async (entries: FileEntry[]) => {
+    closeMenus();
+    try {
+      // preserve each selected host path on its own line
+      await onCopyText(entries.map(entry => entry.hostPath).join('\n'));
+      setNotice({ tone: 'status', text: entries.length === 1 ? 'Path copied.' : `${entries.length} paths copied.` });
+    } catch {
+      setNotice({ tone: 'alert', text: `Could not copy ${entries.length === 1 ? 'path' : 'paths'} to the clipboard.` });
+    }
+  };
+
   // add or remove one explicit favorite object
   const toggleFavorite = async (entry: FileEntry) => {
     closeMenus();
@@ -549,6 +561,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile }
       {folder !== undefined && openFolder !== undefined && <MenuItem onSelect={() => { closeMenus(); openFolder(folder.hostPath); }}>Open as Workspace</MenuItem>}
       {folder !== undefined && <><MenuItem disabled={busy} onSelect={() => void openCreate('create-file', folder)}>New file here</MenuItem><MenuItem disabled={busy} onSelect={() => void openCreate('create-folder', folder)}>New folder here</MenuItem><MenuItem disabled={busy} onSelect={() => void openUpload(folder)}>Upload files here</MenuItem><MenuItem disabled={busy || controller.clipboard === undefined} onSelect={() => void paste(folder)}>Paste here</MenuItem><hr className="more-menu-divider" role="separator" /></>}
       {one !== undefined && <MenuItem disabled={busy} onSelect={() => openRename(one)}>Rename</MenuItem>}
+      <MenuItem disabled={entries.length === 0} onSelect={() => { /* copy only the menu's explicit item scope */ void copyPaths(entries); }}>{entries.length === 1 ? 'Copy path' : 'Copy paths'}</MenuItem>
       <MenuItem disabled={entries.length === 0 || busy} onSelect={() => { closeMenus(); controller.copyEntries(entries, 'copy'); }}>Copy</MenuItem>
       <MenuItem disabled={entries.length === 0 || busy} onSelect={() => { closeMenus(); controller.copyEntries(entries, 'move'); }}>Cut</MenuItem>
       <MenuItem disabled={entries.length === 0 || busy} onSelect={() => void download(entries)}>Download</MenuItem>
