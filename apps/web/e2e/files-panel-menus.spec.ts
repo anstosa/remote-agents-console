@@ -18,6 +18,58 @@ async function openFiles(page: Page): Promise<{ fixture: FilesFixture; panel: Lo
 // find one file row by its exact activation button
 const fileRow = (panel: Locator, name: string): Locator => panel.locator('.files-row').filter({ hasText: name });
 
+// copy displayed host paths without treating them as file operation capabilities
+test('copies file, folder and selected paths without replacing the file clipboard', async ({ page }) => {
+  // capture clipboard writes without depending on browser permissions
+  await page.addInitScript(() => {
+    const writes: string[] = [];
+    Object.defineProperty(window, 'copiedFilePaths', { value: writes });
+    // preserve the exact text passed to the system clipboard
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async (text: string) => { writes.push(text); } } });
+  });
+  const { fixture, panel } = await openFiles(page);
+  const alpha = fileRow(panel, 'alpha.txt');
+  await alpha.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy path', exact: true }).click();
+  await expect(panel.getByRole('status')).toHaveText('Path copied.');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+  // read the clipboard spy without requesting native clipboard access
+  expect(await page.evaluate(() => Reflect.get(window, 'copiedFilePaths'))).toEqual(['/home/ubuntu/project/alpha.txt']);
+
+  await fileRow(panel, 'sub').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy path', exact: true }).click();
+  // folders use their own host path rather than the current directory
+  expect(await page.evaluate(() => Reflect.get(window, 'copiedFilePaths'))).toEqual(['/home/ubuntu/project/alpha.txt', '/home/ubuntu/project/sub']);
+
+  await alpha.locator('[data-label="Owner"]').click();
+  await fileRow(panel, 'zeta.bin').locator('[data-label="Owner"]').click({ modifiers: ['Control'] });
+  await alpha.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+  await alpha.click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy paths', exact: true }).click();
+  await expect(panel.getByRole('status')).toHaveText('2 paths copied.');
+  // selected paths are newline-delimited and remain separate from file copy operations
+  expect(await page.evaluate(() => Reflect.get(window, 'copiedFilePaths'))).toEqual(['/home/ubuntu/project/alpha.txt', '/home/ubuntu/project/sub', '/home/ubuntu/project/alpha.txt\n/home/ubuntu/project/zeta.bin']);
+  await panel.locator('.files-content').evaluate(element => element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 500 })));
+  await page.getByRole('menuitem', { name: 'Paste', exact: true }).click();
+  const prepared = fixture.records.findLast(record => record.path.endsWith('/operations/prepare'));
+  expect(prepared?.body).toEqual({ kind: 'copy', sourceTokens: ['object-token:alpha.txt:00000000', 'object-token:zeta.bin:00000000'], destinationDirectoryToken: 'directory:/home/ubuntu/project' });
+});
+
+// surface denied writes without claiming that a path was copied
+test('reports a failed copy path action', async ({ page }) => {
+  // reject clipboard writes as a browser permission denial
+  await page.addInitScript(() => {
+    // retain the browser error boundary for the menu action
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw new DOMException('Denied', 'NotAllowedError'); } } });
+  });
+  const { panel } = await openFiles(page);
+  await fileRow(panel, 'alpha.txt').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Copy path', exact: true }).click();
+  await expect(panel.getByRole('alert')).toHaveText('Could not copy path to the clipboard.');
+  await expect(page.getByRole('menu')).toHaveCount(0);
+});
+
 test('row actions target only their row while selected-row context actions target the selection', async ({ page }) => {
   const { fixture, panel } = await openFiles(page);
   const hidden = fileRow(panel, '.hidden');
