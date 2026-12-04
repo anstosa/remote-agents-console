@@ -89,8 +89,8 @@ export type SendIntent = { kind: AgentKind; prompt: string; baseline?: Completio
 // `intent` records the send once the draft is proven and before any key; an `arm` it returns is
 // sent in the same tmux batch as the keys
 export type DeliveryOptions = { discovered?: TmuxTarget; submission?: 'queue' | 'enter' | 'confirmed-enter'; durable?: boolean; resetAt?: number; queuedPromptId?: string; intent?: (send: SendIntent) => Promise<{ arm?: string }> };
-// what restart recovery reads back from the pane: nothing yet, nothing to recover, or one entry's answer
-export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string };
+// what restart recovery reads back from the pane, including whether it matched the durable prompt
+export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string; correlation: 'exact' | 'heuristic' };
 // pair the shared staging directory with its agent-visible host namespace
 export type AttachmentStagingWorkspace = { workspace: string; hostWorkspace: string | undefined };
 // what the queue policy lends the Transport: its per-Agent input reservation, taken by every
@@ -896,15 +896,17 @@ export class TmuxTransport implements AgentTransport {
     if (turn === undefined) return 'pending';
     const newest = entries[0];
     let entry: PromptHistoryEntry | undefined;
+    let correlation: 'exact' | 'heuristic' = 'exact';
     // recover only observed work when its prompt text scrolled away
     if (turn.prompt === undefined) {
+      correlation = 'heuristic';
       entry = sawWorking && newest?.answer === undefined && !entries.some(candidate => candidate.answer === turn.text) ? newest : undefined;
     } else {
       const capturedPrompt = turn.prompt;
       entry = entries.find(candidate => candidate.answer === undefined && normalizedPrompt(candidate.text) === normalizedPrompt(capturedPrompt));
     }
     // require an unanswered match
-    return entry === undefined ? 'settled' : { entryId: entry.id, text: turn.text };
+    return entry === undefined ? 'settled' : { entryId: entry.id, text: turn.text, correlation };
   }
 
   // the settled Turn's answer, read past its marks

@@ -583,7 +583,7 @@ it('records a completed answer after long output scrolls its prompt out of captu
 it('records the newest unanswered completion after observing restarted work', async () => {
   const mutableAgent = stated({ ...agent, title: '⠋ Working' });
   const completed: string[] = [];
-  const historyEntry = { id: 'prompt-history-restarted-long', text: 'Run the restarted long task', createdAt: '2026-08-07T01:01:00.000Z' };
+  const historyEntry = { id: 'prompt-history-restarted-long', text: 'Run the restarted long task', createdAt: '2026-08-07T01:01:00.000Z', label: 'event' as const };
   const olderEntry = { id: 'prompt-history-older', text: 'Earlier task', createdAt: '2026-08-07T01:00:00.000Z', answer: 'Earlier answer', answeredAt: '2026-08-07T01:00:02.000Z' };
   const discovery = { worktreesNow: () => [], target: async () => ({ agent: mutableAgent, socket }) };
   const tmux = {
@@ -604,13 +604,96 @@ it('records the newest unanswered completion after observing restarted work', as
   await service.observe(mutableAgent);
 
   expect(completed).toEqual(['Recovered after restart']);
+  expect(service.quiet(mutableAgent)).toBe(false);
 });
 
-// recover native completion after a mid-turn server restart
-it('records a rollout-only answer after restarting during submitted work', async () => {
+// restore sender ownership only when terminal history matches the durable prompt
+it('restores an exact recovered prompt sender before its answer is persisted', async () => {
+  const mutableAgent = stated({ ...agent, title: '⠋ Working' });
+  const historyEntry = { id: 'prompt-history-exact-recovery', text: 'Handle the background event', createdAt: '2026-08-07T01:01:00.000Z', label: 'event' as const };
+  let capture = '› Handle the background event\n\n• Still working';
+  const discovery = { worktreesNow: () => [], target: async () => ({ agent: mutableAgent, socket }) };
+  const history = {
+    list: async () => [historyEntry],
+    // persist the exact matched answer
+    recordAnswer: async (_scope: string, _entryId: string, answer: string) => ({ ...historyEntry, answer, answeredAt: '2026-08-07T01:04:00.000Z' })
+  };
+  const service = new PromptService(discovery as never, { capture: async () => capture } as never, history as never);
+
+  await service.observe(mutableAgent);
+  mutableAgent.title = 'Ready';
+  capture = '› Handle the background event\n\n• Background handled\n─ Worked for 3m\n';
+  await service.observe(mutableAgent);
+
+  expect(service.quiet(mutableAgent)).toBe(true);
+});
+
+// keep a newer accepted prompt authoritative over delayed restart recovery
+it('does not overwrite a newer prompt sender after exact recovery was delayed', async () => {
+  const mutableAgent = stated({ ...agent, title: 'Ready' });
+  const recoveredEntry = { id: 'prompt-history-delayed-recovery', text: 'Old background event', createdAt: '2026-08-07T01:01:00.000Z', label: 'event' as const };
+  let releaseRecovery: ((value: { entryId: string; text: string; correlation: 'exact' }) => void) | undefined;
+  let recoveryStarted: (() => void) | undefined;
+  // expose when transport recovery is waiting
+  const started = new Promise<void>(resolve => { recoveryStarted = resolve; });
+  // hold the old exact result until newer input is accepted
+  const recovery = new Promise<{ entryId: string; text: string; correlation: 'exact' }>(resolve => { releaseRecovery = resolve; });
+  // retain one stable target for both concurrent paths
+  const discovery = { worktreesNow: () => [], target: async () => ({ agent: mutableAgent, socket }) };
+  const history = {
+    // expose the old durable event
+    list: async () => [recoveredEntry],
+    // record the newer user prompt independently
+    record: async (_scope: string, text: string) => ({ id: 'prompt-history-new-user', text, createdAt: '2026-08-07T01:02:00.000Z' }),
+    // accept the old recovered answer after release
+    recordAnswer: async () => ({ ...recoveredEntry, answer: 'Old answer', answeredAt: '2026-08-07T01:03:00.000Z' })
+  };
+  const transport = {
+    // resolve the live target
+    target: async () => ({ agent: mutableAgent }),
+    // leave delivery ungated
+    gate: async () => 'none',
+    // retain no reset boundary
+    held: () => false,
+    // expose no native marks
+    mark: async () => ({}),
+    // accept the newer prompt and publish its render phase
+    deliver: async (_agentId: string, text: string, _attachments: unknown[], _options: unknown, rendering: (prompt: string) => void) => { rendering(text); return { status: 'submitted' as const, instant: false, prompt: text }; },
+    // omit a separate live turn event
+    observe: async () => undefined,
+    // retain no external reset
+    externalReset: async () => false,
+    // release the exact old recovery on demand
+    recoverAnswer: async () => { recoveryStarted?.(); return await recovery; },
+    // accept draft cleanup
+    clearDraft: async () => true,
+    // accept question answers
+    answer: async () => true,
+    // expose no interruptible work
+    interrupt: async () => 'not-working',
+    // accept closure
+    close: async () => true,
+    // expose no latest answer
+    latestAnswer: async () => undefined,
+    // expose no terminal lines
+    recentLines: async () => []
+  };
+  const service = new PromptService(discovery as never, {} as never, history as never, undefined, undefined, undefined, undefined, undefined, undefined, transport as never);
+
+  const observation = service.observe(mutableAgent);
+  await started;
+  await expect(service.submit(agent.id, 'New user prompt')).resolves.toBe(true);
+  releaseRecovery?.({ entryId: recoveredEntry.id, text: 'Old answer', correlation: 'exact' });
+  await observation;
+
+  expect(service.quiet(mutableAgent)).toBe(false);
+});
+
+// preserve rollout answer recovery without treating it as sender proof
+it('records a rollout-only answer without restoring ambiguous sender ownership', async () => {
   const mutableAgent = stated({ ...agent, title: '⠋ Working' });
   const completed: Array<[string, string]> = [];
-  const historyEntry = { id: 'prompt-history-restarted-rollout', text: 'Run across restart', createdAt: '2026-09-07T15:58:00.000Z' };
+  const historyEntry = { id: 'prompt-history-restarted-rollout', text: 'Run across restart', createdAt: '2026-09-07T15:58:00.000Z', label: 'event' as const };
   let turnDone = false;
   const discovery = {
     worktreesNow: () => [],
@@ -646,11 +729,13 @@ it('records a rollout-only answer after restarting during submitted work', async
   const service = new PromptService(discovery as never, tmux as never, history as never, undefined, undefined, () => view);
 
   await service.observe(mutableAgent);
+  expect(service.quiet(mutableAgent)).toBe(false);
   turnDone = true;
   mutableAgent.title = 'Ready';
   await service.observe(mutableAgent);
 
   expect(completed).toEqual([['prompt-history-restarted-rollout', 'Recovered rollout answer.']]);
+  expect(service.quiet(mutableAgent)).toBe(false);
 });
 
 // leave stale unanswered history detached from new work
@@ -699,6 +784,46 @@ it('does not adopt an older unanswered prompt during rollout recovery', async ()
   await service.observe(mutableAgent);
 
   expect(completed).toEqual([]);
+});
+
+// keep heuristic rollout answer recovery separate from sender authorization
+it('does not promote a newest recovered event to sender ownership', async () => {
+  const mutableAgent = stated({ ...agent, title: '⠋ Working' });
+  const historyEntry = { id: 'prompt-history-stale-event', text: 'Stale event', createdAt: '2026-09-07T16:00:00.000Z', label: 'event' as const };
+  let turnDone = false;
+  const discovery = {
+    worktreesNow: () => [],
+    // retain one active pane
+    target: async () => ({ agent: mutableAgent, socket }),
+    // expose an unrelated rollout owner
+    paneProcessId: () => 4242
+  };
+  const history = {
+    // expose the stale event as newest unanswered history
+    list: async () => [historyEntry],
+    // preserve answer recovery without authorizing sender ownership
+    recordAnswer: async (_scope: string, _entryId: string, answer: string) => ({ ...historyEntry, answer, answeredAt: '2026-09-07T16:07:09.000Z' })
+  };
+  const view = {
+    ...codexAdapter,
+    completion: {
+      // snapshot the unrelated active rollout
+      baseline: async () => ({ rollout: 'other-rollout.jsonl', ordinal: 200 }),
+      // publish its eventual terminal event
+      since: async (baseline: { ordinal: number }) => turnDone
+        ? { kind: 'completed' as const, ordinal: baseline.ordinal + 50, answer: 'Unrelated answer.' }
+        : { kind: 'pending' as const }
+    }
+  };
+  const service = new PromptService(discovery as never, { capture: async () => '• Unrelated native output' } as never, history as never, undefined, undefined, () => view);
+
+  await service.observe(mutableAgent);
+  expect(service.quiet(mutableAgent)).toBe(false);
+  turnDone = true;
+  mutableAgent.title = 'Ready';
+  await service.observe(mutableAgent);
+
+  expect(service.quiet(mutableAgent)).toBe(false);
 });
 
 // reject pre-restart output before a pending prompt starts

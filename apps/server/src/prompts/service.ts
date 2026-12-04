@@ -970,7 +970,7 @@ export class PromptService {
       if (phase === undefined && ((waiting?.length ?? 0) > 0 || restartedEntry !== undefined || await this.operations?.activitySnapshot(agent.id) !== undefined)) {
         const mark = await transport.mark(agent);
         const davoRecovered = restartedEntry?.operationKey === undefined ? false : await this.recoverDavoOwnership(agent, restartedEntry, mark);
-        // adopt Davo history only after exact native proof
+        // keep rollout answer recovery separate from sender ownership
         const recoveringEntry = restartedEntry?.operationKey !== undefined ? davoRecovered ? restartedEntry : undefined : mark.rolloutBaseline === undefined ? undefined : restartedEntry;
         // retain terminal reconciliation when rollout tracking is unavailable
         if ((waiting?.length ?? 0) > 0 || recoveringEntry !== undefined) this.phases.set(scope, { state: 'working', changedAt: Date.now(), ...(recoveringEntry === undefined ? {} : { historyEntryId: recoveringEntry.id, historyPrompt: recoveringEntry.text, ...(recoveringEntry.operationKey === undefined || recoveringEntry.davoRequestId === undefined ? {} : { requestId: recoveringEntry.id, sender: senderOf(recoveringEntry), operationKey: recoveringEntry.operationKey, davoRequestId: recoveringEntry.davoRequestId }) }), ...mark });
@@ -1065,6 +1065,9 @@ export class PromptService {
 
   // record the answer the Transport reads back for the latest matching unanswered entry
   private async recoverAnswer(transport: TurnTransport, agentId: string, scope: string): Promise<'pending' | 'settled' | 'recorded'> {
+    const mutationVersion = this.mutationVersion(agentId);
+    const senderUnowned = !this.senders.has(agentId);
+    const recoveryPhase = this.phases.get(scope);
     // require prompt history
     if (this.history === undefined || typeof this.history.list !== 'function') return 'settled';
     let entries: Awaited<ReturnType<PromptHistoryService['list']>>;
@@ -1077,6 +1080,16 @@ export class PromptService {
     if (!entries.some(candidate => candidate.answer === undefined)) return 'settled';
     const recovered = await transport.recoverAnswer(agentId, entries, this.observedWorking.has(scope));
     if (typeof recovered === 'string') return recovered;
+    // exact non-Davo prompt identity may restore ownership only before newer work starts
+    const recoveredEntry = entries.find(candidate => candidate.id === recovered.entryId);
+    if (recovered.correlation === 'exact'
+      && recoveredEntry !== undefined
+      && recoveredEntry.operationKey === undefined
+      && senderUnowned
+      && !this.senders.has(agentId)
+      && this.mutationVersion(agentId) === mutationVersion
+      && !this.mutating(agentId)
+      && this.phases.get(scope) === recoveryPhase) this.senders.set(agentId, senderOf(recoveredEntry));
     const recorded = await this.history.recordAnswer(scope, recovered.entryId, recovered.text).catch(() => undefined);
     return recorded === undefined ? 'pending' : 'recorded';
   }

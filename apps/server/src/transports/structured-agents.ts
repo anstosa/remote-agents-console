@@ -968,7 +968,7 @@ export class StructuredAgents {
       const live = this.live.get(id);
       if (live?.resyncing === true) return 'pending';
       const entry = live?.turn?.type === 'settled' ? entries.find(candidate => candidate.answer === undefined && candidate.text === live.prompt) : undefined;
-      return entry === undefined || live?.turn?.type !== 'settled' ? 'settled' : { entryId: entry.id, text: live.turn.message };
+      return entry === undefined || live?.turn?.type !== 'settled' ? 'settled' : { entryId: entry.id, text: live.turn.message, correlation: 'exact' };
     },
     clearDraft: async () => true,
     answer: async (id, questionId, answer, operator) => await this.answer(id, questionId, answer, operator),

@@ -1735,6 +1735,46 @@ describe('a Schedule\'s unattended Run on a structured Agent', () => {
 });
 
 describe('a structured Agent across a console restart', () => {
+  // restore an automated conductor turn's durable sender after reattachment
+  it.each([false, true])('keeps a replayed conductor event quiet after a console restart with a failed history write: %s', async failWrite => {
+    const historyRoot = await mkdtemp(join(tmpdir(), 'rac-structured-history-'));
+    dirs.push(historyRoot);
+    const promptHistory = new PromptHistoryService(join(historyRoot, 'history.json'));
+    const record = promptHistory.record.bind(promptHistory);
+    // label only the simulated console event while retaining normal history behavior
+    vi.spyOn(promptHistory, 'record').mockImplementation(async (scope, text, sender, identity) => await record(scope, text, text === 'Background event' ? { label: 'event' } : sender, identity));
+    const pushed: AgentNotification[] = [];
+    // observe any completion delivery during recovery without a grace delay
+    const notifications = new AgentNotificationCoordinator(notification => { pushed.push(notification); }, 0);
+    const fake = fakeAgent();
+    const { app, headers, restart } = await consoleWith(fake, { conductor: {}, deps: { promptHistory, notifications } });
+    await app.conductor.start();
+    const conductor = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((candidate: { structured?: { role?: string } }) => candidate.structured?.role === 'conductor').id as string;
+    expect((await app.inject({ method: 'POST', url: `/api/agents/${conductor}/prompt`, headers, payload: { prompt: 'Background event', attachments: [] } })).statusCode).toBe(204);
+    fake.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+
+    const next = fakeAgent();
+    const restarted = await restart(next);
+    await restarted.reattached;
+    await restarted.app.conductor.start();
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+    next.emitTo(conductor, { type: 'transcript', item: { id: 'event', kind: 'message', role: 'user', text: 'Background event' } });
+    expect(await restarted.dashboardAgent(conductor)).toMatchObject({ attention: 'working' });
+    // a transient persistence failure cannot make an exact background turn operator-owned
+    if (failWrite) vi.spyOn(promptHistory, 'recordAnswer').mockResolvedValueOnce(undefined);
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Background handled' } });
+    const settled = await restarted.dashboardAgent(conductor);
+
+    expect(settled).toMatchObject({ attention: 'finished', unread: false, notificationSuppressed: true });
+    expect(settled.completionId).toBeUndefined();
+    const retried = await restarted.dashboardAgent(conductor);
+    expect(retried).toMatchObject({ unread: false, notificationSuppressed: true });
+    expect(retried.completionId).toBeUndefined();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(pushed).toEqual([]);
+    await restarted.app.close();
+  });
+
   it('reattaches from the lines read through its last idle point, so a Turn in flight completes into history and the queue moves on', async () => {
     const fake = fakeAgent();
     const { app, headers, restart } = await consoleWith(fake);
@@ -2782,6 +2822,10 @@ describe('the Conductor\'s dispatches', () => {
     expect(fake.delivered.at(-1)).toMatch(/^\[RAC report\]/u);
     await turn(conductor);
     expect(finishes()).toEqual([`/#agent=${target}`]);
+    // background reports leave the conductor idle without unread completion status
+    const background = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((agent: { id: string }) => agent.id === conductor);
+    expect(background).toMatchObject({ unread: false, notificationSuppressed: true });
+    expect(background.completionId).toBeUndefined();
     // a Turn it dispatched to the operator's own Agent still pushes
     const operators = await worker();
     await call('queue_prompt', { agent_id: operators, prompt: 'Your work' });
