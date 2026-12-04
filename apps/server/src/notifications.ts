@@ -154,8 +154,7 @@ export class AgentNotificationCoordinator {
 
   constructor(private readonly deliver: NotificationDelivery, private readonly completionDelayMs = 2_000) {}
 
-  // track each agent independently even when several share one workspace; a `quiet` Turn (one
-  // another Agent or the console started) still marks its end unread but pushes nothing
+  // track agents independently and keep automated conductor turns out of operator unread status
   observe(agent: Agent, hasQueuedPrompt = false, context?: AgentNotificationContext, quiet = false, davoOwned = false): void {
     const key = agent.id;
     const current = agentPresentationAttentionState(agent);
@@ -163,6 +162,7 @@ export class AgentNotificationCoordinator {
     const semantic = current === 'question' ? `question:${agent.question?.id ?? 'message'}` : current;
     const previousSemantic = this.semanticStates.get(key);
     const previousPolicy = this.deliveryPolicies.get(key);
+    const quietConductor = quiet && !davoOwned && agent.structured?.role === 'conductor';
     const requestedSuppression = davoOwned || current === 'finished' && (quiet || hasQueuedPrompt);
     // never unsuppress an already identified event on an unchanged snapshot
     const retainedSuppression = previousSemantic === semantic && this.events.has(key) && previousPolicy?.suppressed === true;
@@ -190,8 +190,14 @@ export class AgentNotificationCoordinator {
     }
     // ignore unchanged polling snapshots
     if (previousSemantic === semantic) {
+      const hadCompletion = current === 'finished' && quietConductor && this.completionId(agent) !== undefined;
+      // late sender proof retires unread status without losing the suppressed event identity
+      if (hadCompletion) {
+        this.cancelCompletion(key);
+        this.unread.delete(key);
+      }
       // publish a policy-only ownership change to dashboard subscribers
-      if (policyChanged) this.advanceRevision(key);
+      if (policyChanged || hadCompletion) this.advanceRevision(key);
       return;
     }
     const revision = this.advanceRevision(key);
@@ -217,6 +223,8 @@ export class AgentNotificationCoordinator {
     const id = randomUUID();
     const event = this.eventFor(agent, notification, id, revision);
     this.events.set(key, event);
+    // retain suppressed event identity without creating a green badge for background housekeeping
+    if (quietConductor) return;
     // promote the same identified turn after its grace period
     const timer = setTimeout(() => {
       this.pendingCompletions.delete(key);

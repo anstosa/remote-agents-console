@@ -24,6 +24,61 @@ const context: AgentNotificationContext = { projectName: 'Remote Agents', worktr
 describe('agent notifications', () => {
   afterEach(() => vi.useRealTimers());
 
+  // automated conductor turns are idle rather than unread work for the operator
+  it('keeps quiet Conductor completions read', async () => {
+    vi.useFakeTimers();
+    const delivered: AgentNotification[] = [];
+    // capture only actual delivery attempts
+    const coordinator = new AgentNotificationCoordinator(notification => { delivered.push(notification); }, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    coordinator.observe({ ...conductor, attention: 'working' }, false, context, true);
+    coordinator.observe({ ...conductor, attention: 'finished' }, false, context, true);
+    expect(coordinator.completionId(conductor)).toBeUndefined();
+    // unchanged polls cannot turn the suppressed event into an alert
+    coordinator.observe({ ...conductor, attention: 'finished' }, false, context);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(coordinator.isUnread(conductor)).toBe(false);
+    expect(coordinator.notificationSuppressed(conductor)).toBe(true);
+    expect(delivered).toEqual([]);
+
+    coordinator.stop();
+  });
+
+  // late ownership proof cancels pending or already unread background completions
+  it.each([0, 2_000])('clears a Conductor completion proven quiet after %s ms', async elapsed => {
+    vi.useFakeTimers();
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    coordinator.observe({ ...conductor, attention: 'working' });
+    coordinator.observe({ ...conductor, attention: 'finished' });
+    const event = coordinator.notificationEvent(conductor);
+    await vi.advanceTimersByTimeAsync(elapsed);
+    coordinator.observe({ ...conductor, attention: 'finished' }, false, context, true);
+    expect(coordinator.completionId(conductor)).toBeUndefined();
+    expect(coordinator.isUnread(conductor)).toBe(false);
+    expect(coordinator.notificationEvent(conductor)).toEqual(event);
+    expect(coordinator.notificationSuppressed(conductor)).toBe(true);
+    deliver.mockClear();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(deliver).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  // quiet worker completions retain their existing unread contract
+  it('still marks a quiet ordinary worker completion unread without pushing', async () => {
+    vi.useFakeTimers();
+    // fail on any unexpected push
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    coordinator.observe(agent({ attention: 'working' }), false, context, true);
+    coordinator.observe(agent({ attention: 'finished' }), false, context, true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(coordinator.isUnread(agent())).toBe(true);
+    expect(deliver).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
   it('suppresses only correlated davo questions while preserving quiet conductor questions', () => {
     const delivered: AgentNotification[] = [];
     const coordinator = new AgentNotificationCoordinator(message => { delivered.push(message); });
