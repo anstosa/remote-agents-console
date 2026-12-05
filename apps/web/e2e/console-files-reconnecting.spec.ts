@@ -1,6 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { installPaneMock } from './pane-stream-mock.js';
-import { installFilesFixture } from './files-panel-fixture.js';
+import { filesFeedback, installFilesFixture, legacyFilesFeedback } from './files-panel-fixture.js';
 
 type EvidenceWindow = Window & { consoleReconnectTransitions: boolean[] };
 type FailureOptions = { healthStatus?: number; healthDelay?: number; favoritesDelay?: number; favoritesFail?: boolean; favoritesAbort?: boolean; holdRecovery?: boolean };
@@ -61,12 +61,15 @@ async function openUnavailableFiles(page: Page, options: FailureOptions = {}) {
   await page.goto('/');
   await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Files', exact: true }).click();
   const panel = page.getByRole('region', { name: 'Files' });
-  await expect(panel.getByRole('alert')).toHaveText('host broker unavailable');
+  const feedback = filesFeedback(page, 'error');
+  await expect(feedback).toContainText('Files');
+  await expect(feedback).toContainText('host broker unavailable');
+  await expect(panel.locator(legacyFilesFeedback)).toHaveCount(0);
   return { panel, counts, overlay: page.getByRole('alert', { name: 'Reconnecting to console' }) };
 }
 
 // retain operation failures without losing deliberate retry controls
-test('Files 503 stays inline without reconnect flapping or automatic retries', async ({ page }) => {
+test('Files 503 stays in the RAC toast without reconnect flapping or automatic retries', async ({ page }) => {
   const { panel, counts, overlay } = await openUnavailableFiles(page);
   // allow enough time for the old uncontrolled retry loop to repeat
   await page.waitForTimeout(2_000);
@@ -78,7 +81,7 @@ test('Files 503 stays inline without reconnect flapping or automatic retries', a
 
   // manual refresh remains a single deliberate retry
   await panel.getByRole('button', { name: 'Refresh files' }).click();
-  await expect(panel.getByRole('alert')).toHaveText('host broker unavailable');
+  await expect(filesFeedback(page, 'error')).toContainText('host broker unavailable');
   await page.waitForTimeout(600);
   expect(counts.list).toBe(2);
   expect(counts.health).toBe(2);
@@ -90,7 +93,7 @@ test('Files 503 stays inline without reconnect flapping or automatic retries', a
   await page.waitForTimeout(600);
   expect(counts.list).toBe(2);
   await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Files', exact: true }).click();
-  await expect(panel.getByRole('alert')).toHaveText('host broker unavailable');
+  await expect(filesFeedback(page, 'error')).toContainText('host broker unavailable');
   await page.waitForTimeout(600);
   expect(counts.list).toBe(3);
   expect(counts.health).toBe(3);

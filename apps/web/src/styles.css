@@ -871,10 +871,6 @@ button.conversation-choice:not(:disabled):hover { background: color-mix(in srgb,
 .files-favorites-action[data-current-favorite='true'] .panel-header-icon { fill: currentColor; }
 /* preserve header whitespace without table gutters */
 .files-content { display: flex; min-width: 0; min-height: 0; flex-direction: column; gap: .4rem; overflow: hidden; padding: calc(var(--panel-header-clearance) + .4rem) 0 0; }
-.files-alert, .files-notice, .files-upload-status, .files-limit { margin: 0; padding: .35rem .5rem; border: 1px solid color-mix(in srgb, var(--red) 50%, var(--surface-1)); border-radius: var(--control-radius); color: var(--red); font: 600 .66rem var(--font-mono); }
-.files-notice.status, .files-upload-status, .files-limit { border-color: color-mix(in srgb, var(--sky) 45%, var(--surface-1)); color: var(--sky); }
-.files-progress { display: flex; align-items: center; gap: .5rem; color: var(--subtext-0); font: 600 .65rem var(--font-mono); }
-.files-progress progress { flex: 1 1 auto; accent-color: var(--sky); }
 /* keep square edges and contained horizontal panning */
 .files-grid { --files-row-height: calc(2.12rem + 1px); flex: 1 1 auto; min-width: 0; min-height: 0; overflow: auto; overflow-anchor: none; overscroll-behavior-x: contain; border: 1px solid var(--surface-1); border-width: 1px 0; border-radius: 0; }
 /* reserve omitted rows without creating table controls or horizontal page overflow */
@@ -917,7 +913,7 @@ button.conversation-choice:not(:disabled):hover { background: color-mix(in srgb,
 .files-dialog header small { color: var(--sky); font: 800 .56rem var(--font-mono); letter-spacing: .12em; }
 .files-dialog header h2 { margin: .12rem 0 0; font-size: 1rem; }
 .files-dialog header button { display: grid; width: 2rem; height: 2rem; place-items: center; border: 0; background: transparent; color: var(--subtext-0); }
-.files-dialog footer { display: flex; justify-content: flex-end; gap: .4rem; }
+.files-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: .4rem; }
 .files-dialog footer button { min-width: 5.5rem; padding: .4rem .65rem; }
 .files-dialog footer .files-danger { border-color: var(--red); background: color-mix(in srgb, var(--red) 18%, transparent); color: var(--red); }
 .files-name-form, .files-name-form label { display: grid; gap: .35rem; }
@@ -1977,6 +1973,8 @@ button.progress-icon-button.progress-border > .update-progress-ring::after { dis
 /* scroll crowded notices while leaving most of the settings surface available */
 /* keep flyouts and their dismissal backdrop above passive notices */
 .toast-region { --toast-region-top: max(calc(var(--panel-header-clearance) + .6rem + env(safe-area-inset-top, 0px)), var(--settings-header-toast-clearance, 0px)); position: fixed; top: var(--toast-region-top); right: calc(.6rem + env(safe-area-inset-right, 0px)); z-index: calc(var(--layer-popover) - 2); display: flex; flex-direction: column; gap: .5rem; width: min(24rem, calc(100vw - 1.2rem)); max-height: min(calc(var(--app-height, 100dvh) * .4), max(0px, calc(var(--app-height, 100dvh) - var(--toast-region-top) - .6rem - env(safe-area-inset-bottom, 0px)))); overflow-y: auto; pointer-events: none; }
+/* keep feedback above modal backdrops without covering ordinary flyout menus */
+body:has(.dialog) > .toast-region { z-index: calc(var(--layer-dialog) + 1); }
 .toast { position: relative; flex-shrink: 0; pointer-events: auto; animation: toast-in .18s ease-out; }
 /* reserve a thin countdown beneath timed notices without shifting their controls */
 .toast:has(.toast-timer-bar) { padding-bottom: .8rem; }

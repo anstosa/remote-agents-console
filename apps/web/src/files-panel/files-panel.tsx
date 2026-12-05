@@ -1,6 +1,7 @@
 import { createPortal } from 'react-dom';
 import { Fragment, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type MouseEvent, type ReactNode, type RefObject } from 'react';
 import { FlyoutPortal } from '../flyout-portal.js';
+import { OperationFeedbackContext } from '../operation-feedback.js';
 import { PanelHeader, PanelIcon, panelIcons, usePanelExpand, usePhoneLayout } from '../panel-header.js';
 import { useViewportFlyout } from '../viewport-flyout.js';
 import { OpenFolderContext } from '../open-folder.js';
@@ -16,6 +17,13 @@ type NameDialog = { kind: 'create-file' | 'create-folder' | 'rename'; title: str
 type PendingAction = { kind: 'operation'; prepared: PreparedOperation; entries: { name: string }[] } | { kind: 'upload'; prepared: UploadPreparation; files: File[] };
 type EntryMenu = { entry: FileEntry };
 type ContextMenu = { x: number; y: number; scope: { kind: 'entries'; entries: FileEntry[] } | { kind: 'directory' } };
+type FilesFeedback = { tone: 'pending' | 'success' | 'error'; message: string; detail: string };
+type FilesFeedbackPublisher = (feedback: FilesFeedback) => void;
+type FilesFeedbackAcknowledgements = { errors: WeakSet<FilesError>; listing?: string };
+type FilesFeedbackState = { error?: FilesError };
+
+const filesFeedbackAcknowledgements = new WeakMap<FilesFeedbackPublisher, FilesFeedbackAcknowledgements>();
+const filesFeedbackStates = new WeakMap<FilesFeedbackPublisher, FilesFeedbackState>();
 
 const sortColumns: { column: FileSortColumn; label: string }[] = [
   { column: 'name', label: 'Name' },
@@ -62,16 +70,71 @@ function resultMessage(result: OperationResult | FilesError): { tone: 'status' |
   return { tone: 'alert', text: result.message };
 }
 
+// retain acknowledgements for the workspace publisher lifetime
+function feedbackAcknowledgementsFor(publisher: FilesFeedbackPublisher): FilesFeedbackAcknowledgements {
+  const current = filesFeedbackAcknowledgements.get(publisher);
+  // reuse exact error and listing identities across panel remounts
+  if (current !== undefined) return current;
+  const created = { errors: new WeakSet<FilesError>() };
+  filesFeedbackAcknowledgements.set(publisher, created);
+  return created;
+}
+
+// retain causal error state for the workspace publisher lifetime
+function feedbackStateFor(publisher: FilesFeedbackPublisher): FilesFeedbackState {
+  const current = filesFeedbackStates.get(publisher);
+  // share current error observation across Files panel remounts
+  if (current !== undefined) return current;
+  const created = {};
+  filesFeedbackStates.set(publisher, created);
+  return created;
+}
+
+// publish one files result through its originating workspace
+function publishFilesNotice(publisher: FilesFeedbackPublisher, notice: ReturnType<typeof resultMessage>) {
+  publisher({ tone: notice.tone === 'alert' ? 'error' : 'success', message: 'Files', detail: notice.text });
+}
+
+// keep a newer refresh error ahead of the operation it accompanied
+function publishTerminalFilesNotice(publisher: FilesFeedbackPublisher, state: FilesFeedbackState, acknowledgements: FilesFeedbackAcknowledgements, errorAtStart: FilesError | undefined, notice: ReturnType<typeof resultMessage>) {
+  const refreshError = state.error !== errorAtStart ? state.error : undefined;
+  // combine distinct failures while keeping success behind a newer refresh error
+  if (refreshError !== undefined) {
+    // let the existing error stand when there is no additional failure detail
+    if (notice.tone !== 'alert' || notice.text === refreshError.message) return;
+    acknowledgements.errors.add(refreshError);
+    publisher({ tone: 'error', message: 'Files', detail: `${notice.text} ${refreshError.message}` });
+    return;
+  }
+  publishFilesNotice(publisher, notice);
+}
+
 // one focused modal shell for files actions
 function FilesDialog({ title, busy, children, onClose, footer }: { title: string; busy?: boolean; children: ReactNode; onClose: () => void; footer: ReactNode }) {
   const dialog = useRef<HTMLDivElement | null>(null);
+  const feedbackDismiss = useRef<HTMLButtonElement | null>(null);
   const returnFocus = useRef(document.activeElement instanceof HTMLElement ? document.activeElement : undefined);
+  const operationFeedback = useContext(OperationFeedbackContext);
+  // expose only the current Files error inside its modal boundary
+  const filesError = operationFeedback?.feedback?.tone === 'error' && operationFeedback.feedback.message === 'Files' ? operationFeedback.feedback : undefined;
+  const previousFilesErrorId = useRef(filesError?.id);
   // place focus inside every dialog on mount
   useEffect(() => {
     (dialog.current?.querySelector<HTMLElement>('input:not(:disabled)') ?? dialog.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
     // restore the invoking control after the dialog closes
     return () => { if (returnFocus.current?.isConnected) returnFocus.current.focus(); };
   }, []);
+  // return global toast dismissal focus to this retained modal
+  useEffect(() => {
+    const previousId = previousFilesErrorId.current;
+    previousFilesErrorId.current = filesError?.id;
+    // react only when this dialog's tracked Files error disappears
+    if (previousId === undefined || filesError !== undefined) return;
+    const active = document.activeElement;
+    // preserve every connected focus target, including another dialog
+    if (active instanceof HTMLElement && active !== document.body && active.isConnected) return;
+    (dialog.current?.querySelector<HTMLElement>('input:not(:disabled)') ?? dialog.current?.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+  }, [filesError?.id]);
   // trap focus and dismiss idle dialogs predictably
   const keyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     // preserve an in-flight mutation
@@ -86,18 +149,28 @@ function FilesDialog({ title, busy, children, onClose, footer }: { title: string
     const next = event.shiftKey ? (index <= 0 ? controls.length - 1 : index - 1) : (index + 1) % controls.length;
     controls[next]?.focus();
   };
-  return createPortal(<div ref={dialog} className="dialog files-dialog" role="dialog" aria-modal="true" aria-labelledby="files-dialog-title" onKeyDown={keyDown}><div><header><div><small>FILES</small><h2 id="files-dialog-title">{title}</h2></div><button type="button" aria-label={`Close ${title.toLowerCase()}`} disabled={busy} onClick={onClose}><PanelIcon path={panelIcons.close} /></button></header>{children}<footer>{footer}</footer></div></div>, document.body);
+  // dismiss the exact shared toast without moving focus outside the dialog
+  const dismissFilesError = () => {
+    // ignore a feedback item that vanished before activation
+    if (filesError === undefined || operationFeedback === undefined) return;
+    const restoreFocus = document.activeElement === feedbackDismiss.current
+      ? dialog.current?.querySelector<HTMLElement>('button:not(:disabled):not([data-files-feedback-dismiss]), input:not(:disabled), [href]')
+      : undefined;
+    operationFeedback.dismiss(filesError.id);
+    restoreFocus?.focus();
+  };
+  return createPortal(<div ref={dialog} className="dialog files-dialog" role="dialog" aria-modal="true" aria-labelledby="files-dialog-title" onKeyDown={keyDown}><div><header><div><small>FILES</small><h2 id="files-dialog-title">{title}</h2></div><button type="button" aria-label={`Close ${title.toLowerCase()}`} disabled={busy} onClick={onClose}><PanelIcon path={panelIcons.close} /></button></header>{children}<footer>{filesError !== undefined && <><span id="files-dialog-feedback-detail" className="sr-only">{filesError.detail}</span><button ref={feedbackDismiss} type="button" data-files-feedback-dismiss aria-label="Dismiss operation status" aria-describedby="files-dialog-feedback-detail" onClick={dismissFilesError}>Dismiss status</button></>}{footer}</footer></div></div>, document.body);
 }
 
 // edit one create or rename leaf before asking the server to prepare it
-function FileNameDialog({ dialog, busy, error, onChange, onClose, onSubmit }: { dialog: NameDialog; busy: boolean; error?: string; onChange: (value: string) => void; onClose: () => void; onSubmit: () => void }) {
+function FileNameDialog({ dialog, busy, onChange, onClose, onSubmit }: { dialog: NameDialog; busy: boolean; onChange: (value: string) => void; onClose: () => void; onSubmit: () => void }) {
   // submit through the shared dialog action
   const submit = (event: FormEvent<HTMLFormElement>) => { event.preventDefault(); onSubmit(); };
-  return <FilesDialog title={dialog.title} busy={busy} onClose={onClose} footer={<><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button type="submit" form="files-name-form" className={busy ? 'progress-border progress-blue' : undefined} aria-busy={busy || undefined} disabled={busy || !validLeaf(dialog.value)}>{busy && <span className="update-progress-ring" aria-hidden="true" />}{busy ? 'Preparing…' : dialog.kind === 'rename' ? 'Rename' : 'Create'}</button></>}><form id="files-name-form" className="files-name-form" onSubmit={submit}><label>Name<input autoFocus value={dialog.value} maxLength={255} disabled={busy} onChange={event => onChange(event.target.value)} /></label>{!validLeaf(dialog.value) && dialog.value.length > 0 && <p className="files-dialog-error" role="alert">Use a single filename without control characters or slashes.</p>}{error && <p className="files-dialog-error" role="alert">{error}</p>}</form></FilesDialog>;
+  return <FilesDialog title={dialog.title} busy={busy} onClose={onClose} footer={<><button type="button" disabled={busy} onClick={onClose}>Cancel</button><button type="submit" form="files-name-form" className={busy ? 'progress-border progress-blue' : undefined} aria-busy={busy || undefined} disabled={busy || !validLeaf(dialog.value)}>{busy && <span className="update-progress-ring" aria-hidden="true" />}{busy ? 'Preparing…' : dialog.kind === 'rename' ? 'Rename' : 'Create'}</button></>}><form id="files-name-form" className="files-name-form" onSubmit={submit}><label>Name<input autoFocus value={dialog.value} maxLength={255} disabled={busy} onChange={event => onChange(event.target.value)} /></label>{!validLeaf(dialog.value) && dialog.value.length > 0 && <p className="files-dialog-error" role="alert">Use a single filename without control characters or slashes.</p>}</form></FilesDialog>;
 }
 
 // require an explicit decision for every collision before continuing
-function ConflictDialog({ pending, decisions, busy, error, onDecision, onClose, onContinue }: { pending: PendingAction; decisions: Record<string, CollisionDecision>; busy: boolean; error?: string; onDecision: (id: string, decision: CollisionDecision) => void; onClose: () => void; onContinue: () => void }) {
+function ConflictDialog({ pending, decisions, busy, onDecision, onClose, onContinue }: { pending: PendingAction; decisions: Record<string, CollisionDecision>; busy: boolean; onDecision: (id: string, decision: CollisionDecision) => void; onClose: () => void; onContinue: () => void }) {
   const conflicts: OperationConflict[] = pending.prepared.conflicts;
   const deleting = pending.kind === 'operation' && pending.prepared.kind === 'delete';
   const complete = deleting || conflicts.every(conflict => decisions[conflict.id] !== undefined);
@@ -107,7 +180,6 @@ function ConflictDialog({ pending, decisions, busy, error, onDecision, onClose, 
     {deleting && <><p>This permanently deletes {names.length === 1 ? <strong>{names[0]}</strong> : <strong>{names.length} selected items</strong>} and all contents. This cannot be undone.</p><ul className="files-confirm-list">{names.map(name => <li key={name}>{name}</li>)}</ul></>}
     {!deleting && conflicts.length === 0 && <p>{pending.kind === 'upload' ? `Upload ${names.length} ${names.length === 1 ? 'file' : 'files'}?` : 'Continue this file operation?'}</p>}
     {conflicts.length > 0 && <div className="files-conflicts" role="group" aria-label="Collision decisions">{conflicts.map(conflict => <fieldset key={conflict.id}><legend><strong>{conflict.destinationName}</strong><span>{conflict.sourceName} conflicts with an existing item.</span></legend>{conflict.allowed.map(choice => <label key={choice}><input type="radio" name={`collision-${conflict.id}`} value={choice} checked={decisions[conflict.id] === choice} disabled={busy} onChange={() => onDecision(conflict.id, choice)} /><span>{choice === 'keep-both' ? 'Keep both' : choice[0].toUpperCase() + choice.slice(1)}</span></label>)}</fieldset>)}</div>}
-    {error && <p className="files-dialog-error" role="alert">{error}</p>}
   </FilesDialog>;
 }
 
@@ -164,7 +236,7 @@ function FavoriteMenuRow({ favorite, busy, onOpen, onAcknowledge }: { favorite: 
 }
 
 // the full host files panel for one place
-export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, onCopyText }: { controller: FilesController; onOpenFile: (entry: FileEntry) => void | Promise<void>; onPreviewFile?: (entry: FileEntry) => void | Promise<void>; onEditFile?: (entry: FileEntry) => void | Promise<void>; onCopyText: (text: string) => Promise<void> }) {
+export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, onCopyText, onFeedback }: { controller: FilesController; onOpenFile: (entry: FileEntry) => void | Promise<void>; onPreviewFile?: (entry: FileEntry) => void | Promise<void>; onEditFile?: (entry: FileEntry) => void | Promise<void>; onCopyText: (text: string) => Promise<void>; onFeedback: FilesFeedbackPublisher }) {
   const phone = usePhoneLayout();
   const openFolder = useContext(OpenFolderContext);
   const expanded = usePanelExpand('files')?.expanded === true;
@@ -173,9 +245,6 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const [pending, setPending] = useState<PendingAction>();
   const [decisions, setDecisions] = useState<Record<string, CollisionDecision>>({});
   const [busy, setBusy] = useState(false);
-  const [dialogError, setDialogError] = useState<string>();
-  const [notice, setNotice] = useState<{ tone: 'status' | 'alert'; text: string }>();
-  const [uploadStates, setUploadStates] = useState<{ name: string; state: string }[]>([]);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
   const [newOpen, setNewOpen] = useState(false);
   const [favoritesOpen, setFavoritesOpen] = useState(false);
@@ -198,6 +267,38 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const inaccessibleEntries = controller.listing === undefined ? 0 : controller.listing.inaccessibleEntries;
   // avoid claiming a permission-limited folder is empty
   const emptyMessage = inaccessibleEntries > 0 ? 'No accessible items to show.' : 'This folder is empty.';
+  const feedbackAcknowledgements = feedbackAcknowledgementsFor(onFeedback);
+  const feedbackState = feedbackStateFor(onFeedback);
+  feedbackState.error = controller.error;
+
+  // send action outcomes through the shared toast channel
+  const reportNotice = useCallback((notice: ReturnType<typeof resultMessage>) => {
+    publishFilesNotice(onFeedback, notice);
+  }, [onFeedback]);
+  // disclose incomplete listings once without resurfacing dismissed notices on selection changes
+  useEffect(() => {
+    const listing = controller.listing;
+    // preserve a more specific request failure until it is resolved
+    if (listing === undefined || controller.error !== undefined) return;
+    const identity = JSON.stringify([listing.path, inaccessibleEntries, listing.truncated === true]);
+    // sorting and repeated identical listings are not new notification events
+    if (feedbackAcknowledgements.listing === identity) return;
+    feedbackAcknowledgements.listing = identity;
+    const details = [
+      ...(inaccessibleEntries > 0 ? [`${inaccessibleEntries} ${inaccessibleEntries === 1 ? 'item' : 'items'} hidden because permission was denied.`] : []),
+      ...(listing.truncated ? ['This folder has more entries than can be shown.'] : [])
+    ];
+    // retain both partial-listing reasons in one shared toast
+    if (details.length > 0) reportNotice({ tone: 'alert', text: details.join(' ') });
+  }, [controller.listing, controller.error, feedbackAcknowledgements, inaccessibleEntries, reportNotice]);
+  // leave controller retry gates intact while reporting each failed request once
+  useEffect(() => {
+    const error = controller.error;
+    // a dismissed error must not reappear during unrelated rerenders
+    if (error === undefined || feedbackAcknowledgements.errors.has(error)) return;
+    feedbackAcknowledgements.errors.add(error);
+    reportNotice(resultMessage(error));
+  }, [controller.error, feedbackAcknowledgements, reportNotice]);
 
   // close every files-owned flyout without changing selection
   const closeMenus = useCallback(() => {
@@ -303,33 +404,41 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const continuePending = async (action = pending, choices = decisions) => {
     // ignore a closed dialog
     if (action === undefined) return;
+    const actionPublisher = onFeedback;
+    const actionFeedbackState = feedbackStateFor(actionPublisher);
+    const actionAcknowledgements = feedbackAcknowledgementsFor(actionPublisher);
+    // compare refresh errors within this originating publisher lifetime
+    const errorAtStart = actionFeedbackState.error;
     setBusy(true);
-    setDialogError(undefined);
+    // announce work once instead of replaying polled progress
+    actionPublisher({ tone: 'pending', message: 'Files', detail: action.kind === 'operation' ? `Working on ${action.prepared.totalItems} ${action.prepared.totalItems === 1 ? 'item' : 'items'}…` : `Uploading ${action.files.length} ${action.files.length === 1 ? 'file' : 'files'}…` });
     // execute server-owned file manifests
     if (action.kind === 'operation') {
       const result = await controller.execute(action.prepared, choices, action.prepared.kind === 'delete');
       setBusy(false);
       // retain collision modal after start failure
-      if (!('state' in result)) { setDialogError(result.message); return; }
+      if (!('state' in result)) { publishFilesNotice(actionPublisher, resultMessage(result)); return; }
       setPending(undefined);
-      setNotice(resultMessage(result));
+      publishTerminalFilesNotice(actionPublisher, actionFeedbackState, actionAcknowledgements, errorAtStart, resultMessage(result));
       // clear a successful cut clipboard
       if (action.prepared.kind === 'move' && result.state === 'completed') controller.clearClipboard();
       return;
     }
-    setUploadStates(action.files.map(file => ({ name: file.name, state: 'queued' })));
-    const outcome = await controller.upload(action.prepared, action.files, choices, (index, state) => setUploadStates(current => { const next = [...current]; next[index] = { name: action.files[index].name, state }; return next; }));
+    // replace upload feedback only when a file actually changes state
+    const outcome = await controller.upload(action.prepared, action.files, choices, (index, state) => {
+      actionPublisher({ tone: 'pending', message: 'Files', detail: `${action.files[index].name}: ${state} (${index + 1} of ${action.files.length})` });
+    });
     setBusy(false);
     setPending(undefined);
     // retain completed and skipped state without retrying successful files
     if (outcome.failure !== undefined) {
       const failed = action.files.length - outcome.uploaded - outcome.skipped;
-      setNotice({ tone: 'alert', text: `${outcome.uploaded} uploaded, ${outcome.skipped} skipped, ${failed} failed. ${outcome.failure.message}` });
+      publishTerminalFilesNotice(actionPublisher, actionFeedbackState, actionAcknowledgements, errorAtStart, { tone: 'alert', text: `${outcome.uploaded} uploaded, ${outcome.skipped} skipped, ${failed} failed. ${outcome.failure.message}` });
       return;
     }
     // distinguish authorized skips from completed uploads
-    if (outcome.skipped > 0) { setNotice({ tone: 'status', text: `${outcome.uploaded} uploaded. ${outcome.skipped} skipped.` }); return; }
-    setNotice({ tone: 'status', text: `Uploaded ${outcome.uploaded} ${outcome.uploaded === 1 ? 'file' : 'files'}.` });
+    if (outcome.skipped > 0) { publishTerminalFilesNotice(actionPublisher, actionFeedbackState, actionAcknowledgements, errorAtStart, { tone: 'status', text: `${outcome.uploaded} uploaded. ${outcome.skipped} skipped.` }); return; }
+    publishTerminalFilesNotice(actionPublisher, actionFeedbackState, actionAcknowledgements, errorAtStart, { tone: 'status', text: `Uploaded ${outcome.uploaded} ${outcome.uploaded === 1 ? 'file' : 'files'}.` });
   };
 
   // prepare create or rename after local leaf validation
@@ -338,14 +447,13 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     // require one valid dialog draft
     if (dialog === undefined || !validLeaf(dialog.value)) return;
     setBusy(true);
-    setDialogError(undefined);
     const body = dialog.kind === 'rename'
       ? { kind: 'rename' as const, sourceToken: dialog.entry!.objectToken, newName: dialog.value, destinationDirectoryToken: dialog.destinationDirectoryToken }
       : { kind: dialog.kind, name: dialog.value, destinationDirectoryToken: dialog.destinationDirectoryToken };
     const prepared = await controller.prepare(body);
     setBusy(false);
     // retain the draft after prepare failure
-    if (!('operationId' in prepared)) { setDialogError(prepared.message); return; }
+    if (!('operationId' in prepared)) { reportNotice(resultMessage(prepared)); return; }
     setNameDialog(undefined);
     const action: PendingAction = { kind: 'operation', prepared, entries: dialog.entry === undefined ? [] : [dialog.entry] };
     // ask only when a collision needs intent
@@ -361,7 +469,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const directory = await controller.directoryAt(entry.hostPath, entry.objectToken);
     setBusy(false);
     // expose stale or inaccessible folder targets
-    if (!('destinationDirectoryToken' in directory)) { setNotice(resultMessage(directory)); return undefined; }
+    if (!('destinationDirectoryToken' in directory)) { reportNotice(resultMessage(directory)); return undefined; }
     return directory.destinationDirectoryToken;
   };
 
@@ -389,7 +497,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     // require a same-server clipboard
     if (board === undefined) return;
     // reject cross-origin capabilities before resolving a destination
-    if (board.origin !== window.location.origin) { setNotice({ tone: 'alert', text: 'Pasting files between RAC hosts is not supported.' }); return; }
+    if (board.origin !== window.location.origin) { reportNotice({ tone: 'alert', text: 'Pasting files between RAC hosts is not supported.' }); return; }
     const destinationDirectoryToken = await resolveDirectoryToken(directory);
     // require an available destination capability
     if (destinationDirectoryToken === undefined) return;
@@ -397,7 +505,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const prepared = await controller.prepare({ kind: board.mode, sourceTokens: board.entries.map(entry => entry.objectToken), destinationDirectoryToken });
     setBusy(false);
     // expose stale or unsupported clipboard failures
-    if (!('operationId' in prepared)) { setNotice(resultMessage(prepared)); return; }
+    if (!('operationId' in prepared)) { reportNotice(resultMessage(prepared)); return; }
     const action: PendingAction = { kind: 'operation', prepared, entries: board.entries };
     setDecisions({});
     // execute immediately when no decisions are required
@@ -414,7 +522,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const prepared = await controller.prepare({ kind: 'delete', sourceTokens: entries.map(entry => entry.objectToken) });
     setBusy(false);
     // expose stale objects without opening confirmation
-    if (!('operationId' in prepared)) { setNotice(resultMessage(prepared)); return; }
+    if (!('operationId' in prepared)) { reportNotice(resultMessage(prepared)); return; }
     setPending({ kind: 'operation', prepared, entries });
     setDecisions({});
   };
@@ -440,7 +548,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const prepared = await controller.prepareUpload(selectedFiles, destinationDirectoryToken);
     setBusy(false);
     // expose validation and limit failures
-    if (!('uploadId' in prepared)) { setNotice(resultMessage(prepared)); return; }
+    if (!('uploadId' in prepared)) { reportNotice(resultMessage(prepared)); return; }
     const action: PendingAction = { kind: 'upload', prepared, files: selectedFiles };
     setDecisions({});
     // stream immediately only when no collision needs intent
@@ -453,17 +561,17 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     closeMenus();
     const prepared = await controller.prepareDownload(entries);
     // expose a prepare failure
-    if (!('downloadId' in prepared)) { setNotice(resultMessage(prepared)); return; }
+    if (!('downloadId' in prepared)) { reportNotice(resultMessage(prepared)); return; }
     const anchor = document.createElement('a');
     anchor.href = prepared.url;
     anchor.download = prepared.filename;
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    setNotice({ tone: 'status', text: `Downloading ${prepared.filename}…` });
+    onFeedback({ tone: 'pending', message: 'Files', detail: `Downloading ${prepared.filename}…` });
     const failure = await controller.waitForDownload(prepared.downloadId);
     // replace optimistic copy with terminal status
-    setNotice(failure === undefined ? { tone: 'status', text: `Downloaded ${prepared.filename}.` } : resultMessage(failure));
+    reportNotice(failure === undefined ? { tone: 'status', text: `Downloaded ${prepared.filename}.` } : resultMessage(failure));
   };
 
   // copy host paths separately from the file operation clipboard
@@ -472,9 +580,9 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     try {
       // preserve each selected host path on its own line
       await onCopyText(entries.map(entry => entry.hostPath).join('\n'));
-      setNotice({ tone: 'status', text: entries.length === 1 ? 'Path copied.' : `${entries.length} paths copied.` });
+      reportNotice({ tone: 'status', text: entries.length === 1 ? 'Path copied.' : `${entries.length} paths copied.` });
     } catch {
-      setNotice({ tone: 'alert', text: `Could not copy ${entries.length === 1 ? 'path' : 'paths'} to the clipboard.` });
+      reportNotice({ tone: 'alert', text: `Could not copy ${entries.length === 1 ? 'path' : 'paths'} to the clipboard.` });
     }
   };
 
@@ -485,7 +593,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const failure = entry.favorite === undefined ? await controller.addFavorite(entry) : await controller.removeFavorite(entry.favorite.id);
     setFavoriteBusy(false);
     // expose a favorite failure
-    if (failure !== undefined) setNotice(resultMessage(failure));
+    if (failure !== undefined) reportNotice(resultMessage(failure));
   };
 
   // activate a favorite and explicitly refresh modified identity
@@ -498,7 +606,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
       const failure = await controller.acknowledgeFavorite(favorite.id, favorite.entry.objectToken);
       setFavoriteBusy(false);
       // preserve the warning without opening a stale object
-      if (failure !== undefined) { setNotice(resultMessage(failure)); return; }
+      if (failure !== undefined) { reportNotice(resultMessage(failure)); return; }
     }
     activate(favorite.entry);
   };
@@ -511,7 +619,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     const failure = await controller.acknowledgeFavorite(favorite.id, favorite.entry.objectToken);
     setFavoriteBusy(false);
     // expose an acknowledgement failure
-    if (failure !== undefined) setNotice(resultMessage(failure));
+    if (failure !== undefined) reportNotice(resultMessage(failure));
   };
 
   // show a row-end menu for exactly its own entry
@@ -603,10 +711,6 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     <div className="files-content" onContextMenu={openDirectoryContext}>
       {/* announce loading without violating the grid row structure */}
       {controller.loading && <span className="sr-only" role="status">Loading files…</span>}
-      {controller.error && <p className="files-alert" role="alert">{controller.error.message}</p>}
-      {notice && <p className={`files-notice ${notice.tone}`} role={notice.tone}>{notice.text}</p>}
-      {controller.progress && ['queued', 'running'].includes(controller.progress.state) && <div className="files-progress progress-border progress-peach" role="status" aria-busy="true" aria-live="polite"><span className="update-progress-ring" aria-hidden="true" /><span>{controller.progress.phase || 'Working'}</span><progress value={controller.progress.completedItems} max={Math.max(1, controller.progress.totalItems)} /></div>}
-      {uploadStates.length > 0 && <p className="files-upload-status" role="status">{uploadStates.map(item => `${item.name}: ${item.state}`).join(' · ')}</p>}
       <div ref={rowWindow.gridRef} className="files-grid" role="grid" tabIndex={-1} aria-label={`Files in ${controller.listing?.path ?? 'Place home'}`} aria-busy={controller.loading} aria-multiselectable="true" aria-rowcount={controller.loading ? -1 : controller.entries.length + 1} onScroll={scrollGrid} onFocusCapture={rowWindow.onFocusCapture} onBlurCapture={rowWindow.onBlurCapture} onKeyDown={rowWindow.onKeyDown}>
         <div className="files-grid-head" role="row" aria-rowindex={1}>{sortColumns.map(item => <SortHeader key={item.column} column={item.column} label={item.label} activeColumn={controller.sort.column} direction={controller.sort.direction} onSort={controller.setSort} />)}<span role="columnheader"><span className="sr-only">Actions</span></span></div>
         {/* hide stale values behind the same table geometry during every read */}
@@ -626,14 +730,12 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
         {!controller.loading && remainingRows > 0 && <div className="files-row-spacer" aria-hidden="true" role="presentation" style={{ height: remainingRows * rowWindow.rowHeight }} />}
       </div>
       {/* disclose partial directory metadata without hiding readable entries */}
-      {inaccessibleEntries > 0 && <p className="files-limit" role="status">{inaccessibleEntries} {inaccessibleEntries === 1 ? 'item' : 'items'} hidden because permission was denied.</p>}
-      {controller.listing?.truncated && <p className="files-limit" role="status">This folder has more entries than can be shown.</p>}
     </div>
     {newOpen && <MenuSurface label="New file or folder" flyoutRef={newFlyout.flyoutRef} style={newFlyout.style} onDismiss={() => setNewOpen(false)}><MenuItem disabled={currentToken === undefined || busy} onSelect={() => void openCreate('create-file')}>New file</MenuItem><MenuItem disabled={currentToken === undefined || busy} onSelect={() => void openCreate('create-folder')}>New folder</MenuItem></MenuSurface>}
     {favoritesOpen && <MenuSurface label="Favorites" flyoutRef={favoritesFlyout.flyoutRef} style={favoritesFlyout.style} onDismiss={() => setFavoritesOpen(false)}><MenuItem disabled={currentDirectory === undefined || favoriteBusy || busy} onSelect={() => { if (currentDirectory !== undefined) void toggleFavorite(currentDirectory); }}>{currentFavorite === undefined ? 'Add current' : 'Remove current'}</MenuItem>{controller.favorites.length > 0 && <hr className="more-menu-divider" role="separator" />}{controller.favorites.map(favorite => <FavoriteMenuRow key={favorite.id} favorite={favorite} busy={favoriteBusy} onOpen={() => void openFavorite(favorite)} onAcknowledge={() => void acknowledgeFavorite(favorite)} />)}</MenuSurface>}
     {rowMenu !== undefined && <MenuSurface label={`Actions for ${rowMenu.entry.name}`} flyoutRef={rowFlyout.flyoutRef} style={rowFlyout.style} onDismiss={() => setRowMenu(undefined)}>{entryMenuItems([rowMenu.entry])}</MenuSurface>}
     {contextMenu !== undefined && <><span ref={contextFlyout.anchorRef} className="files-context-anchor" style={{ left: contextMenu.x, top: contextMenu.y }} /><MenuSurface label={contextMenu.scope.kind === 'directory' ? 'Current folder actions' : contextMenu.scope.entries.length === 1 ? `Actions for ${contextMenu.scope.entries[0].name}` : `Actions for ${contextMenu.scope.entries.length} selected items`} flyoutRef={contextFlyout.flyoutRef} style={contextFlyout.style} onDismiss={() => setContextMenu(undefined)}>{contextMenu.scope.kind === 'directory' ? directoryMenuItems() : entryMenuItems(contextMenu.scope.entries)}</MenuSurface></>}
-    {nameDialog !== undefined && <FileNameDialog dialog={nameDialog} busy={busy} error={dialogError} onChange={value => setNameDialog(current => current === undefined ? current : { ...current, value })} onClose={() => { setNameDialog(undefined); setDialogError(undefined); }} onSubmit={() => void submitName()} />}
-    {pending !== undefined && <ConflictDialog pending={pending} decisions={decisions} busy={busy} error={dialogError} onDecision={(id, choice) => setDecisions(current => ({ ...current, [id]: choice }))} onClose={() => { setPending(undefined); setDialogError(undefined); }} onContinue={() => void continuePending()} />}
+    {nameDialog !== undefined && <FileNameDialog dialog={nameDialog} busy={busy} onChange={value => setNameDialog(current => current === undefined ? current : { ...current, value })} onClose={() => { /* leave shared feedback intact when closing the dialog */ setNameDialog(undefined); }} onSubmit={() => void submitName()} />}
+    {pending !== undefined && <ConflictDialog pending={pending} decisions={decisions} busy={busy} onDecision={(id, choice) => setDecisions(current => ({ ...current, [id]: choice }))} onClose={() => { /* leave shared feedback intact when closing the dialog */ setPending(undefined); }} onContinue={() => void continuePending()} />}
   </section>;
 }

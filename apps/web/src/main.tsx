@@ -7,6 +7,7 @@ import { PiUpdateDialog, type PiUpdateTarget } from './pi-update-dialog.js';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { pollWhileVisible } from './client-scheduling.js';
+import { OperationFeedbackContext, type OperationFeedback } from './operation-feedback.js';
 import { closeOnMiddleClick, preserveMiddleClickPress } from './middle-click.js';
 import { currentOutputLinkUrl, outputUrlMatchesHost } from './output-links.js';
 import { mountKeptTerminal, releaseKeptTerminal, showKeptWorkspace } from './kept-terminals.js';
@@ -141,9 +142,14 @@ const comparisonChangeSignal = (status?: GitStatusSummary, pr?: GitComparisonSum
     pr?.files ?? 0, changes(pr?.changes)]);
 };
 type NewTaskAvailability = { enabled: boolean; reason?: string };
-// workspace-local notices opt into scoping without changing existing operation defaults
-type OperationFeedback = { id: number; tone: 'pending'|'success'|'error'; message: string; detail: string; worktreeId?: string; workspaceKey?: string; expires?: number };
 const toastDurationMs = 5_000;
+// keep workspace and worktree tags distinct even when their raw ids match
+const operationFeedbackScopeKey = (feedback: Pick<OperationFeedback, 'workspaceKey' | 'worktreeId'>): string => JSON.stringify([
+  ['workspace', feedback.workspaceKey ?? null],
+  ['worktree', feedback.worktreeId ?? null]
+]);
+type OperationFeedbackOwner = { scopeKey: string; id: number };
+type OperationFeedbackPublisher = (feedback: Omit<OperationFeedback, 'id'>) => number;
 type CleanupTarget = { id: string; kind: 'orphan-worker'|'stale-agent'|'hud-pane'|'hud-process'|'merged-branch'|'closed-pr-branch'; label: string; detail: string };
 // keep menu counts and its return-focus target together
 type CleanupMenuState = { checked: number; unchecked: number; onOpen: () => void; triggerRef: React.RefObject<HTMLButtonElement | null> };
@@ -686,7 +692,7 @@ const pendingNewTaskSources = new Map<string, string>();
 // retain launch handoffs by place
 // `excludedAgentIds` are the Agents already at the Worktree when the launch began (a restart's
 // siblings), none of which can be the launch's replacement
-type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true };
+type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true; feedbackOwner?: OperationFeedbackOwner };
 const pendingWorktreeLaunches = new Map<string, PendingWorktreeLaunch>();
 const worktreeLaunchConfirmationMs = 30_000;
 const pullRequestSwitchCache = new Map<string, PullRequestSwitchAvailability>();
@@ -8024,6 +8030,10 @@ function useWorkspace(place: WorkspacePlace, { agentId, agentPanelAvailable = ag
   const browser = useProjectBrowser(place.projectUrl, place.id, place.projectProxied, () => focusSplit('browser'));
   const code = useCodePanel(place.worktreeId, request, comparisonChangeSignal(place.gitStatus, place.gitPrStatus, place.attention), () => focusSplit('code'));
   const files = useFilesController(place.id, request, () => focusSplit('files'));
+  // keep asynchronous files feedback scoped to its originating workspace
+  const onFilesFeedback = useCallback((feedback: Pick<OperationFeedback, 'tone' | 'message' | 'detail'>) => {
+    onOperationFeedback({ ...feedback, workspaceKey: key });
+  }, [key, onOperationFeedback]);
   const preview = useFilePreview(place.id ?? agentId, request, () => focusSplit('preview'));
   const stackPanel = useStackPanel(place.worktreeId);
   const githubProjects = useContext(ProjectsContext);
@@ -8241,7 +8251,7 @@ function useWorkspace(place: WorkspacePlace, { agentId, agentPanelAvailable = ag
   };
   // chooser and toolbar swipes focus their split without changing passive carousel tracking
   const navigationCarousel = useMemo(() => carousel === undefined ? undefined : { ...carousel, show: focusSplit }, [carousel, focusSplit]);
-  return { place, browser, files, code, preview, stackPanel, openStackPanel, githubPanel, openGithubPanel, terminals, carousel: navigationCarousel, setCarousel: reportCarousel, focusSplit, addToPrompt, conversations, notes: placeNotes, expansion, gitExpanded, setGitExpanded, agentHidden, showAgent, minimizePanel, openInEditor, viewKey: key };
+  return { place, browser, files, onFilesFeedback, code, preview, stackPanel, openStackPanel, githubPanel, openGithubPanel, terminals, carousel: navigationCarousel, setCarousel: reportCarousel, focusSplit, addToPrompt, conversations, notes: placeNotes, expansion, gitExpanded, setGitExpanded, agentHidden, showAgent, minimizePanel, openInEditor, viewKey: key };
 }
 type WorkspaceState = ReturnType<typeof useWorkspace>;
 // The git actions only an Agent offers (push, fixup, guided review); an agentless Workspace passes
@@ -8309,7 +8319,7 @@ function Workspace({ workspace, output, empty, git, reviewPanel, onAddToPrompt, 
     if (!isCurrent()) return;
     previewFilesEntry(entry);
   };
-  const filesPane = files.open && place.id !== undefined ? <FilesPanel controller={files} onCopyText={copyText} onOpenFile={openFilesEntry} onPreviewFile={previewFilesEntry} onEditFile={openInEditor === undefined ? undefined : async entry => { /* explicit edit retains error feedback without changing views */ await openInEditor({ objectToken: entry.objectToken }); }} /> : null;
+  const filesPane = files.open && place.id !== undefined ? <FilesPanel controller={files} onFeedback={workspace.onFilesFeedback} onCopyText={copyText} onOpenFile={openFilesEntry} onPreviewFile={previewFilesEntry} onEditFile={openInEditor === undefined ? undefined : async entry => { /* explicit edit retains error feedback without changing views */ await openInEditor({ objectToken: entry.objectToken }); }} /> : null;
   const previewPane = preview.open ? <PreviewPane controller={preview} onReturnToFiles={() => { /* return to the same directory and selection */ expansion.restore(); workspace.focusSplit('files'); }} onReturnToSettings={() => { /* retain the settings draft */ expansion.restore(); workspace.focusSplit('settings'); }} onOpenInEditor={openInEditor === undefined ? undefined : target => { /* retain line-aware editor navigation */ void openInEditor(target); }} /> : null;
   const codePane = code.open ? <CodePane controller={code} files={files} {...(place.worktreeId === undefined ? {} : { worktreeId: place.worktreeId })} prAvailable={place.gitPrStatus !== undefined} branch={place.branch} review={review} onReturnToFiles={() => { expansion.restore(); workspace.focusSplit('files'); }} onReturnToSettings={() => { /* retain settings drafts while returning from the read-only base */ expansion.restore(); workspace.focusSplit('settings'); }} {...(openInEditor === undefined ? {} : { onOpenInEditor: (target: EditorTarget) => void openInEditor(target) })} /> : null;
   const stackName = stackPlaceName(place.worktreeId, projects);
@@ -8966,7 +8976,7 @@ function reviewGitActions(worktreeId: string | undefined, viewKey: string, revie
 // render the Workspace of a Place where Agents run: the Place's panels and toolbar, with the agent
 // panel showing the Agent chosen in its switcher. Only the agent panel follows the switcher; the
 // place panels stay open across an agent switch
-function AgentPlaceCard({ agent, agents, onSelectAgent, active, tabBar, renderNotifications, cleanupControl, reviewCapability, review, onCloseReview, onReview, onDeleted, onSelectTarget, onNewWorktree, onNavigateWorktree, onOpenWorktreeStack, onOpenGithub, onPromptFocus, onOperationFeedback, launch, pinned, onTogglePin, onRemoveWorktree, removeDisabledReason, worktreeLabel, schedulePrefill }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; tabBar: ReactNode; renderNotifications: (content: ReactNode) => ReactNode; cleanupControl?: CleanupMenuState; reviewCapability?: ReviewTourCapability; review?: ReviewButtonState; onCloseReview: (worktreeId: string) => void; onReview: (target: ReviewTarget) => void; onDeleted: () => Promise<void>; onSelectTarget: (target: DashboardTarget) => void; onNewWorktree?: (initial: NewWorktreeSelection) => void; onNavigateWorktree: (worktreeId: string) => void; onOpenWorktreeStack: (worktreeId: string) => void; onOpenGithub: OpenWorktree; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; launch?: ToolbarLaunch; pinned?: boolean; onTogglePin?: () => void; onRemoveWorktree?: () => void; removeDisabledReason?: string; worktreeLabel?: string; schedulePrefill?: SchedulePrefill }) {
+function AgentPlaceCard({ agent, agents, onSelectAgent, active, tabBar, renderNotifications, cleanupControl, reviewCapability, review, onCloseReview, onReview, onDeleted, onSelectTarget, onNewWorktree, onNavigateWorktree, onOpenWorktreeStack, onOpenGithub, onPromptFocus, onOperationFeedback, launch, pinned, onTogglePin, onRemoveWorktree, removeDisabledReason, worktreeLabel, schedulePrefill }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; tabBar: ReactNode; renderNotifications: (content: ReactNode) => ReactNode; cleanupControl?: CleanupMenuState; reviewCapability?: ReviewTourCapability; review?: ReviewButtonState; onCloseReview: (worktreeId: string) => void; onReview: (target: ReviewTarget) => void; onDeleted: () => Promise<void>; onSelectTarget: (target: DashboardTarget) => void; onNewWorktree?: (initial: NewWorktreeSelection) => void; onNavigateWorktree: (worktreeId: string) => void; onOpenWorktreeStack: (worktreeId: string) => void; onOpenGithub: OpenWorktree; onPromptFocus: () => void; onOperationFeedback: OperationFeedbackPublisher; launch?: ToolbarLaunch; pinned?: boolean; onTogglePin?: () => void; onRemoveWorktree?: () => void; removeDisabledReason?: string; worktreeLabel?: string; schedulePrefill?: SchedulePrefill }) {
   // an Agent's Worktree label drives its feedback and power-menu copy; the server carries it on
   // the Worktree now, so it is resolved at the top level and passed in
   const displayLabel = worktreeLabel ?? agent.worktreeLabel ?? agentLabel(agent);
@@ -9030,8 +9040,9 @@ function AgentPlaceCard({ agent, agents, onSelectAgent, active, tabBar, renderNo
 // One Agent's panel inside its Place's Workspace: the live output under the floating header (the
 // switcher, state, conversations and power menu) and the composer at its foot.
 // Keyed by Agent, so its pending lifecycle actions and parsed question never leak across a switch.
-function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, workspace, promptHistory, historyOpen, onHistoryOpenChange, latestAssistantMessage, onMetadata, onAddToPrompt, onOpenFile, onOpenUrl, onDeleted, onPromptFocus, onOperationFeedback }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; displayLabel: string; workspace: WorkspaceState; promptHistory: ReturnType<typeof usePromptHistory>; historyOpen: boolean; onHistoryOpenChange: (open: boolean) => void; latestAssistantMessage?: string; onMetadata: (agentId: string, message: string | undefined, overflows: boolean) => void; onAddToPrompt?: (text: string) => void; onOpenFile: (path: string) => void; onOpenUrl: (url: string) => boolean; onDeleted: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {
+function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, workspace, promptHistory, historyOpen, onHistoryOpenChange, latestAssistantMessage, onMetadata, onAddToPrompt, onOpenFile, onOpenUrl, onDeleted, onPromptFocus, onOperationFeedback }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; displayLabel: string; workspace: WorkspaceState; promptHistory: ReturnType<typeof usePromptHistory>; historyOpen: boolean; onHistoryOpenChange: (open: boolean) => void; latestAssistantMessage?: string; onMetadata: (agentId: string, message: string | undefined, overflows: boolean) => void; onAddToPrompt?: (text: string) => void; onOpenFile: (path: string) => void; onOpenUrl: (url: string) => boolean; onDeleted: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: OperationFeedbackPublisher }) {
   const mounted = useRef(true);
+  const operationFeedback = useContext(OperationFeedbackContext);
   const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -9112,7 +9123,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     let handedOff = false;
     setRestarting(true);
     const label = displayLabel;
-    onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: scratchPlaceId === undefined ? 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.' : 'Waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
+    const initialFeedbackId = onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: scratchPlaceId === undefined ? 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.' : 'Waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
     try {
       // keep default restarts parseable through chunked tunnel transports
       const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/restart`, choice === undefined ? emptyJsonMutation('POST') : launchRequestInit(choice));
@@ -9133,9 +9144,12 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       const pendingLaunch = pendingWorktreeLaunches.get(restartPlaceId);
       // a scratch receipt identifies the pane even before discovery can list it
       if (scratchPlaceId !== undefined && pendingLaunch !== undefined) {
-        pendingWorktreeLaunches.set(restartPlaceId, { ...pendingLaunch, agentId: replacementId });
+        const reconnectScope = { workspaceKey: workspace.viewKey };
+        const feedbackOwner = { scopeKey: operationFeedbackScopeKey(reconnectScope), id: onOperationFeedback({ tone: 'pending', message: `Reconnecting ${label}…`, detail: 'Waiting for the restarted agent. Your unsent draft will transfer when it appears.', ...reconnectScope }) };
+        pendingWorktreeLaunches.set(restartPlaceId, { ...pendingLaunch, agentId: replacementId, feedbackOwner });
+        // retire only this restart's older global pending record
+        operationFeedback?.dismiss(initialFeedbackId);
         handedOff = true;
-        onOperationFeedback({ tone: 'pending', message: `Reconnecting ${label}…`, detail: 'Waiting for the restarted agent. Your unsent draft will transfer when it appears.', workspaceKey: workspace.viewKey });
         await onDeleted();
         return;
       }
@@ -9164,6 +9178,8 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       if (!handedOff) {
         pendingWorktreeLaunches.delete(restartPlaceId);
         setPendingOperation(operationKey, false);
+        // a newer global failure survives this exact-id cleanup
+        if (scratchPlaceId !== undefined) operationFeedback?.dismiss(initialFeedbackId);
       }
       // avoid updating an unmounted agent panel
       if (mounted.current) setRestarting(false);
@@ -10986,8 +11002,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const [launchErrorMessage, setLaunchErrorMessage] = useState('');
   // preserve the fallback notice's deadline when its region remounts
   const launchErrorExpires = useMemo(() => launchErrorMessage ? Date.now() + toastDurationMs : undefined, [launchErrorMessage]);
-  const [operationFeedback, setOperationFeedback] = useState<OperationFeedback>();
+  const [operationFeedbackByScope, setOperationFeedbackByScope] = useState<ReadonlyMap<string, OperationFeedback>>(() => new Map());
   const operationFeedbackId = useRef(0);
+  // reject callbacks whose workspace or target disappeared after the async work began
+  const operationFeedbackWorkspaceKeys = useRef<ReadonlySet<string>>(new Set(['dashboard']));
+  const operationFeedbackTargetIds = useRef<ReadonlySet<string>>(new Set());
+  // bind a failed launch dismissal to the exact toast it published
+  const pendingSessionFeedbackOwners = useRef(new Map<string, OperationFeedbackOwner>());
   const [activateAgentId, setActivateAgentId] = useState<string>();
   const [activateWorktreeId, setActivateWorktreeId] = useState<string>();
   // the Project whose "New worktree…" dialog is open, if any, and what it opens preselected on
@@ -11080,10 +11101,42 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const viewedCompletions = useRef(new Map<string, string>());
   const pendingCompletions = useRef(new Map<string, { due: number; timer: number; completionId?: string }>());
   const dashboardMounted = useRef(true);
+  // clear only the record that still owns this exact scope and id
+  const clearOperationFeedback = useCallback((scopeKey: string, id: number) => {
+    setOperationFeedbackByScope(current => {
+      // preserve a newer record published into the same scope
+      if (current.get(scopeKey)?.id !== id) return current;
+      const next = new Map(current);
+      next.delete(scopeKey);
+      return next;
+    });
+  }, []);
+  // resolve a modal or toast dismissal back to its exact scoped record
+  const dismissOperationFeedback = useCallback((id: number) => {
+    setOperationFeedbackByScope(current => {
+      const owned = [...current.entries()].find(([, feedback]) => feedback.id === id);
+      // ignore stale controls after their record was replaced or pruned
+      if (owned === undefined) return current;
+      const next = new Map(current);
+      next.delete(owned[0]);
+      return next;
+    });
+  }, []);
   // keep errors persistent unless the caller explicitly provides a deadline
-  const showOperationFeedback = useCallback((feedback: Omit<OperationFeedback, 'id'>) => {
+  const showOperationFeedback = useCallback((feedback: Omit<OperationFeedback, 'id'>): number => {
     operationFeedbackId.current += 1;
-    setOperationFeedback({ ...feedback, id: operationFeedbackId.current, expires: feedback.tone === 'success' ? Date.now() + toastDurationMs : feedback.tone === 'error' ? feedback.expires : undefined });
+    const id = operationFeedbackId.current;
+    const scopeKey = operationFeedbackScopeKey(feedback);
+    setOperationFeedbackByScope(current => {
+      // late workspace callbacks cannot recreate feedback after their tab closes
+      if (feedback.workspaceKey !== undefined && !operationFeedbackWorkspaceKeys.current.has(feedback.workspaceKey)) return current;
+      // worktree-only publishers remain valid while their real Worktree or Place exists
+      if (feedback.worktreeId !== undefined && !operationFeedbackTargetIds.current.has(feedback.worktreeId)) return current;
+      const next = new Map(current);
+      next.set(scopeKey, { ...feedback, id, expires: feedback.tone === 'success' ? Date.now() + toastDurationMs : feedback.tone === 'error' ? feedback.expires : undefined });
+      return next;
+    });
+    return id;
   }, []);
   // remember the completion before clearing its optimistic highlight
   const viewAgent = useCallback((agent: Pick<Agent, 'id' | 'worktreeId' | 'completionId' | 'notificationEvent' | 'attention'>) => {
@@ -11140,14 +11193,14 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const timer = window.setTimeout(() => setLaunchErrorMessage(''), Math.max(0, launchErrorExpires - Date.now()));
     return () => window.clearTimeout(timer);
   }, [launchErrorExpires]);
-  // expire only the explicitly timed notice whose countdown was scheduled
+  // expire only the explicitly timed scoped records whose countdowns were scheduled
   useEffect(() => {
-    // ordinary errors and pending operations remain until explicitly resolved
-    if (operationFeedback?.expires === undefined || operationFeedback.tone === 'pending') return;
-    const id = operationFeedback.id;
-    const timer = window.setTimeout(() => setOperationFeedback(current => current?.id === id ? undefined : current), Math.max(0, operationFeedback.expires - Date.now()));
-    return () => window.clearTimeout(timer);
-  }, [operationFeedback]);
+    const timers = [...operationFeedbackByScope.entries()].flatMap(([scopeKey, feedback]) => feedback.expires === undefined || feedback.tone === 'pending' ? [] : [
+      window.setTimeout(() => clearOperationFeedback(scopeKey, feedback.id), Math.max(0, feedback.expires - Date.now()))
+    ]);
+    // cancel only countdowns created from this feedback snapshot
+    return () => timers.forEach(timer => window.clearTimeout(timer));
+  }, [clearOperationFeedback, operationFeedbackByScope]);
   const agentStates = useRef(new Map<string, AgentState>());
   // release launch state when the dashboard leaves
   useEffect(() => () => {
@@ -11259,6 +11312,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     // remove only dashboard-confirmed placeholders
     if (confirmedSessionLaunchIds.size > 0) {
+      // retire any failed-toast ownership carried through a later successful retry
+      confirmedSessionLaunchIds.forEach(id => pendingSessionFeedbackOwners.current.delete(id));
       updatePendingSessionLaunches(current => current.filter(launch => !confirmedSessionLaunchIds.has(launch.id)));
       setActivatePendingSessionId(current => current !== undefined && confirmedSessionLaunchIds.has(current) ? undefined : current);
     }
@@ -11659,6 +11714,29 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // the Agent a Place tab's switcher shows
   const currentAgentOf = (entry: DashboardItem | undefined): Agent | undefined => entry === undefined ? undefined : entry.agents.find(agent => agent.id === agentChoice[entry.key]) ?? entry.agents[0];
   const tabKey = items.map(item => item.key).join('\u0000');
+  // workspace scopes follow exact tab membership; the empty dashboard owns its one local scope
+  const currentOperationFeedbackWorkspaceKeys = new Set(items.length === 0 ? ['dashboard'] : items.map(item => item.key));
+  operationFeedbackWorkspaceKeys.current = currentOperationFeedbackWorkspaceKeys;
+  // target scopes follow discovered Worktrees and Places rather than whether they currently have a tab
+  const currentOperationFeedbackTargetIds = new Set([
+    ...worktrees.map(worktree => worktree.id),
+    ...(data?.places ?? []).map(place => place.id),
+    ...(data?.agents ?? []).flatMap(agent => [agent.worktreeId, agent.placeId].filter((id): id is string => id !== undefined))
+  ]);
+  operationFeedbackTargetIds.current = currentOperationFeedbackTargetIds;
+  const operationFeedbackValidityKey = JSON.stringify([
+    [...currentOperationFeedbackWorkspaceKeys].sort(),
+    [...currentOperationFeedbackTargetIds].sort()
+  ]);
+  // prune records whose exact workspace or target no longer exists
+  useEffect(() => {
+    setOperationFeedbackByScope(current => {
+      const next = new Map([...current].filter(([, feedback]) =>
+        (feedback.workspaceKey === undefined || currentOperationFeedbackWorkspaceKeys.has(feedback.workspaceKey))
+        && (feedback.worktreeId === undefined || currentOperationFeedbackTargetIds.has(feedback.worktreeId))));
+      return next.size === current.size ? current : next;
+    });
+  }, [operationFeedbackValidityKey]);
   // retry deep links when a newly launched agent arrives inside an existing tab
   const linkedAgentKey = items.flatMap(item => item.agents.map(agent => agent.id)).join('\u0000');
   const selectedIndex = selectedItemKey.current === undefined ? -1 : items.findIndex(candidate => candidate.key === selectedItemKey.current);
@@ -11919,7 +11997,10 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // clear only notices and activation owned by this failed launch
     setActivatePendingSessionId(current => current === launchId ? undefined : current);
     setLaunchErrorMessage(current => current === launch.error ? '' : current);
-    setOperationFeedback(current => current?.tone === 'error' && current.detail === launch.error ? undefined : current);
+    const feedbackOwner = pendingSessionFeedbackOwners.current.get(launchId);
+    pendingSessionFeedbackOwners.current.delete(launchId);
+    // a newer global or scoped notice must survive this launch's discard
+    if (feedbackOwner !== undefined) clearOperationFeedback(feedbackOwner.scopeKey, feedbackOwner.id);
     // preserve a different active tab
     if (selectedItemKey.current !== `pending-${launchId}`) return;
     const nextIndex = items.findIndex(candidate => candidate.key !== `pending-${launchId}`);
@@ -11987,11 +12068,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const runPendingSessionLaunch = async (launch: PendingSessionLaunch, choice?: LaunchChoice) => {
     // never relaunch a session awaiting discovery
     if (creatingAgent || launch.agentId !== undefined) return;
+    pendingSessionFeedbackOwners.current.delete(launch.id);
     // keep every rejected launch on the same draft-preserving failure path
     const failLaunch = (message: string, headline: string) => {
       setLaunchErrorMessage(message);
       updatePendingSessionLaunches(current => current.map(candidate => candidate.id === launch.id ? { ...candidate, phase: 'failed', error: message } : candidate));
-      showOperationFeedback({ tone: 'error', message: headline, detail: message });
+      const id = showOperationFeedback({ tone: 'error', message: headline, detail: message });
+      pendingSessionFeedbackOwners.current.set(launch.id, { scopeKey: operationFeedbackScopeKey({}), id });
     };
     const place = data?.places?.find(candidate => launch.scope === 'scratch' ? candidate.kind === 'scratch' && candidate.adhoc !== true : candidate.kind === 'directory' && candidate.projectId === launch.projectId);
     const operationKey = `session-launch:${launch.id}`;
@@ -12453,9 +12536,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   };
   const voiceContext = { server: serverInfo.name, serverUrl: serverInfo.url, openWorktrees: otherOpenWorktrees(data.agents, activeWorktreeId, worktreeLabelById), ...(activeWorktreeId === undefined ? {} : { worktreeId: activeWorktreeId, worktree: worktrees.find(worktree => worktree.id === activeWorktreeId)?.label ?? agent?.worktreeLabel ?? (agent === undefined ? activeWorktreeId : agentLabel(agent)) }), ...(agent === undefined ? {} : { agentId: agent.id, agent: activeWorktree?.label ?? agent.worktreeLabel ?? agentLabel(agent) }) };
   const voiceDialog = davo.enabled ? <VoiceDialog name={davo.name} open={voiceOpen} openRequest={voiceOpenRequest} context={voiceContext} request={request} onHide={closeVoice} onSelectWorktree={selectVoiceWorktree} onActiveChange={setVoiceActive} /> : null;
-  // scoped minimize errors never leak into a different workspace
-  const visibleOperationFeedback = (operationFeedback?.workspaceKey === undefined || operationFeedback.workspaceKey === activeItemKey)
-    && (operationFeedback?.worktreeId === undefined || operationFeedback.worktreeId === activeWorktreeId) ? operationFeedback : undefined;
+  // show the newest global or exactly matching workspace/worktree candidate
+  const visibleOperationFeedback = [...operationFeedbackByScope.values()].reduce<OperationFeedback | undefined>((visible, feedback) => {
+    const matches = (feedback.workspaceKey === undefined || feedback.workspaceKey === activeItemKey)
+      && (feedback.worktreeId === undefined || feedback.worktreeId === activeWorktreeId);
+    return matches && (visible === undefined || feedback.id > visible.id) ? feedback : visible;
+  }, undefined);
+  const operationFeedbackContext = { feedback: visibleOperationFeedback, dismiss: dismissOperationFeedback };
   // minimize without discarding the cached review
   const minimizeReview = (worktreeId: string, closeAll = false) => {
     // preserve focus when a guarded review minimize is rejected
@@ -12603,7 +12690,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // offer one Scratch launch even before any Workspace has been opened
   const globalLaunch: ToolbarLaunch = { label: 'Scratch', resolution: data.scratchLaunch, target: { type: 'scratch' }, pending: creatingAgent, start: choice => createAgent(choice) };
   // share one toast stack while the active agent supplies its rebase action
-  const renderNotifications = (content: ReactNode = null) => <ToastRegion feedback={visibleOperationFeedback} onDismissFeedback={() => setOperationFeedback(undefined)} updateError={updateError} onDismissUpdateError={onDismissUpdateError} launchErrorMessage={launchErrorMessage} launchErrorExpires={launchErrorExpires} reloadDeferred={automaticScreensaver && reloadWhenIdle} restartDeferred={automaticScreensaver && restartAction !== undefined && restartWhenIdle} onDeferReload={automaticScreensaver && reloadAction !== undefined ? () => { /* wait for the next screensaver */ setReloadWhenIdle(true); } : undefined} onDeferRestart={automaticScreensaver && restartAction !== undefined ? () => { /* wait for the next screensaver */ setRestartWhenIdle(true); } : undefined}>{content}</ToastRegion>;
+  const renderNotifications = (content: ReactNode = null) => <ToastRegion feedback={visibleOperationFeedback} onDismissFeedback={() => { /* dismiss only the visible record */ if (visibleOperationFeedback !== undefined) dismissOperationFeedback(visibleOperationFeedback.id); }} updateError={updateError} onDismissUpdateError={onDismissUpdateError} launchErrorMessage={launchErrorMessage} launchErrorExpires={launchErrorExpires} reloadDeferred={automaticScreensaver && reloadWhenIdle} restartDeferred={automaticScreensaver && restartAction !== undefined && restartWhenIdle} onDeferReload={automaticScreensaver && reloadAction !== undefined ? () => { /* wait for the next screensaver */ setReloadWhenIdle(true); } : undefined} onDeferRestart={automaticScreensaver && restartAction !== undefined ? () => { /* wait for the next screensaver */ setRestartWhenIdle(true); } : undefined}>{content}</ToastRegion>;
   // read an inactive workspace's retained splits without activating it
   const retainedSplits = (entry: DashboardItem): WorkspaceSplit[] => {
     const live = workspaceViews.get(entry.key);
@@ -12758,6 +12845,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
         const pending = pendingWorktreeLaunches.get(placeId);
         // do not dismiss a newer or completed handoff
         if (pending !== restart || pending.agentId === undefined) return;
+        const feedbackOwner = pending.feedbackOwner;
         const from = pending.sourceAgentId;
         // keep saved text on the exact restarted agent and ask before losing files
         if (from !== undefined && from !== pending.agentId) {
@@ -12769,7 +12857,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
         }
         pendingWorktreeLaunches.delete(placeId);
         setPendingOperation(pending.operationKey, false);
-        setOperationFeedback(current => current?.tone === 'pending' && current.workspaceKey === entry.key ? undefined : current);
+        // clear only the reconnect feedback captured by this exact restart
+        if (feedbackOwner !== undefined) clearOperationFeedback(feedbackOwner.scopeKey, feedbackOwner.id);
         void refresh();
       } });
     }
@@ -12832,7 +12921,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     if (open === undefined) return;
     githubNewWorktree(open)?.(githubItem, action, context);
   };
-  const withConfiguredButtons = (content: ReactNode) => <><DashboardResourceProvider enabled={clientSettings?.resourceMonitoring === true}><ConfiguredButtonsProvider catalog={data.buttons} serverStartedAt={data.serverStartedAt} context={configuredButtonContext} request={request} onFeedback={showOperationFeedback} onEdit={editConfiguredAction}><OpenFolderContext.Provider value={showOpenFolder}><GithubWorkspaceContext.Provider value={{ request: githubOpenRequest, consume: id => { /* clear only the command this workspace accepted */ setGithubOpenRequest(current => current?.id === id ? undefined : current); }, newWorktree: openGithubNewWorktree, dynamicWorktrees, feedback: feedback => { /* refresh holder truth after checkout success or refusal */ showOperationFeedback(feedback); void refresh(); } }}>{content}</GithubWorkspaceContext.Provider></OpenFolderContext.Provider></ConfiguredButtonsProvider></DashboardResourceProvider>{recovery}</>;
+  const withConfiguredButtons = (content: ReactNode) => <OperationFeedbackContext.Provider value={operationFeedbackContext}><DashboardResourceProvider enabled={clientSettings?.resourceMonitoring === true}><ConfiguredButtonsProvider catalog={data.buttons} serverStartedAt={data.serverStartedAt} context={configuredButtonContext} request={request} onFeedback={showOperationFeedback} onEdit={editConfiguredAction}><OpenFolderContext.Provider value={showOpenFolder}><GithubWorkspaceContext.Provider value={{ request: githubOpenRequest, consume: id => { /* clear only the command this workspace accepted */ setGithubOpenRequest(current => current?.id === id ? undefined : current); }, newWorktree: openGithubNewWorktree, dynamicWorktrees, feedback: feedback => { /* refresh holder truth after checkout success or refusal */ showOperationFeedback(feedback); void refresh(); } }}>{content}</GithubWorkspaceContext.Provider></OpenFolderContext.Provider></ConfiguredButtonsProvider></DashboardResourceProvider>{recovery}</OperationFeedbackContext.Provider>;
   // separate status text from each tab background and indicator
   const tabPortal = createPortal(<><TabRowLead workspaceKey={activeItemKey} />{phone ? <WorkspaceDropdown items={items} current={visibleActive} onSelect={index => select(index)} onNewWorkspace={() => setLauncherOpen(true)} onRenameWorktree={setRenameWorktreeId} renameDisabled={creatingAgent} onContextMenu={workspaceContextMenu} onTurnOff={entry => void turnOffWorkspace(entry)} /> : items.map((entry, index) => {
     const { transition, label, className, progress, busy } = tabStatus(entry);
