@@ -229,6 +229,12 @@ type Place = { id: string; kind: 'directory' | 'scratch'; projectId: string; lab
 type Dashboard = { screensaver?: ScreensaverConfig; tmuxOutage?: { unavailableSockets: number; since: string; lastHealthyAt?: string }; notesRevision?: number; githubRevision?: number; githubBadge?: number; generation?: number; serverStartedAt?: number; adapters?: AdapterCapabilities; agents: Agent[]; projects: Project[]; places?: Place[]; cleanupPending?: number; cleanupTargets?: CleanupTarget[]; cleanupVersion?: CleanupVersion; scratchLaunch?: LaunchResolution; reviewTour?: ReviewTourCapability; codeReview?: CodeReviewCapability; reviews?: StoredReviewSummary[]; editor?: boolean; keys?: KeysConfig; buttons?: ButtonCatalog };
 // every Worktree across the dashboard's Projects, flattened for tab and launcher rendering
 const allWorktrees = (dashboard: Pick<Dashboard, 'projects'>): Worktree[] => dashboard.projects.flatMap(project => project.worktrees);
+// derive every current Worktree and Place target from one accepted dashboard snapshot
+const operationFeedbackTargetIdsFor = (dashboard: Pick<Dashboard, 'projects' | 'places' | 'agents'> | undefined): Set<string> => new Set([
+  ...(dashboard?.projects ?? []).flatMap(project => project.worktrees.map(worktree => worktree.id)),
+  ...(dashboard?.places ?? []).map(place => place.id),
+  ...(dashboard?.agents ?? []).flatMap(agent => [agent.worktreeId, agent.placeId].filter((id): id is string => id !== undefined))
+]);
 // why a Worktree's Remove is disabled (it is the Project's Main checkout, git holds a lock,
 // or the container does not mount the Project at its host path), or undefined when it can be
 // removed — shared by the launcher row and the Workspace toolbar's ⋮ so both say the same
@@ -11270,6 +11276,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // keep a viewed completion read without suppressing a different completed turn
     const agents = payload.agents.map(agent => agent.completionId !== undefined && viewedCompletions.current.get(agent.id) === agent.completionId ? { ...agent, unread: false } : agent);
     const nextPayload = { ...payload, agents, ...(retainedWorktrees.length === 0 ? {} : { projects: mergeRetainedWorktrees(payload.projects, retainedWorktrees) }), ...(retainedPlaces.length === 0 ? {} : { places: [...payload.places ?? [], ...retainedPlaces] }) };
+    // accepted discovery owns scoped-target validity before refresh callers resume
+    operationFeedbackTargetIds.current = operationFeedbackTargetIdsFor(nextPayload);
     dashboardSnapshot.current = nextPayload;
     notificationSnapshotRevision.current += 1;
     const notificationSnapshotToken = `${nextPayload.serverStartedAt ?? 'legacy'}:${nextPayload.generation ?? 'unordered'}:${notificationSnapshotRevision.current}`;
@@ -11718,11 +11726,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const currentOperationFeedbackWorkspaceKeys = new Set(items.length === 0 ? ['dashboard'] : items.map(item => item.key));
   operationFeedbackWorkspaceKeys.current = currentOperationFeedbackWorkspaceKeys;
   // target scopes follow discovered Worktrees and Places rather than whether they currently have a tab
-  const currentOperationFeedbackTargetIds = new Set([
-    ...worktrees.map(worktree => worktree.id),
-    ...(data?.places ?? []).map(place => place.id),
-    ...(data?.agents ?? []).flatMap(agent => [agent.worktreeId, agent.placeId].filter((id): id is string => id !== undefined))
-  ]);
+  const currentOperationFeedbackTargetIds = operationFeedbackTargetIdsFor(data);
   operationFeedbackTargetIds.current = currentOperationFeedbackTargetIds;
   const operationFeedbackValidityKey = JSON.stringify([
     [...currentOperationFeedbackWorkspaceKeys].sort(),
