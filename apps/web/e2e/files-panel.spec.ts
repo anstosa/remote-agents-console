@@ -1,6 +1,6 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { installPaneMock, pushBytes, seedPaneSize } from './pane-stream-mock.js';
-import { installFilesFixture } from './files-panel-fixture.js';
+import { filesFeedback, installFilesFixture } from './files-panel-fixture.js';
 
 // open one authenticated worktree files fixture
 async function openFiles(page: Page, entryCount?: number) {
@@ -359,15 +359,176 @@ test('creates from the New flyout with destination tokens and explicit collision
   expect(execute?.body).toEqual({ decisions: { 'collision-record-0001': 'keep-both' } });
 });
 
-test('uploads raw bytes, favorites per Place and downloads through the prepared ticket', async ({ page }) => {
+test('keeps a failed create preparation retryable while reporting it through the Files toast', async ({ page }) => {
   const { fixture, panel } = await openFiles(page);
+  let attempts = 0;
+  // fail only the first server preparation so the retained draft can retry
+  await page.route('**/api/worktrees/cora/files/operations/prepare', async route => {
+    attempts += 1;
+    // preserve the fixture response for the explicit retry
+    if (attempts > 1) { await route.fallback(); return; }
+    await route.fulfill({ status: 409, json: { error: { code: 'stale_destination', message: 'The destination changed. Try again.' } } });
+  });
+  await panel.getByRole('button', { name: 'New', exact: true }).click();
+  await page.getByRole('menu', { name: 'New file or folder' }).getByRole('menuitem', { name: 'New file', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Create file' });
+  const name = dialog.getByRole('textbox', { name: 'Name' });
+
+  // keep purely local filename validation beside its field
+  await name.fill('../invalid');
+  await expect(dialog.getByRole('alert')).toContainText('Use a single filename without control characters or slashes.');
+  await expect(filesFeedback(page, 'error')).toHaveCount(0);
+  await name.fill('retry.txt');
+  await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+
+  const failure = filesFeedback(page, 'error');
+  await expect(failure).toContainText('Files');
+  await expect(failure).toContainText('The destination changed. Try again.');
+  await expect(dialog).toBeVisible();
+  await expect(name).toHaveValue('retry.txt');
+  await expect(dialog.locator('.files-dialog-error')).toHaveCount(0);
+
+  // require the global error toast to remain clickable above the retained modal
+  await failure.getByRole('button', { name: 'Dismiss operation status' }).click();
+  await expect(failure).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+  await expect(name).toHaveValue('retry.txt');
+  // return pointer dismissal focus to the retained modal boundary
+  expect(await dialog.evaluate(element => element.contains(document.activeElement))).toBe(true);
+  await dialog.getByRole('button', { name: 'Create', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  const completed = filesFeedback(page, 'success');
+  await expect(completed).toContainText('Files');
+  await expect(completed).toContainText('1 of 1 items completed.');
+  expect(attempts).toBe(2);
+  expect(fixture.records.findLast(record => record.path.endsWith('/operations/prepare'))?.body).toEqual({ kind: 'create-file', name: 'retry.txt', destinationDirectoryToken: 'directory:/home/ubuntu/project' });
+});
+
+// reach one target through the modal's bounded keyboard cycle
+async function tabToModalControl(page: Page, target: Locator): Promise<void> {
+  // cycle no farther than the dialog's small control set
+  for (let press = 0; press < 8; press += 1) {
+    await page.keyboard.press('Tab');
+    // stop when the requested modal control owns focus
+    if (await target.evaluate(element => element === document.activeElement)) return;
+  }
+}
+
+// cover the same modal-local keyboard dismissal on desktop and phone
+for (const width of [1_280, 390]) {
+  test(`dismisses a retryable Files error from inside its modal by keyboard at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    const { panel } = await openFiles(page);
+    let attempts = 0;
+    // fail only the first explicit create preparation
+    await page.route('**/api/worktrees/cora/files/operations/prepare', async route => {
+      attempts += 1;
+      // preserve the fixture response for the deliberate keyboard retry
+      if (attempts > 1) { await route.fallback(); return; }
+      await route.fulfill({ status: 409, json: { error: { code: 'stale_destination', message: 'The destination changed. Try again.' } } });
+    });
+    await panel.getByRole('button', { name: 'New', exact: true }).click();
+    await page.getByRole('menu', { name: 'New file or folder' }).getByRole('menuitem', { name: 'New file', exact: true }).click();
+    const dialog = page.getByRole('dialog', { name: 'Create file' });
+    const name = dialog.getByRole('textbox', { name: 'Name' });
+    await name.fill('retry.txt');
+    await name.press('Enter');
+    const rootToast = page.locator('body > .toast-region .operation-feedback.error');
+    await expect(rootToast).toContainText('The destination changed. Try again.');
+    const localDismiss = dialog.getByRole('button', { name: 'Dismiss operation status' });
+    await expect(localDismiss).toBeVisible();
+    await name.focus();
+    await tabToModalControl(page, localDismiss);
+    await expect(localDismiss).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(rootToast).toHaveCount(0);
+    await expect(dialog).toBeVisible();
+    await expect(name).toHaveValue('retry.txt');
+    await name.focus();
+    await name.press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await expect(filesFeedback(page, 'success')).toContainText('1 of 1 items completed.');
+    expect(attempts).toBe(2);
+  });
+}
+
+// retain pending operation feedback until one held poll reaches terminal state
+test('replaces held operation pending feedback with terminal success', async ({ page }) => {
+  const { panel } = await openFiles(page);
+  let releasePoll!: () => void;
+  let markPollStarted!: () => void;
+  const pollGate = new Promise<void>(resolve => { releasePoll = resolve; });
+  const pollStarted = new Promise<void>(resolve => { markPollStarted = resolve; });
+  // start one operation in a nonterminal state
+  await page.route(/\/api\/worktrees\/cora\/files\/operations\/operation-\d{16}\/execute$/u, async route => {
+    const operationId = new URL(route.request().url()).pathname.split('/').at(-2)!;
+    await route.fulfill({ status: 202, json: { operationId, kind: 'rename', state: 'running', phase: 'execute', completedItems: 0, totalItems: 1, bytesCompleted: 0, bytesTotal: 0, results: [] } });
+  });
+  // hold its first poll until pending feedback is observed
+  await page.route(/\/api\/worktrees\/cora\/files\/operations\/operation-\d{16}$/u, async route => {
+    markPollStarted();
+    await pollGate;
+    const operationId = new URL(route.request().url()).pathname.split('/').at(-1)!;
+    await route.fulfill({ json: { operationId, kind: 'rename', state: 'completed', phase: 'complete', completedItems: 1, totalItems: 1, bytesCompleted: 0, bytesTotal: 0, results: [] } });
+  });
+  const alpha = panel.locator('.files-row').filter({ hasText: 'alpha.txt' });
+  await alpha.getByRole('button', { name: 'Actions for alpha.txt' }).click();
+  await page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Rename', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Rename alpha.txt' });
+  await dialog.getByRole('textbox', { name: 'Name' }).fill('held.txt');
+  await dialog.getByRole('button', { name: 'Rename', exact: true }).click();
+  await pollStarted;
+  const pending = filesFeedback(page, 'pending');
+  await expect(pending).toHaveRole('status');
+  await expect(pending).toHaveAttribute('aria-busy', 'true');
+  await expect(pending).toContainText('Working on 1 item…');
+  await expect(panel.locator('.files-progress')).toHaveCount(0);
+  await expect.poll(() => page.locator('body > .toast-region').evaluate(element => getComputedStyle(element).zIndex)).toBe('298');
+  releasePoll();
+  await expect(filesFeedback(page, 'success')).toContainText('1 of 1 items completed.');
+  await expect(pending).toHaveCount(0);
+});
+
+// retain raw payload coverage while holding upload and download completion
+test('replaces held upload and download pending feedback while retaining their payloads', async ({ page }) => {
+  const { fixture, panel } = await openFiles(page);
+  let releaseUpload!: () => void;
+  let markUploadStarted!: () => void;
+  const uploadGate = new Promise<void>(resolve => { releaseUpload = resolve; });
+  const uploadStarted = new Promise<void>(resolve => { markUploadStarted = resolve; });
+  let releaseDownload!: () => void;
+  let markDownloadStarted!: () => void;
+  const downloadGate = new Promise<void>(resolve => { releaseDownload = resolve; });
+  const downloadStarted = new Promise<void>(resolve => { markDownloadStarted = resolve; });
+  // hold raw upload completion behind its pending state
+  await page.route('**/api/worktrees/cora/files/uploads/upload-record-0001/file-0', async route => {
+    markUploadStarted();
+    await uploadGate;
+    await route.fallback();
+  });
+  // hold download completion behind its pending state
+  await page.route('**/api/worktrees/cora/files/downloads/download-record-0001/status', async route => {
+    markDownloadStarted();
+    await downloadGate;
+    await route.fallback();
+  });
   const favoriteReadsBeforeUpload = fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET').length;
   await expect(panel.getByRole('button', { name: 'Upload files' })).toBeVisible();
   const chooserPromise = page.waitForEvent('filechooser');
   await panel.getByRole('button', { name: 'Upload files' }).click();
   const chooser = await chooserPromise;
   await chooser.setFiles({ name: 'raw.bin', mimeType: 'application/octet-stream', buffer: Buffer.from([0, 255, 1, 2]) });
-  await expect(panel.getByText('Uploaded 1 file.')).toBeVisible();
+  await uploadStarted;
+  const uploadPending = filesFeedback(page, 'pending');
+  await expect(uploadPending).toHaveRole('status');
+  await expect(uploadPending).toHaveAttribute('aria-busy', 'true');
+  await expect(uploadPending).toContainText(/raw\.bin: uploading|Uploading 1 file/u);
+  await expect(panel.locator('.files-upload-status')).toHaveCount(0);
+  releaseUpload();
+  const uploadComplete = filesFeedback(page, 'success');
+  await expect(uploadComplete).toContainText('Files');
+  await expect(uploadComplete).toContainText('Uploaded 1 file.');
+  await expect(uploadPending).toHaveCount(0);
   const uploadPrepare = fixture.records.find(record => record.path.endsWith('/uploads/prepare'));
   expect(uploadPrepare?.body).toEqual({ destinationDirectoryToken: 'directory:/home/ubuntu/project', files: [{ clientId: 'file-0', name: 'raw.bin', size: 4 }] });
   const raw = fixture.records.find(record => record.path.endsWith('/uploads/upload-record-0001/file-0'));
@@ -386,7 +547,16 @@ test('uploads raw bytes, favorites per Place and downloads through the prepared 
   await page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Download', exact: true }).click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toBe('alpha.txt');
-  await expect(panel.getByText('Downloaded alpha.txt.')).toBeVisible();
+  await downloadStarted;
+  const downloadPending = filesFeedback(page, 'pending');
+  await expect(downloadPending).toHaveRole('status');
+  await expect(downloadPending).toHaveAttribute('aria-busy', 'true');
+  await expect(downloadPending).toContainText('Downloading alpha.txt…');
+  releaseDownload();
+  const downloadComplete = filesFeedback(page, 'success');
+  await expect(downloadComplete).toContainText('Files');
+  await expect(downloadComplete).toContainText('Downloaded alpha.txt.');
+  await expect(downloadPending).toHaveCount(0);
   expect(fixture.records.find(record => record.path.endsWith('/files/downloads') && record.method === 'POST')?.body).toEqual({ objectTokens: ['object-token:alpha.txt:00000000'] });
 });
 
@@ -410,7 +580,135 @@ test('keeps a newer favorite mutation when the initial read finishes late', asyn
   await expect(page.getByRole('menu', { name: 'Favorites' }).getByRole('menuitem', { name: /alpha\.txt/u })).toBeVisible();
 });
 
-test('refreshes rewritten favorites after rename and surfaces a later refresh failure separately', async ({ page }) => {
+// keep newer refresh failures ahead of their operation's terminal result
+test('keeps a held refresh error ahead of terminal operation success', async ({ page }) => {
+  const { fixture, panel } = await openFiles(page);
+  let releaseListing!: () => void;
+  let markListingStarted!: () => void;
+  const listingGate = new Promise<void>(resolve => { releaseListing = resolve; });
+  const listingStarted = new Promise<void>(resolve => { markListingStarted = resolve; });
+  // hold only the post-operation listing after initial Files setup
+  await page.route('**/api/worktrees/cora/files/list', async route => {
+    markListingStarted();
+    await listingGate;
+    await route.fallback();
+  });
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
+  const alpha = panel.locator('.files-row').filter({ hasText: 'alpha.txt' });
+  await alpha.getByRole('button', { name: 'Actions for alpha.txt' }).click();
+  await page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Rename', exact: true }).click();
+  const rename = page.getByRole('dialog', { name: 'Rename alpha.txt' });
+  await rename.getByRole('textbox', { name: 'Name' }).fill('renamed-alpha.txt');
+  await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+  await listingStarted;
+  const refreshFailure = filesFeedback(page, 'error');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  await expect(panel.getByRole('grid')).toHaveAttribute('aria-busy', 'true');
+  releaseListing();
+  await expect(panel.getByRole('grid')).toHaveAttribute('aria-busy', 'false');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  await expect(filesFeedback(page, 'success')).toHaveCount(0);
+});
+
+// preserve refresh-error priority across a Files panel lifecycle
+test('keeps a held refresh error through a Files remount', async ({ page }) => {
+  const { fixture, panel } = await openFiles(page);
+  const delayedFavorites = fixture.holdNextFavoriteRead();
+  let releaseListing!: () => void;
+  let markListingStarted!: () => void;
+  const listingGate = new Promise<void>(resolve => { releaseListing = resolve; });
+  const listingStarted = new Promise<void>(resolve => { markListingStarted = resolve; });
+  // hold only the post-operation listing after initial Files setup
+  await page.route('**/api/worktrees/cora/files/list', async route => {
+    markListingStarted();
+    await listingGate;
+    await route.fallback();
+  });
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
+  const alpha = panel.locator('.files-row').filter({ hasText: 'alpha.txt' });
+  await alpha.getByRole('button', { name: 'Actions for alpha.txt' }).click();
+  await page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Rename', exact: true }).click();
+  const rename = page.getByRole('dialog', { name: 'Rename alpha.txt' });
+  await rename.getByRole('textbox', { name: 'Name' }).fill('remounted-alpha.txt');
+  await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+  await Promise.all([listingStarted, delayedFavorites.started]);
+  await expect(panel.getByRole('grid')).toHaveAttribute('aria-busy', 'true');
+  await panel.getByRole('button', { name: 'Close files' }).click();
+  await expect(panel).toHaveCount(0);
+  await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Files', exact: true }).click();
+  const reopened = page.getByRole('region', { name: 'Files' });
+  await expect(reopened).toBeVisible();
+  delayedFavorites.release();
+  await delayedFavorites.finished;
+  const refreshFailure = filesFeedback(page, 'error');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  releaseListing();
+  await expect(reopened.getByRole('grid')).toHaveAttribute('aria-busy', 'false');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  await expect(filesFeedback(page, 'success')).toHaveCount(0);
+});
+
+// retain both terminal operation failure and newer refresh failure detail
+test('combines a partial operation result with its held refresh error', async ({ page }) => {
+  const { fixture, panel } = await openFiles(page);
+  let releaseListing!: () => void;
+  let markListingStarted!: () => void;
+  const listingGate = new Promise<void>(resolve => { releaseListing = resolve; });
+  const listingStarted = new Promise<void>(resolve => { markListingStarted = resolve; });
+  // return one truthful partial terminal result
+  await page.route(/\/api\/worktrees\/cora\/files\/operations\/operation-\d{16}\/execute$/u, async route => {
+    const operationId = new URL(route.request().url()).pathname.split('/').at(-2)!;
+    await route.fulfill({ status: 202, json: { operationId, kind: 'rename', state: 'partial', phase: 'complete', completedItems: 0, totalItems: 1, bytesCompleted: 0, bytesTotal: 0, results: [{ outcome: 'failed', sourcePath: '/home/ubuntu/project/alpha.txt', destinationPath: '/home/ubuntu/project/partial-alpha.txt', code: 'stale_object', message: 'The source changed.' }] } });
+  });
+  // hold the companion listing while favorites fail first
+  await page.route('**/api/worktrees/cora/files/list', async route => {
+    markListingStarted();
+    await listingGate;
+    await route.fallback();
+  });
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
+  const alpha = panel.locator('.files-row').filter({ hasText: 'alpha.txt' });
+  await alpha.getByRole('button', { name: 'Actions for alpha.txt' }).click();
+  await page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Rename', exact: true }).click();
+  const rename = page.getByRole('dialog', { name: 'Rename alpha.txt' });
+  await rename.getByRole('textbox', { name: 'Name' }).fill('partial-alpha.txt');
+  await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+  await listingStarted;
+  const refreshFailure = filesFeedback(page, 'error');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  releaseListing();
+  const combinedFailure = filesFeedback(page, 'error');
+  await expect(combinedFailure).toContainText('0 of 1 items completed. 1 failed.');
+  await expect(combinedFailure).toContainText('The favorites response was invalid.');
+  await expect(filesFeedback(page, 'success')).toHaveCount(0);
+});
+
+// acknowledge one controller error for the persistent workspace lifetime
+test('does not replay a dismissed Files error after remount without a new failure', async ({ page }) => {
+  const { fixture, panel } = await openFiles(page);
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
+  await panel.getByRole('button', { name: 'Refresh files' }).click();
+  const failure = filesFeedback(page, 'error');
+  await expect(failure).toContainText('The favorites response was invalid.');
+  const favoriteReadsAfterFailure = fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET').length;
+  await failure.getByRole('button', { name: 'Dismiss operation status' }).click();
+  await expect(failure).toHaveCount(0);
+  await panel.getByRole('button', { name: 'Close files' }).click();
+  await expect(panel).toHaveCount(0);
+  await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Files', exact: true }).click();
+  const reopened = page.getByRole('region', { name: 'Files' });
+  await expect(reopened).toBeVisible();
+  await expect(page.locator('body > .toast-region .operation-feedback')).toHaveCount(0);
+  expect(fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET')).toHaveLength(favoriteReadsAfterFailure);
+
+  // publish only a genuinely new failure after remount
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
+  await reopened.getByRole('button', { name: 'Refresh files' }).click();
+  await expect(filesFeedback(page, 'error')).toContainText('The favorites response was invalid.');
+  expect(fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET')).toHaveLength(favoriteReadsAfterFailure + 1);
+});
+
+test('refreshes rewritten favorites after rename and prioritizes a later refresh failure', async ({ page }) => {
   const { fixture, panel } = await openFiles(page);
   const alpha = panel.locator('.files-row').filter({ hasText: 'alpha.txt' });
   await alpha.getByRole('button', { name: 'Actions for alpha.txt' }).click();
@@ -423,12 +721,14 @@ test('refreshes rewritten favorites after rename and surfaces a later refresh fa
   const renameAlpha = page.getByRole('dialog', { name: 'Rename alpha.txt' });
   await renameAlpha.getByRole('textbox', { name: 'Name' }).fill('renamed.txt');
   await renameAlpha.getByRole('button', { name: 'Rename', exact: true }).click();
-  await expect(panel.getByText('1 of 1 items completed.')).toBeVisible();
+  const completed = filesFeedback(page, 'success');
+  await expect(completed).toContainText('Files');
+  await expect(completed).toContainText('1 of 1 items completed.');
   await panel.getByRole('button', { name: 'Favorites' }).click();
   await expect(page.getByRole('menu', { name: 'Favorites' }).getByRole('menuitem', { name: /renamed\.txt/u })).toBeVisible();
   await page.keyboard.press('Escape');
 
-  // keep the successful operation result while exposing an invalid refresh
+  // replace the operation completion with the higher-priority invalid refresh
   fixture.queueFavoriteRead({ json: { favorites: [null] } });
   const zeta = panel.locator('.files-row').filter({ hasText: 'zeta.bin' });
   await zeta.getByRole('button', { name: 'Actions for zeta.bin' }).click();
@@ -436,15 +736,39 @@ test('refreshes rewritten favorites after rename and surfaces a later refresh fa
   const renameZeta = page.getByRole('dialog', { name: 'Rename zeta.bin' });
   await renameZeta.getByRole('textbox', { name: 'Name' }).fill('renamed-zeta.bin');
   await renameZeta.getByRole('button', { name: 'Rename', exact: true }).click();
-  await expect(panel.getByText('1 of 1 items completed.')).toBeVisible();
-  await expect(panel.getByRole('alert')).toHaveText('The favorites response was invalid.');
+  const refreshFailure = filesFeedback(page, 'error');
+  await expect(refreshFailure).toContainText('Files');
+  await expect(refreshFailure).toContainText('The favorites response was invalid.');
+  await expect(filesFeedback(page, 'success')).toHaveCount(0);
+  const renamePrepares = fixture.records.filter(record => record.path.endsWith('/operations/prepare') && (record.body as { kind?: string }).kind === 'rename');
+  expect(renamePrepares.at(-1)?.body).toEqual({ kind: 'rename', sourceToken: 'object-token:zeta.bin:00000000', newName: 'renamed-zeta.bin', destinationDirectoryToken: 'directory:/home/ubuntu/project' });
+  expect(fixture.records.filter(record => record.path.endsWith('/execute'))).toHaveLength(2);
 
-  // retry both listing and favorites through the folded header action
+  // dismiss once and do not recreate the same error for unrelated panel rerenders
+  await refreshFailure.getByRole('button', { name: 'Dismiss operation status' }).click();
+  await expect(page.locator('body > .toast-region .operation-feedback')).toHaveCount(0);
+  await zeta.locator('[data-label="Owner"]').click();
+  await zeta.getByRole('button', { name: 'Actions for zeta.bin' }).click();
+  await expect(page.locator('body > .toast-region .operation-feedback')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // a fresh failed retry creates a new error event
+  fixture.queueFavoriteRead({ json: { favorites: [null] } });
   await page.setViewportSize({ width: 900, height: 720 });
   const actions = panel.getByRole('toolbar', { name: 'Files actions' });
   await actions.getByRole('button', { name: 'More files actions' }).click();
   await page.getByRole('group', { name: 'More files actions' }).getByRole('button', { name: 'Refresh files' }).click();
-  await expect(panel.getByRole('alert')).toHaveCount(0);
+  const retriedFailure = filesFeedback(page, 'error');
+  await expect(retriedFailure).toContainText('The favorites response was invalid.');
+
+  // a later successful retry does not erase the historical persistent error
+  const favoriteReadsBeforeRecovery = fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET').length;
+  await actions.getByRole('button', { name: 'More files actions' }).click();
+  await page.getByRole('group', { name: 'More files actions' }).getByRole('button', { name: 'Refresh files' }).click();
+  await expect.poll(() => fixture.records.filter(record => record.path.endsWith('/file-favorites') && record.method === 'GET').length).toBeGreaterThan(favoriteReadsBeforeRecovery);
+  await expect(panel.getByRole('grid')).toHaveAttribute('aria-busy', 'false');
+  await expect(retriedFailure).toContainText('The favorites response was invalid.');
+  await retriedFailure.getByRole('button', { name: 'Dismiss operation status' }).click();
   await panel.getByRole('button', { name: 'Favorites' }).click();
   await page.getByRole('menu', { name: 'Favorites' }).getByRole('menuitem', { name: /renamed\.txt/u }).click();
   await expect(page.getByRole('region', { name: 'File preview' }).getByText('outside root preview')).toBeVisible();

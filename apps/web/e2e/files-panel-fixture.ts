@@ -1,5 +1,10 @@
 import type { Page, Route } from '@playwright/test';
 
+// reject every retired Files-only feedback banner
+export const legacyFilesFeedback = '.files-alert,.files-notice,.files-progress,.files-upload-status,.files-limit';
+// find one shared RAC Files feedback outcome
+export const filesFeedback = (page: Page, tone: 'pending' | 'success' | 'error') => page.locator(`body > .toast-region .operation-feedback.${tone}`);
+
 export type FilesRequestRecord = { path: string; method: string; body?: unknown; headers: Record<string, string>; bytes?: Buffer };
 export type FavoriteReadHold = { started: Promise<void>; finished: Promise<void>; release: () => void };
 export type FilesFixture = {

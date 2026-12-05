@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { filesFeedback } from './files-panel-fixture.js';
 
 // cover following, navigating away, and explicitly stopping the handoff
 for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scratch conversation with ${mode} behavior`, async ({ page }) => {
@@ -11,6 +12,8 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   const arrival = agent('scratch-unrelated');
   let dashboard = { generation: 1, agents: [source, sibling], places: [place], projects: [] };
   const response = Promise.withResolvers<void>();
+  const filesResponse = Promise.withResolvers<void>();
+  const filesStarted = Promise.withResolvers<void>();
   let stopRequests = 0;
   // leave the draft memory-only when testing an abandoned wait
   if (mode === 'stop') await page.addInitScript(() => {
@@ -36,6 +39,26 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
       expect(request.postDataJSON()).toEqual({});
       await response.promise;
       return route.fulfill({ status: 201, json: { agentId: replacement.id } });
+    }
+    // provide valid Files metadata for the scratch workspace
+    if (pathname.endsWith('/file-favorites') && request.method() === 'GET') return route.fulfill({ json: { favorites: [] } });
+    // list one renameable file for the competing pending operation
+    if (pathname.endsWith('/files/list')) return route.fulfill({ json: {
+      path: place.home,
+      parent: '/tmp',
+      destinationDirectoryToken: 'directory:/tmp/research',
+      directoryEntry: { name: 'research', hostPath: place.home, kind: 'directory', owner: { uid: 1000, label: 'ubuntu' }, permissions: 'drwxr-xr-x', mode: 0o40755, modifiedAt: '2026-10-06T12:34:00.000Z', size: 4096, objectToken: 'object-token:research-directory:00000000' },
+      entries: [{ name: 'alpha.txt', hostPath: `${place.home}/alpha.txt`, kind: 'file', owner: { uid: 1000, label: 'ubuntu' }, permissions: '-rw-r--r--', mode: 0o100644, modifiedAt: '2026-10-06T12:34:00.000Z', size: 1536, objectToken: 'object-token:alpha.txt:00000000' }],
+      inaccessibleEntries: 0,
+      limits: { maxEntries: 10_000 }
+    } });
+    // prepare one deterministic rename operation
+    if (pathname.endsWith('/files/operations/prepare')) return route.fulfill({ json: { operationId: 'operation-0000000000000001', kind: 'rename', totalItems: 1, conflicts: [] } });
+    // hold the newer Files pending feedback across Stop waiting
+    if (pathname.endsWith('/files/operations/operation-0000000000000001/execute')) {
+      filesStarted.resolve();
+      await filesResponse.promise;
+      return route.fulfill({ status: 202, json: { operationId: 'operation-0000000000000001', kind: 'rename', state: 'completed', phase: 'complete', completedItems: 1, totalItems: 1, bytesCompleted: 0, bytesTotal: 0, results: [] } });
     }
     return route.fulfill({ json: { prompts: [], notes: [], conversations: [], files: [], skills: [] } });
   });
@@ -85,6 +108,23 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   }
   // cancel only the wait, retaining a memory-only draft through a further empty receipt snapshot
   if (mode === 'stop') {
+    // replace the reconnect notice with a newer same-workspace Files pending item
+    await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Files', exact: true }).click();
+    const filesPanel = page.getByRole('region', { name: 'Files' });
+    await expect(filesPanel.getByRole('grid')).toBeVisible();
+    const alpha = filesPanel.locator('.files-row').filter({ hasText: 'alpha.txt' });
+    const alphaActions = alpha.getByRole('button', { name: 'Actions for alpha.txt' });
+    await alphaActions.focus();
+    await alphaActions.press('Space');
+    const renameAction = page.getByRole('menu', { name: 'Actions for alpha.txt' }).getByRole('menuitem', { name: 'Rename', exact: true });
+    await renameAction.focus();
+    await renameAction.press('Enter');
+    const rename = page.getByRole('dialog', { name: 'Rename alpha.txt' });
+    await rename.getByRole('textbox', { name: 'Name' }).fill('held.txt');
+    await rename.getByRole('button', { name: 'Rename', exact: true }).click();
+    await filesStarted.promise;
+    const filesPending = filesFeedback(page, 'pending');
+    await expect(filesPending).toContainText('Working on 1 item…');
     await tab.click({ button: 'right' });
     let confirmation = '';
     // accept dropping the file but not the draft text
@@ -96,6 +136,9 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
     expect(confirmation).toContain('discard the unsent attachments');
     await expect(tab).not.toHaveAttribute('aria-busy', 'true');
     expect(stopRequests).toBe(0);
+    await expect(filesPending).toContainText('Working on 1 item…');
+    filesResponse.resolve();
+    await expect(filesFeedback(page, 'success')).toContainText('1 of 1 items completed.');
   }
   dashboard = { ...dashboard, generation: 5, agents: [sibling, arrival, replacement] };
   await refresh();
@@ -110,4 +153,10 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   await expect(tab).toHaveAttribute('aria-selected', 'true');
   await expect(prompt).toHaveAttribute('data-prompt-id', replacement.id);
   await expect(prompt).toHaveValue('Keep my unsent draft');
+  // let the newer terminal workspace feedback expire after follow and stop
+  if (mode !== 'switch') {
+    await page.waitForTimeout(5_200);
+    const staleRestart = page.locator('body > .toast-region .operation-feedback.pending').filter({ hasText: 'Restarting Research…' });
+    await expect(staleRestart).toHaveCount(0);
+  }
 });

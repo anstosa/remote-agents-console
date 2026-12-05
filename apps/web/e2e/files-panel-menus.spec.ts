@@ -1,6 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { installPaneMock, pushBytes, seedPaneSize } from './pane-stream-mock.js';
-import { installFilesFixture, type FilesFixture } from './files-panel-fixture.js';
+import { filesFeedback, installFilesFixture, legacyFilesFeedback, type FilesFixture } from './files-panel-fixture.js';
 
 // open one authenticated worktree files fixture
 async function openFiles(page: Page): Promise<{ fixture: FilesFixture; panel: Locator }> {
@@ -31,7 +31,10 @@ test('copies file, folder and selected paths without replacing the file clipboar
   const alpha = fileRow(panel, 'alpha.txt');
   await alpha.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Copy path', exact: true }).click();
-  await expect(panel.getByRole('status')).toHaveText('Path copied.');
+  const copied = filesFeedback(page, 'success');
+  await expect(copied).toContainText('Files');
+  await expect(copied).toContainText('Path copied.');
+  await expect(panel.locator(legacyFilesFeedback)).toHaveCount(0);
   await expect(page.getByRole('menu')).toHaveCount(0);
   // read the clipboard spy without requesting native clipboard access
   expect(await page.evaluate(() => Reflect.get(window, 'copiedFilePaths'))).toEqual(['/home/ubuntu/project/alpha.txt']);
@@ -47,7 +50,8 @@ test('copies file, folder and selected paths without replacing the file clipboar
   await page.getByRole('menuitem', { name: 'Copy', exact: true }).click();
   await alpha.click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Copy paths', exact: true }).click();
-  await expect(panel.getByRole('status')).toHaveText('2 paths copied.');
+  await expect(copied).toContainText('Files');
+  await expect(copied).toContainText('2 paths copied.');
   // selected paths are newline-delimited and remain separate from file copy operations
   expect(await page.evaluate(() => Reflect.get(window, 'copiedFilePaths'))).toEqual(['/home/ubuntu/project/alpha.txt', '/home/ubuntu/project/sub', '/home/ubuntu/project/alpha.txt\n/home/ubuntu/project/zeta.bin']);
   await panel.locator('.files-content').evaluate(element => element.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 40, clientY: 500 })));
@@ -66,7 +70,9 @@ test('reports a failed copy path action', async ({ page }) => {
   const { panel } = await openFiles(page);
   await fileRow(panel, 'alpha.txt').click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Copy path', exact: true }).click();
-  await expect(panel.getByRole('alert')).toHaveText('Could not copy path to the clipboard.');
+  const failure = filesFeedback(page, 'error');
+  await expect(failure).toContainText('Files');
+  await expect(failure).toContainText('Could not copy path to the clipboard.');
   await expect(page.getByRole('menu')).toHaveCount(0);
 });
 
