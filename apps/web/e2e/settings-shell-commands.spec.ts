@@ -303,9 +303,6 @@ async function setupShellSettings(page: Page) {
       state.remasks.push(request.postDataJSON());
       return route.fulfill({ status: 204, body: "" });
     }
-    // report no active native validation
-    if (path === "/api/launch/native-compatibility/status" && request.method() === "GET")
-      return route.fulfill({ json: null });
     return route.fulfill({
       status: 404,
       json: { error: `not mocked: ${path}` },

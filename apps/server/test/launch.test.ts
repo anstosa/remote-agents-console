@@ -1918,6 +1918,24 @@ describe('Review run Agent matching', () => {
 
 describe('the console\'s private directory', () => {
   const holder = { program: '/bin/true', args: [], env: {} };
+
+  // concurrent metadata probes must not compete for a workspace session
+  it('isolates diagnostic holders in unique unmarked sessions', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'rac-diag-'));
+    tempDirs.push(parent);
+    const place = worktreePlace(cora({ hostPath: undefined }));
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [cora()], undefined, undefined, parent);
+    const diagnostic = { ...holder, diagnostic: true as const };
+    await Promise.all([
+      service.openHolderWindow(place, 'compatibility-one', diagnostic),
+      service.openHolderWindow(place, 'compatibility-two', diagnostic)
+    ]);
+    const launches = run.mock.calls.map(([, args]) => args as string[]).filter(args => args.includes('new-session'));
+    const names = launches.map(args => args[args.indexOf('-s') + 1]);
+    expect(names.sort()).toEqual(['rac-native-compatibility-one', 'rac-native-compatibility-two']);
+    expect(run.mock.calls.map(([, args]) => args as string[]).some(args => args.includes('@rac_place'))).toBe(false);
+  });
+
   it('is made owner-only, and refused when it is open to others, as one another user made first would be', async () => {
     const parent = await mkdtemp(join(tmpdir(), 'rac-private-'));
     tempDirs.push(parent);

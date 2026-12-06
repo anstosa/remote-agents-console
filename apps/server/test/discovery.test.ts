@@ -94,6 +94,18 @@ function isolateConversationEnvironment(root: string): () => void {
 }
 
 describe('DiscoveryService dashboard', () => {
+  // retire ordinary codex-family panes while retaining deliberate interactive tools
+  it.each(['codex', 'omx', 'claude'] as const)('marks only ordinary %s legacy panes for manual input', async kind => {
+    const tmux = paneLister([
+      { paneId: '%1', sessionId: '$0', pid: 123, path: '/tmp', title: 'Ready' },
+      { paneId: '%2', sessionId: '$0', pid: 124, path: '/tmp', title: 'Ready', reviewRun: 'review-1' },
+      { paneId: '%3', sessionId: '$0', pid: 125, path: '/tmp', title: 'Ready', displayLabel: `Update Advisor v5 ${'2'.repeat(40)}` }
+    ]);
+    const service = new DiscoveryService(socketFinder(), tmux as never, processInspector({ kind }));
+    const agents = await service.refresh(true);
+    expect(agents.map(agent => [agent.pane?.paneId, agent.manualInputOnly])).toEqual([['%1', kind === 'claude' ? undefined : true], ['%2', undefined], ['%3', undefined]]);
+  });
+
   // native replacement must not inherit a persistent pane shell's identity
   it('tracks the recognized agent pid separately from the pane pid', async () => {
     let pid = 456;

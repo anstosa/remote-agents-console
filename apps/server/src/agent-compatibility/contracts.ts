@@ -108,14 +108,15 @@ export const nativeQuestionEquivalence = Object.freeze({
 });
 
 export type NativeQuestionReason =
-  | 'validation_required'
   | 'installed_context_changed'
   | 'compatibility_probe_unavailable'
   | 'compatibility_store_unavailable'
-  | 'validation_unavailable'
-  | 'validation_cancelled'
-  | 'native_question_canary_failed'
-  | 'omx_activation_unverified';
+  | 'omx_hook_trust_required';
+
+// a reviewed, content-free discovery problem that can be shown to the operator
+export class NativeQuestionDiscoveryProblem extends Error {
+  constructor(readonly reason: 'omx_hook_trust_required') { super(reason); }
+}
 
 export type NativeQuestionAdmissionReadiness =
   | Readonly<{
@@ -127,7 +128,7 @@ export type NativeQuestionAdmissionReadiness =
     provedAt: string;
   }>
   | Readonly<{
-    state: 'needs-validation' | 'incompatible' | 'unavailable';
+    state: 'unavailable';
     reason: NativeQuestionReason;
   }>;
 
@@ -141,7 +142,7 @@ export type NativeQuestionReadiness =
     provedAt: string;
   }>
   | Readonly<{
-    state: 'needs-validation' | 'incompatible' | 'unavailable';
+    state: 'unavailable';
     reason: NativeQuestionReason;
   }>;
 
@@ -153,95 +154,6 @@ export type NativeQuestionProcessCompatibility = Readonly<{
   admittedAt: string;
 }>;
 
-export type NativeQuestionCanaryAuthority = Readonly<{
-  console: false;
-  mcp: false;
-  worker: false;
-  conductor: false;
-  arbitraryPrompt: false;
-  attachments: false;
-  permissionGrant: false;
-}>;
-
-export type NativeQuestionCanaryProcessCompatibility = NativeQuestionProcessCompatibility & Readonly<{
-  role: 'compatibility';
-  canaryInvocationId: string;
-  authority: NativeQuestionCanaryAuthority;
-}>;
-
-export type NativeQuestionCanaryChallenge = Readonly<{
-  contractVersion: 'native-question-canary-v1';
-  invocationId: string;
-  kind: NativeQuestionKind;
-  installedGeneration: string;
-  contextClass: string;
-  manifest: NativeQuestionManifest;
-  answerRecovery: 'no-resend';
-}>;
-
-export type NativeQuestionCanaryLaunchGate = Readonly<{
-  consume(): Promise<NativeQuestionCanaryProcessCompatibility>;
-}>;
-
-export type NativeQuestionOmxActivationReceipt = Readonly<{
-  origin: 'native-plugin-hook-completion';
-  source: 'plugin';
-  event: 'userPromptSubmit';
-  status: 'completed';
-  trustedDiscovery: true;
-  typedNativeSkillInput: true;
-  pluginIdentity: string;
-  pluginSourceIdentity: string;
-  pluginTrustIdentity: string;
-  pluginLoadStateIdentity: string;
-  hookIdentity: string;
-  hookSourcePathIdentity: string;
-  skillIdentity: string;
-  skillSourcePathIdentity: string;
-  activationReceiptContractIdentity: string;
-  nativeSkillInputContractIdentity: string;
-  runtimeProcessProofId: string;
-  threadIdentity: string;
-  turnIdentity: string;
-  canaryInvocationId: string;
-  installedGeneration: string;
-  contextClass: string;
-}>;
-
-export type NativeQuestionVerifiedCanary = Readonly<{
-  outcome: 'verified';
-  contractVersion: 'native-question-canary-v1';
-  invocationId: string;
-  kind: NativeQuestionKind;
-  installedGeneration: string;
-  contextClass: string;
-  runtimeProcessProofId: string;
-  threadIdentity: string;
-  turnIdentity: string;
-  requestIdentity: string;
-  pendingWithoutDeadline: true;
-  replayedExactRequest: true;
-  explicitOperatorAnswer: true;
-  matchingResolution: true;
-  turnSettled: true;
-  holderRetained: true;
-  childOutsideTmux: true;
-  answerRecovery: 'no-resend';
-  activationReceipt?: NativeQuestionOmxActivationReceipt;
-}>;
-
-export type NativeQuestionCanaryResult =
-  | NativeQuestionVerifiedCanary
-  | Readonly<{ outcome: 'cancelled' }>
-  | Readonly<{
-    outcome: 'failed';
-    reason: 'native_question_canary_failed' | 'omx_activation_unverified' | 'validation_unavailable';
-  }>;
-
 export interface NativeQuestionDiscoverySource {
   discover(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<unknown>;
-}
-
-export interface NativeQuestionCanaryRunner {
-  run(challenge: NativeQuestionCanaryChallenge, launch: NativeQuestionCanaryLaunchGate, context: NativeQuestionLaunchContext): Promise<NativeQuestionCanaryResult>;
 }

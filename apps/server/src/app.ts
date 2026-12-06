@@ -33,6 +33,7 @@ import { maxPromptAttachmentBytes, PromptService, promptScope, type PromptAttach
 import { launchTmuxAgent, TmuxTransport } from './transports/tmux.js';
 import { consoleTokenPrefix, holderProcesses, StructuredAgents } from './transports/structured-agents.js';
 import { buildNativeCodexRuntime, type NativeCodexComposition } from './transports/native-codex-runtime.js';
+import { NativeQuestionAdmissionError } from './agent-compatibility/service.js';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec } from './adapters/native-codex-launch.js';
 import { Conductor, handoffStateText } from './conductor/service.js';
 import { Dispatches, reviewReportText } from './conductor/dispatches.js';
@@ -455,6 +456,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const failure = error as { code?: unknown; statusCode?: number; message?: string };
     // expose only fixed launch validation codes
     if (error instanceof LaunchOptionsError) return reply.code(error.statusCode).send({ error: error.code });
+    // preserve the reviewed native trust refusal on direct lifecycle routes
+    if (error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') return reply.code(409).send({ error: error.reason });
     // redact parser errors before settings and power endpoint wrappers can run
     if (request.url.startsWith('/api/settings') || request.url.split('?', 1)[0] === '/api/server/power') return reply.code(failure.statusCode === 413 ? 413 : 400).send({ error: 'invalid_settings_request' });
     // normalize review parser failures
@@ -1793,7 +1796,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return problem !== undefined ? { error: problem } : { model: { model, ...(effort === undefined ? {} : { effort }) } };
   };
   type ManualTarget = { context: LaunchOptionsContext; scope: string };
-  type PreparedManual = { target: LaunchSelectionTarget; choice: PreparedLaunchChoice; context: LaunchOptionsContext };
+  type PreparedManual = { target: LaunchSelectionTarget; choice: PreparedLaunchChoice; context: LaunchOptionsContext; selection?: Readonly<Record<string, unknown>> };
   // use the same effective model selection as the structured child launcher
   const nativeLaunchSelection = (manual: PreparedManual): { kind: 'codex' | 'omx'; context: ReturnType<typeof nativeCodexLaunchContext> } | undefined => {
     const { kind, security, model, keepCurrent } = manual.choice;
@@ -1807,7 +1810,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   };
   // check current installed readiness before ending an existing agent or creating a child
   const requireNativeLaunchReady = async (manual: PreparedManual): Promise<void> => {
-    if (manual.target.type === 'new-worktree') return; // the future path must be validated after creation
+    if (manual.target.type === 'new-worktree') return; // the future path is inspected after creation
     const selected = nativeLaunchSelection(manual);
     if (selected === undefined) return;
     const readiness = await nativeCodexRuntime?.compatibility.readiness(selected.kind, selected.context);
@@ -1899,7 +1902,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // semantic security supersedes the former Pi-only boolean
     if (normalized.security !== undefined || (kind !== 'pi' && normalized.sandboxed === false)) delete normalized.sandboxed;
     const choice = await launchOptions.prepare(kind, normalized, resolved.context);
-    return { target, choice, context: resolved.context };
+    return { target, choice, context: resolved.context, ...(target.type === 'new-worktree' ? { selection: Object.freeze(normalized) } : {}) };
   };
   // revalidate current policy immediately before a one-way operation
   const confirmManual = async (manual: PreparedManual): Promise<void> => {
@@ -1912,59 +1915,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const manualSandbox = (choice: PreparedLaunchChoice): boolean | undefined => choice.kind !== 'pi' ? undefined : choice.security.sandbox === 'off' ? false : true;
   // terminal and empty actions never consume hidden launch overrides
   const hasManualFields = (raw: Record<string, unknown>): boolean => ['choice', 'model', 'effort', 'security', 'optionsRevision', 'sandboxed', 'kind'].some(key => raw[key] !== undefined);
-  // identify a native agent intent that must wait for the created checkout's exact context
-  const futureNativeWorktreeKind = async (projectId: string, open: 'agent' | 'terminal' | 'empty', manual?: PreparedManual): Promise<'codex' | 'omx' | undefined> => {
-    // non-agent creation has no deferred child intent
-    if (open !== 'agent') return undefined;
-    const kind = manual?.choice.kind ?? (typeof launch.resolveLaunchKind === 'function' ? await launch.resolveLaunchKind(projectId) : undefined);
-    return (kind === 'codex' || kind === 'omx') && launchTransport(kind, config.adapters) === 'structured' ? kind : undefined;
-  };
   // discover lazy target-bound options without launching an agent
   app.post('/api/launch/options', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async request => {
     controlled(request);
     const target = await resolveManualTarget(body(request));
     return await launchOptions.list(target.context);
-  });
-  // resolve the exact existing launch selection before a metadata check or explicit canary
-  const nativeValidationTarget = async (data: Record<string, unknown>) => {
-    const target = data.target;
-    const choice = data.choice;
-    if (typeof target !== 'object' || target === null || Array.isArray(target) || typeof choice !== 'object' || choice === null || Array.isArray(choice)) throw new LaunchOptionsError(400, 'invalid_launch_target');
-    if ((target as LaunchSelectionTarget).type === 'new-worktree') throw new LaunchOptionsError(409, 'launch_target_unavailable');
-    const manual = await prepareManual(target as LaunchSelectionTarget, choice as Record<string, unknown>);
-    const selected = nativeLaunchSelection(manual);
-    if (selected === undefined) throw new LaunchOptionsError(409, 'launch_target_unavailable');
-    return selected;
-  };
-  app.post('/api/launch/native-compatibility/check', async request => {
-    // metadata discovery creates a disposable hidden holder
-    controlled(request, true);
-    const target = await nativeValidationTarget(body(request));
-    return nativeCodexRuntime === undefined ? { state: 'unavailable', reason: 'compatibility_probe_unavailable' } : await nativeCodexRuntime.compatibility.readiness(target.kind, target.context);
-  });
-  app.post('/api/launch/native-compatibility/start', async (request, reply) => {
-    controlled(request, true);
-    const target = await nativeValidationTarget(body(request));
-    if (nativeCodexRuntime === undefined) return reply.code(409).send({ error: 'Native question validation is unavailable.' });
-    const job = nativeCodexRuntime.canary.begin(target.kind, () => nativeCodexRuntime.compatibility.validate(target.kind, target.context));
-    return job === undefined ? reply.code(409).send({ error: 'A native question validation is already running.' }) : job;
-  });
-  app.get('/api/launch/native-compatibility/status', async request => {
-    controlled(request);
-    return nativeCodexRuntime?.canary.status() ?? null;
-  });
-  app.post('/api/launch/native-compatibility/answer', async (request, reply) => {
-    controlled(request, true);
-    const data = body(request);
-    const answers = data.answers;
-    if (typeof data.id !== 'string' || typeof answers !== 'object' || answers === null || Array.isArray(answers) || Object.keys(answers).length > 3 || Object.values(answers).some(value => typeof value !== 'string' || value.length > 8192) || !nativeCodexRuntime?.canary.answer(data.id, answers as Record<string, string>)) return reply.code(404).send({ error: 'Native question unavailable.' });
-    return reply.code(204).send();
-  });
-  app.post('/api/launch/native-compatibility/cancel', async (request, reply) => {
-    controlled(request, true);
-    const data = body(request);
-    if (typeof data.id !== 'string' || !nativeCodexRuntime?.canary.cancel(data.id)) return reply.code(404).send({ error: 'Native validation unavailable.' });
-    return reply.code(204).send();
   });
   // resolve durable persistence for one live agent
   // where an Agent running at `home` keeps its notes
@@ -3114,7 +3069,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const source = config.autoDeleteSentNotes && typeof data.noteId === 'string'
       ? await sentNoteSource(id, data.noteId, data.prompt, attachments).catch(() => undefined)
       : undefined;
-    if (!await prompts.submit(id, data.prompt, attachments)) return reply.code(404).send({ error: 'target unavailable' });
+    // distinguish a retired terminal agent from a missing target
+    if (!await prompts.submit(id, data.prompt, attachments)) {
+      if ((await discovery.target(id).catch(() => undefined))?.agent.manualInputOnly === true) return reply.code(409).send({ error: 'Use terminal Input mode or restart this agent to resume with the native protocol.' });
+      return reply.code(404).send({ error: 'target unavailable' });
+    }
     // a prompt to an Exited Agent waits in its queue while the Agent resumes
     if ((await structuredAgents.agent(id))?.structured?.lifecycle === 'exited') void prompts.withExternalActivity(id, async () => await structuredAgents.resume(id), result => result === true).catch(error => { console.error(`[structured] ${id} could not resume:`, error); });
     const deletedNote = source === undefined ? undefined : await consumeSentNote(source.saveKey, source.sent);
@@ -4117,10 +4076,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       // reported yet, or a structured one never written, as before its first prompt).
       const hasSiblings = worktreeAgents(current.agents, worktree.id).some(agent => agent.id !== id);
       const structuredRestart = observed.transport === 'structured' || launchTransport(observed.kind, config.adapters) === 'structured';
-      const candidate = threadId === undefined && (hasSiblings || structuredRestart) && (kind === undefined || kind === observed.kind) && observed.conversationId !== undefined && (adapterFor(observed.kind) ?? structuredAdapterFor(observed.kind))?.conversations?.validId(observed.conversationId) === true ? observed.conversationId : undefined;
+      // migrate a retired pane only with its exact process-bound conversation
+      const migrateLegacy = observed.manualInputOnly === true && kind === observed.kind && threadId === undefined;
+      const legacyTarget = migrateLegacy ? await discovery.target(id, true) : undefined;
+      const legacyThread = legacyTarget === undefined ? undefined : await discovery.restartConversationId(id);
+      if (migrateLegacy && (legacyTarget?.agent.recoveryProcessKey === undefined || legacyTarget.agent.recoveryProcessKey !== observed.recoveryProcessKey || legacyThread === undefined)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The exact legacy conversation could not be verified. Keep the terminal open to preserve its history.' };
+      const candidate = migrateLegacy ? legacyThread : threadId === undefined && (hasSiblings || structuredRestart) && (kind === undefined || kind === observed.kind) && observed.conversationId !== undefined && (adapterFor(observed.kind) ?? structuredAdapterFor(observed.kind))?.conversations?.validId(observed.conversationId) === true ? observed.conversationId : undefined;
       const store = structuredRestart ? structuredAdapterFor(observed.kind)?.conversations : undefined;
       // check the current runtime's store before deciding to start fresh
       const unwritten = candidate !== undefined && store !== undefined && await store.locate(candidate, observed.home, structuredAgents.conversationEnvironment(observed.kind)) === undefined;
+      // a migration cannot silently become a new conversation
+      if (migrateLegacy && (store === undefined || unwritten)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The legacy conversation is not available to the native agent.' };
       const ownConversation = unwritten ? undefined : candidate;
       const resumeThread = threadId ?? ownConversation;
       const resumeKind = ownConversation === undefined ? kind : observed.kind;
@@ -4132,12 +4098,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (releaseAccountRestart === undefined) return { status: 'skipped', worktreeId, reason: 'not-idle', error: activeAccountBusy };
       // reject stale choices while the lifecycle lock is held
       await confirmManual(manual);
-      // preserve the old process when native compatibility has not been proved for its replacement
+      // preserve the old process if the replacement is not ready for native launch
       try { await requireNativeLaunchReady(manual); } catch (error) {
-        return { status: 'failed', worktreeId, reason: 'launch-failed', error: error instanceof LaunchOptionsError ? error.code : 'Native question validation is unavailable.' };
+        return { status: 'failed', worktreeId, reason: 'launch-failed', error: error instanceof LaunchOptionsError ? error.code : 'Native launch capability check is unavailable.' };
       }
       // require the original agent to close
-      if (!await prompts.close(id)) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
+      if (!await prompts.close(id, legacyTarget !== undefined && legacyThread !== undefined ? { ...legacyTarget, conversation: legacyThread } : undefined)) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
       // the model kept, for a kind whose resume does not restore it
       const kept = manual.choice.keepCurrent === true && observed.structured?.model !== undefined ? { model: observed.structured.model.id, ...(observed.structured.model.effort === undefined ? {} : { effort: observed.structured.model.effort }) } : undefined;
       const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept)
@@ -4164,7 +4130,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return { status: result.reason === 'unavailable' ? 'unavailable' : result.reason === 'not-idle' ? 'busy' : result.reason === 'timed-out' ? 'timed-out' : 'failed', error: result.error };
   };
   // restart one idle scratch agent without falling back to a sibling's history
-  const restartIdleScratchAgent = async (id: string, placeId: string, reply: FastifyReply) => {
+  const restartIdleScratchAgent = async (id: string, placeId: string, reply: FastifyReply, choice: Record<string, unknown> = {}) => {
     const releaseRestart = await prompts.acquireRestartLock(id, prompts.mutationVersion(id), prompts.mutationGeneration());
     // reject competing prompt work before touching the process
     if (releaseRestart === undefined) return reply.code(409).send({ error: 'The scratch agent is no longer idle.' });
@@ -4175,6 +4141,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const place = await resolvePlace(placeId);
       // require the original scratch folder to still resolve
       if (agent?.placeId !== placeId || agent.worktreeId !== undefined || place?.kind !== 'scratch' || isUpdateAdvisorLabel(agent.displayLabel)) return reply.code(404).send({ error: 'The scratch agent is no longer open.' });
+      // only a retiring pane can carry an explicit native launch choice into scratch restart
+      if (hasManualFields(choice) && agent.manualInputOnly !== true) return reply.code(400).send({ error: 'Scratch restart uses the current agent kind and does not accept launch options.' });
       // pending turns, questions and model preparation cannot survive a restart
       if (agentAttentionState(agent) !== 'finished' || agent.structured?.compacting === true || agent.structured?.preparing === true) return reply.code(409).send({ error: 'Only idle scratch agents can restart.' });
       const queued = await queuedPrompts.list(promptScope(id)).then(entries => entries?.length).catch(() => undefined);
@@ -4193,7 +4161,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         await dashboardUpdates.refresh().catch(() => undefined);
         return restarted ? reply.code(201).send({ agentId: id }) : reply.code(409).send({ error: 'The scratch conversation is not available to restart or the agent is no longer idle.' });
       }
-      const manual = await prepareManual({ type: 'agent', id }, {});
+      const manual = await prepareManual({ type: 'agent', id }, choice);
       const target = await discovery.target(id, true);
       // bind the resume to the original native process before looking up history
       if (target === undefined || target.agent.kind !== agent.kind || manual.choice.kind !== target.agent.kind || target.agent.placeId !== placeId
@@ -4213,7 +4181,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         await requireNativeLaunchReady(manual);
         if (!await prompts.close(id, { ...target, conversation: conversationId })) return reply.code(409).send({ error: 'The scratch agent changed before restart.' });
         const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) });
-        if (replacement === undefined) return reply.code(409).send({ error: 'The source closed but its structured replacement was refused. Validate native questions before retrying.' });
+        if (replacement === undefined) return reply.code(409).send({ error: 'The source closed but its structured replacement was refused. Check the native runtime and hook trust before retrying.' });
         await prompts.handOver(id, replacement).catch(() => undefined);
         await dashboardUpdates.refresh().catch(() => undefined);
         return reply.code(201).send({ agentId: replacement });
@@ -4568,11 +4536,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       }
     }
     const scratch = (await discovery.dashboard()).agents.find(agent => agent.id === id && agent.worktreeId === undefined && agent.placeId?.startsWith(`${scratchProjectId}:/`) === true);
-    // scratch restart is same-kind only
+    // scratch restart is same-kind only; a retiring pane can carry a validated native choice
     if (scratch?.placeId !== undefined) {
-      // reject launch overrides instead of ignoring them
-      if (hasManualFields(body(request))) return reply.code(400).send({ error: 'Scratch restart uses the current agent kind and does not accept launch options.' });
-      return await restartIdleScratchAgent(id, scratch.placeId, reply);
+      // retain the existing same-kind-only contract for other scratch agents
+      if (hasManualFields(body(request)) && scratch.manualInputOnly !== true) return reply.code(400).send({ error: 'Scratch restart uses the current agent kind and does not accept launch options.' });
+      return await restartIdleScratchAgent(id, scratch.placeId, reply, body(request));
     }
     const manual = await prepareManual({ type: 'agent', id }, body(request));
     const mutationGeneration = prompts.mutationGeneration();
@@ -4736,8 +4704,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             const shellStarted = await launch.startWorktreeShell(worktree);
             // retain movement truth while reporting a missing idle shell
             if (input.bounded && !shellStarted) record('shell', 'The pull request moved, but its shell could not be started.');
+            // reauthorize the original selection in the newly created checkout after setup
+            let exact = input.manual;
+            if (exact?.target.type === 'new-worktree') {
+              // never reconstruct an operator choice from its prepared flags
+              if (exact.selection === undefined) throw new LaunchOptionsError(409, 'launch_options_stale');
+              const { optionsRevision: _projectRevision, ...selection } = exact.selection;
+              exact = await prepareManual({ type: 'worktree', id: worktreeId }, selection);
+              await confirmManual(exact);
+            }
             const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
-            const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => input.manual === undefined ? launch.launch(worktreeId) : launch.launch(worktreeId, input.manual.choice.kind, input.manual.choice.model, manualSandbox(input.manual.choice), undefined, input.manual.choice));
+            const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => exact === undefined ? launch.launch(worktreeId) : launch.launch(worktreeId, exact.choice.kind, exact.choice.model, manualSandbox(exact.choice), undefined, exact.choice));
             // report only a resolved agent
             if ('agent' in launched) agentId = launched.agent.id;
             else if (launched.failure === 'refused' || input.bounded) {
@@ -4747,9 +4724,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             }
             if (input.bounded && launchError !== undefined) record('agent', launchError);
           } catch (error) {
-            // bound held-move agent throws
-            if (!input.bounded) throw error;
-            launchError = 'The worktree was created, but the agent could not be started.';
+            // retain the worktree when exact checkout policy rejects the selected launch
+            if (!input.bounded && !(error instanceof LaunchOptionsError)) throw error;
+            launchError = error instanceof LaunchOptionsError ? `The worktree was created, but its agent launch was refused (${error.code}).` : 'The worktree was created, but the agent could not be started.';
             record('agent', launchError);
           }
         }
@@ -4781,9 +4758,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // the service refuses an Agent for a fork pull request, which it resolves from its own list
     // browser choices are validated before the git transaction begins
     if (manual !== undefined) await confirmManual(manual);
-    const deferredNativeKind = await futureNativeWorktreeKind(projectId, open, manual);
-    // refuse before git so callers must create empty and validate the resulting exact worktree
-    if (deferredNativeKind !== undefined) return { ok: false, status: 409, error: `Create the worktree without an agent, then validate native questions in the created worktree before launching ${deferredNativeKind === 'omx' ? 'OMX' : 'Codex'}.` };
     const outcome = await worktreeManagement.add(projectId, input.mode === 'pull-request' ? { ...input, refuseFork: input.refuseFork === true || open === 'agent' } : input);
     if (!outcome.ok) return outcome;
     const finalized = await finalizeCreatedWorktree({ projectId, path: outcome.path, open, fork: outcome.fork === true, ...(issue === undefined ? {} : { issue }), bounded: false, ...(manual === undefined ? {} : { manual }) });
@@ -4878,12 +4852,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (requestBody.choice !== undefined && (requestBody.choice === null || typeof requestBody.choice !== 'object' || Array.isArray(requestBody.choice))) throw new LaunchOptionsError(400, 'invalid_launch_choice');
     const manual = open === 'agent' ? await prepareManual({ type: 'new-worktree', projectId, mode: 'agent' }, (requestBody.choice ?? {}) as Record<string, unknown>) : undefined;
     if (manual !== undefined) await confirmManual(manual);
-    const deferredNativeKind = await futureNativeWorktreeKind(projectId, open, manual);
-    // a held move cannot cross its one-way boundary before exact-cwd native validation
-    if (deferredNativeKind !== undefined) {
-      logHeldMove({ phase: 'pre-target', outcome: 'refused', operationId, serverStartedAt, projectId, pullRequestNumber: number, sourceWorktreeId });
-      return reply.code(409).send({ error: `Move the pull request without an agent, then validate native questions in the created worktree before launching ${deferredNativeKind === 'omx' ? 'OMX' : 'Codex'}.`, operationId });
-    }
     let moved: Awaited<ReturnType<typeof worktreeManagement.moveHeldPullRequest>>;
     try {
       moved = await worktreeManagement.moveHeldPullRequest(projectId, { number, sourceWorktreeId, context, operationId, openAgent: open === 'agent' });

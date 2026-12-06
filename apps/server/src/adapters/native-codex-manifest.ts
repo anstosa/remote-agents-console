@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { isAbsolute } from 'node:path';
 import {
+  NativeQuestionDiscoveryProblem,
   nativeQuestionContextDimensions,
   nativeQuestionDependencyDimensions,
   nativeQuestionOmxDimensions,
@@ -309,8 +310,9 @@ export class NativeCodexManifestDiscovery implements NativeQuestionDiscoverySour
       // reject invalid calls before touching the host bridge
       if (kind !== 'codex' && kind !== 'omx' || !text(context.cwd, 4096) || !isAbsolute(context.cwd) || context.interactionMode !== 'default') throw new NativeCodexManifestUnavailableError();
       return this.fromObservation(kind, context, await this.options.evidence.collect(kind, context));
-    } catch {
+    } catch (error) {
       // collapse helper, bridge and validation failures without leaking evidence
+      if (error instanceof NativeQuestionDiscoveryProblem) throw error;
       throw new NativeCodexManifestUnavailableError();
     }
   }

@@ -309,13 +309,25 @@ OMX (oh-my-codex) is its own kind, configured under `adapters.omx` with the real
 OMX executable — for a mise install that is `node_modules/.bin/omx` inside the
 install, not the mise shim. Codex and OMX sit side by side, so some worktrees
 can run plain Codex and others OMX: the Launch menu offers both, and the console
-remembers which one each worktree used last. The console launches OMX with
-`--direct` (OMX's direct policy, which runs the Codex TUI in the pane and manages
-no HUD panes) and forwards Continue and Conversation resumes as `resume --last` and
-`resume <id>`; `--direct` and `--tmux` are reserved, so a copy in `args` is
-dropped with a boot warning. An OMX pane is badged OMX, the plain-Codex team
+remembers which one each worktree used last. Existing legacy OMX terminal panes
+used `--direct` (OMX's direct policy, which runs the Codex TUI in the pane and
+manages no HUD panes). `--direct` and `--tmux` are reserved, so a copy in `args`
+is dropped with a boot warning. An OMX pane is badged OMX, the plain-Codex team
 workers OMX spawns stay hidden from the dashboard, and a listed Codex Conversation
 resumes under the kind the worktree last used (codex or omx).
+
+New managed Codex and OMX sessions use the native app-server transport, not the
+terminal paste-and-submit path. RAC automatically inspects the selected launch
+context and verifies the actual initialized process, without a separate question
+validation or test answer. Existing terminal sessions
+remain visible and accept direct terminal Input mode, but no longer receive
+managed prompts or reset commands. Restart an idle session to resume its exact
+conversation through the native transport; an unavailable native capability or
+unverified conversation leaves the original pane open. Intentional interactive
+review and update-advisor panes retain their separate delivery paths.
+After an OMX plugin update, Codex may mark its hooks as modified. Review and
+trust the updated hooks in Codex's `/hooks` menu before retrying the launch or
+restart. RAC never bypasses that trust review.
 
 The Codex-only features — ChatGPT accounts, update advisor, the app-server
 command catalog — still read `adapters.codex`; an OMX-only configuration does

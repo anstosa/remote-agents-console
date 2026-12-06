@@ -71,6 +71,31 @@ const settlePolling = async <T>(operation: Promise<T>): Promise<T> => {
 describe('clear then queue', () => {
   afterEach(() => vi.useRealTimers());
 
+  // narrow native status wrapping must not veto the reset before the submit key
+  it.each(['codex', 'omx'] as const)('submits %s /clear through the wrapped mobile composer', async kind => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    const { agent, cleanup, discovery, drain, history, queue, saved } = await createResetFixture(kind);
+    const scope = `agent:${agent.id}`;
+    const sent: string[][] = [];
+    let composer = '';
+    const tmux = {
+      // expose the exact prepared text until the reset is submitted
+      pastePrompt: async (_s: unknown, _p: string, _b: string, prompt: string) => { composer = prompt; return true; },
+      capture: async () => `\x1b[1m›\x1b[0m ${composer || '\x1b[2mAsk Codex to do anything\x1b[0m'}\n\n  GPT-6.1-Sol high · ~/remoteagents · feat/live-\n  files-path\n     ⚠ 1 warning · \x1b[1mf2\x1b[0m to view`,
+      // acknowledge the single reset by clearing the live composer
+      sendKeys: async (_s: unknown, _p: string, keys: string[]) => { sent.push(keys); composer = ''; return true; }
+    };
+    const service = new PromptService(discovery as never, tmux as never, history, queue, drain);
+    try {
+      await expect(settlePolling(service.submit(agent.id, '/clear'))).resolves.toBe(true);
+      expect(sent).toEqual([['Enter']]);
+      await expect(queue.list(scope)).resolves.toEqual([]);
+      await expect(queue.resets.get(scope)).resolves.toMatchObject({ agentId: agent.id });
+      expect(saved).toEqual([]);
+    } finally { await cleanup(); }
+  });
+
   // reset redraws can hide the composer beyond ordinary prompt acknowledgement
   it.each([
     ['codex', '/clear'], ['codex', '/new'], ['omx', '/clear'], ['omx', '/new']

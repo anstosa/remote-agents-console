@@ -1055,16 +1055,18 @@ export class LaunchService implements HolderWindows {
     const [node, ...holder] = runtime === undefined ? holderArgv(socket, [launch.program, ...launch.args]) : [runtime.node, runtime.holder, socket, '--', launch.program, ...launch.args];
     const command = composeLaunch(node!, holder, [], environment, {}, launch.setup);
     const cwd = placeHostRoot(place);
-    const joined = await this.placeSession(place);
+    // disposable native probes must never compete for or join a workspace session
+    const joined = launch.diagnostic === true ? undefined : await this.placeSession(place);
     const tmuxSocket = joined?.socket.path ?? this.hostSocket;
     const socketArgs = tmuxSocket === undefined ? [] : ['-S', tmuxSocket];
-    const pane = await this.openPane(joined ?? await this.availableSessionName(placeSessionName(place)), cwd, holderPlaceholder, place.home);
+    const sessionBase = launch.diagnostic === true ? `rac-native-${agentId}` : placeSessionName(place);
+    const pane = await this.openPane(joined ?? await this.availableSessionName(sessionBase), cwd, holderPlaceholder, place.home);
     if (pane === undefined) return undefined;
     const account = host ? environment.HOME! : this.agentHome(place.kind === 'worktree' ? place.projectId : undefined);
     const launchArgv = host ? this.hostShellArgv(expandHomeCommand(command, cwd), account) : [this.localShell, '-lc', interactiveShellBootstrap(expandHomeCommand(command, cwd), '$HOME', this.localShell)];
     const started = await this.finishCreatedPane(tmuxSocket, pane, place.home, async () =>
       (await run(this.tmux, [...socketArgs, 'set-option', '-w', '-t', pane, 'remain-on-exit', 'on', ';', 'set-option', '-p', '-t', pane, '@rac_role', holderPaneRole, ';', 'set-option', '-p', '-t', pane, holderAgentOption, agentId])).code === 0
-      && (joined !== undefined || await this.markSessionPlace(tmuxSocket, pane, place.id))
+      && (launch.diagnostic === true || joined !== undefined || await this.markSessionPlace(tmuxSocket, pane, place.id))
       && (await run(this.tmux, [...socketArgs, 'respawn-pane', '-k', '-t', pane, '-c', tmuxFormatLiteral(cwd), '--', ...launchArgv])).code === 0);
     return started ? { agentId, socket, pane, ...(host ? { host: true as const, sandboxGeneration } : {}), ...(tmuxSocket === undefined ? {} : { tmuxSocket }) } : undefined;
   }

@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, symlink, unlink, writeFile } from 'node:fs/promises
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions } from '../src/agent-compatibility/contracts.js';
+import { NativeQuestionCompatibilityService } from '../src/agent-compatibility/service.js';
+import { NativeCodexManifestDiscovery } from '../src/adapters/native-codex-manifest.js';
 import { NativeCodexHostEvidence, NativeCodexHostEvidenceError, TmuxNativeCodexHostInspector, type NativeCodexArtifactEvidence, type NativeCodexHostInspector, type NativeCodexMetadataClient } from '../src/adapters/native-codex-host-evidence.js';
 import { run } from '../src/tmux/command.js';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec } from '../src/adapters/native-codex-launch.js';
@@ -59,15 +61,17 @@ function windows() {
 }
 
 // build a metadata-only RPC client and record every method
-function metadataClient(kind: 'codex' | 'omx', methods: string[]): NativeCodexMetadataClient {
+function metadataClient(kind: 'codex' | 'omx', methods: string[], hookTrust = 'trusted', overrides: Record<string, unknown> = {}): NativeCodexMetadataClient {
   const root = '/home/ansel/.codex/plugins/cache/openai/oh-my-codex/9.9.9';
   return {
     request: async method => {
       methods.push(method);
+      // override only the selected metadata response
+      if (Object.hasOwn(overrides, method)) return overrides[method];
       if (method === 'initialize') return { serverInfo: { name: 'codex', version: '999.0.0' } };
       if (method === 'experimentalFeature/list') return { data: [{ name: 'default_mode_request_user_input', enabled: true }] };
       if (method === 'hooks/list') return kind === 'omx'
-        ? { data: [{ errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@9.9.9', enabled: true, trustStatus: 'trusted', sourcePath: `${root}/hooks/user-prompt.js`, eventName: 'userPromptSubmit' }] }] }
+        ? { data: [{ errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@9.9.9', enabled: true, trustStatus: 'trusted', sourcePath: `${root}/hooks/user-prompt.js`, eventName: 'userPromptSubmit' }, ...(hookTrust === 'trusted' ? [] : [{ source: 'plugin', pluginId: 'oh-my-codex@9.9.9', enabled: true, trustStatus: hookTrust, sourcePath: `${root}/hooks/session-start.js`, eventName: 'sessionStart' }])] }] }
         : { data: [{ errors: [], hooks: [] }] };
       if (method === 'skills/list') return kind === 'omx'
         ? { data: [{ skills: [{ name: 'oh-my-codex:deep-interview', enabled: true, path: `${root}/skills/deep-interview/SKILL.md` }] }] }
@@ -82,13 +86,13 @@ function metadataClient(kind: 'codex' | 'omx', methods: string[]): NativeCodexMe
 }
 
 // build one source with all process and RPC seams injected
-function source(kind: 'codex' | 'omx', methods: string[], holder = windows()) {
+function source(kind: 'codex' | 'omx', methods: string[], holder = windows(), hookTrust = 'trusted', overrides: Record<string, unknown> = {}) {
   const hostInspector = inspector();
   const evidence = new NativeCodexHostEvidence(holder.value, configs, {
     runtime,
     inspector: hostInspector,
     connect: vi.fn(async () => ({ channel: {} as LineChannel, hello: { holder: 1, pid: 4000, startTime: '555', from: 0, dropped: 0 } })),
-    client: () => metadataClient(kind, methods),
+    client: () => metadataClient(kind, methods, hookTrust, overrides),
     readModule: async path => Buffer.from(`module:${path}`)
   });
   return { evidence, holder, hostInspector };
@@ -166,6 +170,38 @@ describe('native Codex host evidence', () => {
       expect.any(Array),
       [expect.stringContaining('/oh-my-codex/9.9.9')]
     );
+  });
+
+  // a plugin update must be reviewed even when some other hooks are still trusted
+  it.each(['modified', 'untrusted'])('explains %s OMX hooks during automatic admission', async trust => {
+    const fixture = source('omx', [], windows(), trust);
+    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'omx'));
+    const storeDirectory = await mkdtemp(join(tmpdir(), 'rac-hook-trust-'));
+    try {
+      const discovery = new NativeCodexManifestDiscovery({ evidence: fixture.evidence, identityKey: Buffer.alloc(32, 1), hostBridgeIdentity: runtime.fingerprint });
+      const service = new NativeQuestionCompatibilityService({ storeDirectory, discovery });
+      const expected = { state: 'unavailable', reason: 'omx_hook_trust_required' };
+      await expect(service.readiness('omx', context)).resolves.toEqual(expected);
+      await expect(service.prepareLaunch('omx', context)).resolves.toEqual({ state: 'refused', readiness: expected });
+      expect(fixture.holder.closeHolder).toHaveBeenCalledTimes(2);
+    } finally { await rm(storeDirectory, { recursive: true, force: true }); }
+  });
+
+  // native question support must be proven even without the manual canary
+  it.each([{ data: [] }, { data: [{ name: 'default_mode_request_user_input', enabled: false }] }])('refuses unavailable native input feature %#', async features => {
+    const fixture = source('codex', [], windows(), 'trusted', { 'experimentalFeature/list': features });
+    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'codex'));
+    await expect(fixture.evidence.collect('codex', context)).rejects.toThrow();
+    expect(fixture.holder.closeHolder).toHaveBeenCalledOnce();
+  });
+
+  // OMX needs its actual enabled prompt activation hook, not just any trusted hook
+  it.each([{ eventName: 'sessionStart', enabled: true }, { eventName: 'userPromptSubmit', enabled: false }])('refuses incomplete OMX prompt activation %#', async hook => {
+    const sourcePath = '/home/ansel/.codex/plugins/cache/openai/oh-my-codex/9.9.9/hooks/user-prompt.js';
+    const fixture = source('omx', [], windows(), 'trusted', { 'hooks/list': { data: [{ errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@9.9.9', trustStatus: 'trusted', sourcePath, ...hook }] }] } });
+    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'omx'));
+    await expect(fixture.evidence.collect('omx', context)).rejects.toThrow();
+    expect(fixture.holder.closeHolder).toHaveBeenCalledOnce();
   });
 
   it('fails closed and closes the holder when host identity is unavailable', async () => {

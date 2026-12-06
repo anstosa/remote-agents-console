@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StructuredAgents, holderProcesses, type HolderRef, type HolderWindows, type StructuredProcesses } from '../src/transports/structured-agents.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { launchTmuxAgent } from '../src/transports/tmux.js';
 
 const hostTmuxDirectory = process.env.RAC_HOST_TMUX_DIR;
 const roots: string[] = [];
@@ -23,6 +25,48 @@ describe('a bridged structured holder', () => {
     const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
     expect(await holderProcesses(windows, { codex: configured, omx: configured }).start({ id: 'unproved', kind, place, sandboxed: false, nonce: 'nonce' }, () => {})).toBeUndefined();
     expect(openHolderWindow).not.toHaveBeenCalled();
+  });
+
+  // the ordinary launch outcome must retain the reviewed trust action without creating a child
+  it('reports an automatic OMX trust refusal through the launch boundary', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-trust-launch-'));
+    roots.push(root);
+    const openHolderWindow = vi.fn(async () => undefined);
+    const windows: HolderWindows = { openHolderWindow, captureHolder: async () => undefined, holderRunning: async () => false, closeHolder: async () => {} };
+    const configured = { program: '/host/codex', args: [], env: {}, launchable: true };
+    const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
+    const prepareLaunch = vi.fn(async () => ({ state: 'refused', readiness: { state: 'unavailable', reason: 'omx_hook_trust_required' } }));
+    const agents = new StructuredAgents(holderProcesses(windows, { codex: configured, omx: configured }, undefined, undefined, undefined, { compatibility: { prepareLaunch } } as never), { file: join(root, 'agents.json') });
+    const wait = vi.fn(async () => undefined);
+    await expect(launchTmuxAgent(wait, new Set(), () => true, async () => await agents.launch(place, 'omx') !== undefined)).resolves.toEqual({ failure: 'refused', error: 'omx_hook_trust_required' });
+    expect(openHolderWindow).not.toHaveBeenCalled();
+    expect(prepareLaunch).toHaveBeenCalledOnce();
+    expect(wait).not.toHaveBeenCalled();
+    expect(await agents.agents()).toEqual([]);
+  });
+
+  // a trust change during restart preflight must leave the current holder intact
+  it('retains the existing OMX process on an actionable restart refusal', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-trust-restart-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const place = { id: 'proj:/host', kind: 'directory' as const, projectId: 'proj', label: 'Host', home: '/host' };
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'omx', placeId: place.id, home: place.home, sandboxed: false, holder, lifecycle: 'live', origin: 'operator', launchedAt: 1 };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const close = vi.fn();
+    const stop = vi.fn(async () => {});
+    const start = vi.fn(async () => undefined);
+    const processes: StructuredProcesses = { start, stop, stderr: async () => undefined, attach: async () => ({ holder, connection: { close } as never }), admitNative: async () => { throw new NativeQuestionAdmissionError('omx_hook_trust_required'); } };
+    const agents = new StructuredAgents(processes, { file });
+    agents.usePlaces(async () => place);
+    await agents.reattach();
+    await expect(agents.restart('native')).rejects.toMatchObject({ reason: 'omx_hook_trust_required' });
+    expect(start).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect((await agents.agent('native'))?.structured?.lifecycle).toBe('live');
+    expect(JSON.parse(await readFile(file, 'utf8'))[0].holder).toEqual(holder);
   });
 
   // a failed exact-holder stop must not erase the authority or pending native question

@@ -29,6 +29,7 @@ import { EventEmitter } from 'node:events';
 import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../src/update-advisor.js';
 import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 const config: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen:{host:'127.0.0.1',port:8787},publicOrigin:new URL('https://agents.example.com'),trustedProxyIps:new Set(['127.0.0.1']),pollIntervalMs:500,adapters:{},projects:[] };
 const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } };
 
@@ -54,6 +55,29 @@ afterEach(async () => {
   // tolerate setup failure before the temporary queue exists
   if (queueDirectory !== undefined) await rm(queueDirectory, { recursive: true, force: true });
   queueDirectory = undefined;
+});
+// retire the separate validation lifecycle without removing normal launch options
+it('does not register manual native question validation routes', async () => {
+  const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
+  try {
+    await nativeApp.ready();
+    expect(nativeApp.hasRoute({ method: 'POST', url: '/api/launch/options' })).toBe(true);
+    // no client can start or answer an obsolete validation run
+    for (const path of ['check', 'start', 'answer', 'cancel']) expect(nativeApp.hasRoute({ method: 'POST', url: `/api/launch/native-compatibility/${path}` })).toBe(false);
+    expect(nativeApp.hasRoute({ method: 'GET', url: '/api/launch/native-compatibility/status' })).toBe(false);
+  } finally { await nativeApp.close(); }
+});
+
+// direct lifecycle routes expose the reviewed trust refusal as a conflict
+it('reports an actionable native trust refusal when resuming a structured agent', async () => {
+  const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
+  try {
+    vi.spyOn(nativeApp.structuredAgents, 'has').mockResolvedValue(true);
+    vi.spyOn(nativeApp.structuredAgents, 'resume').mockRejectedValue(new NativeQuestionAdmissionError('omx_hook_trust_required'));
+    const response = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/resume', headers: await authenticatedHeaders(nativeApp) });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: 'omx_hook_trust_required' });
+  } finally { await nativeApp.close(); }
 });
 describe('HTTP security boundary',()=>{let app:Awaited<ReturnType<typeof buildApp>>;afterEach(async()=>{await app?.close()});it('serves the browser application and its build version for the canonical host',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const response=await app.inject({method:'GET',url:'/',headers:{host:'agents.example.com'}});expect(response.statusCode).toBe(200);expect(response.headers['content-type']).toContain('text/html');expect(response.headers['cross-origin-opener-policy']).toBe('same-origin-allow-popups');expect(response.body).toContain('<!doctype html>');const version=await app.inject({method:'GET',url:'/api/ui-version',headers:{host:'agents.example.com'}});expect(version.statusCode).toBe(200);expect(version.json().version).toMatch(/^\/assets\/index-[\w-]+\.js$/)}, 15_000);it('requires canonical Host and Origin and creates a secure host cookie',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const bad=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'evil.example'}});expect(bad.statusCode).toBe(403);const boot=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'agents.example.com'}});const token=boot.json().csrfToken;const denied=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(denied.statusCode).toBe(403);const ok=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com',origin:'https://agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(ok.statusCode).toBe(200);expect(ok.headers['set-cookie']).toContain('__Host-rac=');expect(ok.headers['set-cookie']).toContain('HttpOnly');expect(ok.headers['set-cookie']).toContain('Secure');expect(ok.headers['content-security-policy']).toContain("default-src 'self'");expect(ok.headers['content-security-policy']).toContain("img-src 'self' data:")}, 15_000)});
 
@@ -1411,7 +1435,7 @@ describe('configured worktree deactivation', () => {
       resume: async (id: string) => { events.push(`resume:${id}`); resumed = true; return true; }
     };
     let ready = false;
-    const nativeCodexRuntime = nativeReadinessFixture(async kind => ready ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'needs-validation', reason: 'validation_required' });
+    const nativeCodexRuntime = nativeReadinessFixture(async kind => ready ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'unavailable', reason: 'compatibility_probe_unavailable' });
     const restartApp = await buildApp({ ...config, adapters: launchAdapters }, { nativeCodexRuntime, auth: new AuthService(hash, Buffer.alloc(32, 22).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
     try {
       const boot = await restartApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
@@ -1426,7 +1450,7 @@ describe('configured worktree deactivation', () => {
       const forbiddenModel = await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers, payload: { model: { mode: 'model', id: 'outside' } } });
       expect(forbiddenModel.statusCode).toBe(409);
       expect(events).toEqual([]);
-      // no native proof means the existing pane must remain open
+      // unavailable native capability means the existing pane must remain open
       expect((await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers })).statusCode).toBe(409);
       expect(events).toEqual([]);
       ready = true;
@@ -1438,20 +1462,25 @@ describe('configured worktree deactivation', () => {
     } finally { await restartApp.close(); await rm(directory, { recursive: true, force: true }); }
   }, 15_000);
 
-  it("restarts one of two Agents at a Worktree into its own conversation, never the sibling's latest", async () => {
+  // legacy migration requires stronger process-bound proof than an ordinary restart
+  it.each([false, true])("restarts one of two Agents at a Worktree into its own conversation, never the sibling's latest (manual-only=%s)", async manualOnly => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-restart-sibling-'));
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
     const worktree = { id: 'cora', projectId: 'cora', label: 'Cora', path: '/worktrees/cora', identity: '/worktrees/cora', available: true, pinned: false };
     const conversationId = '0f8fad5b-d9cb-469f-a165-70867728950e';
-    const restarting = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', title: 'Ready', worktreeId: 'cora', conversationId });
+    const restarting = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', title: 'Ready', worktreeId: 'cora', conversationId, ...(manualOnly ? { manualInputOnly: true as const, recoveryProcessKey: 'exact-fixture-process' } : {}) });
     const sibling = { ...restarting, id: 'agent-3', pane: { ...restarting.pane, paneId: '%3' }, conversationId: '7c9e6679-7425-40de-944b-e07fc1f90ae7' };
     const replacement = { ...restarting, id: 'agent-2', pane: { ...restarting.pane, paneId: '%2' } };
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
+    const pane = { socket, paneId: '%1', sessionId: '$1', reportedSession: conversationId };
     const events: string[] = [];
     let resumed = false;
+    let exactConversation = false;
     const discovery = { worktreesNow: () => [worktree],
       dashboard: async () => ({ generation: resumed ? 2 : 1, places: [], agents: resumed ? [sibling, replacement] : [restarting, sibling], projects: [] }),
-      target: async (id: string) => id === restarting.id ? { agent: restarting, socket } : undefined
+      target: async (id: string) => id === restarting.id ? { agent: restarting, socket } : undefined,
+      restartConversationId: async () => exactConversation ? conversationId : undefined,
+      restartPane: () => pane
     };
     const launch = {
       launchHome: async () => false,
@@ -1466,17 +1495,25 @@ describe('configured worktree deactivation', () => {
     await mkdir(store, { recursive: true });
     await writeFile(join(store, `rollout-2026-12-05T00-00-00-${conversationId}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: conversationId, cwd: worktree.identity, originator: 'codex-tui' } }) + '\n');
     const adapters = { ...launchAdapters, codex: { ...launchAdapters.codex, env: { CODEX_HOME: directory } } };
-    const restartApp = await buildApp({ ...config, adapters }, { nativeCodexRuntime: nativeReadinessFixture(), auth: new AuthService(hash, Buffer.alloc(32, 23).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${restarting.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
+    const guardedClose = vi.fn(async () => { events.push(`close:${restarting.id}`); return true; });
+    const restartApp = await buildApp({ ...config, adapters }, { nativeCodexRuntime: nativeReadinessFixture(), auth: new AuthService(hash, Buffer.alloc(32, 23).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${restarting.id}`); return true; }, closePaneForRestart: guardedClose } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
     try {
       const boot = await restartApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const login = await restartApp.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': boot.json().csrfToken }, payload: { password: 'synthetic-password' } });
       const headers = { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: String(login.headers['set-cookie']).split(';')[0], 'x-csrf-token': login.json().csrfToken };
 
+      // preserve the legacy pane until its exact conversation is established
+      if (manualOnly) {
+        expect((await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers })).statusCode).toBe(409);
+        expect(events).toEqual([]);
+        exactConversation = true;
+      }
       const restarted = await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers });
 
       expect(restarted.statusCode).toBe(201);
       expect(restarted.json()).toEqual({ agentId: 'agent-2' });
       expect(events).toEqual(['close:agent-1', `resume:cora:${conversationId}:codex`]);
+      expect(guardedClose).toHaveBeenCalledTimes(manualOnly ? 1 : 0);
 
       // Restart as another kind cannot resume this Agent's conversation, and "the latest" could be
       // the sibling's: it starts fresh instead
@@ -1489,10 +1526,10 @@ describe('configured worktree deactivation', () => {
   }, 15_000);
 
   // a native scratch replacement retains the exact source and active account until admission
-  it('restarts only the selected scratch pane into a proved structured holder', async () => {
+  it.each([false, true])('restarts only the selected scratch pane into a proved structured holder (manual-only=%s)', async manualOnly => {
     const home = await realpath(await mkdtemp(join(tmpdir(), 'rac-restart-scratch-native-')));
     const place = { id: `scratch:${home}`, kind: 'scratch' as const, projectId: 'scratch', home, label: 'Tools', adhoc: true };
-    const first = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home, placeId: place.id, title: 'Ready', recoveryProcessKey: 'original' });
+    const first = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home, placeId: place.id, title: 'Ready', recoveryProcessKey: 'original', ...(manualOnly ? { manualInputOnly: true as const } : {}) });
     const sibling = { ...first, id: 'socket:%2', pane: { ...first.pane, paneId: '%2' } };
     const conversation = '0f8fad5b-d9cb-469f-a165-70867728950e';
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
@@ -1537,13 +1574,14 @@ describe('configured worktree deactivation', () => {
     const nativeCodexRuntime = nativeReadinessFixture(async kind => {
       // wait only on this synthetic readiness operation, not a user question
       if (pause) { markChecking(); await checkGate; }
-      return allow ? { state: 'ready', kind, contextId: 'ctx_test', generationId: 'gen_test', proofId: 'proof_test', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'needs-validation', reason: 'validation_required' };
+      return allow ? { state: 'ready', kind, contextId: 'ctx_test', generationId: 'gen_test', proofId: 'proof_test', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'unavailable', reason: 'compatibility_probe_unavailable' };
     });
     const app = await buildApp({ ...config, adapters: scratchAdapters }, { auth: await testAuthService(), accounts: accounts as never, discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never, nativeCodexRuntime });
     const launchStructured = vi.spyOn(app.structuredAgents, 'launch').mockResolvedValue('structured-replacement');
     try {
       const headers = await authenticatedHeaders(app);
-      const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(first.id)}/restart`, headers });
+      // a retired scratch agent forwards its native launch selection unchanged
+      const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(first.id)}/restart`, headers, ...(manualOnly ? { payload: { kind: 'codex' } } : {}) });
       expect((await restart()).statusCode).toBe(409);
       reported = conversation;
       expect((await restart()).statusCode).toBe(409);

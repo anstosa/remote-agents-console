@@ -2,7 +2,7 @@ import { constants, type Stats } from 'node:fs';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { lstat, mkdir, open, rename, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { NativeQuestionInstalledContext, NativeQuestionKind, NativeQuestionManifest, NativeQuestionVerifiedCanary } from './contracts.js';
+import type { NativeQuestionInstalledContext, NativeQuestionKind, NativeQuestionManifest } from './contracts.js';
 import { canonicalCompatibilityJson, createNativeQuestionInstalledContext } from './manifest.js';
 
 export const maximumNativeQuestionProofs = 32;
@@ -15,14 +15,17 @@ const evidenceIdentityPattern = /^(?:[a-f0-9]{64}|[a-zA-Z0-9_-]{43})$/u;
 const proofIdPattern = /^proof_[a-f0-9]{24}$/u;
 const runtimeIdPattern = /^[a-zA-Z0-9_-]{8,128}$/u;
 
-export type NativeQuestionProofRecord = Readonly<{
-  version: 1;
+type NativeQuestionProofBase = Readonly<{
   kind: NativeQuestionKind;
   installedGeneration: string;
   contextClass: string;
   proofId: string;
-  provedAt: string;
   manifest: NativeQuestionManifest;
+}>;
+
+type NativeQuestionLegacyProofRecord = NativeQuestionProofBase & Readonly<{
+  version: 1;
+  provedAt: string;
   canary: Readonly<{
     contractVersion: 'native-question-canary-v1';
     runtimeProcessProofId: string;
@@ -33,6 +36,18 @@ export type NativeQuestionProofRecord = Readonly<{
     activationReceiptDigest?: string;
   }>;
 }>;
+
+type NativeQuestionMetadataProofRecord = NativeQuestionProofBase & Readonly<{
+  version: 2;
+  recordedAt: string;
+  admission: Readonly<{
+    contractVersion: 'native-question-metadata-v1';
+    source: 'trusted-host-discovery';
+    exactManifest: true;
+  }>;
+}>;
+
+export type NativeQuestionProofRecord = NativeQuestionLegacyProofRecord | NativeQuestionMetadataProofRecord;
 
 type ProofDocument = Readonly<{
   version: 1;
@@ -73,11 +88,14 @@ function privateArtifact(info: Stats, mode: number): boolean {
   return info.isFile() && (info.mode & 0o777) === mode && (owner === undefined || info.uid === owner);
 }
 
-// reconstruct and verify one stored proof record
+// reconstruct and verify one stored admission record
 function proofRecord(value: unknown): NativeQuestionProofRecord | undefined {
   const record = objectRecord(value);
-  // require the exact top-level proof shape
-  if (record === undefined || record.version !== 1 || (record.kind !== 'codex' && record.kind !== 'omx') || !exactKeys(record, ['version', 'kind', 'installedGeneration', 'contextClass', 'proofId', 'provedAt', 'manifest', 'canary'])) return undefined;
+  // require one known top-level record shape
+  if (record === undefined || (record.kind !== 'codex' && record.kind !== 'omx')) return undefined;
+  const legacy = record.version === 1 && exactKeys(record, ['version', 'kind', 'installedGeneration', 'contextClass', 'proofId', 'provedAt', 'manifest', 'canary']);
+  const metadata = record.version === 2 && exactKeys(record, ['version', 'kind', 'installedGeneration', 'contextClass', 'proofId', 'recordedAt', 'manifest', 'admission']);
+  if (!legacy && !metadata) return undefined;
   const manifestRecord = objectRecord(record.manifest);
   // require the frozen manifest contract
   if (manifestRecord === undefined || manifestRecord.schemaVersion !== 1 || manifestRecord.equivalenceVersion !== 'native-question-exact-v1' || manifestRecord.kind !== record.kind) return undefined;
@@ -95,13 +113,27 @@ function proofRecord(value: unknown): NativeQuestionProofRecord | undefined {
   }
   // reject any edited or internally inconsistent manifest binding
   if (canonicalCompatibilityJson(installed.manifest) !== canonicalCompatibilityJson(record.manifest) || installed.installedGeneration !== record.installedGeneration || installed.contextClass !== record.contextClass) return undefined;
-  const canary = objectRecord(record.canary);
-  const hasReceipt = canary?.activationReceiptDigest !== undefined;
-  // require content-free canary evidence with kind-appropriate receipt binding
-  if (canary === undefined || canary.contractVersion !== 'native-question-canary-v1' || canary.answerRecovery !== 'no-resend' || !runtimeIdPattern.test(String(canary.runtimeProcessProofId)) || ![canary.threadIdentity, canary.turnIdentity, canary.requestIdentity].every(item => typeof item === 'string' && evidenceIdentityPattern.test(item)) || hasReceipt !== (record.kind === 'omx') || hasReceipt && !digestPattern.test(String(canary.activationReceiptDigest)) || !exactKeys(canary, ['contractVersion', 'runtimeProcessProofId', 'threadIdentity', 'turnIdentity', 'requestIdentity', 'answerRecovery', ...(hasReceipt ? ['activationReceiptDigest'] : [])])) return undefined;
+  // preserve authenticated legacy canary evidence for already-live holders
+  if (legacy) {
+    const canary = objectRecord(record.canary);
+    const hasReceipt = canary?.activationReceiptDigest !== undefined;
+    // require content-free canary evidence with kind-appropriate receipt binding
+    if (canary === undefined || canary.contractVersion !== 'native-question-canary-v1' || canary.answerRecovery !== 'no-resend' || !runtimeIdPattern.test(String(canary.runtimeProcessProofId)) || ![canary.threadIdentity, canary.turnIdentity, canary.requestIdentity].every(item => typeof item === 'string' && evidenceIdentityPattern.test(item)) || hasReceipt !== (record.kind === 'omx') || hasReceipt && !digestPattern.test(String(canary.activationReceiptDigest)) || !exactKeys(canary, ['contractVersion', 'runtimeProcessProofId', 'threadIdentity', 'turnIdentity', 'requestIdentity', 'answerRecovery', ...(hasReceipt ? ['activationReceiptDigest'] : [])])) return undefined;
+  }
+  // metadata admission states only what trusted discovery established
+  if (metadata) {
+    const admission = objectRecord(record.admission);
+    if (admission === undefined || !exactKeys(admission, ['contractVersion', 'source', 'exactManifest']) || admission.contractVersion !== 'native-question-metadata-v1' || admission.source !== 'trusted-host-discovery' || admission.exactManifest !== true) return undefined;
+  }
   // require bounded opaque record identities
-  if (!digestPattern.test(String(record.installedGeneration)) || !digestPattern.test(String(record.contextClass)) || !proofIdPattern.test(String(record.proofId)) || !validTimestamp(record.provedAt)) return undefined;
+  const timestamp = legacy ? record.provedAt : record.recordedAt;
+  if (!digestPattern.test(String(record.installedGeneration)) || !digestPattern.test(String(record.contextClass)) || !proofIdPattern.test(String(record.proofId)) || !validTimestamp(timestamp)) return undefined;
   return structuredClone(record) as NativeQuestionProofRecord;
+}
+
+// expose one ordering timestamp across legacy and metadata records
+export function nativeQuestionProofTimestamp(record: NativeQuestionProofRecord): string {
+  return record.version === 1 ? record.provedAt : record.recordedAt;
 }
 
 // calculate the authenticated document payload
@@ -128,39 +160,30 @@ export class NativeQuestionProofStore {
     return structuredClone(await this.readRecords());
   }
 
-  // append one authority-verified proof without evicting older process evidence
-  async append(installed: NativeQuestionInstalledContext, canary: NativeQuestionVerifiedCanary, provedAt: string, proofId: string, retained?: () => Promise<ReadonlySet<string>>): Promise<NativeQuestionProofRecord> {
+  // authenticate one trusted-discovery admission without evicting older process evidence
+  async admit(installed: NativeQuestionInstalledContext, recordedAt: string, proofId: string, retained?: () => Promise<ReadonlySet<string>>): Promise<NativeQuestionProofRecord> {
     const pending = this.pending.catch(() => undefined).then(async () => {
       let records = await this.readRecords();
-      // revalidating the identical generation must not permanently consume another proof slot
+      // rediscovering the identical generation must not permanently consume another proof slot
       const existing = records.find(record => record.kind === installed.manifest.kind && record.installedGeneration === installed.installedGeneration && record.contextClass === installed.contextClass);
       if (existing !== undefined) return existing;
       // when an owner supplies proven references, retire only an unreferenced oldest proof
       if (records.length >= maximumNativeQuestionProofs && retained !== undefined) {
         const protectedIds = await retained();
-        const removable = records.filter(record => !protectedIds.has(record.proofId)).sort((left, right) => left.provedAt.localeCompare(right.provedAt))[0];
+        const removable = records.filter(record => !protectedIds.has(record.proofId)).sort((left, right) => nativeQuestionProofTimestamp(left).localeCompare(nativeQuestionProofTimestamp(right)))[0];
         if (removable !== undefined) records = records.filter(record => record.proofId !== removable.proofId);
       }
       // refuse capacity rather than evict a proof that a live process may reference
       if (records.length >= maximumNativeQuestionProofs) throw new NativeQuestionProofStoreError();
-      const receiptDigest = canary.activationReceipt === undefined ? undefined : createHmac('sha256', Buffer.from(installed.installedGeneration, 'hex')).update(canonicalCompatibilityJson(canary.activationReceipt), 'utf8').digest('hex');
       const record: NativeQuestionProofRecord = Object.freeze({
-        version: 1,
+        version: 2,
         kind: installed.manifest.kind,
         installedGeneration: installed.installedGeneration,
         contextClass: installed.contextClass,
         proofId,
-        provedAt,
+        recordedAt,
         manifest: installed.manifest,
-        canary: Object.freeze({
-          contractVersion: 'native-question-canary-v1',
-          runtimeProcessProofId: canary.runtimeProcessProofId,
-          threadIdentity: canary.threadIdentity,
-          turnIdentity: canary.turnIdentity,
-          requestIdentity: canary.requestIdentity,
-          answerRecovery: 'no-resend',
-          ...(receiptDigest === undefined ? {} : { activationReceiptDigest: receiptDigest })
-        })
+        admission: Object.freeze({ contractVersion: 'native-question-metadata-v1', source: 'trusted-host-discovery', exactManifest: true })
       });
       // validate internally constructed evidence through the persisted parser
       if (proofRecord(record) === undefined) throw new NativeQuestionProofStoreError();
