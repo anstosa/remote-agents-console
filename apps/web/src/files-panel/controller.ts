@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 import type { Requester } from '../code-panel/comparison.js';
 import { filesError, isDownloadPreparation, isFavorite, isFilesList, isOperationResult, isPreparedOperation, isUploadAuthorization, isUploadPreparation, type CollisionDecision, type DownloadPreparation, type Favorite, type FileEntry, type FilesError, type FilesList, type OperationKind, type OperationResult, type PreparedOperation, type UploadPreparation } from './contracts.js';
 import { retainCurrentSelection, selectFileEntry, type FileSelection, type SelectionGesture } from './selection.js';
+import { filesDirectoryKey, filesPathQuery, matchesFilesQuery } from './path.js';
 
 export type FilesClipboard = { origin: string; mode: 'copy' | 'move'; entries: { name: string; objectToken: string }[] };
 type ClipboardListener = () => void;
@@ -51,6 +52,10 @@ async function responseError(response: Response, fallback: string): Promise<File
 export type FileSortColumn = 'name' | 'owner' | 'permissions' | 'modified' | 'size';
 export type FileSort = { column: FileSortColumn; direction: 'ascending' | 'descending' };
 const defaultSort: FileSort = { column: 'name', direction: 'ascending' };
+type ListedDirectory = { requested: string; canonical: string };
+
+// recognize the accepted alias and canonical path for the same listing
+const matchesListedDirectory = (directory: string | undefined, listed: ListedDirectory | undefined): boolean => directory !== undefined && listed !== undefined && (directory === listed.requested || directory === listed.canonical);
 
 // keep directories above files while sorting metadata with deterministic name ties
 export function sortFileEntries(entries: readonly FileEntry[], sort: FileSort = defaultSort): FileEntry[] {
@@ -82,6 +87,8 @@ export type FilesController = ReturnType<typeof useFilesController>;
 export function useFilesController(placeId: string | undefined, request: Requester, onOpen?: () => void) {
   const [open, setOpen] = useState(() => savedFilesOpen(placeId));
   const [listing, setListing] = useState<FilesList>();
+  const [listingDirectory, setListingDirectory] = useState<ListedDirectory>();
+  const [pathDraft, setPathDraft] = useState<{ value: string; directory?: string; query: string }>();
   const [loading, setLoading] = useState(false);
   const [navigationError, setNavigationError] = useState<FilesError>();
   const [favoriteError, setFavoriteError] = useState<FilesError>();
@@ -90,6 +97,8 @@ export function useFilesController(placeId: string | undefined, request: Request
   const [favorites, setFavorites] = useState<Favorite[]>([]);
   const [progress, setProgress] = useState<OperationResult>();
   const listRequest = useRef(0);
+  const locationRevision = useRef(0);
+  const requestedDirectory = useRef<string | undefined>(undefined);
   const favoriteRequest = useRef(0);
   // reject callbacks captured by another place
   const activePlace = useRef(placeId);
@@ -101,6 +110,10 @@ export function useFilesController(placeId: string | undefined, request: Request
   useEffect(() => {
     setOpen(savedFilesOpen(placeId));
     setListing(undefined);
+    setListingDirectory(undefined);
+    setPathDraft(undefined);
+    requestedDirectory.current = undefined;
+    locationRevision.current += 1;
     setLoading(false);
     setSelection({ tokens: new Set() });
     setSortState(defaultSort);
@@ -136,11 +149,13 @@ export function useFilesController(placeId: string | undefined, request: Request
     return undefined;
   }, [placeId, request]);
 
-  // navigate only after receiving one valid canonical path-token pair
-  const navigate = useCallback(async (path?: string): Promise<boolean> => {
+  // read one exact directory without overwriting a newer path draft
+  const readDirectory = useCallback(async (path?: string, preserveAlias = false): Promise<boolean> => {
     // fail closed without the current place scope
     if (placeId === undefined || activePlace.current !== placeId) return false;
     const id = ++listRequest.current;
+    const directory = path === undefined ? undefined : filesDirectoryKey(path);
+    requestedDirectory.current = directory;
     setLoading(true);
     setNavigationError(undefined);
     const response = await request(`/api/worktrees/${encodeURIComponent(placeId)}/files/list`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(path === undefined ? {} : { path }) });
@@ -154,7 +169,11 @@ export function useFilesController(placeId: string | undefined, request: Request
     // ignore a stale navigation response
     if (activePlace.current !== placeId || listRequest.current !== id) return false;
     const next = payload;
+    const canonical = filesDirectoryKey(next.path);
     setListing(next);
+    // refreshing canonical contents must not detach an accepted live alias draft
+    setListingDirectory(current => preserveAlias && current?.canonical === canonical && matchesListedDirectory(directory, current) ? current : { requested: directory ?? canonical, canonical });
+    requestedDirectory.current = canonical;
     setSelection(current => retainCurrentSelection(current, next.entries));
     setLoading(false);
     // accept favorites embedded with a list response
@@ -162,17 +181,75 @@ export function useFilesController(placeId: string | undefined, request: Request
     return true;
   }, [placeId, request]);
 
+  // explicit navigation follows the canonical result unless typing has moved on
+  const navigate = useCallback(async (path?: string): Promise<boolean> => {
+    // stale place callbacks cannot alter the current editable draft
+    if (placeId === undefined || activePlace.current !== placeId) return false;
+    const revision = ++locationRevision.current;
+    setPathDraft(path === undefined ? undefined : { value: path, directory: filesDirectoryKey(path), query: '' });
+    const accepted = await readDirectory(path);
+    // never erase text entered after this explicit navigation began
+    if (accepted && locationRevision.current === revision) setPathDraft(undefined);
+    return accepted;
+  }, [placeId, readDirectory]);
+
+  // navigate completed directory prefixes and filter unfinished names locally
+  const editLocation = useCallback((value: string) => {
+    // ignore text events captured before a place was replaced
+    if (placeId === undefined || activePlace.current !== placeId) return;
+    const parsed = filesPathQuery(value);
+    locationRevision.current += 1;
+    setPathDraft({ value, directory: parsed?.directory, query: parsed?.query ?? '' });
+    // incomplete relative drafts cannot accept an older absolute navigation
+    if (parsed === undefined) {
+      listRequest.current += 1;
+      // preserve the last accepted refresh target instead of requesting Place home
+      requestedDirectory.current = listingDirectory?.canonical;
+      setLoading(false);
+      return;
+    }
+    // every keystroke within the same parent reuses its listing or pending read
+    if (requestedDirectory.current === parsed.directory) return;
+    // backspacing can restore the committed parent without another host read
+    if (matchesListedDirectory(parsed.directory, listingDirectory)) {
+      // retain a same-directory refresh even when the draft uses its accepted alias
+      if (matchesListedDirectory(requestedDirectory.current, listingDirectory)) return;
+      listRequest.current += 1;
+      requestedDirectory.current = listingDirectory?.canonical;
+      setLoading(false);
+      setNavigationError(undefined);
+      return;
+    }
+    void readDirectory(parsed.directory);
+  }, [placeId, readDirectory, listingDirectory]);
+
   // restore visibility at the Place home without persisting navigation outside it
   useEffect(() => {
     // attempt once and retain failures until an explicit retry
-    if (!open || placeId === undefined || listing !== undefined || loading || navigationError !== undefined) return;
+    if (!open || placeId === undefined || listing !== undefined || loading || navigationError !== undefined || pathDraft !== undefined) return;
     void navigate();
     void refreshFavorites();
-  }, [open, placeId, listing, loading, navigationError, navigate, refreshFavorites]);
+  }, [open, placeId, listing, loading, navigationError, pathDraft, navigate, refreshFavorites]);
 
-  // use one rendered order for rows, range selection and scoped actions
-  const entries = useMemo(() => sortFileEntries(listing?.entries ?? [], sort), [listing?.entries, sort]);
+  // unresolved home or different-directory reads cannot expose stale destination capabilities
+  const directoryReady = (pathDraft === undefined || matchesListedDirectory(pathDraft.directory, listingDirectory))
+    && (!loading || matchesListedDirectory(requestedDirectory.current, listingDirectory));
+  // sort metadata only when its listing or requested ordering changes
+  const sortedEntries = useMemo(() => sortFileEntries(listing?.entries ?? [], sort), [listing?.entries, sort]);
+  // share one filtered order across rows, ranges and scoped actions
+  const entries = useMemo(() => !directoryReady ? [] : sortedEntries.filter(entry => matchesFilesQuery(entry.name, pathDraft?.query ?? '')), [directoryReady, sortedEntries, pathDraft?.query]);
+  // exclude hidden selections immediately before passive pruning commits
+  const visibleSelection = useMemo(() => retainCurrentSelection(selection, entries), [selection, entries]);
   const selectedEntries = useMemo(() => entries.filter(entry => selection.tokens.has(entry.objectToken)), [entries, selection]);
+  // narrowing a query permanently retires hidden selections without clearing the clipboard
+  useEffect(() => {
+    // temporary navigation failure or cancellation must not erase the cached selection
+    if (!directoryReady) return;
+    setSelection(current => {
+      const retained = retainCurrentSelection(current, entries);
+      return retained.tokens.size === current.tokens.size && retained.anchor === current.anchor ? current : retained;
+    });
+  }, [directoryReady, entries]);
 
   // reverse the active column or start another column ascending
   const setSort = useCallback((column: FileSortColumn) => {
@@ -190,13 +267,13 @@ export function useFilesController(placeId: string | undefined, request: Request
   }, [open, close, show]);
   // refresh the current listing and favorite menu together
   const refresh = useCallback(async (): Promise<boolean> => {
-    const [listed] = await Promise.all([navigate(listing?.path), refreshFavorites()]);
+    const [listed] = await Promise.all([readDirectory(requestedDirectory.current, true), refreshFavorites()]);
     return listed;
-  }, [listing?.path, navigate, refreshFavorites]);
+  }, [readDirectory, refreshFavorites]);
 
   // apply one rendered row selection gesture
   const select = useCallback((entry: FileEntry, gesture: SelectionGesture) => {
-    setSelection(current => selectFileEntry(current, entry, entries, gesture));
+    setSelection(current => selectFileEntry(retainCurrentSelection(current, entries), entry, entries, gesture));
   }, [entries]);
   // prepare a server-owned mutation manifest
   const prepare = useCallback(async (body: PrepareBody): Promise<PreparedOperation | FilesError> => {
@@ -366,5 +443,5 @@ export function useFilesController(placeId: string | undefined, request: Request
     return { code: 'download_status_timeout', message: 'The download started, but its final status is not available yet.' };
   }, [placeId, request]);
 
-  return { placeId, open, show, close, toggle, listing, entries, sort, setSort, loading, error, setError: setNavigationError, navigate, refresh, directoryAt, selection, select, selectedEntries, clipboard: sharedClipboard, copyEntries, clearClipboard, prepare, execute, progress, favorites, addFavorite, removeFavorite, acknowledgeFavorite, prepareUpload, upload, prepareDownload, waitForDownload };
+  return { placeId, open, show, close, toggle, listing: directoryReady ? listing : undefined, location: pathDraft?.value ?? listing?.path ?? '', pathQuery: pathDraft?.query ?? '', pathUnavailable: !directoryReady, editLocation, entries, sort, setSort, loading, error, setError: setNavigationError, navigate, refresh, directoryAt, selection: visibleSelection, select, selectedEntries, clipboard: sharedClipboard, copyEntries, clearClipboard, prepare, execute, progress, favorites, addFavorite, removeFavorite, acknowledgeFavorite, prepareUpload, upload, prepareDownload, waitForDownload };
 }

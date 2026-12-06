@@ -240,7 +240,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const phone = usePhoneLayout();
   const openFolder = useContext(OpenFolderContext);
   const expanded = usePanelExpand('files')?.expanded === true;
-  const [location, setLocation] = useState(controller.listing?.path ?? '');
+  const location = controller.location;
   const [nameDialog, setNameDialog] = useState<NameDialog>();
   const [pending, setPending] = useState<PendingAction>();
   const [decisions, setDecisions] = useState<Record<string, CollisionDecision>>({});
@@ -250,7 +250,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const [favoritesOpen, setFavoritesOpen] = useState(false);
   const [rowMenu, setRowMenu] = useState<EntryMenu>();
   const [contextMenu, setContextMenu] = useState<ContextMenu>();
-  const rowWindow = useFileRowWindow(controller.loading ? 0 : controller.entries.length, JSON.stringify([controller.listing?.path, controller.sort.column, controller.sort.direction, controller.loading]));
+  const rowWindow = useFileRowWindow(controller.loading ? 0 : controller.entries.length, JSON.stringify([controller.listing?.path, controller.sort.column, controller.sort.direction, controller.loading, location]));
   const remainingRows = controller.entries.length - (rowWindow.indices.at(-1) ?? -1) - 1;
   const menuScroll = useRef({ top: 0, left: 0 });
   const uploadInput = useRef<HTMLInputElement | null>(null);
@@ -265,8 +265,10 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   const currentFavorite = currentDirectory?.favorite;
   // retain partial listings while disclosing omitted children
   const inaccessibleEntries = controller.listing === undefined ? 0 : controller.listing.inaccessibleEntries;
-  // avoid claiming a permission-limited folder is empty
-  const emptyMessage = inaccessibleEntries > 0 ? 'No accessible items to show.' : 'This folder is empty.';
+  // distinguish a filtered miss from unavailable or genuinely empty directories
+  const emptyMessage = controller.pathUnavailable ? 'No files to show for this path.'
+    : controller.pathQuery.length > 0 ? 'No matching files or directories'
+    : inaccessibleEntries > 0 ? 'No accessible items to show.' : 'This folder is empty.';
   const feedbackAcknowledgements = feedbackAcknowledgementsFor(onFeedback);
   const feedbackState = feedbackStateFor(onFeedback);
   feedbackState.error = controller.error;
@@ -327,10 +329,8 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
     }
   };
 
-  // synchronize the editable location after every successful canonical listing
-  useEffect(() => { setLocation(controller.listing?.path ?? ''); }, [controller.listing]);
-  // dismiss stale menu scopes after refresh, loading or sort changes
-  useEffect(() => { closeMenus(); }, [closeMenus, controller.listing, controller.loading, controller.sort.column, controller.sort.direction]);
+  // dismiss stale menu scopes before painting a different directory or filter
+  useLayoutEffect(() => { closeMenus(); }, [closeMenus, controller.listing, controller.loading, controller.sort.column, controller.sort.direction, location]);
 
   // dismiss row-owned portals before painting a window without their trigger
   useLayoutEffect(() => {
@@ -706,7 +706,7 @@ export function FilesPanel({ controller, onOpenFile, onPreviewFile, onEditFile, 
   ];
 
   return <section className={`files-pane${expanded ? ' expanded' : ''}`} role="region" aria-label="Files" onAuxClickCapture={event => { /* close on unmodified middle click */ if (event.button === 1) controller.close(); }}>
-    <PanelHeader panelKey="files" label="files" configuredFilesDirectoryToken={currentToken} titleControl={<form className="panel-header-pill files-address-form" onSubmit={submitLocation}><label className="sr-only" htmlFor="files-address">Absolute path</label><input id="files-address" className="files-address" value={location} spellCheck={false} aria-label="Absolute path" disabled={controller.loading} onChange={event => setLocation(event.target.value)} /></form>} actions={headerActions} secondary={secondary} close={{ key: 'close', label: 'Close files', title: 'Close', className: 'files-close', icon: <PanelIcon path={panelIcons.close} />, onSelect: controller.close }} />
+    <PanelHeader panelKey="files" label="files" configuredFilesDirectoryToken={currentToken} titleControl={<form className="panel-header-pill files-address-form" onSubmit={submitLocation}><label className="sr-only" htmlFor="files-address">Absolute path</label><input id="files-address" className="files-address" value={location} spellCheck={false} aria-label="Absolute path" onChange={event => { /* retain typing while directory reads settle */ controller.editLocation(event.target.value); }} /></form>} actions={headerActions} secondary={secondary} close={{ key: 'close', label: 'Close files', title: 'Close', className: 'files-close', icon: <PanelIcon path={panelIcons.close} />, onSelect: controller.close }} />
     <input ref={uploadInput} className="attachment-input" aria-label="Upload files" type="file" multiple onChange={event => { /* permit choosing the same files again */ void chooseUploads(event.target.files); event.target.value = ''; }} />
     <div className="files-content" onContextMenu={openDirectoryContext}>
       {/* announce loading without violating the grid row structure */}
