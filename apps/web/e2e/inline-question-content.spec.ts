@@ -62,6 +62,8 @@ const routeApi = async (page: Page) => {
     if (url.pathname === '/api/server/update-available') return route.fulfill({ json: { available: false } });
     // report a settled settings state
     if (url.pathname === '/api/settings/status') return route.fulfill({ json: { pending: false, targets: [], effective: 'known', restartAvailable: true } });
+    // report no active native validation
+    if (url.pathname === '/api/launch/native-compatibility/status' && route.request().method() === 'GET') return route.fulfill({ json: null });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
 };

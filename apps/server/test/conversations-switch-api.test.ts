@@ -9,6 +9,7 @@ import { stated } from './helpers/agent.js';
 import { testConfig, testWorktree } from './helpers/config.js';
 import type { AgentKind } from '../src/adapters/types.js';
 import { DiscoveryService } from '../src/discovery/service.js';
+import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
 const conversationId = '0198c333-3333-7333-8333-333333333333';
@@ -74,6 +75,7 @@ describe('conversations switch API', () => {
         discovery: discovery as never,
         launch: launch as never,
         launchPollDelay: async () => undefined,
+        nativeCodexRuntime: nativeReadinessFixture(),
       });
       const headers = await authenticatedHeaders(app);
       const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'codex', id: conversationId } });
@@ -413,10 +415,15 @@ describe('conversations switch API', () => {
 
   it('resolves a codex-family row to the Worktree\'s remembered kind, overriding a stale client kind', async () => {
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-family-'));
+    const codexStore = join(root, 'codex');
+    const sessionDirectory = join(codexStore, 'sessions', '2026', '12', '05');
     const owen = testWorktree({ id: 'potato:/wt/owen', projectId: 'potato', label: 'Owen', path: '/wt/owen', identity: '/wt/owen', hostPath: '/host/owen' });
     const cora = testWorktree({ id: 'potato:/wt/cora', projectId: 'potato', label: 'Cora', path: '/wt/cora', identity: '/wt/cora', hostPath: '/host/cora', main: false });
+    const coraConversationId = '0198c333-4444-7444-8444-444444444444';
     const resumes: Array<{ worktreeId: string; kind?: AgentKind }> = [];
     let launchedOn: string | undefined;
+    let nativeReady = false;
     const replacement = (worktreeId: string) => stated({ id: `agent-${worktreeId}`, pane: { paneId: '%2', sessionId: 'socket:$2', socketFingerprint: 'socket' }, home: worktreeId === owen.id ? '/host/owen' : '/host/cora', projectId: 'potato', worktreeId, title: 'Ready' });
     const discovery = {
       target: async () => undefined,
@@ -424,27 +431,40 @@ describe('conversations switch API', () => {
       // the shared Codex reader emits one codex-tagged row per rollout, each under its home directory
       conversations: conversationsIn([
         { kind: 'codex', id: conversationId, name: 'owen chat', lastActiveAt: 300, directory: '/host/owen' },
-        { kind: 'codex', id: conversationId, name: 'cora chat', lastActiveAt: 200, directory: '/host/cora' },
+        { kind: 'codex', id: coraConversationId, name: 'cora chat', lastActiveAt: 200, directory: '/host/cora' },
       ]),
       dashboard: async () => ({ generation: launchedOn === undefined ? 1 : 2, places: [], adapters: {}, agents: launchedOn === undefined ? [] : [replacement(launchedOn)], projects: [] }),
     };
     const launch = { canResumeConversation: () => true, resumeConversation: async (worktreeId: string, _id: string, kind?: AgentKind) => { resumes.push({ worktreeId, kind }); launchedOn = worktreeId; return true; } };
     // Owen last launched OMX; Cora last launched Claude (not codex-family → stays Codex)
     const worktreeStore = { launchProfiles: async () => ({ [owen.id]: 'omx', [cora.id]: 'claude' }) };
-    const app = await buildApp(testConfig({ adapters: { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } } }), { auth: new AuthService(hash, Buffer.alloc(32, 57).toString('base64url')), discovery: discovery as never, launch: launch as never, worktreeStore: worktreeStore as never, launchPollDelay: async () => undefined });
+    await mkdir(sessionDirectory, { recursive: true });
+    await writeFile(join(sessionDirectory, `rollout-owen-${conversationId}.jsonl`), `${JSON.stringify({ type: 'session_meta', payload: { id: conversationId, cwd: '/host/owen', originator: 'codex-tui' } })}\n`);
+    await writeFile(join(sessionDirectory, `rollout-cora-${coraConversationId}.jsonl`), `${JSON.stringify({ type: 'session_meta', payload: { id: coraConversationId, cwd: '/host/cora', originator: 'codex-tui' } })}\n`);
+    const native = { program: '/bin/false', args: [], env: { CODEX_HOME: codexStore }, launchable: true };
+    // refuse the first child replacement, then admit the same exact prepared handoff
+    const nativeCodexRuntime = nativeReadinessFixture(async kind => nativeReady
+      ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' }
+      : { state: 'needs-validation', reason: 'validation_required' });
+    const app = await buildApp(testConfig({ adapters: { codex: native, omx: native, claude: { program: '/bin/false', args: [], env: {}, launchable: true } } }), { auth: new AuthService(hash, Buffer.alloc(32, 57).toString('base64url')), discovery: discovery as never, launch: launch as never, worktreeStore: worktreeStore as never, launchPollDelay: async () => undefined, nativeCodexRuntime });
     try {
       const headers = await authenticatedHeaders(app);
       // the client sends a stale `codex` kind, but Owen last launched OMX, so the server
       // re-resolves the shared rollout to OMX rather than trusting the payload
+      const refused = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(owen.id)}/conversations/switch`, headers, payload: { kind: 'codex', id: conversationId } });
+      expect(refused.statusCode).toBe(409);
+      expect(resumes).toEqual([]);
+      nativeReady = true;
       const toOwen = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(owen.id)}/conversations/switch`, headers, payload: { kind: 'codex', id: conversationId } });
       expect(toOwen.statusCode).toBe(201);
       launchedOn = undefined;
       // the client sends `omx`, but Cora last launched a non-codex kind, so it resumes under Codex
-      const toCora = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'omx', id: conversationId } });
+      const toCora = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'omx', id: coraConversationId } });
       expect(toCora.statusCode).toBe(201);
       expect(resumes).toEqual([{ worktreeId: owen.id, kind: 'omx' }, { worktreeId: cora.id, kind: 'codex' }]);
     } finally {
       await app.close();
+      await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
 

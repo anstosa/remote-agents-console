@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import type { PromptCommand, QuestionField } from '../adapters/types.js';
+import type { NativeQuestionField, PromptCommand, QuestionField } from '../adapters/types.js';
 import type { QuestionAnswer, TurnEvent } from './transport.js';
 import type { PromptLabel } from '../prompts/queue.js';
 
@@ -58,7 +58,7 @@ export type ModelSetting = { model: string; effort?: string };
  * (epoch ms). A `permission` question asks to run a tool, which its first choice grants: only the
  * operator, answering in the console itself, may grant it.
  */
-export type StructuredQuestion = { id: string; text: string; detail?: string; permission?: true; field: QuestionField; expiresAt?: number };
+export type StructuredQuestion = { id: string; text: string; detail?: string; permission?: true; field: QuestionField; expiresAt?: number; nativeFields?: NativeQuestionField[] };
 /**
  * What a protocol client reports: its launch report, a Turn's steps, its transcript, usage and background tasks, the current
  * Conversation and model, the steers still pending (the whole list each time), questions opening and
@@ -127,6 +127,8 @@ export interface StructuredConnection {
    * the operator answers in the console itself, as the client may tell the Agent.
    */
   answer(questionId: string, answer: QuestionAnswer, operator?: boolean): Promise<boolean>;
+  /** Submit one complete native app-server question set; authoritative resolution closes it. */
+  answerNative?(questionId: string, answers: Record<string, string>, operator?: boolean): Promise<boolean>;
   /**
    * Give the Agent the console's MCP endpoint and its token over the protocol itself, to be held
    * by the Agent's process and kept out of its commands (ADR 0018), with what an ordinary Agent is
@@ -154,7 +156,7 @@ export interface LineChannel {
  * Agent's, on every process of it and every reattach to one, and `tools` the console's tools it
  * may use.
  */
-export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools };
+export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
 /**
  * The console's tools an Agent may call, as the console decides them for that Agent: what the
  * Agent is told of them (its own identifiers), the MCP descriptors of those it may call now, and a

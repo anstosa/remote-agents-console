@@ -25,6 +25,7 @@ import { worktreePlace } from '../src/places/places.js';
 import { fileOperations, pathRefusal, sessionPolicy, type SandboxPolicy } from '../src/adapters/pi-sandbox.js';
 import { commandWindows } from '../src/watches/commands.js';
 import { codexAdapter } from '../src/adapters/codex.js';
+import { claudeAdapter } from '../src/adapters/claude.js';
 import { responseUrlEnvironment } from '../src/adapters/response-urls.js';
 import { CodexAccountService } from '../src/accounts/service.js';
 
@@ -40,6 +41,8 @@ const codexMcp = reviewRunsFor('codex').interactive.mcp!;
 // `discoveredWorktrees` provider (its 6th constructor argument), not config.
 const codexProgram = '/usr/local/bin/codex';
 const codex = { adapters: { codex: { program: codexProgram, args: [] as string[], env: {}, launchable: true } }, projects: [] } as never;
+// pane-oriented launch tests use a kind whose managed transport remains tmux
+const tmuxAgent = { adapters: { claude: { program: codexProgram, args: [] as string[], env: {}, launchable: true } }, projects: [] } as never;
 const cora = (over: Partial<Worktree> = {}) => testWorktree({ id: 'cora', projectId: 'proj', label: 'Cora', path: '/worktrees/cora', hostPath: '/home/ubuntu/cora', pinned: false, ...over });
 
 const codexBin = process.env.RAC_CODEX_BIN;
@@ -53,7 +56,14 @@ const adapterFilesDir = process.env.RAC_ADAPTER_FILES_DIR;
 const processHome = process.env.HOME;
 const tempDirs: string[] = [];
 // default external tmux operations to success
-beforeEach(() => { hostPiRuntime.mockReset(); hostPiRuntime.mockReturnValue(undefined); verifyHostPiNode.mockReset(); verifyHostPiNode.mockResolvedValue('b'.repeat(64)); hostHolderRuntime.mockReset(); hostHolderRuntime.mockReturnValue(undefined); verifyHostNode.mockReset(); verifyHostNode.mockResolvedValue('c'.repeat(64)); observerConfiguration.mockReset(); observerConfiguration.mockReturnValue(undefined); run.mockResolvedValue({ code: 0, stdout: '', stderr: '' }); });
+beforeEach(async () => {
+  hostPiRuntime.mockReset(); hostPiRuntime.mockReturnValue(undefined); verifyHostPiNode.mockReset(); verifyHostPiNode.mockResolvedValue('b'.repeat(64)); hostHolderRuntime.mockReset(); hostHolderRuntime.mockReturnValue(undefined); verifyHostNode.mockReset(); verifyHostNode.mockResolvedValue('c'.repeat(64)); observerConfiguration.mockReset(); observerConfiguration.mockReturnValue(undefined); run.mockResolvedValue({ code: 0, stdout: '', stderr: '' });
+  // pane-launch fixtures need a private renderer root for Claude's tmux settings
+  const root = await mkdtemp(join(tmpdir(), 'rac-launch-adapters-'));
+  tempDirs.push(root);
+  process.env.RAC_HOST_REPOSITORY = root;
+  process.env.RAC_ADAPTER_FILES_DIR = join(root, '.data', 'adapters');
+});
 afterEach(async () => {
   run.mockReset();
   // restore process-wide launch overrides
@@ -87,7 +97,7 @@ describe('LaunchService', () => {
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9' : '', stderr: '' }));
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora({ hostPath: '/host/account/repo' });
-    const config = { ...(codex as object), scratchDirectory: '/scratch', projects: [{ id: 'proj', hostPath: '/host/account/repo' }] };
+    const config = { ...(tmuxAgent as object), scratchDirectory: '/scratch', projects: [{ id: 'proj', hostPath: '/host/account/repo' }] };
     const scratch = scope === 'scratch';
     const panes = {
       // expose only the idle shell owned by this launch scope
@@ -103,7 +113,10 @@ describe('LaunchService', () => {
     const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
     const cwd = scratch ? '/scratch' : '/host/account/repo';
     expect(window.slice(0, 8)).toEqual(['-S', '/host-tmux/default', 'new-window', '-d', '-t', '$1', '-c', cwd]);
-    expect(window.at(-1)).toBe(interactiveShellBootstrap(hostCommand(expandHomeCommand(codexProgram, cwd), '/host/account'), '/host/account', '/usr/bin/zsh'));
+    expect(window.at(-1)).toContain('cd --');
+    expect(window.at(-1)).toContain(cwd);
+    expect(window.at(-1)).toContain('&& eval');
+    expect(window.at(-1)).toContain(`${codexProgram} --settings`);
     expect(panes.pastePrompt).not.toHaveBeenCalled();
     expect(panes.enter).not.toHaveBeenCalled();
   });
@@ -120,16 +133,17 @@ describe('LaunchService', () => {
     expect(expandHomeCommand('codex', '/home/ubuntu')).toContain("cd -- '/home/ubuntu' && eval 'codex'");
   });
 
-  // forward only configured Place origins across native launch modes
-  it('passes tunneled response origins to native worktree, review and directory launches', async () => {
+  // forward only configured Place origins across pane launch modes
+  it('passes tunneled response origins to pane worktree, review and directory launches', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const tunnel = 'https://cora.tunnel.test';
     const worktree = cora({ projectUrl: tunnel, projectPort: 4173 });
-    const config = { ...(codex as object), scratchDirectory: '/scratch', projects: [{ id: 'notes', label: 'Notes', path: '/notes', identity: '/notes', mode: 'directory', available: true, projectUrl: 'https://notes.tunnel.test', projectPort: 3000 }] };
+    const config = { adapters: { ...tmuxAgent.adapters, codex: codex.adapters.codex }, defaultAgent: 'claude', scratchDirectory: '/scratch', projects: [{ id: 'notes', label: 'Notes', path: '/notes', identity: '/notes', mode: 'directory', available: true, projectUrl: 'https://notes.tunnel.test', projectPort: 3000 }] };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
     const service = new LaunchService(config as never, { find: async () => [] }, undefined, undefined, store as never, () => [worktree]);
-    const launch = vi.spyOn(codexAdapter, 'launch');
+    const claudeLaunch = vi.spyOn(claudeAdapter, 'launch');
+    const codexLaunch = vi.spyOn(codexAdapter, 'launch');
     let inputs: Array<Parameters<typeof codexAdapter.launch>[0]> = [];
     try {
       await expect(service.launch(worktree.id)).resolves.toBe(true);
@@ -138,51 +152,40 @@ describe('LaunchService', () => {
       await expect(service.launchReviewRun(worktree.id, 'codex', { runId: 'review-123', label: 'Review', extraArgs: reviewRunArgs('codex', {}), replacedFlags: reviewReplacedFlags('codex', {}) })).resolves.toBe(true);
       await expect(service.launchProjectDirectory('notes')).resolves.toBe(true);
       await expect(service.launchHome()).resolves.toBe(true);
-      inputs = launch.mock.calls.map(([input]) => input);
+      inputs = [...claudeLaunch.mock.calls, ...codexLaunch.mock.calls].map(([input]) => input);
     } finally {
-      launch.mockRestore();
+      claudeLaunch.mockRestore();
+      codexLaunch.mockRestore();
     }
 
     expect(inputs.map(input => [input.mode, input.responseOrigin])).toEqual([
       ['fresh', tunnel],
       ['continue', tunnel],
       ['resume', tunnel],
-      ['fresh', tunnel],
       ['fresh', 'https://notes.tunnel.test'],
-      ['fresh', undefined]
+      ['fresh', undefined],
+      ['fresh', tunnel]
     ]);
     const commands = run.mock.calls.filter(call => (call[1] as string[]).includes('new-session')).map(call => (call[1] as string[]).at(-1)!);
-    expect(commands.filter(command => command.includes('hooks.SessionStart=') && command.includes('hooks.SubagentStart=')).length).toBe(5);
+    expect(commands).toHaveLength(6);
   });
 
-  // add persistent context after native model and security compilation
-  it('keeps operator instructions and prepared Codex choices beside the response URL hooks', async () => {
-    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
-    run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9' : '', stderr: '' }));
-    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
+  // managed Codex choices cross only the structured launch boundary
+  it('delegates prepared Codex choices without opening a terminal pane', async () => {
     const worktree = cora({ projectUrl: 'https://cora.tunnel.test', projectPort: 4173 });
-    const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const config = { adapters: { codex: { program: codexProgram, args: ['-c', 'model_instructions_file="/safe/operator.md"', '--search'], env: { KEEP: '1' }, setup: 'echo ready', launchable: true } }, projects: [] };
     const prepared = { kind: 'codex' as const, model: { model: 'gpt-6.1', effort: 'high' }, security: { filesystem: 'read-only', approvals: 'on-request', bypass: 'inherit' }, optionsRevision: 'prepared' };
-    const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const launchStructured = vi.fn(async () => true);
+    const service = new LaunchService(config as never, undefined, undefined, undefined, undefined, () => [worktree], undefined, undefined, undefined, launchStructured);
 
     await expect(service.launch(worktree.id, 'codex', prepared.model, false, undefined, prepared)).resolves.toBe(true);
 
-    const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
-    const command = window.at(-1)!;
-    expect(command).toContain('model_instructions_file="/safe/operator.md"');
-    expect(command).toContain('--model gpt-6.1');
-    expect(command).toContain('--sandbox read-only --ask-for-approval on-request');
-    expect(command).toContain('hooks.SessionStart=');
-    expect(command).toContain('hooks.SubagentStart=');
-    expect(command).toContain('RAC_RESPONSE_URL_INSTRUCTIONS=');
-    expect(command).toContain('KEEP=1');
-    expect(command).toContain('eval');
+    expect(launchStructured).toHaveBeenCalledWith(expect.objectContaining({ id: worktree.id, responseOrigin: 'https://cora.tunnel.test' }), 'codex', { model: prepared.model, sandboxed: false, security: prepared.security, nativeDefaultValidated: true });
+    expect(run).not.toHaveBeenCalled();
   });
 
   // reserve current context without changing ordinary operator environment precedence
   it.each([
-    ['codex', 'https://cora.tunnel.test'],
     ['claude', 'https://cora.tunnel.test'],
     ['claude', undefined]
   ] as const)('owns workspace URL environment for %s at %s', async (kind, origin) => {
@@ -213,31 +216,31 @@ describe('LaunchService', () => {
     expect(composeCommand('codex', ['a b', "x'y", '$(whoami)'])).toBe("codex 'a b' 'x'\\''y' '$(whoami)'");
   });
 
-  it('continues a worktree with codex resume --last instead of a shell alias', async () => {
+  it('continues a pane Agent with its Adapter arguments instead of a shell alias', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9' : '', stderr: '' }));
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect(service.resume(worktree.id)).resolves.toBe(true);
 
     const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
-    expect(window.at(-1)).toContain(`${codexProgram} resume --last`);
+    expect(window.at(-1)).toContain(`${codexProgram} --continue --settings`);
     expect(panes.pastePrompt).not.toHaveBeenCalled();
     expect(panes.enter).not.toHaveBeenCalled();
   });
 
-  it('resumes an exact conversation with codex resume <id> through its Adapter', async () => {
+  it('resumes an exact pane conversation through its Adapter', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9' : '', stderr: '' }));
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
-    // any launchable codex worktree can resume through its Adapter; a template is no longer configured
+    // any launchable pane Agent can resume through its Adapter
     expect(service.canResumeConversation(worktree.id)).toBe(true);
     expect(service.canResumeConversation('absent')).toBe(false);
     await expect(service.resumeConversation(worktree.id, '0198c333-3333-7333-8333-333333333333')).resolves.toBe(true);
@@ -245,7 +248,7 @@ describe('LaunchService', () => {
     await expect(service.resumeConversation(worktree.id, 'bad; rm -rf /')).resolves.toBe(false);
 
     const windows = run.mock.calls.filter(call => (call[1] as string[]).includes('new-window'));
-    expect((windows[0]?.[1] as string[]).at(-1)).toContain(`${codexProgram} resume 0198c333-3333-7333-8333-333333333333`);
+    expect((windows[0]?.[1] as string[]).at(-1)).toContain(`${codexProgram} --resume 0198c333-3333-7333-8333-333333333333 --settings`);
     expect(windows).toHaveLength(1);
     expect(panes.pastePrompt).not.toHaveBeenCalled();
     expect(panes.enter).not.toHaveBeenCalled();
@@ -265,8 +268,8 @@ describe('LaunchService', () => {
       if (replaceOnCreate && args.includes(command)) currentSocket = { ...socket, fingerprint: 'replacement-socket', inode: 3 };
       return { code: 0, stdout: args.includes(command) ? '%9' : '', stderr: '' };
     });
-    const service = new LaunchService(codex, { find: async () => [currentSocket] }, panes as never);
-    const choice = { kind: 'codex', security: {}, optionsRevision: 'prepared' } as const;
+    const service = new LaunchService(tmuxAgent, { find: async () => [currentSocket] }, panes as never);
+    const choice = { kind: 'claude', security: {}, optionsRevision: 'prepared' } as const;
     const conversation = '0198c333-3333-7333-8333-333333333333';
     const closeSource = vi.fn(async () => true);
 
@@ -277,7 +280,7 @@ describe('LaunchService', () => {
     expect(closeSource).toHaveBeenCalledOnce();
     const created = run.mock.calls.find(([, args]) => (args as string[]).includes(command))?.[1] as string[];
     expect(created).toEqual(expect.arrayContaining(['-c', place.home]));
-    expect(created.at(-1)).toContain(`${codexProgram} resume ${conversation}`);
+    expect(created.at(-1)).toContain(`${codexProgram} --resume ${conversation} --settings`);
     expect(created.at(-1)).not.toContain('--last');
 
     // reused session ids on another server cannot produce a joined-place receipt
@@ -300,8 +303,8 @@ describe('LaunchService', () => {
       if (hold && args.includes('new-session')) { opened.resolve(); await release.promise; }
       return { code: 0, stdout: args.includes('new-session') ? '%9' : '', stderr: '' };
     });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} } as never);
-    const choice = { kind: 'codex', security: {}, optionsRevision: 'prepared' } as const;
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} } as never);
+    const choice = { kind: 'claude', security: {}, optionsRevision: 'prepared' } as const;
     const close = vi.fn(async () => true);
     const conversation = '0198c333-3333-7333-8333-333333333333';
     const launching = service.launchAt(place);
@@ -320,8 +323,8 @@ describe('LaunchService', () => {
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'kill-pane', '-t', '%9']);
   });
 
-  // selecting old history never restores the account that originally created it
-  it('resumes a saved conversation with the currently selected Codex credentials', async () => {
+  // selecting old history delegates the exact thread without restoring its original account
+  it('delegates a saved Codex conversation while preserving the selected credentials', async () => {
     const home = await mkdtemp(join(tmpdir(), 'rac-current-resume-account-'));
     tempDirs.push(home);
     const sourceAuth = JSON.stringify({ OPENAI_API_KEY: 'synthetic-original-account' });
@@ -331,23 +334,16 @@ describe('LaunchService', () => {
     await writeFile(join(home, 'accounts', 'account-2.auth.json'), currentAuth);
     const accounts = new CodexAccountService({ codexHome: home });
     await accounts.switchAccount('account-2');
-    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
-    // observe the real composed command without starting an external CLI
-    run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9' : '', stderr: '' }));
-    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
-    const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }] };
     const config = { adapters: { codex: { program: codexProgram, args: [], env: { CODEX_HOME: home }, launchable: true } }, projects: [] };
-    const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const launchStructured = vi.fn(async () => true);
+    const service = new LaunchService(config as never, undefined, undefined, undefined, undefined, () => [worktree], undefined, undefined, undefined, launchStructured);
     const id = '0198c333-3333-7333-8333-333333333333';
 
     await expect(service.resumeConversation(worktree.id, id, 'codex')).resolves.toBe(true);
 
-    // the selected history changes only the resume argument, never the active auth file
-    const command = (run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[]).at(-1)!;
-    expect(command).toContain(`${codexProgram} resume ${id}`);
-    expect(command).toContain(`CODEX_HOME=${home}`);
-    expect(command).not.toContain('account-1.auth.json');
+    expect(launchStructured).toHaveBeenCalledWith(expect.objectContaining({ id: worktree.id }), 'codex', { resume: id, sandboxed: false });
+    expect(run).not.toHaveBeenCalled();
     expect(await readFile(join(home, 'auth.json'), 'utf8')).toBe(currentAuth);
     expect(await readFile(join(home, 'accounts', 'account-1.auth.json'), 'utf8')).toBe(sourceAuth);
   });
@@ -379,7 +375,7 @@ describe('LaunchService', () => {
   it('marks home-launched agents as Scratch without replacing their tmux title', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
-    const service = new LaunchService(codex, { find: async () => [] });
+    const service = new LaunchService(tmuxAgent, { find: async () => [] });
 
     await expect(service.launchHome()).resolves.toBe(true);
 
@@ -391,9 +387,6 @@ describe('LaunchService', () => {
 
   // honor an explicit alternative without making it the next Scratch default
   it('launches the favorite in Scratch after an explicit alternative', async () => {
-    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
-    // capture the bootstrap for each fresh Scratch session
-    run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const config = {
       scratchDirectory: '/srv/scratch', projects: [], defaultAgent: 'omx',
       adapters: {
@@ -404,16 +397,16 @@ describe('LaunchService', () => {
     const stored = { scratch: 'codex' };
     // simulate legacy history without writing to disk
     const rememberLaunchProfile = vi.fn(async () => {});
+    const launchStructured = vi.fn(async () => true);
     const service = new LaunchService(config as never, { find: async () => [] }, undefined, undefined, {
       launchProfiles: async () => stored, rememberLaunchProfile
-    } as never);
+    } as never, undefined, undefined, undefined, undefined, launchStructured);
 
     await expect(service.launchHome('codex')).resolves.toBe(true);
     await expect(service.launchHome()).resolves.toBe(true);
 
-    const launches = run.mock.calls.map(([, args]) => args as string[]).filter(args => args.includes('new-session'));
-    expect(launches[0]?.at(-1)).toContain(codexProgram);
-    expect(launches[1]?.at(-1)).toContain('/abs/omx --direct');
+    expect(launchStructured.mock.calls.map(([, kind]) => kind)).toEqual(['codex', 'omx']);
+    expect(run).not.toHaveBeenCalled();
     expect(rememberLaunchProfile).not.toHaveBeenCalled();
   });
 
@@ -421,21 +414,21 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const rememberLaunchProfile = vi.fn(async () => {});
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, { launchProfiles: async () => ({}), rememberLaunchProfile } as never);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, { launchProfiles: async () => ({}), rememberLaunchProfile } as never);
 
     await expect(service.launchAt({ id: 'scratch:/srv/tools', kind: 'scratch', projectId: 'scratch', label: 'tools', home: '/srv/tools', adhoc: true })).resolves.toBe(true);
 
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', expect.arrayContaining(['new-session', '-c', '/srv/tools']));
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'set-option', '-t', '%5', '@rac_place', 'scratch:/srv/tools']);
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'set-option', '-p', '-t', '%5', '@rac_display_label', 'tools']);
-    expect(rememberLaunchProfile).toHaveBeenCalledWith('scratch:/srv/tools', 'codex');
+    expect(rememberLaunchProfile).toHaveBeenCalledWith('scratch:/srv/tools', 'claude');
   });
 
   it('launches a scratch agent in the configured scratchDirectory while HOME stays the account home', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockResolvedValue({ code: 0, stdout: '', stderr: '' });
     // a project hostPath makes the account home distinct from the scratch directory
-    const config = { adapters: { codex: { program: codexProgram, args: [], env: {}, launchable: true } }, scratchDirectory: '/srv/scratch', projects: [{ hostPath: '/host/home/code' }] };
+    const config = { ...tmuxAgent, scratchDirectory: '/srv/scratch', projects: [{ hostPath: '/host/home/code' }] };
     const service = new LaunchService(config as never);
 
     await expect(service.launchHome()).resolves.toBe(true);
@@ -475,7 +468,7 @@ describe('LaunchService', () => {
     run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const remembered: Array<[string, string]> = [];
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async (key: string, kind: string) => { remembered.push([key, kind]); } };
-    const config = { adapters: { codex: { program: codexProgram, args: [], env: {}, launchable: true } }, projects: [{ id: 'notes', label: 'Notes', path: '/home/me/notes', identity: '/home/me/notes', mode: 'directory', available: true }] };
+    const config = { ...tmuxAgent, projects: [{ id: 'notes', label: 'Notes', path: '/home/me/notes', identity: '/home/me/notes', mode: 'directory', available: true }] };
     const service = new LaunchService(config as never, { find: async () => [] }, undefined, undefined, store as never);
 
     await expect(service.launchProjectDirectory('notes')).resolves.toBe(true);
@@ -485,14 +478,14 @@ describe('LaunchService', () => {
     // the new pane is labeled with the Project so its tab reads as the Project
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'set-option', '-p', '-t', '%5', '@rac_display_label', 'Notes']);
     // the resolved kind is remembered under the Project scope, seeding the next launch
-    expect(remembered).toEqual([['notes', 'codex']]);
+    expect(remembered).toEqual([['notes', 'claude']]);
   });
 
   it('launches a directory Project at its host-visible path under the Docker bridge', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockResolvedValue({ code: 0, stdout: '', stderr: '' });
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
-    const config = { adapters: { codex: { program: codexProgram, args: [], env: {}, launchable: true } }, projects: [{ id: 'notes', label: 'Notes', path: '/container/notes', hostPath: '/host/notes', identity: '/container/notes', mode: 'directory', available: true }] };
+    const config = { ...tmuxAgent, projects: [{ id: 'notes', label: 'Notes', path: '/container/notes', hostPath: '/host/notes', identity: '/container/notes', mode: 'directory', available: true }] };
     const service = new LaunchService(config as never, undefined, undefined, undefined, store as never);
 
     await expect(service.launchProjectDirectory('notes')).resolves.toBe(true);
@@ -639,7 +632,7 @@ describe('LaunchService', () => {
     delete process.env.RAC_HOST_INTERACTIVE_SHELL;
     run.mockResolvedValue({ code: 0, stdout: '', stderr: '' });
     const worktree = cora();
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch('cora')).resolves.toBe(true);
     const freshSession = run.mock.calls.find(call => (call[1] as string[]).includes('new-session'))?.[1] as string[];
@@ -654,7 +647,7 @@ describe('LaunchService', () => {
     await expect(service.resume('cora')).resolves.toBe(true);
     const continueSession = run.mock.calls.find(call => (call[1] as string[]).includes('new-session'))?.[1] as string[];
     // continue appends the Adapter's args to the same program
-    expect(continueSession.at(-1)).toContain('codex resume --last');
+    expect(continueSession.at(-1)).toContain(`${codexProgram} --continue --settings`);
   });
 
   // nested checkouts still use the authenticated host account
@@ -666,7 +659,7 @@ describe('LaunchService', () => {
       path: '/worktrees/cora/.omx/team/example/worktrees/worker-1',
       hostPath: '/home/ubuntu/cora/.omx/team/example/worktrees/worker-1'
     });
-    const config = { ...codex, projects: [{ id: 'other', hostPath: '/home/other/repo' }, { id: 'proj', hostPath: '/home/ubuntu/cora' }] };
+    const config = { ...tmuxAgent, projects: [{ id: 'other', hostPath: '/home/other/repo' }, { id: 'proj', hostPath: '/home/ubuntu/cora' }] };
     const service = new LaunchService(config, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(true);
@@ -682,7 +675,7 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const worktree = cora();
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
     const launchWorktree = (input: { mode: 'fresh'; sandboxed?: boolean }) => (service as unknown as { launchWorktree(id: string, input: unknown): Promise<boolean> }).launchWorktree('cora', input);
 
     await expect(launchWorktree({ mode: 'fresh', sandboxed: true })).resolves.toBe(true);
@@ -698,9 +691,9 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const store = { rememberLaunchProfile: vi.fn(async () => {}), launchProfile: async () => undefined };
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, store as never, () => [cora()]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, store as never, () => [cora()]);
 
-    await expect(service.launch('cora', 'codex', undefined, false, 'conductor-1')).resolves.toBe(true);
+    await expect(service.launch('cora', 'claude', undefined, false, 'conductor-1')).resolves.toBe(true);
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'set-option', '-p', '-t', '%7', '@rac_spawned_by', 'conductor-1']);
     expect(run).not.toHaveBeenCalledWith('/usr/bin/tmux', expect.arrayContaining(['@rac_sandboxed']));
     expect(store.rememberLaunchProfile).not.toHaveBeenCalled();
@@ -710,11 +703,11 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: vi.fn(async () => {}) };
-    const config = { adapters: { codex: { program: codexProgram, args: [], env: {}, launchable: true } }, projects: [{ id: 'notes', label: 'Notes', path: '/home/me/notes', identity: '/home/me/notes', mode: 'directory', available: true }] };
+    const config = { ...tmuxAgent, projects: [{ id: 'notes', label: 'Notes', path: '/home/me/notes', identity: '/home/me/notes', mode: 'directory', available: true }] };
     const service = new LaunchService(config as never, { find: async () => [] }, undefined, undefined, store as never);
     const place = await service.directoryPlace('notes');
 
-    await expect(service.launchAt(place!, 'codex', undefined, false, undefined, 'conductor-1')).resolves.toBe(true);
+    await expect(service.launchAt(place!, 'claude', undefined, false, undefined, 'conductor-1')).resolves.toBe(true);
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', ['-S', '/host-tmux/default', 'set-option', '-p', '-t', '%5', '@rac_spawned_by', 'conductor-1']);
     expect(store.rememberLaunchProfile).not.toHaveBeenCalled();
   });
@@ -725,7 +718,7 @@ describe('LaunchService', () => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect((service as unknown as { launchWorktree(id: string, input: unknown): Promise<boolean> }).launchWorktree('cora', { mode: 'fresh', sandboxed: true })).resolves.toBe(true);
     // the fresh window carries the launch marker while the old shell stays untouched
@@ -742,7 +735,7 @@ describe('LaunchService', () => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }] };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(false);
 
@@ -762,7 +755,7 @@ describe('LaunchService', () => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }] };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
     const error = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     let launched = true;
     let diagnostic = '';
@@ -787,7 +780,7 @@ describe('LaunchService', () => {
     // fail only the required place mark after creation
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: args.includes('@rac_place') ? 1 : 0, stdout: args.includes('new-session') ? '%7' : '', stderr: '' }));
     const worktree = cora();
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(false);
 
@@ -798,7 +791,7 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const worktree = cora({ id: 'ferry-fyi', label: 'Ferry FYI', path: '/worktrees/ferry.fyi', hostPath: '/home/ubuntu/ferry.fyi' });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(true);
 
@@ -817,7 +810,7 @@ describe('LaunchService', () => {
       stderr: ''
     }));
     const worktree = cora({ id: 'owen', label: 'Owen', path: '/worktrees/owen', hostPath: '/home/ubuntu/owen', pinned: true });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(true);
 
@@ -829,7 +822,7 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const worktree = cora({ id: 'owen', label: 'Owen', path: '/worktrees/owen', hostPath: '/home/ubuntu/owen' });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
 
@@ -850,7 +843,7 @@ describe('LaunchService', () => {
       path: '/worktrees/cora/.omx/team/example/worktrees/worker-1',
       hostPath: '/home/ubuntu/cora/.omx/team/example/worktrees/worker-1'
     });
-    const config = { ...codex, projects: [{ id: 'other', hostPath: '/home/other/repo' }, { id: 'proj', hostPath: '/home/ubuntu/cora' }] };
+    const config = { ...tmuxAgent, projects: [{ id: 'other', hostPath: '/home/other/repo' }, { id: 'proj', hostPath: '/home/ubuntu/cora' }] };
     const service = new LaunchService(config, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
@@ -865,7 +858,7 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => args.includes('list-sessions') ? { code: 0, stdout: 'owen\nother\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
     const worktree = cora({ id: 'owen2', label: 'Owen', path: '/worktrees/owen', hostPath: '/home/ubuntu/owen' });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
 
@@ -877,7 +870,7 @@ describe('LaunchService', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => args.includes('list-sessions') ? { code: 0, stdout: 'owen\nowen-2\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
     const worktree = cora({ id: 'owen3', label: 'Owen', path: '/worktrees/owen', hostPath: '/home/ubuntu/owen' });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
 
@@ -889,7 +882,7 @@ describe('LaunchService', () => {
     delete process.env.RAC_HOST_TMUX_DIR;
     run.mockImplementation(async (_binary: string, args: string[]) => args.includes('list-sessions') ? { code: 0, stdout: '', stderr: '' } : { code: 0, stdout: '', stderr: '' });
     const worktree = testWorktree({ id: 'owen', projectId: 'proj', path: '/worktrees/owen', identity: '/worktrees/owen', main: false });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
 
@@ -902,7 +895,7 @@ describe('LaunchService', () => {
     delete process.env.RAC_HOST_TMUX_DIR;
     run.mockImplementation(async () => ({ code: 0, stdout: '', stderr: '' }));
     const worktree = testWorktree({ id: 'owen', projectId: 'proj', path: '/worktrees/owen', identity: '/worktrees/owen', main: false });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await service.setPaneTheme('latte');
     await expect(service.startWorktreeShell(worktree)).resolves.toBe(true);
@@ -919,7 +912,7 @@ describe('LaunchService', () => {
     // default socket; the runner path must step around it, not collide on new-session
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('list-sessions') ? 'owen\n' : args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const worktree = testWorktree({ id: 'owen', projectId: 'proj', path: '/worktrees/owen', identity: '/worktrees/owen', main: false });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), undefined, root);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), undefined, root);
 
     await expect(service.launch(worktree.id)).resolves.toBe(true);
 
@@ -974,7 +967,7 @@ describe('LaunchService', () => {
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: '/home/ubuntu/alex/src', command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     // the subdirectory shares the worktree's toplevel, so it belongs to the worktree
     const paneRoot = async (path: string) => path === '/home/ubuntu/alex/src' ? '/home/ubuntu/alex' : path;
-    const service = new LaunchService(codex, finder, panes as never, paneRoot, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, finder, panes as never, paneRoot, undefined, () => [worktree]);
 
     await expect(service.launch('alex')).resolves.toBe(true);
     const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
@@ -991,7 +984,7 @@ describe('LaunchService', () => {
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: '/home/ubuntu/alex/.claude/worktrees/3', command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(), enter: vi.fn() };
     // the nested checkout is its own git worktree — its toplevel is itself, not alex
     const paneRoot = async (path: string) => path;
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, paneRoot, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, paneRoot, undefined, () => [worktree]);
 
     await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1016,7 +1009,7 @@ describe('LaunchService', () => {
       pastePrompt: vi.fn(async () => true),
       enter: vi.fn(async () => true)
     };
-    const service = new LaunchService(codex, finder, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, finder, panes as never, undefined, undefined, () => [worktree]);
 
     const launch = service.launch('alex');
     // both scans must start before the slow first socket resolves (20ms); a sequential scan would leave 'second' unstarted
@@ -1039,7 +1032,7 @@ describe('LaunchService', () => {
       enter: vi.fn(),
       close: vi.fn()
     };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['socket\0%4']));
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['socket\0%4']));
 
     await expect(service.launch('owen')).resolves.toBe(true);
 
@@ -1063,7 +1056,7 @@ describe('LaunchService', () => {
     run.mockImplementation(async (_binary: string, args: string[]) => args.includes('new-window') ? { code: 1, stdout: '', stderr: 'failed' } : { code: 0, stdout: '', stderr: '' });
     // silence the expected launch diagnostics
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
     try {
       await expect(service.launch(worktree.id)).resolves.toBe(false);
       expect(error).toHaveBeenCalledWith(expect.stringContaining("tmux new-window in '$1' failed (code 1): failed"));
@@ -1083,7 +1076,7 @@ describe('LaunchService', () => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora({ id: 'bash-project', label: 'Bash project', path: '/worktrees/bash-project', hostPath: '/home/operator/bash-project' });
     const panes = { listPanes: async () => [{ paneId: '%7', sessionId: '$7', pid: 456, path: worktree.hostPath!, command: 'bash', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id)).resolves.toBe(true);
 
@@ -1104,7 +1097,7 @@ describe('LaunchService', () => {
       pastePrompt: vi.fn(),
       enter: vi.fn()
     };
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect(service.launch('owen')).resolves.toBe(true);
 
@@ -1126,7 +1119,7 @@ describe('LaunchService', () => {
       enter: vi.fn()
     };
     // expose the configured worktree
-    const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
     await expect(service.resume(worktree.id)).resolves.toBe(true);
 
@@ -1162,18 +1155,20 @@ describe('LaunchService', () => {
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const remembered: Array<[string, string]> = [];
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async (key: string, kind: string) => { remembered.push([key, kind]); } };
-    const config = { adapters: { codex: { program: '/usr/local/bin/codex', args: ['--search'], env: { RAC_X: '1' }, launchable: true } }, projects: [] };
+    const config = { adapters: { claude: { program: '/usr/local/bin/codex', args: ['--search'], env: { RAC_X: '1' }, launchable: true } }, projects: [] };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree]);
 
     await expect(service.launch('cora')).resolves.toBe(true);
 
     // fresh launch: no adapter mode args, operator's --search appended, env prefixed
     const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
-    expect(window.at(-1)).toContain('RAC_X=1 /usr/local/bin/codex --search');
+    expect(window.at(-1)).toContain('RAC_X=1');
+    expect(window.at(-1)).toContain('/usr/local/bin/codex --settings');
+    expect(window.at(-1)).toContain('--search');
     expect(panes.pastePrompt).not.toHaveBeenCalled();
     expect(panes.enter).not.toHaveBeenCalled();
     // the resolved kind is recorded for this Worktree and its Project
-    expect(remembered).toEqual([['cora', 'codex'], ['proj', 'codex']]);
+    expect(remembered).toEqual([['cora', 'claude'], ['proj', 'claude']]);
   });
 
   it('runs a configured setup command before the program in the launched pane', async () => {
@@ -1183,48 +1178,52 @@ describe('LaunchService', () => {
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
-    const config = { adapters: { codex: { program: '/usr/local/bin/codex', args: [], env: {}, launchable: true, setup: 'rm -f .omx/state/session.json' } }, projects: [] };
+    const config = { adapters: { claude: { program: '/usr/local/bin/codex', args: [], env: {}, launchable: true, setup: 'rm -f .omx/state/session.json' } }, projects: [] };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree]);
 
     await expect(service.launch('cora')).resolves.toBe(true);
 
     // the setup runs first in the same pane; its non-zero exit would stop the program
     const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
-    const command = "eval 'rm -f .omx/state/session.json' && /usr/local/bin/codex";
-    const home = process.env.HOME ?? '/';
-    expect(window.at(-1)).toBe(interactiveShellBootstrap(hostCommand(expandHomeCommand(command, worktree.hostPath!), home), home, '/usr/bin/zsh'));
+    const command = window.at(-1)!;
+    expect(command).toContain('rm -f .omx/state/session.json');
+    expect(command).toContain('/usr/local/bin/codex --settings');
+    expect(command.indexOf('rm -f .omx/state/session.json')).toBeLessThan(command.indexOf('/usr/local/bin/codex --settings'));
     expect(panes.pastePrompt).not.toHaveBeenCalled();
     expect(panes.enter).not.toHaveBeenCalled();
   });
 
-  it('composes an OMX launch from adapters.omx: the setup, then the program with --direct and the mode arguments', async () => {
-    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
-    run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? `%${run.mock.calls.filter(call => (call[1] as string[]).includes('new-window')).length + 9}` : '', stderr: '' }));
-    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
+  it('delegates OMX fresh and resume launches without opening a terminal pane', async () => {
     const worktree = cora();
-    const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
-    // the OMX-on-ZFS configuration: plain Codex stays on adapters.codex, OMX carries the pointer cleanup
     const config = { adapters: { codex: { program: '/usr/local/bin/codex', args: [], env: {}, launchable: true }, omx: { program: '/abs/omx', args: [], env: {}, launchable: true, setup: 'rm -f .omx/state/session.json' } }, projects: [] };
-    const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree]);
+    const launchStructured = vi.fn(async () => true);
+    const service = new LaunchService(config as never, undefined, undefined, undefined, store as never, () => [worktree], undefined, undefined, undefined, launchStructured);
+    const conversation = '0198c333-3333-7333-8333-333333333333';
 
-    // with both configured and nothing remembered, Codex stays the default: OMX must be asked for
-    await expect(service.resolveLaunchKind('cora')).resolves.toBe('codex');
     await expect(service.launch('cora', 'omx')).resolves.toBe(true);
     await expect(service.resume('cora', 'omx')).resolves.toBe(true);
-    await expect(service.resumeConversation('cora', '0198c333-3333-7333-8333-333333333333', 'omx')).resolves.toBe(true);
+    await expect(service.resumeConversation('cora', conversation, 'omx')).resolves.toBe(true);
 
-    const bootstraps = run.mock.calls.filter(call => (call[1] as string[]).includes('new-window')).map(call => (call[1] as string[]).at(-1));
-    // build the exact host bootstrap
-    const home = process.env.HOME ?? '/';
-    const bootstrap = (command: string) => interactiveShellBootstrap(hostCommand(expandHomeCommand(command, worktree.hostPath!), home), home, '/usr/bin/zsh');
-    expect(bootstraps).toEqual([
-      bootstrap("eval 'rm -f .omx/state/session.json' && /abs/omx --direct"),
-      bootstrap("eval 'rm -f .omx/state/session.json' && /abs/omx --direct resume --last"),
-      bootstrap("eval 'rm -f .omx/state/session.json' && /abs/omx --direct resume 0198c333-3333-7333-8333-333333333333")
+    expect(launchStructured.mock.calls.map(([, kind, options]) => [kind, options])).toEqual([
+      ['omx', { sandboxed: false }],
+      ['omx', { continue: true, sandboxed: false }],
+      ['omx', { resume: conversation, sandboxed: false }]
     ]);
-    expect(panes.pastePrompt).not.toHaveBeenCalled();
-    expect(panes.enter).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+  });
+
+  // a refused holder admission is terminal; managed kinds never retry through tmux
+  it.each(['codex', 'omx'] as const)('refuses a %s launch when structured admission rejects it without falling back to a terminal pane', async kind => {
+    const worktree = cora();
+    const config = { adapters: { codex: { program: '/usr/local/bin/codex', args: [], env: {}, launchable: true }, omx: { program: '/abs/omx', args: [], env: {}, launchable: true } }, projects: [] };
+    const launchStructured = vi.fn(async () => false);
+    const service = new LaunchService(config as never, undefined, undefined, undefined, undefined, () => [worktree], undefined, undefined, undefined, launchStructured);
+
+    await expect(service.launch(worktree.id, kind)).resolves.toBe(false);
+
+    expect(launchStructured).toHaveBeenCalledWith(expect.objectContaining({ id: worktree.id }), kind, { sandboxed: false });
+    expect(run).not.toHaveBeenCalled();
   });
 
   it('refuses a requested kind that is not configured or launchable', async () => {
@@ -1260,7 +1259,7 @@ describe('LaunchService', () => {
       run.mockResolvedValue({ code: 0, stdout: '%9', stderr: '' });
       const socket: SocketRef = { fingerprint: 'sock', path: '/tmp/tmux/default', device: 1, inode: 1 };
       const worktree = alex();
-      const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$1' } : undefined));
+      const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$1' } : undefined));
 
       await expect(service.createConsoleShell(worktreePlace(worktree), 'build')).resolves.toBe('%9');
 
@@ -1274,7 +1273,7 @@ describe('LaunchService', () => {
       run.mockResolvedValue({ code: 0, stdout: '%9', stderr: '' });
       const socket: SocketRef = { fingerprint: 'sock', path: '/tmp/tmux/default', device: 1, inode: 1 };
       const worktree = alex();
-      const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$1' } : undefined));
+      const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$1' } : undefined));
 
       await expect(service.createConsoleShell(worktreePlace(worktree), 'nvim', '/usr/bin/nvim')).resolves.toBe('%9');
 
@@ -1294,7 +1293,7 @@ describe('LaunchService', () => {
       run.mockImplementation(async (_bin: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
       const socket: SocketRef = { fingerprint: 'sock', path: '/tmp/tmux/default', device: 1, inode: 1 };
       const worktree = alex();
-      const service = new LaunchService(codex, { find: async () => [socket] }, undefined, undefined, undefined, () => [worktree]);
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, undefined, undefined, undefined, () => [worktree]);
 
       await expect(service.createConsoleShell(worktreePlace(worktree), '')).resolves.toBe('%5');
 
@@ -1311,7 +1310,7 @@ describe('LaunchService', () => {
       const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
       const worktree = alex();
       const panes = { listPanes: async () => [shellPane({ role: 'shell' }, socket)], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
       await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1328,7 +1327,7 @@ describe('LaunchService', () => {
       const worktree = alex();
       // the live Agent's session has placement priority
       const panes = { listPanes: async () => [shellPane({ command: 'codex' }, socket)], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$3' } : undefined));
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(), async placeId => (placeId === 'alex' ? { socket, session: '$3' } : undefined));
 
       await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1345,7 +1344,7 @@ describe('LaunchService', () => {
       const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
       const worktree = alex();
       const panes = { listPanes: async () => [shellPane({ role: 'process' }, socket)], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
       await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1360,7 +1359,7 @@ describe('LaunchService', () => {
       const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
       const worktree = alex();
       const panes = { listPanes: async () => [shellPane({ sessionId: '$4', role: 'process' }, socket)], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
       await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1376,7 +1375,7 @@ describe('LaunchService', () => {
       const worktree = alex();
       // the browser-open shell remains untouched
       const panes = { listPanes: async () => [shellPane({}, socket)], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['sock\0%1']));
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['sock\0%1']));
 
       await expect(service.launch('alex')).resolves.toBe(true);
 
@@ -1399,7 +1398,7 @@ describe('LaunchService', () => {
         ],
         close: async (_socket: SocketRef, pane: string) => { closed.push(pane); return true; }
       };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['sock\0%3']));
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree], () => new Set(['sock\0%3']));
 
       await service.killWorktreeShells(worktree);
 
@@ -1418,7 +1417,7 @@ describe('LaunchService', () => {
         shellPane({ paneId: '%4', role: 'shell', path: '/home/ubuntu/other' }, socket),       // Alex's own, cd'd into another Worktree
         shellPane({ paneId: '%5', sessionId: '$3', role: 'shell', placeMark: undefined }, socket) // an unclaimed session
       ] };
-      const service = new LaunchService(codex, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+      const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
 
       const shells = await service.placeConsoleShells(worktree);
       expect(shells.map(shell => shell.paneId)).toEqual(['%1', '%4']);
@@ -1428,7 +1427,7 @@ describe('LaunchService', () => {
     describe('Place membership', () => {
       const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
       const notes = { id: 'notes', label: 'Notes', path: '/data/notes', identity: '/data/notes', mode: 'directory', hostPath: '/host/notes', worktreesDirectory: '/data/notes-worktrees', available: true, push: { label: 'p', prompt: '$p' } };
-      const config = { ...(codex as object), projects: [notes], scratchDirectory: '/home/me/scratch' } as never;
+      const config = { ...(tmuxAgent as object), projects: [notes], scratchDirectory: '/home/me/scratch' } as never;
       // non-git fake paths are their own roots, as a real `git rev-parse` failure resolves them
       const service = (panes: Array<Record<string, unknown>>, worktrees: Worktree[] = [alex()]) => new LaunchService(config, { find: async () => [socket] }, { listPanes: async () => panes.map(pane => ({ sessionId: '$1', pid: 1, command: 'zsh', title: '', socket, ...pane })) } as never, async path => path, undefined, () => worktrees);
 
@@ -1489,7 +1488,7 @@ describe('LaunchService', () => {
   describe('Launching into a directory Project or Scratch joins its Place', () => {
     const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
     const notes = { id: 'notes', label: 'Notes', path: '/data/notes', identity: '/data/notes', mode: 'directory', hostPath: '/host/notes', available: true };
-    const config = { ...(codex as object), projects: [notes], scratchDirectory: '/home/me/scratch' } as never;
+    const config = { ...(tmuxAgent as object), projects: [notes], scratchDirectory: '/home/me/scratch' } as never;
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
     // a pane of the notes Workspace session unless `over` says otherwise
     const pane = (over: Record<string, unknown>) => ({ paneId: '%1', sessionId: '$1', pid: 1, path: '/host/notes', command: 'zsh', title: '', placeMark: 'notes:/data/notes', socket, ...over });
@@ -1704,14 +1703,14 @@ describe('hostile checkout paths', () => {
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     delete process.env.RAC_HOST_TMUX_DIR;
     const local = testWorktree({ id: 'x', projectId: 'proj', path: hostile, identity: hostile, main: false });
-    await expect(new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [local]).startWorktreeShell(local)).resolves.toBe(true);
+    await expect(new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [local]).startWorktreeShell(local)).resolves.toBe(true);
     expect(created('new-session')).toEqual(expect.arrayContaining(['-s', 'x##(touch pwned)', '-c', '/worktrees/x##(touch pwned)']));
     expectLiteral();
 
     run.mockClear();
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     const bridged = cora({ id: 'x', path: hostile, hostPath: '/home/ubuntu/x#(touch pwned)' });
-    await expect(new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [bridged]).startWorktreeShell(bridged)).resolves.toBe(true);
+    await expect(new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [bridged]).startWorktreeShell(bridged)).resolves.toBe(true);
     expect(created('new-session')).toEqual(expect.arrayContaining(['-c', '/home/ubuntu/x##(touch pwned)']));
     expectLiteral();
   });
@@ -1720,7 +1719,7 @@ describe('hostile checkout paths', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%7\n' : '', stderr: '' }));
     const worktree = cora({ id: 'x', path: hostile, hostPath: '/home/ubuntu/x#(touch pwned)' });
-    const service = new LaunchService(codex, { find: async () => [] }, { listPanes: async () => [] } as never, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, { listPanes: async () => [] } as never, undefined, undefined, () => [worktree]);
 
     await expect(service.launch('x')).resolves.toBe(true);
     expect(created('new-session')).toEqual(expect.arrayContaining(['-s', 'x##(touch pwned)', '-c', '/home/ubuntu/x##(touch pwned)']));
@@ -1732,7 +1731,7 @@ describe('hostile checkout paths', () => {
     run.mockResolvedValue({ code: 0, stdout: '%9', stderr: '' });
     const socket: SocketRef = { fingerprint: 'sock', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora({ id: 'x', path: hostile, hostPath: '/home/ubuntu/x#(touch pwned)' });
-    const service = new LaunchService(codex, { find: async () => [socket] }, { listPanes: async () => [] } as never, undefined, undefined, () => [worktree], () => new Set(), async () => ({ socket, session: '$3' }));
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, { listPanes: async () => [] } as never, undefined, undefined, () => [worktree], () => new Set(), async () => ({ socket, session: '$3' }));
 
     await expect(service.launch('x')).resolves.toBe(true);
     expect(created('new-window')).toEqual(expect.arrayContaining(['-c', '/home/ubuntu/x##(touch pwned)']));
@@ -1743,7 +1742,7 @@ describe('hostile checkout paths', () => {
     delete process.env.RAC_HOST_TMUX_DIR;
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const worktree = testWorktree({ id: 'x', projectId: 'proj', path: hostile, identity: hostile, main: false });
-    const service = new LaunchService(codex, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
+    const service = new LaunchService(tmuxAgent, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.createConsoleShell(worktreePlace(worktree), '')).resolves.toBe('%5');
     expect(created('new-session')).toEqual(expect.arrayContaining(['-s', 'x##(touch pwned)', '-c', '/worktrees/x##(touch pwned)']));
@@ -1923,14 +1922,14 @@ describe('the console\'s private directory', () => {
     const parent = await mkdtemp(join(tmpdir(), 'rac-private-'));
     tempDirs.push(parent);
     const fresh = join(parent, 'fresh');
-    await new LaunchService(codex, undefined, undefined, undefined, undefined, () => [cora()], undefined, undefined, fresh).openHolderWindow(worktreePlace(cora()), 'agent-1', holder);
+    await new LaunchService(tmuxAgent, undefined, undefined, undefined, undefined, () => [cora()], undefined, undefined, fresh).openHolderWindow(worktreePlace(cora()), 'agent-1', holder);
     expect((await stat(fresh)).mode & 0o777).toBe(0o700);
     expect((await stat(join(fresh, 'holders'))).mode & 0o777).toBe(0o700);
 
     const open = join(parent, 'open');
     await mkdir(open, { mode: 0o700 });
     await chmod(open, 0o777);
-    await expect(new LaunchService(codex, undefined, undefined, undefined, undefined, () => [cora()], undefined, undefined, open).openHolderWindow(worktreePlace(cora()), 'agent-1', holder)).rejects.toThrow(/not private/);
+    await expect(new LaunchService(tmuxAgent, undefined, undefined, undefined, undefined, () => [cora()], undefined, undefined, open).openHolderWindow(worktreePlace(cora()), 'agent-1', holder)).rejects.toThrow(/not private/);
     expect(existsSync(join(open, 'holders'))).toBe(false);
   });
 
@@ -1939,6 +1938,7 @@ describe('the console\'s private directory', () => {
     tempDirs.push(parent);
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     process.env.RAC_HOST_REPOSITORY = parent;
+    process.env.RAC_ADAPTER_FILES_DIR = join(parent, '.data', 'adapters');
     process.env.RAC_HOST_INTERACTIVE_SHELL = '/usr/bin/zsh';
     process.env.RAC_HOST_PATH = '/host/bin:/usr/bin';
     hostPiRuntime.mockReturnValue({ node: '/host/bin/node', cli: '/host/pi.js', extension: '/host/extension.js', holder: '/host/holder.js', command: '/host/command.js', fingerprint: 'a'.repeat(64) });
@@ -1972,6 +1972,7 @@ describe('the console\'s private directory', () => {
     tempDirs.push(parent);
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     process.env.RAC_HOST_REPOSITORY = parent;
+    process.env.RAC_ADAPTER_FILES_DIR = join(parent, '.data', 'adapters');
     process.env.RAC_HOST_INTERACTIVE_SHELL = '/usr/bin/zsh';
     hostHolderRuntime.mockReturnValue({ node: '/host/bin/node', holder: '/host/holder.js', modules: '/host/modules', fingerprint: 'a'.repeat(64) });
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%10' : '', stderr: '' }));
@@ -2002,6 +2003,7 @@ describe('the console\'s private directory', () => {
     process.env.HOME = '/container/root';
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     process.env.RAC_HOST_REPOSITORY = parent;
+    process.env.RAC_ADAPTER_FILES_DIR = join(parent, '.data', 'adapters');
     process.env.RAC_HOST_INTERACTIVE_SHELL = '/usr/bin/zsh';
     hostPiRuntime.mockReturnValue({ node: '/host/bin/node', cli: '/host/pi.js', extension: '/host/extension.js', holder: '/host/holder.js', command: '/host/command.js', fingerprint: 'a'.repeat(64) });
     run.mockImplementation(async (_binary: string, args: string[]) => {
@@ -2033,7 +2035,7 @@ describe('the console\'s private directory', () => {
   it('refuses a bridged holder whose console and host paths differ', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     const worktree = cora({ hostPath: '/host/cora' });
-    const opened = await new LaunchService(codex, undefined, undefined, undefined, undefined, () => [worktree]).openHolderWindow(worktreePlace(worktree), 'agent-2', holder);
+    const opened = await new LaunchService(tmuxAgent, undefined, undefined, undefined, undefined, () => [worktree]).openHolderWindow(worktreePlace(worktree), 'agent-2', holder);
     expect(opened).toBeUndefined();
     expect(hostPiRuntime).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
@@ -2042,7 +2044,7 @@ describe('the console\'s private directory', () => {
   it('uses the exact configured host socket for an old holder record missing bridge metadata', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('display-message') ? 'holder agent-old 0 ' : '', stderr: '' }));
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
 
     await service.closeHolder({ agentId: 'agent-old', socket: '/shared/agent-old.sock', pane: '%8' });
 
@@ -2060,7 +2062,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_ADAPTER_FILES_DIR = join(root, 'adapters');
     process.env.RAC_HOST_REPOSITORY = root;
     observerConfiguration.mockReturnValue({ observerDir: join(root, 'observer'), policyNonce: 'policy-1' });
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
     const claude = (await service.adapterFiles('claude'))!['hooks.json']!;
     const pi = (await service.adapterFiles('pi'))!['sandbox.json']!;
     const firstClaude = await stat(claude);
@@ -2090,7 +2092,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_HOST_REPOSITORY = root;
     let observer: { observerDir: string; policyNonce: string } | undefined = { observerDir: join(root, 'observer-a'), policyNonce: 'policy-a' };
     observerConfiguration.mockImplementation(() => observer);
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
 
     const first = service.adapterFiles('claude');
     observer = { observerDir: join(root, 'observer-b'), policyNonce: 'policy-b' };
@@ -2121,7 +2123,7 @@ describe('bridged structured sandbox boundaries', () => {
       if (failure === 'reject') throw new Error('tmux transport unavailable');
       return { code: 1, stdout: '', stderr: 'tmux unavailable' };
     });
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
     const holder = { agentId: 'agent-old', socket: '/shared/old.sock', pane: '%8', host: true as const, tmuxSocket: '/host-tmux/default' };
 
     await expect(service.closeHolder(holder)).rejects.toThrow(/could not be verified/u);
@@ -2133,7 +2135,7 @@ describe('bridged structured sandbox boundaries', () => {
   it('accepts a missing holder only after the host positively proves its absence', async () => {
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: args.includes('list-panes') ? 0 : 1, stdout: '%9\n', stderr: '' }));
 
-    await expect(new LaunchService(codex).closeHolder({ agentId: 'agent-old', socket: '/shared/old.sock', pane: '%8' })).resolves.toBeUndefined();
+    await expect(new LaunchService(tmuxAgent).closeHolder({ agentId: 'agent-old', socket: '/shared/old.sock', pane: '%8' })).resolves.toBeUndefined();
   });
 
   // refuse unsafe storage before the renderer can follow any pre-seeded link
@@ -2153,7 +2155,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_HOST_REPOSITORY = root;
     process.env.RAC_ADAPTER_FILES_DIR = base;
     hostPiRuntime.mockReturnValue({ node: '/host/node', fingerprint: 'a'.repeat(64) });
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
     const place = { id: 'home', kind: 'directory' as const, projectId: 'home', label: 'Home', home: root };
 
     await expect(service.adapterFiles('pi')).rejects.toThrow(/policy.*private/u);
@@ -2170,7 +2172,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_HOST_REPOSITORY = root;
     process.env.RAC_ADAPTER_FILES_DIR = join(root, 'place/policies');
 
-    await expect(new LaunchService(codex).adapterFiles('pi')).rejects.toThrow(/policy.*console/u);
+    await expect(new LaunchService(tmuxAgent).adapterFiles('pi')).rejects.toThrow(/policy.*console/u);
     expect(existsSync(process.env.RAC_ADAPTER_FILES_DIR)).toBe(false);
   });
 
@@ -2182,7 +2184,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_HOST_REPOSITORY = root;
     process.env.RAC_ADAPTER_FILES_DIR = join(root, '.data/rendered');
     hostPiRuntime.mockReturnValue({ node: '/host/node', fingerprint: 'a'.repeat(64) });
-    const service = new LaunchService(codex);
+    const service = new LaunchService(tmuxAgent);
     const policy = (await service.adapterFiles('pi'))!['sandbox.json']!;
     await link(policy, join(root, 'policy-alias'));
 
@@ -2194,7 +2196,7 @@ describe('bridged structured sandbox boundaries', () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: args.includes('kill-window') ? 1 : 0, stdout: 'holder agent-old 0 ', stderr: '' }));
 
-    await expect(new LaunchService(codex).closeHolder({ agentId: 'agent-old', socket: '/shared/old.sock', pane: '%8', host: true, tmuxSocket: '/host-tmux/default' })).rejects.toThrow(/could not be closed/u);
+    await expect(new LaunchService(tmuxAgent).closeHolder({ agentId: 'agent-old', socket: '/shared/old.sock', pane: '%8', host: true, tmuxSocket: '/host-tmux/default' })).rejects.toThrow(/could not be closed/u);
   });
 
   // generation changes invalidate a previously loaded policy or trusted runtime

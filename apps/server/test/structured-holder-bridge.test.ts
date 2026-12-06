@@ -1,8 +1,8 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { StructuredAgents, holderProcesses, type HolderRef, type HolderWindows } from '../src/transports/structured-agents.js';
+import { StructuredAgents, holderProcesses, type HolderRef, type HolderWindows, type StructuredProcesses } from '../src/transports/structured-agents.js';
 
 const hostTmuxDirectory = process.env.RAC_HOST_TMUX_DIR;
 const roots: string[] = [];
@@ -15,6 +15,44 @@ afterEach(async () => {
 
 // bridged child pids belong to the host namespace and must never be signalled from the container
 describe('a bridged structured holder', () => {
+  // a missing compatibility runtime must never create a managed native child
+  it.each(['codex', 'omx'] as const)('refuses unproved %s before opening any holder', async kind => {
+    const openHolderWindow = vi.fn(async () => undefined);
+    const windows: HolderWindows = { openHolderWindow, captureHolder: async () => undefined, holderRunning: async () => false, closeHolder: async () => {} };
+    const configured = { program: '/host/codex', args: [], env: {}, launchable: true };
+    const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
+    expect(await holderProcesses(windows, { codex: configured, omx: configured }).start({ id: 'unproved', kind, place, sandboxed: false, nonce: 'nonce' }, () => {})).toBeUndefined();
+    expect(openHolderWindow).not.toHaveBeenCalled();
+  });
+
+  // a failed exact-holder stop must not erase the authority or pending native question
+  it('retains native close authority when the host refuses to retire a waiting child', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-close-'));
+    roots.push(root);
+    const file = join(root, 'structured-agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'live', origin: 'operator', launchedAt: 1, conversationId: 'thread' };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const close = vi.fn();
+    const stop = vi.fn(async () => { throw new Error('stop refused'); });
+    const processes: StructuredProcesses = { start: async () => undefined, stderr: async () => undefined, stop, attach: async (_holder, _kind, emit) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'question', question: { id: 'pending-native', text: 'Choose', field: { kind: 'choice', choices: ['Blue', 'Green'] }, nativeFields: [{ id: 'colour', header: 'Colour', question: 'Choose', options: [{ label: 'Blue', description: '' }, { label: 'Green', description: '' }], isOther: false, isSecret: false }] } });
+      return { holder, connection: { close } as never };
+    } };
+    const agents = new StructuredAgents(processes, { file });
+    await agents.reattach();
+    expect((await agents.agent('native'))?.question?.id).toBe('pending-native');
+    await expect(agents.close('native')).rejects.toThrow('stop refused');
+    expect(close).not.toHaveBeenCalled();
+    expect(await agents.has('native')).toBe(true);
+    expect((await agents.agent('native'))?.question?.id).toBe('pending-native');
+    expect(JSON.parse(await readFile(file, 'utf8'))[0].holder.nativeProof).toEqual(holder.nativeProof);
+    const restarted = new StructuredAgents(processes, { file });
+    await restarted.reattach();
+    expect((await restarted.agent('native'))?.question?.id).toBe('pending-native');
+  });
+
   it('exposes the current holder policy generation through the process boundary', async () => {
     const generation = 'a'.repeat(64);
     const holderGeneration = vi.fn(async () => generation);

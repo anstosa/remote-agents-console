@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
+import type { AdapterConfigs } from '../src/adapters/types.js';
 import { WorktreeLaunchStore } from '../src/worktrees/store.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { stated } from './helpers/agent.js';
@@ -37,8 +38,9 @@ function discoveryStub(agentAfterLaunch = true) {
   } as never;
 }
 
-async function app(deps: Record<string, unknown>) {
-  return await buildApp(testConfig({ publicOrigin: new URL(`https://${host}`), adapters: { codex: { program: '/bin/false', args: [], env: {}, launchable: true } }, projects: [testProject({ id: 'proj' })] }), { auth, control, dashboardUpdates, launchPollDelay: async () => {}, ...deps, ...(deps.launch === undefined ? {} : { launch: { agentHome: () => '/tmp', ...deps.launch as object } }) } as never);
+// build one worktree api fixture with a generic default unless a test selects native transport
+async function app(deps: Record<string, unknown>, adapters: AdapterConfigs = { claude: { program: '/bin/false', args: [], env: {}, launchable: true } }) {
+  return await buildApp(testConfig({ publicOrigin: new URL(`https://${host}`), adapters, projects: [testProject({ id: 'proj' })] }), { auth, control, dashboardUpdates, launchPollDelay: async () => {}, ...deps, ...(deps.launch === undefined ? {} : { launch: { agentHome: () => '/tmp', ...deps.launch as object } }) } as never);
 }
 
 describe('GET /api/projects/:id/branches', () => {
@@ -64,6 +66,25 @@ describe('GET /api/projects/:id/branches', () => {
 });
 
 describe('POST /api/projects/:id/worktrees', () => {
+  it.each(['codex', 'omx'] as const)('refuses a direct structured %s child before creating the worktree', async kind => {
+    const add = vi.fn(async () => ({ ok: true, path: '/repo/wts/feat' }));
+    const launch = vi.fn(async () => true);
+    const adapters = { [kind]: { program: '/bin/false', args: [], env: {}, launchable: true } } as AdapterConfigs;
+    const server = await app({ discovery: discoveryStub(), worktreeManagement: { add } as never, launch: { startWorktreeShell: async () => true, launch } as never, worktreeStore: await store() }, adapters);
+    try {
+      const refused = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees', headers: mutationHeaders, payload: { mode: 'new', branch: 'feat', open: 'agent' } });
+      expect(refused.statusCode).toBe(409);
+      expect(refused.json().error).toContain('Create the worktree without an agent');
+      expect(add).not.toHaveBeenCalled();
+      expect(launch).not.toHaveBeenCalled();
+      const created = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees', headers: mutationHeaders, payload: { mode: 'new', branch: 'feat', open: 'empty' } });
+      expect(created.statusCode).toBe(201);
+      expect(created.json()).toEqual({ worktreeId: newWorktree.id });
+      expect(add).toHaveBeenCalledOnce();
+      expect(launch).not.toHaveBeenCalled();
+    } finally { await server.close(); }
+  });
+
   it('creates, pins, and launches — returning the worktree id and its agent', async () => {
     const launched: string[] = [];
     const shells: string[] = [];
@@ -363,6 +384,18 @@ describe('unified GitHub worktree mutation API', () => {
       expect(moved.statusCode).toBe(201);
       expect(moved.json()).toMatchObject({ moved: true, worktreeId: 'proj:/repo/wts/target', targetResolved: true, operationId, finalizationErrors: [] });
       expect(events).toEqual(['move', 'setup']);
+    } finally { await server.close(); }
+  });
+
+  it.each(['codex', 'omx'] as const)('refuses a direct structured %s child before a held move mutation', async kind => {
+    const moveHeldPullRequest = vi.fn();
+    const adapters = { [kind]: { program: '/bin/false', args: [], env: {}, launchable: true } } as AdapterConfigs;
+    const server = await app({ discovery: heldDiscovery(), worktreeManagement: { moveHeldPullRequest } as never, worktreeStore: await store() }, adapters);
+    try {
+      const response = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees/move-pull-request', headers: mutationHeaders, payload: { number: 7, sourceWorktreeId, context, open: 'agent', serverStartedAt: 1001, operationId } });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: expect.stringContaining('Move the pull request without an agent'), operationId });
+      expect(moveHeldPullRequest).not.toHaveBeenCalled();
     } finally { await server.close(); }
   });
 

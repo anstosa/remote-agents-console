@@ -59,6 +59,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
   const operations: string[] = [];
   const dispositions: Array<PromptDisposition | 'gone'> = [];
   const answers: Array<[string, QuestionAnswer]> = [];
+  const nativeAnswers: Array<[string, Record<string, string>]> = [];
   const compactions: CompactRequest[] = [];
   let pending: string[] = [];
   let emit: (event: StructuredEvent) => void = () => {};
@@ -106,6 +107,8 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       return returned;
     },
     answer: async (id, answer) => { answers.push([id, answer]); emit({ type: 'question-closed', id }); return true; },
+    // native answer acceptance deliberately precedes authoritative resolution
+    answerNative: async (id, answer, operator) => { if (!operator) return false; nativeAnswers.push([id, answer]); return true; },
     consoleAccess: async access => { grants.push(access); return !refusesAccess; },
     // a closed connection hears its process go, as a holder's socket closing says
     close: () => { queueMicrotask(() => own({ type: 'exited' })); }
@@ -154,7 +157,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       return sandboxGeneration;
     }
   };
-  return { processes, delivered, launches, attaches, attachedAt, grants, operations, compactions, dispositions, answers, steers: () => pending, cancels: () => cancels, report: () => lastReport!, emit: (event: StructuredEvent) => emit(event), emitTo: (id: string, event: StructuredEvent) => emitters.get(id)?.(event), closed: () => closed, read: (count: number) => { lines = count; }, quiet: () => { reporting = false; } };
+  return { processes, delivered, launches, attaches, attachedAt, grants, operations, compactions, dispositions, answers, nativeAnswers, steers: () => pending, cancels: () => cancels, report: () => lastReport!, emit: (event: StructuredEvent) => emit(event), emitTo: (id: string, event: StructuredEvent) => emitters.get(id)?.(event), closed: () => closed, read: (count: number) => { lines = count; }, quiet: () => { reporting = false; } };
 }
 
 // a JSON-RPC call to the console's `/mcp` with `token`, answered with its status, body and headers
@@ -1587,6 +1590,26 @@ describe('a structured Agent\'s queued prompts', () => {
     expect(answered.attention).toBe('working');
     expect(answered.question).toBeUndefined();
     expect((await answer({ questionId: 'q2', text: 'late' })).statusCode).toBe(404);
+    await app.close();
+  });
+
+  // the native set is submitted once and remains visible until upstream resolution
+  it('requires a complete operator answer set and waits for authoritative native resolution', async () => {
+    const fake = fakeAgent();
+    const { app, headers, dashboardAgent, id } = await working(fake);
+    const fields = [{ id: 'colour', header: 'Colour', question: 'Choose a colour', options: [{ label: 'Blue', description: '' }], isOther: false, isSecret: false }, { id: 'reason', header: 'Reason', question: 'Explain', options: [], isOther: true, isSecret: false }];
+    fake.emit({ type: 'question', question: { id: 'native-set', text: 'Agent question', field: { kind: 'text', multiline: false }, nativeFields: fields } });
+    expect(await dashboardAgent(id)).toMatchObject({ question: { id: 'native-set', nativeFields: fields } });
+    const post = (payload: object) => app.inject({ method: 'POST', url: `/api/agents/${id}/question`, headers, payload });
+    expect((await post({ questionId: 'native-set', dismiss: true })).statusCode).toBe(404);
+    expect((await post({ questionId: 'native-set', answers: { colour: 'Blue' } })).statusCode).toBe(404);
+    expect((await post({ questionId: 'native-set', answers: { colour: 'Green', reason: 'fixture' } })).statusCode).toBe(404);
+    expect(fake.nativeAnswers).toEqual([]);
+    expect((await post({ questionId: 'native-set', answers: { colour: 'Blue', reason: 'fixture' } })).statusCode).toBe(204);
+    expect(fake.nativeAnswers).toEqual([['native-set', { colour: 'Blue', reason: 'fixture' }]]);
+    expect(await dashboardAgent(id)).toMatchObject({ question: { id: 'native-set' } });
+    fake.emit({ type: 'question-closed', id: 'native-set' });
+    expect((await dashboardAgent(id)).question).toBeUndefined();
     await app.close();
   });
 

@@ -32,6 +32,8 @@ import { TmuxAdapter } from './tmux/adapter.js';
 import { maxPromptAttachmentBytes, PromptService, promptScope, type PromptAttachment } from './prompts/service.js';
 import { launchTmuxAgent, TmuxTransport } from './transports/tmux.js';
 import { consoleTokenPrefix, holderProcesses, StructuredAgents } from './transports/structured-agents.js';
+import { buildNativeCodexRuntime, type NativeCodexComposition } from './transports/native-codex-runtime.js';
+import { nativeCodexLaunchContext, nativeCodexProcessSpec } from './adapters/native-codex-launch.js';
 import { Conductor, handoffStateText } from './conductor/service.js';
 import { Dispatches, reviewReportText } from './conductor/dispatches.js';
 import { redactIntegrationText } from './integrations/text.js';
@@ -192,7 +194,7 @@ export const waitForResourceDrain = async (response: FastifyReply['raw'], signal
   });
 };
 
-export type Dependencies = { replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
+export type Dependencies = { replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
 // buildApp decorates the returned instance with the Schedule scheduler, so index.ts can start it and
 // the HTTP-seam tests can drive its `tick(now)` over the same fakes the Run routes use, and with the
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
@@ -274,7 +276,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     workspace: serverCheckout(),
     hostWorkspace: serverCheckoutOnHost(config.projects, process.env.RAC_HOST_REPOSITORY?.trim() || process.env.RAC_HOST_WORKSPACE)
   };
-  const auth = deps.auth ?? new AuthService(process.env.RAC_PASSWORD_HASH ?? '', process.env.RAC_SESSION_SECRET ?? ''); const control = deps.control ?? new ControlService(); const devices = deps.devices ?? new DeviceService(); const tmux = deps.tmux ?? new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = deps.worktreeStore ?? new WorktreeLaunchStore(); const openedFolders = deps.openedFolders ?? new OpenedFolderStore(); const github: GithubService = deps.github ?? new GithubService({ request: deps.githubRequest, projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow() }); const discovery = deps.discovery ?? new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const tickets = deps.tickets ?? new TicketStore(); const launch: LaunchService = deps.launch ?? new LaunchService(config, undefined, tmux, undefined, worktreeStore, () => discovery.worktreesNow(), () => paneStream.openPaneKeys(), async placeId => await placeAgentSession(placeId), undefined, async (place, kind, options) => await structuredAgents.launch(place, kind, options) !== undefined); const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind)), { allowedModels: kind => config.adapters[kind]?.allowedModels }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
+  const auth = deps.auth ?? new AuthService(process.env.RAC_PASSWORD_HASH ?? '', process.env.RAC_SESSION_SECRET ?? ''); const control = deps.control ?? new ControlService(); const devices = deps.devices ?? new DeviceService(); const tmux = deps.tmux ?? new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = deps.worktreeStore ?? new WorktreeLaunchStore(); const openedFolders = deps.openedFolders ?? new OpenedFolderStore(); const github: GithubService = deps.github ?? new GithubService({ request: deps.githubRequest, projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow() }); const discovery = deps.discovery ?? new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const tickets = deps.tickets ?? new TicketStore(); const launch: LaunchService = deps.launch ?? new LaunchService(config, undefined, tmux, undefined, worktreeStore, () => discovery.worktreesNow(), () => paneStream.openPaneKeys(), async placeId => await placeAgentSession(placeId), undefined, async (place, kind, options) => await structuredAgents.launch(place, kind, options) !== undefined); const nativeCodexRuntime = deps.nativeCodexRuntime ?? buildNativeCodexRuntime(launch, config.adapters); const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime), { allowedModels: kind => config.adapters[kind]?.allowedModels }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
     // reviews share model enforcement but never manual security
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
@@ -1792,6 +1794,25 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   };
   type ManualTarget = { context: LaunchOptionsContext; scope: string };
   type PreparedManual = { target: LaunchSelectionTarget; choice: PreparedLaunchChoice; context: LaunchOptionsContext };
+  // use the same effective model selection as the structured child launcher
+  const nativeLaunchSelection = (manual: PreparedManual): { kind: 'codex' | 'omx'; context: ReturnType<typeof nativeCodexLaunchContext> } | undefined => {
+    const { kind, security, model, keepCurrent } = manual.choice;
+    if (kind !== 'codex' && kind !== 'omx') return undefined;
+    // a host alias cannot share exact thread and filesystem identity
+    if (manual.context.hostCwd !== undefined && manual.context.hostCwd !== manual.context.cwd) throw new LaunchOptionsError(409, 'launch_target_unavailable');
+    const selected = model ?? (keepCurrent === true ? manual.context.currentModel : config.adapters[kind]?.allowedModels?.[0]);
+    const effort = selected?.effort ?? config.adapters[kind]?.allowedModels?.find(entry => entry.model === selected?.model)?.effort;
+    const spec = nativeCodexProcessSpec(config.adapters, kind, { ...(selected === undefined ? {} : { model: { model: selected.model, ...(effort === undefined ? {} : { effort }) } }), security });
+    return { kind, context: nativeCodexLaunchContext(manual.context.cwd, spec, security) };
+  };
+  // check current installed readiness before ending an existing agent or creating a child
+  const requireNativeLaunchReady = async (manual: PreparedManual): Promise<void> => {
+    if (manual.target.type === 'new-worktree') return; // the future path must be validated after creation
+    const selected = nativeLaunchSelection(manual);
+    if (selected === undefined) return;
+    const readiness = await nativeCodexRuntime?.compatibility.readiness(selected.kind, selected.context);
+    if (readiness?.state !== 'ready') throw new LaunchOptionsError(409, readiness?.reason ?? 'compatibility_probe_unavailable');
+  };
   // keep console and launch-host namespaces explicit for native discovery
   const nativeContext = (cwd: string, home: string | undefined, hostCwd = cwd): LaunchOptionsContext => ({ cwd, home, ...(process.env.RAC_HOST_TMUX_DIR === undefined ? {} : { hostCwd }) });
   // resolve picker targets without opening folders or creating worktrees
@@ -1891,11 +1912,59 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const manualSandbox = (choice: PreparedLaunchChoice): boolean | undefined => choice.kind !== 'pi' ? undefined : choice.security.sandbox === 'off' ? false : true;
   // terminal and empty actions never consume hidden launch overrides
   const hasManualFields = (raw: Record<string, unknown>): boolean => ['choice', 'model', 'effort', 'security', 'optionsRevision', 'sandboxed', 'kind'].some(key => raw[key] !== undefined);
+  // identify a native agent intent that must wait for the created checkout's exact context
+  const futureNativeWorktreeKind = async (projectId: string, open: 'agent' | 'terminal' | 'empty', manual?: PreparedManual): Promise<'codex' | 'omx' | undefined> => {
+    // non-agent creation has no deferred child intent
+    if (open !== 'agent') return undefined;
+    const kind = manual?.choice.kind ?? (typeof launch.resolveLaunchKind === 'function' ? await launch.resolveLaunchKind(projectId) : undefined);
+    return (kind === 'codex' || kind === 'omx') && launchTransport(kind, config.adapters) === 'structured' ? kind : undefined;
+  };
   // discover lazy target-bound options without launching an agent
   app.post('/api/launch/options', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async request => {
     controlled(request);
     const target = await resolveManualTarget(body(request));
     return await launchOptions.list(target.context);
+  });
+  // resolve the exact existing launch selection before a metadata check or explicit canary
+  const nativeValidationTarget = async (data: Record<string, unknown>) => {
+    const target = data.target;
+    const choice = data.choice;
+    if (typeof target !== 'object' || target === null || Array.isArray(target) || typeof choice !== 'object' || choice === null || Array.isArray(choice)) throw new LaunchOptionsError(400, 'invalid_launch_target');
+    if ((target as LaunchSelectionTarget).type === 'new-worktree') throw new LaunchOptionsError(409, 'launch_target_unavailable');
+    const manual = await prepareManual(target as LaunchSelectionTarget, choice as Record<string, unknown>);
+    const selected = nativeLaunchSelection(manual);
+    if (selected === undefined) throw new LaunchOptionsError(409, 'launch_target_unavailable');
+    return selected;
+  };
+  app.post('/api/launch/native-compatibility/check', async request => {
+    // metadata discovery creates a disposable hidden holder
+    controlled(request, true);
+    const target = await nativeValidationTarget(body(request));
+    return nativeCodexRuntime === undefined ? { state: 'unavailable', reason: 'compatibility_probe_unavailable' } : await nativeCodexRuntime.compatibility.readiness(target.kind, target.context);
+  });
+  app.post('/api/launch/native-compatibility/start', async (request, reply) => {
+    controlled(request, true);
+    const target = await nativeValidationTarget(body(request));
+    if (nativeCodexRuntime === undefined) return reply.code(409).send({ error: 'Native question validation is unavailable.' });
+    const job = nativeCodexRuntime.canary.begin(target.kind, () => nativeCodexRuntime.compatibility.validate(target.kind, target.context));
+    return job === undefined ? reply.code(409).send({ error: 'A native question validation is already running.' }) : job;
+  });
+  app.get('/api/launch/native-compatibility/status', async request => {
+    controlled(request);
+    return nativeCodexRuntime?.canary.status() ?? null;
+  });
+  app.post('/api/launch/native-compatibility/answer', async (request, reply) => {
+    controlled(request, true);
+    const data = body(request);
+    const answers = data.answers;
+    if (typeof data.id !== 'string' || typeof answers !== 'object' || answers === null || Array.isArray(answers) || Object.keys(answers).length > 3 || Object.values(answers).some(value => typeof value !== 'string' || value.length > 8192) || !nativeCodexRuntime?.canary.answer(data.id, answers as Record<string, string>)) return reply.code(404).send({ error: 'Native question unavailable.' });
+    return reply.code(204).send();
+  });
+  app.post('/api/launch/native-compatibility/cancel', async (request, reply) => {
+    controlled(request, true);
+    const data = body(request);
+    if (typeof data.id !== 'string' || !nativeCodexRuntime?.canary.cancel(data.id)) return reply.code(404).send({ error: 'Native validation unavailable.' });
+    return reply.code(204).send();
   });
   // resolve durable persistence for one live agent
   // where an Agent running at `home` keeps its notes
@@ -3391,6 +3460,15 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   app.post('/api/agents/:id/question', async (request, reply) => {
     controlled(request, true);
     const data = body(request);
+    // an ordered native question set is submitted as one explicitly authorized operation
+    if (data.answers !== undefined) {
+      const answers = data.answers;
+      const id = (request.params as { id: string }).id;
+      // reject mixed or malformed answer shapes before invoking the structured connection
+      if (typeof data.questionId !== 'string' || data.dismiss !== undefined || data.index !== undefined || data.text !== undefined || typeof answers !== 'object' || answers === null || Array.isArray(answers) || Object.keys(answers).length > 3 || Object.values(answers).some(value => typeof value !== 'string' || value.length > 8192)) return reply.code(404).send({ error: 'question unavailable' });
+      const accepted = await prompts.withExternalActivity(id, () => structuredAgents.answerNative(id, data.questionId as string, answers as Record<string, string>, true), result => result);
+      return accepted ? reply.code(204).send() : reply.code(404).send({ error: 'question unavailable' });
+    }
     const answer = data.dismiss === true && data.text === undefined && data.index === undefined ? { dismiss: true as const }
       : typeof data.text === 'string' && data.index === undefined ? data.text
       : Number.isInteger(data.index) && data.text === undefined ? data.index as number : undefined;
@@ -4054,6 +4132,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (releaseAccountRestart === undefined) return { status: 'skipped', worktreeId, reason: 'not-idle', error: activeAccountBusy };
       // reject stale choices while the lifecycle lock is held
       await confirmManual(manual);
+      // preserve the old process when native compatibility has not been proved for its replacement
+      try { await requireNativeLaunchReady(manual); } catch (error) {
+        return { status: 'failed', worktreeId, reason: 'launch-failed', error: error instanceof LaunchOptionsError ? error.code : 'Native question validation is unavailable.' };
+      }
       // require the original agent to close
       if (!await prompts.close(id)) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
       // the model kept, for a kind whose resume does not restore it
@@ -4118,11 +4200,24 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         || target.agent.recoveryProcessKey === undefined || target.agent.recoveryProcessKey !== agent.recoveryProcessKey || agentAttentionState(target.agent) !== 'finished') return reply.code(409).send({ error: 'The scratch agent is no longer idle or its process could not be verified.' });
       const conversationId = await discovery.restartConversationId(id);
       // never close a pane if its conversation cannot be identified and resumed
-      if (conversationId === undefined || adapterFor(agent.kind)?.conversations?.validId(conversationId) !== true || launchTransport(agent.kind, config.adapters) !== 'tmux') return reply.code(409).send({ error: 'This scratch agent has no resumable conversation. Keep it open to preserve its history.' });
-      releaseAccountRestart = await reserveAccountRestart(agent.kind, false, manual.context.home);
+      if (conversationId === undefined || adapterFor(agent.kind)?.conversations?.validId(conversationId) !== true) return reply.code(409).send({ error: 'This scratch agent has no resumable conversation. Keep it open to preserve its history.' });
+      const structuredReplacement = launchTransport(agent.kind, config.adapters) === 'structured';
+      releaseAccountRestart = await reserveAccountRestart(agent.kind, structuredReplacement, manual.context.home);
       // revalidate the launch under the handoff guard before closing the source
       if (releaseAccountRestart === undefined) return reply.code(409).send({ error: activeAccountBusy });
       await confirmManual(manual);
+      // a managed Codex-family replacement has no pane fallback and must preserve the source until admitted
+      if (structuredReplacement) {
+        const history = structuredAdapterFor(agent.kind)?.conversations;
+        if (history === undefined || await history.locate(conversationId, place.home, structuredAgents.conversationEnvironment(agent.kind)) === undefined) return reply.code(409).send({ error: 'This scratch conversation is not available to the structured agent.' });
+        await requireNativeLaunchReady(manual);
+        if (!await prompts.close(id, { ...target, conversation: conversationId })) return reply.code(409).send({ error: 'The scratch agent changed before restart.' });
+        const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) });
+        if (replacement === undefined) return reply.code(409).send({ error: 'The source closed but its structured replacement was refused. Validate native questions before retrying.' });
+        await prompts.handOver(id, replacement).catch(() => undefined);
+        await dashboardUpdates.refresh().catch(() => undefined);
+        return reply.code(201).send({ agentId: replacement });
+      }
       // close the source only after launch owns the destination and proves the source is unchanged
       const resumed = await launch.resumeScratch(place, conversationId, manual.choice, () => prompts.close(id, { ...target, conversation: conversationId }), agent.spawnedBy);
       // a refused restart may have reached the close but cannot return an unrelated agent
@@ -4406,6 +4501,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // avoid an ambiguous destructive handoff
     if (open.length > 1) return reply.code(409).send({ error: 'Close duplicate worktree agents before switching chats.' });
     let activeAgent: Agent | undefined = open[0];
+    // only a child-creating native handoff requires current installed admission; live switches do not
+    const nativeReplacement = (resumeKind === 'codex' || resumeKind === 'omx') && (activeAgent === undefined || withoutProcess(activeAgent) && !(activeAgent.kind === resumeKind && activeAgent.structured?.lifecycle === 'exited'));
+    const replacementChoice = nativeReplacement ? await prepareManual({ type: 'worktree', id: worktree.id }, { kind: resumeKind }) : undefined;
+    if (replacementChoice !== undefined) await requireNativeLaunchReady(replacementChoice);
     // an Exited structured Agent of the row's kind resumes onto the Conversation, keeping its id
     // and queue; one of another kind, or one that failed, is closed and replaced
     if (activeAgent !== undefined && withoutProcess(activeAgent)) {
@@ -4435,7 +4534,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     }
     const before = new Set(current.agents.map(agent => agent.id));
     // launch an inactive worktree directly into the Conversation, through its own Adapter
-    const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => launch.resumeConversation(worktree.id, conversationId, resumeKind));
+    const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => launch.resumeConversation(worktree.id, conversationId, resumeKind, replacementChoice?.choice));
     if (!('agent' in launched)) {
       if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not resume the conversation.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
       // surface slow or failed resume handoffs
@@ -4682,6 +4781,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // the service refuses an Agent for a fork pull request, which it resolves from its own list
     // browser choices are validated before the git transaction begins
     if (manual !== undefined) await confirmManual(manual);
+    const deferredNativeKind = await futureNativeWorktreeKind(projectId, open, manual);
+    // refuse before git so callers must create empty and validate the resulting exact worktree
+    if (deferredNativeKind !== undefined) return { ok: false, status: 409, error: `Create the worktree without an agent, then validate native questions in the created worktree before launching ${deferredNativeKind === 'omx' ? 'OMX' : 'Codex'}.` };
     const outcome = await worktreeManagement.add(projectId, input.mode === 'pull-request' ? { ...input, refuseFork: input.refuseFork === true || open === 'agent' } : input);
     if (!outcome.ok) return outcome;
     const finalized = await finalizeCreatedWorktree({ projectId, path: outcome.path, open, fork: outcome.fork === true, ...(issue === undefined ? {} : { issue }), bounded: false, ...(manual === undefined ? {} : { manual }) });
@@ -4776,6 +4878,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (requestBody.choice !== undefined && (requestBody.choice === null || typeof requestBody.choice !== 'object' || Array.isArray(requestBody.choice))) throw new LaunchOptionsError(400, 'invalid_launch_choice');
     const manual = open === 'agent' ? await prepareManual({ type: 'new-worktree', projectId, mode: 'agent' }, (requestBody.choice ?? {}) as Record<string, unknown>) : undefined;
     if (manual !== undefined) await confirmManual(manual);
+    const deferredNativeKind = await futureNativeWorktreeKind(projectId, open, manual);
+    // a held move cannot cross its one-way boundary before exact-cwd native validation
+    if (deferredNativeKind !== undefined) {
+      logHeldMove({ phase: 'pre-target', outcome: 'refused', operationId, serverStartedAt, projectId, pullRequestNumber: number, sourceWorktreeId });
+      return reply.code(409).send({ error: `Move the pull request without an agent, then validate native questions in the created worktree before launching ${deferredNativeKind === 'omx' ? 'OMX' : 'Codex'}.`, operationId });
+    }
     let moved: Awaited<ReturnType<typeof worktreeManagement.moveHeldPullRequest>>;
     try {
       moved = await worktreeManagement.moveHeldPullRequest(projectId, { number, sourceWorktreeId, context, operationId, openAgent: open === 'agent' });
@@ -5494,7 +5602,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       resolveAgent: developerAgent,
       processGeneration: id => structuredAgents.processGeneration(id),
       createdAt: (id, itemId) => structuredAgents.transcriptObservedAt(id, itemId),
-      capabilities: agent => ({ attachments: agent.transport !== 'structured' || structuredAdapterFor(agent.kind)?.attachments === true, steer: agent.transport === 'structured' && structuredAdapterFor(agent.kind)?.steers === true, compact: agent.transport === 'structured', resume: agent.transport === 'structured', restart: agent.transport === 'structured' }),
+      // do not publish optional native app-server methods until proved by the installed schema
+      capabilities: agent => ({ attachments: agent.transport !== 'structured' || structuredAdapterFor(agent.kind)?.attachments === true, steer: agent.transport === 'structured' && structuredAdapterFor(agent.kind)?.steers === true, compact: agent.transport === 'structured' && !codexFamily(agent.kind), resume: agent.transport === 'structured', restart: agent.transport === 'structured' }),
       policy: developerPolicy,
       review: { tours: reviewTours, tourJobs: reviewJobs, codeJobs: codeReviews, store: reviewStore, asks, generalAsks, resolveWorktree: (principal, id) => developerWorktree(id, principal), currentBranch: reviewBranch },
       extensions: { ...sessionPorts, ...launchPorts, create_pull_request_review_draft: createReviewDraftPort({ worktrees: () => discovery.worktreesNow().filter(worktree => config.projects.some(project => project.id === worktree.projectId)), repositoryAt: originRepository, current: (id, input) => reviewTours.current(id, input), post: (id, input) => pullRequestReviews.post(id, input) }) }

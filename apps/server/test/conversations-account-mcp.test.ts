@@ -8,6 +8,7 @@ import { AuthService } from '../src/auth/service.js';
 import { DiscoveryService } from '../src/discovery/service.js';
 import { stated } from './helpers/agent.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
+import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const roots: string[] = [];
 
@@ -80,6 +81,8 @@ describe('conversation account MCP boundary', () => {
         if (property === 'tokenHolder') return async (token: string) => token === 'rac-conductor.test' ? { id: agent.id, role: 'conductor' } : undefined;
         // setup hooks are synchronous
         if (property === 'usePlaces' || property === 'useConductor' || property === 'useConductorTools' || property === 'useAgentTools' || property === 'onChange') return () => undefined;
+        // native history checks use the configured current-account environment
+        if (property === 'conversationEnvironment') return () => ({ ...process.env, CODEX_HOME: targetStore });
         // no structured Agent owns this tmux target
         if (property === 'agent') return async () => undefined;
         // no process holder belongs to the target
@@ -136,6 +139,7 @@ describe('conversation account MCP boundary', () => {
       queuedPrompts: queuedPrompts as never,
       dashboardUpdates: { setLoader: () => undefined, refresh: async () => currentDashboard(), close: () => undefined } as never,
       reviewTours: { capability: async () => ({ available: false, reason: 'generator_unavailable' }) } as never,
+      nativeCodexRuntime: nativeReadinessFixture(),
     });
     try {
       // exercise the real protocol and authorization boundary

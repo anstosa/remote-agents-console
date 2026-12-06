@@ -26,6 +26,12 @@ import { piReplyRuntimeGeneration } from '../reply-suggestions/pi-runtime.js';
 import { nativeReplyScope } from '../reply-suggestions/native-scope.js';
 import { styledTerminalTail, type TerminalPreview } from '../adapters/terminal-preview.js';
 import { screensaverRuntimeIdentity } from '../screensaver/identity.js';
+import type { NativeQuestionLaunchContext, NativeQuestionProcessCompatibility } from '../agent-compatibility/contracts.js';
+import type { NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
+import type { NativeAnswerJournal } from './native-answer-journal.js';
+import { bindNativeAnswerJournal } from './native-answer-binding.js';
+import { createCodexAgentClient } from './codex-agent.js';
+import { nativeCodexLaunchContext, nativeCodexProcessSpec } from '../adapters/native-codex-launch.js';
 
 /**
  * Where a structured Agent's process runs: its holder's socket and tmux pane (ADR 0016), the
@@ -34,7 +40,7 @@ import { screensaverRuntimeIdentity } from '../screensaver/identity.js';
  * namespace: its exact tagged window is the only stop authority. `sandboxGeneration` binds a
  * bridged holder to the policy and trusted runtime it loaded.
  */
-export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSocket?: string; host?: true; sandboxGeneration?: string; pid?: number; startTime?: string; read?: number };
+export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSocket?: string; host?: true; sandboxGeneration?: string; pid?: number; startTime?: string; read?: number; nativeProof?: NativeQuestionProcessCompatibility };
 /** Whether a holder's process has exited, with its exit status. */
 export type HolderStatus = { dead: boolean; status?: number };
 /** The command a holder runs: the program and its arguments, its environment, and the setup run first. */
@@ -52,7 +58,7 @@ export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; h
  * Sandboxed or not, with the Launch menu's native `security` choice (kept on the record, so a
  * restart keeps it), the nonce its launch report must echo, and the console's tools it may use.
  */
-export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor'; tools?: ConsoleTools };
+export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor'; tools?: ConsoleTools; nativeAdmission?: NativeQuestionProcessCompatibility };
 /** One line between the console and an Agent's process, as it went over the wire. */
 export type RawLine = { from: 'agent' | 'console'; line: string };
 /**
@@ -60,11 +66,15 @@ export type RawLine = { from: 'agent' | 'console'; line: string };
  * latest lines either way (Raw events), and, reattached, how many lines it could not replay.
  */
 // `notice` is what the Agent should show about how its process was launched
-export type StructuredProcess = { connection: StructuredConnection; holder: HolderRef; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string };
+export type StructuredProcess = { connection: StructuredConnection; holder: HolderRef; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; releaseAdmission?: () => void };
 /** Starts, reads and stops structured Agent processes; the holder in tmux outside tests. */
 export interface StructuredProcesses {
   /** the current configured profile's server-readable conversation store */
   conversationEnvironment?(kind: AgentKind): NodeJS.ProcessEnv;
+  /** Check exact installed admission before replacing an existing proven native holder. */
+  admitNative?(kind: 'codex' | 'omx', place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined>;
+  /** Release a replacement preflight lease after it can no longer create a child. */
+  releaseNative?(proof: NativeQuestionProcessCompatibility): void;
   /** Start the process and connect its protocol client, which reports through `emit`. */
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
   /**
@@ -106,7 +116,11 @@ const maxRawLine = 4_096;
 function clientOver(adapter: StructuredAdapter, holder: HolderRef, { channel, hello }: { channel: LineChannel; hello: HolderHello }, emit: (event: StructuredEvent) => void, context: ClientContext): StructuredProcess {
   let read = hello.from;
   const raw: RawLine[] = [];
-  const keep = (from: RawLine['from'], line: string) => { raw.push({ from, line: line.slice(0, maxRawLine) }); raw.splice(0, raw.length - maxRawLines); };
+  const keep = (from: RawLine['from'], line: string) => {
+    // native request and answer payloads never enter the raw diagnostic surface
+    if (adapter.kind === 'codex' || adapter.kind === 'omx') return;
+    raw.push({ from, line: line.slice(0, maxRawLine) }); raw.splice(0, raw.length - maxRawLines);
+  };
   const counted: LineChannel = { ...channel, send: line => { keep('console', line); channel.send(line); }, onLine: listener => channel.onLine(line => { read += 1; keep('agent', line); listener(line); }) };
   // the pid is signalled on Close, so only a real one is kept
   const process = Number.isSafeInteger(hello.pid) && hello.pid > 1 ? { pid: hello.pid, ...(typeof hello.startTime === 'string' && /^\d+$/u.test(hello.startTime) ? { startTime: hello.startTime } : {}) } : {};
@@ -119,13 +133,24 @@ function clientOver(adapter: StructuredAdapter, holder: HolderRef, { channel, he
  * operator's `env` names none. The operator's `env` cannot replace what the Adapter composes from
  * them and the launch (its sandbox policy, the nonce its report must echo).
  */
-export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs, files: (kind: AgentKind) => Promise<Record<string, string> | undefined> = async () => undefined, home?: string, sandbox: (kind: AgentKind) => SandboxSettings | undefined = () => undefined): StructuredProcesses {
+export type NativeCodexRuntime = { compatibility: NativeQuestionCompatibilityService; journal: NativeAnswerJournal; verifyChild: (proof: NativeQuestionProcessCompatibility, hello: HolderHello) => Promise<boolean>; verifyRuntime: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<boolean> };
+
+export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs, files: (kind: AgentKind) => Promise<Record<string, string> | undefined> = async () => undefined, home?: string, sandbox: (kind: AgentKind) => SandboxSettings | undefined = () => undefined, native?: NativeCodexRuntime): StructuredProcesses {
   // share current-profile lookup across start, switching and reattachment
   const environment = (kind: AgentKind): NodeJS.ProcessEnv => conversationEnvironment(kind, configs[kind]?.env, home, home);
+  // consume an exact installed admission before any managed native holder can be created
+  const admitNative = async (kind: 'codex' | 'omx', place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined> => {
+    if (native === undefined) return undefined;
+    const spec = nativeCodexProcessSpec(configs, kind, { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }) });
+    const prepared = await native.compatibility.prepareLaunch(kind, nativeCodexLaunchContext(place.home, spec, security));
+    return prepared.state === 'admitted' ? await native.compatibility.consumeLaunchAdmission(prepared.admission) : undefined;
+  };
   return {
     conversationEnvironment: environment,
+    admitNative,
+    releaseNative: proof => native?.compatibility.releaseLaunchProof(proof),
     // resolve history before creating a holder
-    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools }, emit) {
+    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools, nativeAdmission }, emit) {
       const adapter = structuredAdapterFor(kind);
       const configured = configs[kind];
       if (adapter === undefined || configured?.launchable !== true) return undefined;
@@ -138,6 +163,34 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // a kind that names the latest Conversation itself resumes it, or starts a new one
       const latestId = resume === undefined && latest === true && adapter.conversations.latest !== undefined ? await adapter.conversations.latest(place.home, env) : undefined;
       const resumed = located ?? latestId;
+      // both Codex kinds use the direct native process and never fall back to a terminal launch
+      if (kind === 'codex' || kind === 'omx') {
+        if (native === undefined || role !== undefined || sandboxed) return undefined;
+        // re-discover at creation even after a replacement preflight; updates may race holder shutdown
+        const proof = await admitNative(kind, place, model, security);
+        let adopted = false;
+        try {
+          if (nativeAdmission !== undefined && (proof?.processLaunchGeneration !== nativeAdmission.processLaunchGeneration || proof.contextClass !== nativeAdmission.contextClass)) return undefined;
+          if (proof === undefined || proof.kind !== kind || !await native.compatibility.verifyLiveProof(proof)) return undefined;
+          const spec = nativeCodexProcessSpec(configs, kind, { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }) });
+          const holder = await windows.openHolderWindow(place, id, { kind, program: spec.program, args: spec.args, env: spec.env });
+          if (holder === undefined) return undefined;
+          const connected = await connectHolder(holder.socket, { attempts: 300 });
+          if (connected === undefined || connected.hello.startTime === undefined || !Number.isSafeInteger(connected.hello.pid) || connected.hello.pid <= 1) { await windows.closeHolder(holder); return undefined; }
+          // prove the actual spawned executable and detached environment before initializing it
+          if (!await native.verifyChild(proof, connected.hello).catch(() => false)) { connected.channel.close(); await windows.closeHolder(holder); return undefined; }
+          const binding = bindNativeAnswerJournal(native.journal, proof, { pid: connected.hello.pid, startTime: connected.hello.startTime });
+          const context = nativeCodexLaunchContext(place.home, spec, security);
+          // reproduce full metadata on this same app-server before its first thread starts
+          const client = createCodexAgentClient({ ...binding, verifyNativeRuntime: (initialized, request) => native.verifyRuntime(proof, context, connected.hello, initialized, request) });
+          const process = clientOver({ ...adapter, client }, { ...holder, nativeProof: proof }, connected, emit, { cwd: place.home, env, ...(spec.model === undefined ? {} : { model: spec.model }), nativeCodex: { kind, nonce, ...(resumed === undefined ? {} : { resume: resumed }), ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
+          adopted = true;
+          return { ...process, releaseAdmission: () => native.compatibility.releaseLaunchProof(proof!) };
+        } finally {
+          // a failed creation or refusal releases the exact in-flight proof
+          if (!adopted && proof !== undefined) native.compatibility.releaseLaunchProof(proof);
+        }
+      }
       const continues = latest === true && adapter.conversations.latest === undefined;
       const allowed = configured.allowedModels ?? (model === undefined ? [] : [{ model: model.model }]);
       const rendered = await files(kind);
@@ -170,6 +223,13 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // a holder that is gone, or not this Agent's any more, is never reached
       if (adapter === undefined || !await windows.holderRunning(holder)) return undefined;
       const connected = await connectHolder(holder.socket, { from: holder.read ?? 0, attempts: 3 });
+      // current installed changes do not invalidate a proven already-running child
+      if (kind === 'codex' || kind === 'omx') {
+        const proof = holder.nativeProof;
+        if (native === undefined || proof === undefined || proof.kind !== kind || !await native.compatibility.verifyLiveProof(proof) || connected === undefined || connected.hello.pid !== holder.pid || connected.hello.startTime === undefined || connected.hello.startTime !== holder.startTime || conversation === undefined || role !== undefined) { connected?.channel.close(); return undefined; }
+        const binding = bindNativeAnswerJournal(native.journal, proof, { pid: connected.hello.pid, startTime: connected.hello.startTime });
+        return clientOver({ ...adapter, client: createCodexAgentClient(binding) }, holder, connected, emit, { cwd, env: environment(kind), attached: { dropped: connected.hello.dropped, conversation }, nativeCodex: { kind, resume: conversation } });
+      }
       return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined || adapter.toolsByToken === true ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
     },
     sandboxGeneration: async kind => await windows.holderGeneration?.(kind),
@@ -210,7 +270,7 @@ export type AgentToolsOptions = { endpoint: string; tools: (agent: { id: string;
 /** What the console gives the Conductor: its MCP endpoint, the model a fresh Conversation starts on, and how long a script may run. */
 export type ConductorOptions = { endpoint: string; model: ModelSetting; scriptDeadlineMs: number };
 // a question as every Inline question reaches the web: its choices, if any, are also its own
-const shaped = ({ id, text, detail, permission, field, expiresAt }: StructuredQuestion): ShapedQuestion => ({ id, text, ...(detail === undefined ? {} : { detail }), ...(permission === undefined ? {} : { permission }), choices: field.kind === 'choice' ? field.choices : [], source: 'structured', field, ...(expiresAt === undefined ? {} : { expiresAt }) });
+const shaped = ({ id, text, detail, permission, field, expiresAt, nativeFields }: StructuredQuestion): ShapedQuestion => ({ id, text, ...(detail === undefined ? {} : { detail }), ...(permission === undefined ? {} : { permission }), choices: field.kind === 'choice' ? field.choices : [], source: 'structured', field, ...(expiresAt === undefined ? {} : { expiresAt }), ...(nativeFields === undefined ? {} : { nativeFields }) });
 
 /** The status line above an Agent's composer: its extension's statuses, its cost so far and how full its context is. */
 export type AgentStatusLine = { extension: string[] } & Partial<AgentUsage>;
@@ -576,6 +636,7 @@ export class StructuredAgents {
   // found), on `model` when given; the old holder window goes first
   private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean } = {}): Promise<boolean | undefined> {
     live.busy = true;
+    let nativeAdmission: NativeQuestionProcessCompatibility | undefined;
     try {
       const place = await this.place(record.placeId);
       if (place === undefined) return false;
@@ -585,6 +646,11 @@ export class StructuredAgents {
       const resume = conversationId === undefined || !located && await history?.locate(conversationId, record.home, this.conversationEnvironment(record.kind)) === undefined ? undefined : conversationId;
       // exact restarts must not turn missing history into a fresh session or end newer work
       if (requireConversation && (resume === undefined || record.conversationId !== resume || live.working || live.questions.length > 0 || live.compacting || live.resyncing)) return false;
+      // a replacement needs current installed proof before it can touch the existing holder
+      const model = kept ?? (resume === undefined && record.role === 'conductor' ? this.conductor?.model : undefined) ?? (structuredAdapterFor(record.kind)?.launchSetsModel === true ? record.model : undefined);
+      const nativeKind = record.kind === 'codex' || record.kind === 'omx';
+      nativeAdmission = nativeKind ? await this.processes.admitNative?.(record.kind as 'codex' | 'omx', place, model, record.security).catch(() => undefined) : undefined;
+      if (nativeKind && nativeAdmission === undefined) return false;
       // the old process's last events (its exit) are not this Agent's any more
       live.generation += 1;
       live.connection?.close();
@@ -597,8 +663,7 @@ export class StructuredAgents {
       live.status.clear();
       // a Conductor's fresh Conversation starts on its configured model, and a kind whose resume
       // does not restore its model goes on with the Agent's
-      const model = kept ?? (resume === undefined && record.role === 'conductor' ? this.conductor?.model : undefined) ?? (structuredAdapterFor(record.kind)?.launchSetsModel === true ? record.model : undefined);
-      const started = await this.start(record, live, { id: record.id, kind: record.kind, place, ...(resume === undefined ? {} : { resume }), ...(model === undefined ? {} : { model }) }, commandId);
+      const started = await this.start(record, live, { id: record.id, kind: record.kind, place, ...(resume === undefined ? {} : { resume }), ...(model === undefined ? {} : { model }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }) }, commandId);
       // one that did not start, or did not report in, stays Exited, so it can be resumed again
       if (started === undefined || (record.lifecycle as AgentLifecycle) === 'failed') {
         record.lifecycle = 'exited';
@@ -611,7 +676,11 @@ export class StructuredAgents {
         return false;
       }
       return started;
-    } finally { live.busy = false; }
+    } finally {
+      // the replacement preflight cannot be reused after this operation
+      if (nativeAdmission !== undefined) this.processes.releaseNative?.(nativeAdmission);
+      live.busy = false;
+    }
   }
 
   // Start a process for the record and wait for its launch report: true once started (it may
@@ -636,13 +705,20 @@ export class StructuredAgents {
     const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...tools }, event => this.observe(record, live, generation, event)).catch(() => undefined);
     // closed while it started: nothing may keep running for it
     if (this.live.get(record.id) !== live || live.generation !== generation) {
-      if (started !== undefined) { started.connection.close(); await this.processes.stop(started.holder, record); }
+      if (started !== undefined) { started.connection.close(); await this.processes.stop(started.holder, record); started.releaseAdmission?.(); }
       return false;
     }
     if (started === undefined) return undefined;
     // shown once the process says which Conversation it is on, which clears earlier notices
     if (started.notice !== undefined) live.launchNotice = started.notice;
-    await this.adopt(record, live, started);
+    const persisted = await this.adopt(record, live, started);
+    // a native child cannot become live without a durable holder/proof receipt
+    if (started.releaseAdmission !== undefined && !persisted) {
+      await this.fail(record, live, 'Its native holder proof could not be persisted.', true);
+      started.releaseAdmission();
+      return true;
+    }
+    started.releaseAdmission?.();
     // persist one durable effect generation only after a new process was adopted
     record.processGeneration = (record.processGeneration ?? 0) + 1;
     record.turnState = 'idle';
@@ -699,8 +775,8 @@ export class StructuredAgents {
       await this.adopt(record, live, attached);
       // its state may have arrived before it was adopted
       this.restartOffPin(record, live);
-      // lines the holder could no longer replay may have held a question, which then waits unseen
-      if ((attached.dropped ?? 0) > 0) {
+      // native replay must reconcile through thread/resume, not assume unseen input
+      if (record.kind !== 'codex' && record.kind !== 'omx' && (attached.dropped ?? 0) > 0) {
         record.turnEventRevision = (record.turnEventRevision ?? 0) + 1;
         record.turnState = 'unknown';
         record.turnUncertain = true;
@@ -751,7 +827,7 @@ export class StructuredAgents {
   }
 
   // drive the Agent through a process it started or reattached to
-  private async adopt(record: StructuredRecord, live: Live, process: StructuredProcess): Promise<void> {
+  private async adopt(record: StructuredRecord, live: Live, process: StructuredProcess): Promise<boolean> {
     live.connection = process.connection;
     live.replyRuntimeGeneration = process.replyRuntimeGeneration;
     live.cursor = process.cursor;
@@ -759,8 +835,9 @@ export class StructuredAgents {
     record.holder = process.holder;
     // finish guards whose initial event preceded connection adoption
     if (live.guarded === true && live.model !== undefined) await this.guardAllowedModels(record, live);
-    await this.save();
+    const persisted = await this.save();
     this.changed(live);
+    return persisted;
   }
 
   // enforce one restored-model policy gate and release delivery only for its process generation
@@ -895,9 +972,20 @@ export class StructuredAgents {
   async answer(id: string, questionId: string, answer: QuestionAnswer, operator = false): Promise<boolean> {
     const live = await this.connected(id);
     const question = live?.questions.find(candidate => candidate.id === questionId);
-    if (live === undefined || question === undefined || !answerFits(question, answer) || question.permission === true && answer === 0 && !operator || !await live.connection.answer(questionId, answer, operator)) return false;
+    if (live === undefined || question === undefined || question.nativeFields !== undefined || !answerFits(question, answer) || question.permission === true && answer === 0 && !operator || !await live.connection.answer(questionId, answer, operator)) return false;
     this.closeQuestion(live, questionId);
     return true;
+  }
+
+  // native question sets are one controlled-browser operation, not independent legacy answers
+  async answerNative(id: string, questionId: string, answers: Record<string, string>, operator = false): Promise<boolean> {
+    const live = await this.connected(id);
+    const question = live?.questions.find(candidate => candidate.id === questionId);
+    const fields = question?.nativeFields;
+    // reject partial, foreign, or non-operator answers before touching the protocol
+    if (!operator || live?.busy || live?.connection.answerNative === undefined || fields === undefined || Object.keys(answers).length !== fields.length || !fields.every(field => Object.hasOwn(answers, field.id) && typeof answers[field.id] === 'string' && answers[field.id]!.length <= 8192 && answers[field.id]!.trim() !== '' && (field.options.length === 0 || field.isOther || field.options.some(option => option.label === answers[field.id])))) return false;
+    // the authoritative native resolution event, not local submission, closes the question
+    return await live.connection.answerNative(questionId, answers, true);
   }
 
   // a live Agent this console holds a connection to
@@ -1126,6 +1214,28 @@ export class StructuredAgents {
     const records = await this.load();
     const record = records.find(candidate => candidate.id === id);
     if (record === undefined || record.role === 'conductor' && !retired) return false;
+    // never erase an exact native holder receipt before its process has actually stopped
+    if ((record.kind === 'codex' || record.kind === 'omx') && record.holder !== undefined) {
+      const live = this.live.get(id);
+      if (live?.busy) return false;
+      if (live !== undefined) live.busy = true;
+      try {
+        if (!await this.save()) throw new Error('The native holder could not be safely recorded before Close.');
+        // retain the connection and visible question on a failed exact-holder stop
+        await this.processes.stop(record.holder, record);
+        live?.connection?.close();
+        record.lifecycle = 'exited';
+        const index = records.indexOf(record);
+        records.splice(index, 1);
+        if (!await this.save()) {
+          records.splice(index, 0, record);
+          throw new Error('The native holder stopped, but its closed record could not be written.');
+        }
+        this.live.delete(id);
+        this.changed();
+        return true;
+      } finally { if (live !== undefined) live.busy = false; }
+    }
     // nothing is stopped or forgotten until the Close is recorded: an Agent whose Close cannot be
     // written stays, its queue with it
     const index = records.indexOf(record);
@@ -1161,7 +1271,7 @@ export class StructuredAgents {
     const attention = questions.length > 0 ? 'question' : live?.working === true || live?.resyncing === true ? 'working' : 'finished';
     const model = current === undefined ? undefined : { id: current.model, ...(name === undefined ? {} : { name }), ...(current.effort === undefined ? {} : { effort: current.effort }) };
     const recoveryProcessKey = tokenHash(JSON.stringify([record.processGeneration ?? 0, live?.generation ?? 0, record.holder?.pid ?? null, record.holder?.startTime ?? null]));
-    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), switchable: record.role === undefined && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
+    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), switchable: record.role === undefined && record.kind !== 'codex' && record.kind !== 'omx' && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
   }
 
   async agent(id: string): Promise<Agent | undefined> {

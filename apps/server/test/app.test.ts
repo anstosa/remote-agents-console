@@ -13,7 +13,7 @@ import type { ValidatedConfig } from '../src/config/schema.js';
 import { parseKeysConfig, type KeysConfig } from '../src/config/keys.js';
 import { resolveReviewConfig } from '../src/review-runs/config.js';
 import type { ReviewRunProgress } from '../src/review-runs/runner.js';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueuedPromptService } from '../src/prompts/queue.js';
@@ -28,6 +28,7 @@ import { dashboardFingerprint, DashboardUpdates, type DashboardPayload } from '.
 import { EventEmitter } from 'node:events';
 import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../src/update-advisor.js';
 import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
+import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 const config: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen:{host:'127.0.0.1',port:8787},publicOrigin:new URL('https://agents.example.com'),trustedProxyIps:new Set(['127.0.0.1']),pollIntervalMs:500,adapters:{},projects:[] };
 const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } };
 
@@ -1409,7 +1410,9 @@ describe('configured worktree deactivation', () => {
       // record the host alias handoff
       resume: async (id: string) => { events.push(`resume:${id}`); resumed = true; return true; }
     };
-    const restartApp = await buildApp({ ...config, adapters: launchAdapters }, { auth: new AuthService(hash, Buffer.alloc(32, 22).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
+    let ready = false;
+    const nativeCodexRuntime = nativeReadinessFixture(async kind => ready ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'needs-validation', reason: 'validation_required' });
+    const restartApp = await buildApp({ ...config, adapters: launchAdapters }, { nativeCodexRuntime, auth: new AuthService(hash, Buffer.alloc(32, 22).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
     try {
       const boot = await restartApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const login = await restartApp.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': boot.json().csrfToken }, payload: { password: 'synthetic-password' } });
@@ -1423,6 +1426,10 @@ describe('configured worktree deactivation', () => {
       const forbiddenModel = await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers, payload: { model: { mode: 'model', id: 'outside' } } });
       expect(forbiddenModel.statusCode).toBe(409);
       expect(events).toEqual([]);
+      // no native proof means the existing pane must remain open
+      expect((await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers })).statusCode).toBe(409);
+      expect(events).toEqual([]);
+      ready = true;
       const restarted = await restartApp.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers });
 
       expect(restarted.statusCode).toBe(201);
@@ -1454,7 +1461,12 @@ describe('configured worktree deactivation', () => {
       resumeConversation: async (id: string, threadId: string, kind?: string) => { events.push(`resume:${id}:${threadId}:${kind}`); resumed = true; return true; },
       launch: async (id: string, kind?: string) => { events.push(`fresh:${id}:${kind}`); resumed = true; return true; }
     };
-    const restartApp = await buildApp({ ...config, adapters: launchAdapters }, { auth: new AuthService(hash, Buffer.alloc(32, 23).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${restarting.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
+    // exact structured resume requires an actual current-account rollout
+    const store = join(directory, 'sessions', '2026', '12', '05');
+    await mkdir(store, { recursive: true });
+    await writeFile(join(store, `rollout-2026-12-05T00-00-00-${conversationId}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: conversationId, cwd: worktree.identity, originator: 'codex-tui' } }) + '\n');
+    const adapters = { ...launchAdapters, codex: { ...launchAdapters.codex, env: { CODEX_HOME: directory } } };
+    const restartApp = await buildApp({ ...config, adapters }, { nativeCodexRuntime: nativeReadinessFixture(), auth: new AuthService(hash, Buffer.alloc(32, 23).toString('base64url')), discovery: discovery as never, launch: launch as never, tmux: { close: async () => { events.push(`close:${restarting.id}`); return true; } } as never, queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')), launchPollDelay: async () => {} });
     try {
       const boot = await restartApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const login = await restartApp.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': boot.json().csrfToken }, payload: { password: 'synthetic-password' } });
@@ -1476,144 +1488,91 @@ describe('configured worktree deactivation', () => {
     } finally { await restartApp.close(); await rm(directory, { recursive: true, force: true }); }
   }, 15_000);
 
-  // a scratch restart never closes a pane without an exact conversation
-  it('restarts only the selected scratch pane and returns its receipt before discovery', async () => {
-    const home = await realpath(await mkdtemp(join(tmpdir(), 'rac-restart-scratch-pane-')));
-    const place = { id: `scratch:${home}`, kind: 'scratch', projectId: 'scratch', home, label: 'Tools', adhoc: true };
+  // a native scratch replacement retains the exact source and active account until admission
+  it('restarts only the selected scratch pane into a proved structured holder', async () => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'rac-restart-scratch-native-')));
+    const place = { id: `scratch:${home}`, kind: 'scratch' as const, projectId: 'scratch', home, label: 'Tools', adhoc: true };
     const first = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home, placeId: place.id, title: 'Ready', recoveryProcessKey: 'original' });
-    // identify other agents independently of the source
-    const withId = (paneId: string) => ({ ...first, id: `socket:${paneId}`, pane: { ...first.pane, paneId } });
-    const sibling = withId('%2');
-    const otherLaunch = withId('%3');
-    const replacement = { ...withId('%4'), recoveryProcessKey: 'replacement' };
+    const sibling = { ...first, id: 'socket:%2', pane: { ...first.pane, paneId: '%2' } };
     const conversation = '0f8fad5b-d9cb-469f-a165-70867728950e';
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
     const managedCodexHome = join(home, '.managed-codex');
     const scratchAdapters = { ...launchAdapters, codex: { ...launchAdapters.codex, env: { CODEX_HOME: managedCodexHome } } };
-    const reportedIds = new Map([[sibling.id, '7c9e6679-7425-40de-944b-e07fc1f90ae7']]);
+    const store = join(managedCodexHome, 'sessions', '2026', '12', '05');
+    await mkdir(store, { recursive: true });
+    await writeFile(join(store, `rollout-2026-12-05T00-00-00-${conversation}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: conversation, cwd: home, originator: 'codex-tui' } }) + '\n');
+    let reported: string | undefined;
     let replacedDuringLookup = false;
     let processKey = first.recoveryProcessKey;
-    let restarted = false;
-    let replacementVisible = false;
-    let rejectRecognitionScan = false;
-    let recognitionDelayCount = 0;
-    let markResumeStarted!: () => void;
-    let releaseResume!: () => void;
-    let markRecognitionWaitStarted!: () => void;
-    let releaseRecognitionWait!: () => void;
-    let markRejectedScanHandled!: () => void;
-    let releaseRejectedScanWait!: () => void;
-    const resumeStarted = new Promise<void>(resolve => { markResumeStarted = resolve; });
-    const resumeGate = new Promise<void>(resolve => { releaseResume = resolve; });
-    const recognitionWaitStarted = new Promise<void>(resolve => { markRecognitionWaitStarted = resolve; });
-    const recognitionGate = new Promise<void>(resolve => { releaseRecognitionWait = resolve; });
-    const rejectedScanHandled = new Promise<void>(resolve => { markRejectedScanHandled = resolve; });
-    const rejectedScanGate = new Promise<void>(resolve => { releaseRejectedScanWait = resolve; });
+    let sourceClosed = false;
+    let allow = false;
+    let pause = false;
+    let markChecking!: () => void;
+    let releaseCheck!: () => void;
+    const checking = new Promise<void>(resolve => { markChecking = resolve; });
+    const checkGate = new Promise<void>(resolve => { releaseCheck = resolve; });
     const pane = { paneId: first.pane.paneId, sessionId: '$1', socket };
-    // replace the process during the conversation lookup, under the same pane id
     const conversationId = vi.fn(async (id: string) => {
+      // test a source process replacement while its conversation is being read
       if (replacedDuringLookup) processKey = 'replaced';
-      return reportedIds.get(id);
+      return id === first.id ? reported : undefined;
     });
     const discovery = {
-      worktreesNow: () => [],
-      // withhold the exact replacement after its receipt
-      dashboard: async () => {
-        // make one readiness scan inconclusive
-        if (rejectRecognitionScan) { rejectRecognitionScan = false; throw new Error('synthetic discovery failure'); }
-        return { generation: replacementVisible ? 3 : restarted ? 2 : 1, places: [place], agents: replacementVisible ? [sibling, otherLaunch, replacement] : restarted ? [sibling, otherLaunch] : [first, sibling], projects: [] };
-      },
+      worktreesNow: () => [], dashboard: async () => ({ generation: sourceClosed ? 2 : 1, places: [place], agents: sourceClosed ? [sibling] : [first, sibling], projects: [] }),
       place: async () => place,
-      target: async (id: string) => id === first.id ? { agent: { ...first, recoveryProcessKey: processKey }, socket } : undefined,
+      target: async (id: string) => id === first.id && !sourceClosed ? { agent: { ...first, recoveryProcessKey: processKey }, socket } : undefined,
       restartPane: () => pane,
       restartConversationId: conversationId
     };
-    const closePaneForRestart = vi.fn(async () => true);
-    // hold the exact handoff before source closure
-    const resumeScratch = vi.fn(async (_place: unknown, _conversation: string, _choice: unknown, close: () => Promise<boolean>) => {
-      // let the stale-process attempt reach its close-time rejection
-      if (!replacedDuringLookup) {
-        markResumeStarted();
-        await resumeGate;
-      }
-      // require the verified source closure
-      if (!await close()) return { sourceClosed: false };
-      restarted = true;
-      return { agentId: replacement.id };
-    });
+    const closePaneForRestart = vi.fn(async () => { sourceClosed = true; return true; });
+    const resumeScratch = vi.fn(async () => ({ sourceClosed: false }));
     const accounts = {
       codexHome: managedCodexHome,
-      // model removal of the active account
       removeAccount: async (_id: string, _version: string, guards: { beforeWrite?: () => void; beginActiveRemoval?: () => () => void; onActiveChanged?: () => void }) => {
         const release = guards.beginActiveRemoval?.();
         try { guards.beforeWrite?.(); guards.onActiveChanged?.(); } finally { release?.(); }
       },
-      // close without retained resources
       close: async () => {}
     };
-    const app = await buildApp({ ...config, adapters: scratchAdapters }, { auth: await testAuthService(), accounts: accounts as never, discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never,
-      // pause after the missing and rejected recognition scans
-      launchPollDelay: async () => {
-        recognitionDelayCount += 1;
-        // hold the first missing scan separately
-        if (recognitionDelayCount === 1) { markRecognitionWaitStarted(); await recognitionGate; return; }
-        markRejectedScanHandled();
-        await rejectedScanGate;
-      }
+    const nativeCodexRuntime = nativeReadinessFixture(async kind => {
+      // wait only on this synthetic readiness operation, not a user question
+      if (pause) { markChecking(); await checkGate; }
+      return allow ? { state: 'ready', kind, contextId: 'ctx_test', generationId: 'gen_test', proofId: 'proof_test', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'needs-validation', reason: 'validation_required' };
     });
+    const app = await buildApp({ ...config, adapters: scratchAdapters }, { auth: await testAuthService(), accounts: accounts as never, discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never, nativeCodexRuntime });
+    const launchStructured = vi.spyOn(app.structuredAgents, 'launch').mockResolvedValue('structured-replacement');
     try {
       const headers = await authenticatedHeaders(app);
       const restart = async () => await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(first.id)}/restart`, headers });
       expect((await restart()).statusCode).toBe(409);
+      reported = conversation;
+      expect((await restart()).statusCode).toBe(409);
       expect(closePaneForRestart).not.toHaveBeenCalled();
-      expect(resumeScratch).not.toHaveBeenCalled();
-
-      reportedIds.set(first.id, conversation);
+      expect(launchStructured).not.toHaveBeenCalled();
+      allow = true;
       replacedDuringLookup = true;
       expect((await restart()).statusCode).toBe(409);
       expect(closePaneForRestart).not.toHaveBeenCalled();
-
       replacedDuringLookup = false;
       processKey = first.recoveryProcessKey;
+      pause = true;
       const restarting = restart();
-      // surface an early refusal instead of waiting for the handoff signal
-      await Promise.race([
-        resumeStarted,
-        restarting.then(response => { throw new Error(`restart ended before handoff: ${response.statusCode} ${response.body}`); })
-      ]);
+      await Promise.race([checking, restarting.then(response => { throw new Error(`restart ended before admission: ${response.statusCode} ${response.body}`); })]);
       const logout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
       expect(logout.statusCode).toBe(409);
-      expect(logout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
       expect(closePaneForRestart).not.toHaveBeenCalled();
-      releaseResume();
+      releaseCheck();
       const response = await restarting;
       expect(response.statusCode).toBe(201);
-      expect(response.json()).toEqual({ agentId: replacement.id });
+      expect(response.json()).toEqual({ agentId: 'structured-replacement' });
       expect(closePaneForRestart).toHaveBeenCalledExactlyOnceWith(pane);
-      expect(resumeScratch).toHaveBeenLastCalledWith(place, conversation, expect.objectContaining({ kind: 'codex' }), expect.any(Function), undefined);
-      expect(conversationId.mock.calls).toHaveLength(5);
+      expect(launchStructured).toHaveBeenCalledExactlyOnceWith(place, 'codex', expect.objectContaining({ resume: conversation }));
+      expect(resumeScratch).not.toHaveBeenCalled();
       expect(new Set(conversationId.mock.calls.flat())).toEqual(new Set([first.id]));
-      await recognitionWaitStarted;
-      const pendingRecognitionLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
-      expect(pendingRecognitionLogout.statusCode).toBe(409);
-      expect(pendingRecognitionLogout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
-      rejectRecognitionScan = true;
-      releaseRecognitionWait();
-      await rejectedScanHandled;
-      const rejectedScanLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
-      expect(rejectedScanLogout.statusCode).toBe(409);
-      expect(rejectedScanLogout.json()).toEqual({ error: 'The active Codex account is changing or an agent restart is in progress. Try again shortly.' });
-      replacementVisible = true;
-      releaseRejectedScanWait();
-      // allow the readiness promise to release the handoff
-      await new Promise<void>(resolve => setImmediate(resolve));
       const recognizedLogout = await app.inject({ method: 'DELETE', url: '/api/codex/accounts/active', headers: { ...headers, 'if-match': '"' + 'e'.repeat(64) + '"' } });
       expect(recognizedLogout.statusCode).toBe(200);
-      expect(recognizedLogout.json()).toEqual({ activeChanged: true });
     } finally {
-      releaseResume();
-      releaseRecognitionWait();
-      releaseRejectedScanWait();
+      releaseCheck();
       await app.close();
       await rm(home, { recursive: true, force: true });
     }

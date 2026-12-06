@@ -11,6 +11,7 @@ import { ControlService } from '../src/auth/control.js';
 import { AccountConflictError, InvalidAccountOrderError, UnsupportedAccountOperationError } from '../src/accounts/index.js';
 import type { ValidatedConfig } from '../src/config/schema.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const baseConfig: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen: { host: '127.0.0.1', port: 8787 }, publicOrigin: new URL('https://agents.example.com'), trustedProxyIps: new Set(['127.0.0.1']), pollIntervalMs: 500, adapters: { codex: { program: '/bin/false', args: [], env: {}, launchable: true } }, projects: [] };
 
@@ -73,6 +74,7 @@ describe('Codex account API', () => {
       resume: async (id: string) => { markResumeStarted(); await resumeGate; events.push(`resume:${id}`); coraResumed = true; return true; }
     };
     app = await buildApp({ ...baseConfig }, {
+      nativeCodexRuntime: nativeReadinessFixture(),
       auth: new AuthService(hash, Buffer.alloc(32, 31).toString('base64url')),
       accounts: accounts as never,
       discovery: discovery as never,

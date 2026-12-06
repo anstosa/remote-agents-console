@@ -59,6 +59,8 @@ const mockNoteCounts = async (page: Page, fixture: NoteCountsFixture) => {
     if (url.pathname === '/api/ui-version') return route.fulfill({ json: { version: '/src/main.tsx' } });
     // expose a stable settings status
     if (url.pathname === '/api/settings/status') return route.fulfill({ json: { pending: false, targets: [], effective: 'known', restartAvailable: true } });
+    // report no active native validation
+    if (url.pathname === '/api/launch/native-compatibility/status' && request.method() === 'GET') return route.fulfill({ json: null });
     // keep agent slash commands empty
     if (url.pathname === '/api/agents/agent-1/commands') return route.fulfill({ json: { commands: [] } });
     // keep conversation metadata empty

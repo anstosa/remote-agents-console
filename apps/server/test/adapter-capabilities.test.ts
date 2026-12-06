@@ -4,17 +4,17 @@ import { adapterCapabilities, launchTransport } from '../src/adapters/registry.j
 describe('adapterCapabilities', () => {
   it('publishes intrinsic Codex capabilities unlaunchable in an observe-only configuration', () => {
     const codex = adapterCapabilities({}).codex;
-    expect(codex).toMatchObject({ launchable: false, stateSource: 'title', conversations: true });
+    expect(codex).toMatchObject({ launchable: false, transport: 'structured', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false });
     expect(codex?.program).toBeUndefined();
     expect(codex?.unavailableReason).toBeUndefined();
   });
 
-  it('derives the two conversation capabilities: naming and listing on every kind', () => {
-    // `naming` is the conversations facet's rename, `conversations` its list;
-    // every registered kind names and lists (Codex and OMX share one rollout reader, ADR 0005)
-    for (const kind of ['codex', 'omx', 'claude'] as const) {
-      expect(adapterCapabilities({})[kind], kind).toMatchObject({ naming: true, conversations: true });
+  it('publishes listing without unproved native naming for the Codex family', () => {
+    // native Codex and OMX can list their shared rollout family, but naming remains unavailable
+    for (const kind of ['codex', 'omx'] as const) {
+      expect(adapterCapabilities({})[kind], kind).toMatchObject({ transport: 'structured', naming: false, conversations: true });
     }
+    expect(adapterCapabilities({}).claude).toMatchObject({ naming: true, conversations: true });
   });
 
   it('publishes the configured program and gates launchability on it', () => {
@@ -64,8 +64,8 @@ describe('adapterCapabilities', () => {
 
 describe('launchTransport', () => {
   it('launches a single-Transport kind over its only Transport, and an unregistered kind over none', () => {
-    expect(launchTransport('codex', {})).toBe('tmux');
-    expect(launchTransport('omx', {})).toBe('tmux');
+    expect(launchTransport('codex', {})).toBe('structured');
+    expect(launchTransport('omx', {})).toBe('structured');
     expect(launchTransport('claude', {})).toBe('tmux');
     expect(launchTransport('pi', {})).toBe('structured');
     expect(launchTransport('opencode', {})).toBeUndefined();

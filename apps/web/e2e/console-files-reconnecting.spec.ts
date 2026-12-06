@@ -32,6 +32,8 @@ async function openUnavailableFiles(page: Page, options: FailureOptions = {}) {
   await installFilesFixture(page);
   await watchReconnects(page);
   const counts = { list: 0, health: 0, updates: 0 };
+  // a successful passive validation poll must not override definitive outage evidence
+  await page.route('**/api/launch/native-compatibility/status', route => route.fulfill({ json: null }));
   await page.route('**/healthz', async route => {
     counts.health += 1;
     // retain an actual newer outage while the older healthy probe finishes
