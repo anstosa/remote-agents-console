@@ -539,6 +539,11 @@ export class PromptService {
       releaseMutation?.();
       return { accepted: false, failure: 'target-missing' };
     }
+    // retire automated admission without touching the terminal or the operator's draft
+    if (first.agent.manualInputOnly === true) {
+      releaseMutation?.();
+      return { accepted: false, failure: 'queue-rejected' };
+    }
     const scope = promptScope(agentId);
     const origin: QueuedPromptOrigin = { home: first.agent.home, ...(first.agent.placeId === undefined ? {} : { placeId: first.agent.placeId }) };
     let queueFailure: SubmitRequestResult['failure'];

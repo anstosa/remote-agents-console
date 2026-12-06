@@ -21,6 +21,7 @@ import { configuredWorktreeForWorkspace } from '../workspaces/resolver.js';
 import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../update-advisor.js';
 import { isFullGitSha } from '../git/revision.js';
 import { screensaverPreviewMode, type ScreensaverPreviewMode } from '../screensaver/identity.js';
+import { NativeQuestionAdmissionError } from '../agent-compatibility/service.js';
 import type { AgentTransport, ConversationTarget, Gate, InterruptOutcome, LaunchOutcome, QuestionAnswer, RenameOutcome, SwitchOutcome, TurnEvent } from './transport.js';
 
 export const answerCaptureGraceMs = 10_000;
@@ -108,7 +109,14 @@ export const paneSnapshot = (agent: Agent): PaneSnapshot => ({ title: agent.titl
  * outside `before` that `matches`, waited for as its CLI starts.
  */
 export async function launchTmuxAgent(waitForAgent: AgentWaiter, before: Set<string>, matches: (agent: Agent) => boolean, start: () => Promise<boolean>): Promise<LaunchOutcome> {
-  if (!await start()) return { failure: 'refused' };
+  try {
+    // map only the actionable trust refusal into the launch contract
+    if (!await start()) return { failure: 'refused' };
+  } catch (error) {
+    // preserve every unrelated launch failure for its owning boundary
+    if (!(error instanceof NativeQuestionAdmissionError) || error.reason !== 'omx_hook_trust_required') throw error;
+    return { failure: 'refused', error: 'omx_hook_trust_required' };
+  }
   const agent = await waitForAgent(before, matches);
   // retain the replacement fact without claiming a failed process is ready
   if (agent?.structured?.lifecycle === 'failed') return { failure: 'refused', agentId: agent.id, error: 'The replacement Agent could not start safely. Open its log for details.' };
@@ -148,7 +156,8 @@ export class TmuxTransport implements AgentTransport {
   // `newConversation.settled` rule (Scheduled prompts); this call only lands the command.
   async newConversation(agentId: string, command?: string): Promise<boolean> {
     const first = await this.discovery.target(agentId);
-    if (first === undefined) return false;
+    // keep manual-only codex panes free of automated reset input
+    if (first === undefined || first.agent.manualInputOnly === true) return false;
     const adapter = this.resolveAdapter(first.agent.kind);
     const reset = command ?? adapter?.newConversation?.command;
     if (adapter === undefined || reset === undefined) return false;
@@ -172,7 +181,8 @@ export class TmuxTransport implements AgentTransport {
   async rename(agentId: string, name: string, again = false): Promise<RenameOutcome> {
     const target = await this.discovery.target(agentId);
     const rename = target === undefined ? undefined : this.resolveAdapter(target.agent.kind)?.conversations?.rename?.(name);
-    if (target === undefined || rename === undefined) return 'unavailable';
+    // names in retiring panes can still be changed through their native terminal
+    if (target === undefined || rename === undefined || target.agent.manualInputOnly === true) return 'unavailable';
     // hold the agent's lifecycle mutation lock across the paste so a concurrent restart/switch
     // cannot close the pane mid-delivery (and so it, in turn, defers to this rename), exactly as
     // prompt submission does; a live restart reservation refuses the rename
@@ -186,6 +196,8 @@ export class TmuxTransport implements AgentTransport {
 
   // press the Adapter's submit keys again for a prompt pasted into an idle composer
   async resubmit(target: TmuxTarget, prompt: string): Promise<void> {
+    // no automated keys after a pane is retired from managed delivery
+    if (target.agent.manualInputOnly === true) return;
     const submission = this.resolveAdapter(target.agent.kind)?.submission;
     const release = submission === undefined ? undefined : this.policy.begin(target.agent.id);
     if (submission === undefined || release === undefined) return;
@@ -287,6 +299,8 @@ export class TmuxTransport implements AgentTransport {
     const original = discovered ?? await this.discovery.target(agentId);
     // require one live agent before staging or pasting
     if (!original) return { status: 'refused' };
+    // existing durable work is recovered to notes rather than sent through retired panes
+    if (original.agent.manualInputOnly === true) return durable ? { status: 'held' } : { status: 'refused' };
     const processId = this.discovery.agentProcessId?.(agentId);
     const first: TmuxTarget = { ...original, ...(processId === undefined ? {} : { processId }) };
     // the Adapter describes the paste text and the submit keys; the console pastes and sends them
@@ -1092,8 +1106,8 @@ export class TmuxTransport implements AgentTransport {
     const version = this.policy.version(agentId);
     try {
       const first = await this.discovery.target(agentId);
-      // require a live question-capable agent
-      if (!first) return false;
+      // require a live managed-input target before deriving its question
+      if (!first || first.agent.manualInputOnly === true) return false;
       const adapter = this.resolveAdapter(first.agent.kind);
       if (adapter?.questions === undefined) return false;
       const workspace = this.workspaceFor(first.agent.home);
@@ -1117,12 +1131,12 @@ export class TmuxTransport implements AgentTransport {
       // only native queued-editor answers may release that editor's suppression
       const queuedQuestion = capture === undefined ? undefined : adapter.questions.queued?.(capture);
       const targetPane = question.pane?.targetPaneId ?? first.agent.pane.paneId;
-      // verify the target and manual-input generation before each delivery stage
+      // verify the target, managed-input mode and input generation before each delivery stage
       const stillCurrent = async () => {
         const current = await this.discovery.target(agentId);
         return current !== undefined && current.socket.fingerprint === first.socket.fingerprint
           && current.agent.pane.paneId === first.agent.pane.paneId && current.agent.kind === first.agent.kind
-          && this.policy.version(agentId) === version;
+          && current.agent.manualInputOnly !== true && this.policy.version(agentId) === version;
       };
       // refuse replacement panes or intervening operator input
       if (!await stillCurrent()) return false;

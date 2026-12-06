@@ -7,8 +7,25 @@ vi.mock('../src/tmux/command.js', async (importOriginal) => ({ ...(await importO
 
 import { TmuxAdapter } from '../src/tmux/adapter.js';
 import { codexDraftState, latestAgentMessageFromHistory, latestCompletedAssistantMessage, latestCompletedAssistantTurn } from '../src/adapters/codex-turns.js';
-import { codexPaneOutputPreview, TmuxTransport } from '../src/transports/tmux.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { codexPaneOutputPreview, launchTmuxAgent, TmuxTransport } from '../src/transports/tmux.js';
 import { screensaverRuntimeIdentity } from '../src/screensaver/identity.js';
+
+describe('tmux launch admission', () => {
+  // expose the one trust refusal the caller can recover through an explicit choice
+  it('maps OMX hook trust refusal without waiting for an agent', async () => {
+    const waitForAgent = vi.fn(async () => undefined);
+    const start = vi.fn(async () => { throw new NativeQuestionAdmissionError('omx_hook_trust_required'); });
+    await expect(launchTmuxAgent(waitForAgent, new Set(), () => true, start)).resolves.toEqual({ failure: 'refused', error: 'omx_hook_trust_required' });
+    expect(waitForAgent).not.toHaveBeenCalled();
+  });
+
+  // keep unrelated admission failures visible to their owning launch path
+  it('rethrows other launch admission failures', async () => {
+    const failure = new NativeQuestionAdmissionError('invalid_admission');
+    await expect(launchTmuxAgent(vi.fn(async () => undefined), new Set(), () => true, async () => { throw failure; })).rejects.toBe(failure);
+  });
+});
 
 describe('TmuxAdapter capture', () => {
   beforeEach(() => {

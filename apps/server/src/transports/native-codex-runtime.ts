@@ -4,17 +4,14 @@ import type { AdapterConfigs } from '../adapters/types.js';
 import { NativeCodexHostEvidence } from '../adapters/native-codex-host-evidence.js';
 import { NativeCodexManifestDiscovery } from '../adapters/native-codex-manifest.js';
 import { NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
-import { createNativeQuestionInstalledContext } from '../agent-compatibility/manifest.js';
 import type { NativeQuestionKind, NativeQuestionLaunchContext } from '../agent-compatibility/contracts.js';
 import { isObject, type HolderHello } from './structured.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
 import { readBounded } from '../settings/files.js';
 import { NativeAnswerJournal } from './native-answer-journal.js';
-import { NativeCodexCanary } from './native-codex-canary.js';
-import { NativeCanaryHolderJournal } from './native-canary-holder.js';
 import type { HolderWindows, NativeCodexRuntime } from './structured-agents.js';
 
-export type NativeCodexComposition = NativeCodexRuntime & { canary: NativeCodexCanary };
+export type NativeCodexComposition = NativeCodexRuntime;
 
 // retain all persisted native holder proofs; ambiguous records prohibit pruning
 async function retainedHolderProofs(checkout: string): Promise<ReadonlySet<string>> {
@@ -47,7 +44,7 @@ export function buildNativeCodexRuntime(windows: HolderWindows, configs: Adapter
     let evidence: NativeCodexHostEvidence | undefined;
     try { evidence = new NativeCodexHostEvidence(windows, configs); } catch { /* installed admission remains unavailable */ }
     const discovery = evidence === undefined ? undefined : new NativeCodexManifestDiscovery({ evidence, identityKey, hostBridgeIdentity: evidence.bridgeIdentity });
-    // use the same executable inspection for metadata, canary and ordinary launches
+    // use the same executable inspection for metadata and ordinary launches
     const executable = async (hello: Parameters<NativeCodexHostEvidence['inspectChild']>[0]) => {
       if (evidence === undefined || discovery === undefined) throw new Error('Native compatibility probe unavailable');
       return discovery.executableIdentities(await evidence.inspectChild(hello));
@@ -57,16 +54,8 @@ export function buildNativeCodexRuntime(windows: HolderWindows, configs: Adapter
       if (evidence === undefined || discovery === undefined) throw new Error('Native compatibility probe unavailable');
       return discovery.fromObservation(kind, context, await evidence.collectLive(kind, context, hello, initialized, request));
     };
-    const retained = new NativeCanaryHolderJournal(join(checkout, '.data', 'native-questions'), identityKey);
-    const canary = new NativeCodexCanary(windows, configs, journal, async (hello, manifest) => {
-      const actual = await executable(hello);
-      return actual.hostExecutableContent === manifest.dependencies.hostExecutableContent && actual.hostExecutableEntrypoint === manifest.dependencies.hostExecutableEntrypoint;
-    }, async (challenge, context, hello, initialized, request) => {
-      const actual = createNativeQuestionInstalledContext(await actualRuntime(challenge.kind, context, hello, initialized, request), challenge.kind);
-      return actual.installedGeneration === challenge.installedGeneration && actual.contextClass === challenge.contextClass;
-    }, retained);
-    const compatibility = new NativeQuestionCompatibilityService({ storeDirectory: join(checkout, '.data', 'native-questions'), discovery: discovery ?? { discover: async () => { throw new Error('Native compatibility probe unavailable'); } }, canary, retainedProofIds: () => retainedHolderProofs(checkout) });
-    return { compatibility, journal, canary, verifyChild: async (proof, hello) => await compatibility.verifySpawnedExecutable(proof, await executable(hello)), verifyRuntime: async (proof, context, hello, initialized, request) => await compatibility.verifySpawnedManifest(proof, await actualRuntime(proof.kind, context, hello, initialized, request)) };
+    const compatibility = new NativeQuestionCompatibilityService({ storeDirectory: join(checkout, '.data', 'native-questions'), discovery: discovery ?? { discover: async () => { throw new Error('Native compatibility probe unavailable'); } }, retainedProofIds: () => retainedHolderProofs(checkout) });
+    return { compatibility, journal, verifyChild: async (proof, hello) => await compatibility.verifySpawnedExecutable(proof, await executable(hello)), verifyRuntime: async (proof, context, hello, initialized, request) => await compatibility.verifySpawnedManifest(proof, await actualRuntime(proof.kind, context, hello, initialized, request)) };
   } catch {
     // a missing verified host source disables native admission, not the rest of the console
     return undefined;

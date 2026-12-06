@@ -236,6 +236,36 @@ describe('Codex draft observation', () => {
     expect(codexOwnsDraft(pane, 'owned draft')).toBe(true);
   });
 
+  // codex 0.174 wraps the workspace and branch across physical rows on narrow phones
+  it.each([
+    ['  GPT-6.1-Sol high · ~/', '  remoteagents · feat/live-', '  files-path'],
+    ['  GPT-6.1-Sol high · ~/remoteagents', '  · feat/live-files-path'],
+    ['  GPT-6.1-Sol high · ~/remoteagents ·', '  feat/live-files-path'],
+    ['  GPT-6.1-Sol high · ~/remoteagents · feat/', '  live-files-path'],
+    ['  GPT-6.1-Sol high · ~/remoteagents · feat/live-', '  files-path'],
+    ['  GPT-6.1-Sol high · ~/remoteagents · feat/live-files-', '  path']
+  ])('owns and acknowledges /clear above the wrapped native footer %j', (...status) => {
+    const pane = ['\x1b[1m›\x1b[0m /clear', '', ...status, '     ⚠ 1 warning · \x1b[1mf2\x1b[0m to view'].join('\n');
+    const cleared = ['\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m', '', ...status, '  \x1b[1m←\x1b[0m for agents ⚠ 1 · \x1b[1mf2\x1b[0m'].join('\n');
+    expect(codexDraftState(pane, '/clear ')).toBe('visible');
+    expect(codexOwnsDraft(pane, '/clear ')).toBe(true);
+    expect(codexDraftState(cleared, '/clear ')).toBe('cleared');
+    expect(codexOwnsDraft(pane.replace('/clear', '/clear plus edits'), '/clear ')).toBe(false);
+    expect(codexOwnsDraft(pane.replace('/clear', '/clear\n  operator-edit'), '/clear ')).toBe(false);
+  });
+
+  // a visible branch split is enough even when idle input hides the auxiliary row
+  it('owns a wrapped status footer without warnings', () => {
+    expect(codexOwnsDraft('› /clear\n\n  GPT-6.1-Sol high · ~/remoteagents · feat/live-\n  files-path', '/clear ')).toBe(true);
+    expect(codexOwnsDraft('› /clear\n\n  GPT-6.1-Sol high · ~/remoteagents · main\n  operator-edit', '/clear ')).toBe(false);
+    expect(codexOwnsDraft('› /clear\n\n  GPT-6.1-Sol high · ~/remoteagents · main\n  operator-edit\n  ? for shortcuts', '/clear ')).toBe(false);
+  });
+
+  // native styled keyboard chrome anchors a wrap that splits a token between letters
+  it('owns a wrapped status footer with a split inside a branch name', () => {
+    expect(codexOwnsDraft('› /clear\n\n  GPT-6.1-Sol high · ~/remoteagents · feat/live-fil\n  es-path\n  ⚠ 1 warning · \x1b[1mf2\x1b[0m to view', '/clear ')).toBe(true);
+  });
+
   // narrow panes omit the optional branch or conversation segment
   it.each(capturedFooters.filter(frame => frame.name.includes(' hold ')))('owns a draft beneath the captured $name footer', frame => {
     const pane = frame.lines.join('\n').replace('Ask Codex to do anything', 'owned draft');

@@ -1,4 +1,3 @@
-import { NativeCompatibilityControls } from './native-compatibility-controls.js';
 import { Skeleton } from './skeleton.js';
 import { createPortal } from 'react-dom';
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
@@ -353,7 +352,6 @@ type AgentLaunchCardProps = {
   updateControl?: ReactNode;
   accountControl?: ReactNode;
   onLaunch: (choice: LaunchChoice) => void;
-  nativeTarget?: LaunchSelectionTarget;
 };
 
 // render one isolated Agent launch draft
@@ -370,10 +368,7 @@ function AgentLaunchCard({
   updateControl,
   accountControl,
   onLaunch,
-  nativeTarget,
 }: AgentLaunchCardProps) {
-  const nativeRequest = useContext(LaunchOptionsContext);
-  const [nativeReadyContext, setNativeReadyContext] = useState<string>();
   const [model, setModel] = useState<ModelSelection>(
     manifest.modelPolicy.defaultSelection,
   );
@@ -520,7 +515,6 @@ function AgentLaunchCard({
     setSecurityDirty(true);
   };
   const nativeChoice = launchCardChoice(kind, manifest, model, effort, effortDirty, security, securityDirty, capability);
-  const nativeContext = nativeTarget === undefined ? undefined : JSON.stringify({ target: nativeTarget, choice: nativeChoice });
   return (
     <div className="launch-card-main">
       <div
@@ -606,7 +600,7 @@ function AgentLaunchCard({
           className="launch-card-trigger launch-card-launch launch-card-action"
           aria-label={`${verb} ${agentKindLabel[kind]}`}
           title={launchUnavailableReason ?? `${verb} ${agentKindLabel[kind]}`}
-          disabled={!capability.launchable || manifest.modelPolicy.state === "empty" || disabled || loading || nativeContext !== undefined && nativeReadyContext !== nativeContext}
+          disabled={!capability.launchable || manifest.modelPolicy.state === "empty" || disabled || loading}
           onClick={() => {
             // launch only through the explicit action using this card's transient choices
             onLaunch(nativeChoice);
@@ -617,8 +611,6 @@ function AgentLaunchCard({
           {loading && <Skeleton className="launch-option-skeleton" />}
         </button>
       </div>
-      {/* validate the exact native choice before ordinary launch */}
-      {nativeTarget !== undefined && nativeRequest !== undefined && !loading && <NativeCompatibilityControls request={nativeRequest} target={nativeTarget} choice={nativeChoice} onReady={setNativeReadyContext} />}
       {panel !== undefined && <div className="launch-card-backdrop" aria-hidden="true" onPointerDown={event => { /* contain outside presses within the chooser */ event.stopPropagation(); }} onMouseDown={event => { /* block document mouse dismissal */ event.stopPropagation(); }} onClick={closePanel} />}
       {panel === "model" && (
         <div
@@ -1000,7 +992,6 @@ export function LaunchMenu({
                 <AccountIcon />
               </button>}
               onLaunch={onLaunch}
-              nativeTarget={(kind === "codex" || kind === "omx") && capability.transport === "structured" ? target : undefined}
             />
           </div>
         );
@@ -1129,11 +1120,10 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   const configured = configuredKinds(adapters);
   const resolvedKind = resolution?.kind;
   // native defaults always open the exact-context compatibility chooser first
-  const nativeChooser = resolvedKind === undefined ? configured.some(kind => (kind === "codex" || kind === "omx") && adapters?.[kind]?.transport === "structured") : (resolvedKind === "codex" || resolvedKind === "omx") && adapters?.[resolvedKind]?.transport === "structured";
   const resolvedPolicyEmpty = resolvedKind !== undefined && adapters?.[resolvedKind]?.allowedModels?.length === 0;
   const noConfiguredLaunchChoice = configured.length > 0 && configured.every(kind => adapters?.[kind]?.launchable !== true || adapters?.[kind]?.allowedModels?.length === 0);
   // the empty card keeps a direct action; place rows explicitly retain their chooser
-  if (placeActions && entries.length === 0 && !alwaysShowMenu && !nativeChooser) return primaryButton ?? <button type="button" className={`${primaryClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={`Launch ${label}`} disabled={disabled || launchDisabled || pending || resolvedPolicyEmpty || (resolution !== undefined && resolution.kind === undefined)} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{verb}</button>;
+  if (placeActions && entries.length === 0 && !alwaysShowMenu) return primaryButton ?? <button type="button" className={`${primaryClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={`Launch ${label}`} disabled={disabled || launchDisabled || pending || resolvedPolicyEmpty || (resolution !== undefined && resolution.kind === undefined)} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{verb}</button>;
   // launcher rows keep their split action even on a phone; the full-size Launch uses one chooser
   if (phone && !compact && primary === undefined) {
     // retain update feedback when the minimized panel replaces the phone chooser
@@ -1159,7 +1149,7 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   }
   // no resolution from the server: a plain, chevron-less launch of the default kind (or the
   // replacement primary), rendered exactly like the pre-split-button launch control
-  if (resolution === undefined && !alwaysShowMenu && !placeActions && !nativeChooser) return primaryButton ?? <button type="button" className={`${primaryClass}${quiet ? ' launch-quiet' : ''}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} disabled={disabled || launchDisabled || pending || noConfiguredLaunchChoice} onClick={() => launch()}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{actionCopy(verb, undefined)}</button>;
+  if (resolution === undefined && !alwaysShowMenu && !placeActions) return primaryButton ?? <button type="button" className={`${primaryClass}${quiet ? ' launch-quiet' : ''}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} disabled={disabled || launchDisabled || pending || noConfiguredLaunchChoice} onClick={() => launch()}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{actionCopy(verb, undefined)}</button>;
   const none = configured.length === 0;
   const sandboxed = defaultSandboxed(resolvedKind === undefined ? undefined : adapters?.[resolvedKind]);
   const hint = primary === undefined && resolution !== undefined && !placeActions ? launchHint(adapters, resolution) : undefined;
@@ -1173,7 +1163,7 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
     <span className={`launch-split${compact ? ' compact' : ''}${quiet ? ' quiet' : ''}${updatesAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-status-button' : ''}`} role="group" data-context-dropdown aria-label={`${verb} agent`} ref={anchorRef}>
       {primaryButton ?? (minimized !== undefined ? <button type="button" className={`${primaryClass} launch-primary`} aria-description={minimizedTitle} title={minimizedTitle} onClick={() => { closeMenu(); minimized.onShow(); }}>
         {resolvedKind !== undefined && <KindMark kind={resolvedKind} />}<span className="launch-primary-label">Show agent</span>{minimizedBadge}
-      </button> : <button type="button" className={`${primaryClass} launch-primary${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={placeActions ? `${verb} ${label}` : actionCopy(verb, resolvedKind)} disabled={(resolution !== undefined && resolvedKind === undefined) || resolvedPolicyEmpty || disabled || launchDisabled || pending} title={primaryTitle} onClick={event => { /* native launch choices must pass compatibility validation */ if (nativeChooser) openMenu(event.currentTarget); else launch(resolvedLaunchChoice(adapters, resolution)); }}>
+      </button> : <button type="button" className={`${primaryClass} launch-primary${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={placeActions ? `${verb} ${label}` : actionCopy(verb, resolvedKind)} disabled={(resolution !== undefined && resolvedKind === undefined) || resolvedPolicyEmpty || disabled || launchDisabled || pending} title={primaryTitle} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>
         {/* identify resolved launches without replacing their glyph during progress */}{pending && <span className="update-progress-ring" aria-hidden="true" />}{resolvedKind !== undefined && <KindMark kind={resolvedKind} />}<span className="launch-primary-label">{visibleAction}</span>{!placeActions && sandboxed && <LockIcon />}
       </button>)}
       <button type="button" className={`launch-chevron${compact ? ' compact' : ''}`} aria-label={updatesAvailable ? `${menuLabel} — ${updateLabel}` : menuLabel} aria-haspopup="menu" data-context-flyout aria-expanded={open} disabled={(none && entries.length === 0) || disabled || pending} onClick={event => { /* toggle the split flyout */ if (open) closeMenu(); else openMenu(event.currentTarget); }}><ChevronIcon /></button>

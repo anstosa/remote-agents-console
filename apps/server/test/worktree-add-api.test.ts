@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
 import type { AdapterConfigs } from '../src/adapters/types.js';
+import { LaunchOptionsError, type LaunchOptionsContext } from '../src/launch/options.js';
 import { WorktreeLaunchStore } from '../src/worktrees/store.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { stated } from './helpers/agent.js';
@@ -66,22 +67,19 @@ describe('GET /api/projects/:id/branches', () => {
 });
 
 describe('POST /api/projects/:id/worktrees', () => {
-  it.each(['codex', 'omx'] as const)('refuses a direct structured %s child before creating the worktree', async kind => {
+  // the actual launch checks native capability in the newly created checkout
+  it.each(['codex', 'omx'] as const)('creates a worktree and directly launches structured %s', async kind => {
     const add = vi.fn(async () => ({ ok: true, path: '/repo/wts/feat' }));
     const launch = vi.fn(async () => true);
     const adapters = { [kind]: { program: '/bin/false', args: [], env: {}, launchable: true } } as AdapterConfigs;
     const server = await app({ discovery: discoveryStub(), worktreeManagement: { add } as never, launch: { startWorktreeShell: async () => true, launch } as never, worktreeStore: await store() }, adapters);
     try {
-      const refused = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees', headers: mutationHeaders, payload: { mode: 'new', branch: 'feat', open: 'agent' } });
-      expect(refused.statusCode).toBe(409);
-      expect(refused.json().error).toContain('Create the worktree without an agent');
-      expect(add).not.toHaveBeenCalled();
-      expect(launch).not.toHaveBeenCalled();
-      const created = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees', headers: mutationHeaders, payload: { mode: 'new', branch: 'feat', open: 'empty' } });
+      const created = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees', headers: mutationHeaders, payload: { mode: 'new', branch: 'feat', open: 'agent' } });
       expect(created.statusCode).toBe(201);
-      expect(created.json()).toEqual({ worktreeId: newWorktree.id });
+      expect(created.json()).toEqual({ worktreeId: newWorktree.id, agentId: 'agent-new' });
       expect(add).toHaveBeenCalledOnce();
-      expect(launch).not.toHaveBeenCalled();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(add.mock.invocationCallOrder[0]).toBeLessThan(launch.mock.invocationCallOrder[0]!);
     } finally { await server.close(); }
   });
 
@@ -387,15 +385,43 @@ describe('unified GitHub worktree mutation API', () => {
     } finally { await server.close(); }
   });
 
-  it.each(['codex', 'omx'] as const)('refuses a direct structured %s child before a held move mutation', async kind => {
-    const moveHeldPullRequest = vi.fn();
+  // native launch refusal after the move preserves the created worktree and movement truth
+  it.each(['codex', 'omx'] as const)('preserves a successful held move when structured %s cannot launch', async kind => {
+    const moveHeldPullRequest = vi.fn(async () => ({ ok: true, path: '/repo/wts/target', fork: false }));
+    const launch = vi.fn(async () => false);
     const adapters = { [kind]: { program: '/bin/false', args: [], env: {}, launchable: true } } as AdapterConfigs;
-    const server = await app({ discovery: heldDiscovery(), worktreeManagement: { moveHeldPullRequest } as never, worktreeStore: await store() }, adapters);
+    const server = await app({ discovery: heldDiscovery(), worktreeManagement: { moveHeldPullRequest } as never, launch: { startWorktreeShell: async () => true, launch }, worktreeStore: await store() }, adapters);
     try {
       const response = await server.inject({ method: 'POST', url: '/api/projects/proj/worktrees/move-pull-request', headers: mutationHeaders, payload: { number: 7, sourceWorktreeId, context, open: 'agent', serverStartedAt: 1001, operationId } });
-      expect(response.statusCode).toBe(409);
-      expect(response.json()).toEqual({ error: expect.stringContaining('Move the pull request without an agent'), operationId });
-      expect(moveHeldPullRequest).not.toHaveBeenCalled();
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ moved: true, worktreeId: 'proj:/repo/wts/target', operationId, launchError: expect.any(String), finalizationErrors: [{ stage: 'agent', message: expect.any(String) }] });
+      expect(moveHeldPullRequest).toHaveBeenCalledOnce();
+      expect(launch).toHaveBeenCalledOnce();
+      expect(moveHeldPullRequest.mock.invocationCallOrder[0]).toBeLessThan(launch.mock.invocationCallOrder[0]!);
+    } finally { await server.close(); }
+  });
+
+  // project-level authorization cannot authorize a different checkout's native launch policy
+  it.each(['create', 'move'] as const)('reauthorizes the selected native options after a worktree %s', async operation => {
+    const added = vi.fn(async () => ({ ok: true, path: '/repo/wts/target', fork: false }));
+    const launch = vi.fn();
+    const rawChoice = { kind: 'codex', model: { mode: 'model', id: 'requested-model' }, optionsRevision: 'project-revision' };
+    const prepare = vi.fn(async (_kind: string, _raw: unknown, where: LaunchOptionsContext) => {
+      // the created checkout has a different model policy
+      if (where.cwd === '/repo/wts/target') throw new LaunchOptionsError(409, 'model_not_allowed');
+      return { kind: 'codex', model: { model: 'requested-model' }, security: {}, optionsRevision: 'project-revision' };
+    });
+    const adapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true } } as AdapterConfigs;
+    const server = await app({ discovery: heldDiscovery(), worktreeManagement: { add: added, moveHeldPullRequest: added }, launchOptions: { prepare, revalidate: async () => {} }, launch: { startWorktreeShell: async () => true, launch }, worktreeStore: await store() }, adapters);
+    try {
+      const response = await server.inject({ method: 'POST', url: operation === 'create' ? '/api/projects/proj/worktrees' : '/api/projects/proj/worktrees/move-pull-request', headers: mutationHeaders, payload: { ...(operation === 'create' ? { mode: 'new', branch: 'feat' } : { number: 7, sourceWorktreeId, context, serverStartedAt: 1001, operationId }), open: 'agent', choice: rawChoice } });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toMatchObject({ worktreeId: 'proj:/repo/wts/target', launchError: expect.stringContaining('model_not_allowed') });
+      expect(added).toHaveBeenCalledOnce();
+      expect(launch).not.toHaveBeenCalled();
+      expect(prepare).toHaveBeenCalledTimes(2);
+      expect(prepare.mock.calls[1]).toEqual(['codex', { kind: 'codex', model: rawChoice.model }, expect.objectContaining({ cwd: '/repo/wts/target' })]);
+      expect(added.mock.invocationCallOrder[0]).toBeLessThan(prepare.mock.invocationCallOrder[1]!);
     } finally { await server.close(); }
   });
 

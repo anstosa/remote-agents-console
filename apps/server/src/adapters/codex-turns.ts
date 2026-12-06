@@ -41,6 +41,11 @@ const composerInlineGoalBadge = new RegExp(` +${composerGoalBadge.source}`, 'u')
 const styledComposerGoalBadge = new RegExp(String.raw`\x1b\[(?:35|38;5;5)m(?:Goal (?:paused|stalled) \(\/goal resume\)|Pursuing goal \(|${usageLimitedGoalBadge.source})`, 'u');
 // narrow panes wrap the native agent label below the workspace status
 const composerAgentLabelContinuation = /^ {2}\[default\]\s*$/u;
+// narrow panes also wrap workspace and branch tokens onto indented status rows
+const composerWorkspaceContinuation = /^ {2}(?:· )?[\p{L}\p{N}._~@/\\:+-]+(?: · [\p{L}\p{N}._~@/\\:+-]+)*(?: ·)?\s*$/u;
+const maxWorkspaceStatusRows = 4;
+// distinguish native keyboard chrome from plain status-shaped draft additions
+const styledComposerAuxiliaryKey = /\x1b\[1m(?:\x1b\[38;2;\d+;\d+;\d+m)?(?:←|\?|tab|f2)\x1b\[(?:0|22)m/iu;
 // choice editors can replace the composer and paint their own keyboard footer
 const questionFooterLine = /^(?:tab to add notes\b|enter (?:confirm|submit|to submit answer|to select)\b|esc to (?:interrupt|cancel)\b|press enter to confirm\b|ctrl\s*\+\s*\] skip\b|(?:alt|⌥|shift)\s*\+\s*[↑↓←→] (?:main prompt|prev question|next question|queued messages)\b|←\/→ to navigate questions\b|[↑↓←→](?:\s|$))/iu;
 const questionChoiceRow = /^(?:[›❯>]\s*)?(?:\[[ xX]\]\s*)?\d+[.)]\s+\S/u;
@@ -184,6 +189,22 @@ function footerChoiceGroup(rows: readonly string[], plain: readonly string[], fi
 const isStyledStandaloneFooter = (lines: readonly string[], row: number, styledRow: string | undefined, style: RegExp): boolean =>
   lines[row - 1]?.trim() === '' && style.test(styledRow ?? '');
 
+// locate the bottom-anchored workspace status without absorbing arbitrary draft paragraphs
+function workspaceFooterStart(lines: readonly string[], end: number, styledAuxiliary: boolean): number | undefined {
+  let start = composerAgentLabelContinuation.test(lines[end] ?? '') ? end - 1 : end;
+  // accept the ordinary status or a bounded sequence of wrapped path and branch tokens
+  for (let count = 0; count < maxWorkspaceStatusRows && start >= 0; count += 1, start -= 1) {
+    const row = lines[start]!;
+    const status = composerWorkspaceStatusLine.test(row) || composerWorkspaceStatusLine.test(row.replace(/ ·\s*$/u, ''));
+    // a standalone wrapped footer needs a visible split boundary when no auxiliary anchors it
+    const wrapped = count === 0 || styledAuxiliary || /[/\\·-]\s*$/u.test(row) || /^ {2}· /u.test(lines[start + 1] ?? '');
+    if (status && wrapped && lines[start - 1]?.trim() === '') return start;
+    // only native indented tokens may continue the status row
+    if (!composerWorkspaceContinuation.test(row)) break;
+  }
+  return undefined;
+}
+
 // locate the live prompt or shell composer, excluding matching scrollback
 function activeComposer(lines: string[], styledRows?: readonly string[]): { index: number; draft: string; singleLine: boolean } | undefined {
   let finalVisibleRow = lines.length - 1;
@@ -193,10 +214,11 @@ function activeComposer(lines: string[], styledRows?: readonly string[]): { inde
   const auxiliary = lines[footerStart] ?? '';
   const goalAuxiliary = composerGoalLine.test(auxiliary);
   const warningAuxiliary = composerWarningLine.test(auxiliary);
-  const statusEnd = composerShortcutsLine.test(auxiliary) || warningAuxiliary || composerContextWarningLine.test(auxiliary) || composerQueueLine.test(auxiliary) || goalAuxiliary ? footerStart - 1 : footerStart;
-  const statusStart = composerAgentLabelContinuation.test(lines[statusEnd] ?? '') ? statusEnd - 1 : statusEnd;
+  const hasAuxiliary = composerShortcutsLine.test(auxiliary) || warningAuxiliary || composerContextWarningLine.test(auxiliary) || composerQueueLine.test(auxiliary) || goalAuxiliary;
+  const styledAuxiliary = hasAuxiliary && (styledComposerAuxiliaryKey.test(styledRows?.[footerStart] ?? '') || styledComposerGoalBadge.test(styledRows?.[footerStart] ?? ''));
+  const statusStart = workspaceFooterStart(lines, hasAuxiliary ? footerStart - 1 : footerStart, styledAuxiliary);
   // require the native workspace and blank separator before excluding auxiliary or wrapped rows
-  if (composerWorkspaceStatusLine.test(lines[statusStart] ?? '') && lines[statusStart - 1]?.trim() === '') footerStart = statusStart;
+  if (statusStart !== undefined) footerStart = statusStart;
   // standalone chrome needs native styling and separation before it can affect draft ownership
   else if (goalAuxiliary || warningAuxiliary || composerContextWarningLine.test(auxiliary)) {
     const style = goalAuxiliary ? styledComposerGoalBadge : styledComposerWarningKey;
@@ -290,10 +312,9 @@ export function codexGoalResumeAvailable(value: string): boolean {
   if (composerInlineGoalBadge.exec(footer)?.groups?.resume === undefined) return false;
   const auxiliary = composerGoalLine.test(footer);
   const statusEnd = auxiliary ? last - 1 : last;
-  const statusStart = composerAgentLabelContinuation.test(lines[statusEnd] ?? '') ? statusEnd - 1 : statusEnd;
   // confirm the native status row or a lone auxiliary row above the pane edge
-  const hasWorkspaceFooter = composerWorkspaceStatusLine.test(lines[statusStart] ?? '') && lines[statusStart - 1]?.trim() === '';
-  const separator = hasWorkspaceFooter ? statusStart - 1 : auxiliary ? last - 1 : -1;
+  const statusStart = workspaceFooterStart(lines, statusEnd, false);
+  const separator = statusStart !== undefined ? statusStart - 1 : auxiliary ? last - 1 : -1;
   // exclude the footer before checking the live composer and its wrapped draft
   return lines[separator]?.trim() === '' && activeComposer(lines.slice(0, separator)) !== undefined;
 }
@@ -337,10 +358,12 @@ export function codexOutputFromCapture(value: string): string | undefined {
   const standaloneContextWarning = end - 1 === finalVisibleRow && composerContextWarningLine.test(auxiliary)
     && isStyledStandaloneFooter(plain, finalVisibleRow, rows[finalVisibleRow], styledComposerWarningKey);
   // do not infer new context-warning chrome from plain assistant text
-  if (composerShortcutsLine.test(auxiliary) || composerWarningLine.test(auxiliary) || composerQueueLine.test(auxiliary) || composerGoalLine.test(auxiliary) || standaloneContextWarning) end -= 1;
-  const statusEnd = end - 1;
-  const statusStart = composerAgentLabelContinuation.test(plain[statusEnd] ?? '') ? statusEnd - 1 : statusEnd;
-  if (composerWorkspaceStatusLine.test(plain[statusStart] ?? '') && plain[statusStart - 1]?.trim() === '') end = statusStart;
+  const hasAuxiliary = composerShortcutsLine.test(auxiliary) || composerWarningLine.test(auxiliary) || composerQueueLine.test(auxiliary) || composerGoalLine.test(auxiliary) || standaloneContextWarning;
+  if (hasAuxiliary) end -= 1;
+  const styledAuxiliary = hasAuxiliary && (styledComposerAuxiliaryKey.test(rows[end] ?? '') || styledComposerGoalBadge.test(rows[end] ?? ''));
+  const statusStart = workspaceFooterStart(plain, end - 1, styledAuxiliary);
+  // retain the same wrapped footer boundary when the composer is hidden
+  if (statusStart !== undefined) end = statusStart;
   return rows.slice(0, end).join('\n');
 }
 

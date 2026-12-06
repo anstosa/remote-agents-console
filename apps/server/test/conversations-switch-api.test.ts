@@ -445,7 +445,7 @@ describe('conversations switch API', () => {
     // refuse the first child replacement, then admit the same exact prepared handoff
     const nativeCodexRuntime = nativeReadinessFixture(async kind => nativeReady
       ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' }
-      : { state: 'needs-validation', reason: 'validation_required' });
+      : { state: 'unavailable', reason: 'compatibility_probe_unavailable' });
     const app = await buildApp(testConfig({ adapters: { codex: native, omx: native, claude: { program: '/bin/false', args: [], env: {}, launchable: true } } }), { auth: new AuthService(hash, Buffer.alloc(32, 57).toString('base64url')), discovery: discovery as never, launch: launch as never, worktreeStore: worktreeStore as never, launchPollDelay: async () => undefined, nativeCodexRuntime });
     try {
       const headers = await authenticatedHeaders(app);

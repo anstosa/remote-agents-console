@@ -89,6 +89,46 @@ test('an answer renders its markdown', async ({ page }) => {
   await expect(answer.locator('pre code')).toHaveText('pnpm test');
 });
 
+// use the full transcript width and keep status on the shared rail
+test('answers match the prompt color and tool states use patterned left borders', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockPi(page, { items: [
+    { id: 'm1', kind: 'message', role: 'user', text: 'Run the checks' },
+    { id: 'r1', kind: 'tool', name: 'Read', summary: 'main.tsx', state: 'done', result: '42 lines' },
+    { id: 'r2', kind: 'tool', name: 'Run', summary: 'tests', state: 'failed', result: '1 failure' },
+    { id: 'm2', kind: 'message', role: 'assistant', text: 'One check failed.' },
+    { id: 'r3', kind: 'tool', name: 'Run', summary: 'retry', state: 'running' }
+  ] }, { attention: 'working' });
+  await page.goto('/');
+  const transcript = log(page);
+  const group = transcript.locator('.transcript-group');
+  const answer = group.locator('.transcript-answer');
+  await expect(answer.locator('.transcript-glyph')).toHaveCount(0);
+  const promptColor = await group.locator('.transcript-prompt').evaluate(element => getComputedStyle(element).color);
+  await expect(page.locator('.agent-composer textarea')).toHaveCSS('color', promptColor);
+  await expect(answer.locator('p')).toHaveCSS('color', promptColor);
+  await expect(transcript).toHaveCSS('padding-left', '0px');
+  await expect(transcript).toHaveCSS('padding-right', '0px');
+  await expect(transcript).toHaveCSS('padding-bottom', '0px');
+  await expect(group).toHaveCSS('margin-bottom', '0px');
+  // secondary response text uses the higher contrast gray token
+  const secondaryColor = await transcript.evaluate(element => { const probe = document.createElement('i'); probe.style.color = 'var(--subtext-1)'; element.append(probe); const color = getComputedStyle(probe).color; probe.remove(); return color; });
+  await expect(group.locator('.transcript-result').first()).toHaveCSS('color', secondaryColor);
+  const rail = (await group.boundingBox())!.x;
+  expect((await answer.boundingBox())!.x).toBeCloseTo(rail, 0);
+  // each state has a distinct pattern and retains an accessible description
+  for (const [state, pattern, token] of [['done', 'solid', '--green'], ['running', 'dashed', '--peach'], ['failed', 'dotted', '--red']]) {
+    const call = group.locator(`.transcript-tool-${state}`);
+    await expect(call).toHaveCSS('border-left-style', pattern!);
+    const color = await call.evaluate((element, name) => { const probe = document.createElement('i'); probe.style.color = `var(${name})`; element.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value; }, token);
+    await expect(call).toHaveCSS('border-left-color', color);
+    expect((await call.boundingBox())!.x).toBeCloseTo(rail, 0);
+    const button = call.getByRole('button');
+    await expect(button).toHaveAccessibleDescription(state!);
+    expect(await button.evaluate(element => getComputedStyle(element, '::before').content)).toBe('none');
+  }
+});
+
 test('a tool line shows its verb, target, duration and one result line, and expands to its full output', async ({ page }) => {
   const output = Array.from({ length: 12 }, (_, line) => `test ${line + 1} ok`).join('\n');
   await page.setViewportSize({ width: 390, height: 844 });
@@ -236,6 +276,10 @@ test('the transcript stays at the bottom while the viewport shrinks frame by fra
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
   }
   await expect.poll(gap).toBeLessThan(1);
+  // the final response ends at the scrollport edge, not in an empty margin
+  const last = log(page).locator('.transcript-group').last().locator('.transcript-answer');
+  const bottomGap = await last.evaluate(element => element.closest('.transcript-log')!.getBoundingClientRect().bottom - element.getBoundingClientRect().bottom);
+  expect(Math.abs(bottomGap)).toBeLessThan(1);
 });
 
 test('on a wide screen the transcript fills the panel', async ({ page }) => {

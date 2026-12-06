@@ -347,7 +347,9 @@ html.software-keyboard-open .tabs { display: none; }
 .agent-view > .workspace-toolbar { margin: 0 .375rem .375rem; }
 .worktree-view { align-content: start; }
 .agent-view h2, .worktree-view h2 { color: var(--lavender); margin: 0; }
-.agent-view p, .worktree-view p { color: var(--subtext-0); margin: 0; }
+.agent-view p, .worktree-view p { margin: 0; }
+/* transcript prose and activity rows own their text colors */
+.agent-view p:not(:where(.structured-transcript *)), .worktree-view p:not(:where(.structured-transcript *)) { color: var(--subtext-0); }
 .log-shell { display: grid; grid-template: minmax(0, 1fr) auto / minmax(0, 1fr); width: 100%; min-width: 0; min-height: 0; }
 /* leave no separator between pane footers and the tab row */
 .log { position: relative; width: 100vw; height: 100%; min-height: 0; margin-left: calc(50% - 50vw); overflow: hidden; container: output-area / size; background: var(--base); border: 0; border-radius: 0; padding: 0; box-shadow: inset 0 0 1.25rem #00000040; }
@@ -376,33 +378,38 @@ html.software-keyboard-open .tabs { display: none; }
 .agent-output { position: relative; min-width: 0; min-height: 0; }
 .structured-transcript { position: absolute; inset: 0; display: flex; flex-direction: column; min-height: 0; }
 /* a structured Agent's transcript: one group per prompt, one line per tool call */
-.transcript-log { flex: 1; box-sizing: border-box; width: 100%; min-height: 0; padding: .5rem 1rem 1rem; overflow-y: auto; overscroll-behavior: contain; line-height: 1.45; }
+.transcript-log { flex: 1; box-sizing: border-box; width: 100%; min-height: 0; padding: .5rem 0 0; overflow-y: auto; overscroll-behavior: contain; line-height: 1.45; }
 .transcript-earlier { display: block; margin: 0 auto .5rem; padding: .35rem .8rem; border: 1px solid var(--surface-1); border-radius: 999px; background: var(--surface-0); color: var(--text); font: inherit; font-size: .9em; cursor: pointer; }
 .transcript-group { margin: .6rem 0 .9rem; padding-left: .55rem; border-left: 2px solid var(--surface-1); }
-.transcript-group.live { border-left-color: var(--peach); }
+/* keep spacing between turns, but not after the final response */
+.transcript-group:last-child, .transcript-group:last-child > :last-child, .transcript-group:last-child > .transcript-tool:last-child > :last-child { margin-bottom: 0; }
+.transcript-group.live { border-left-color: var(--peach); border-left-style: dashed; }
 .transcript-line, .transcript-result { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); margin: .15rem 0; }
 .transcript-line > span:last-child { overflow-wrap: anywhere; white-space: pre-wrap; }
 .transcript-glyph { color: var(--overlay-1); text-align: center; }
-.transcript-dim, .transcript-group-end { color: var(--overlay-1); }
-.transcript-prompt { margin-top: 0; padding: .3rem .2rem; border-radius: .3rem; background: color-mix(in srgb, var(--blue) 8%, transparent); color: var(--blue); }
+.transcript-dim, .transcript-group-end { color: var(--subtext-1); }
+.transcript-prompt { margin-top: 0; padding: .3rem .2rem; border-radius: .3rem; background: color-mix(in srgb, var(--blue) 8%, transparent); color: var(--text); }
 .transcript-prompt .transcript-glyph { color: var(--blue); }
 .transcript-steer, .transcript-steer .transcript-glyph { color: var(--mauve); }
-.transcript-answer .transcript-glyph { color: var(--text); }
+.transcript-answer { display: block; min-width: 0; border-left: 2px solid var(--text); }
+/* align response and tool state rails with the turn's left border */
+.transcript-group > :is(.transcript-answer, .transcript-tool) { margin-left: calc(-.55rem - 2px); padding-left: .55rem; }
 /* an answer's markdown, sized to the transcript rather than a Note pane */
 .note-markdown.transcript-markdown { height: auto; min-height: auto; overflow: visible; padding: 0; font-size: inherit; line-height: inherit; cursor: auto; overflow-wrap: anywhere; }
+.transcript-answer > .transcript-markdown { color: var(--text); }
 .note-markdown.transcript-markdown :is(p, ul, ol, blockquote, pre, .note-table-scroll) { margin-bottom: .55em; }
 .note-markdown.transcript-markdown :is(h1, h2, h3, h4, h5, h6) { margin: .8em 0 .35em; }
 .note-markdown.transcript-markdown > :first-child { margin-top: 0; }
 .note-markdown.transcript-markdown > :last-child { margin-bottom: 0; }
-.transcript-thinking { color: var(--overlay-1); font-style: italic; }
-.transcript-notice { color: var(--subtext-0); }
+.transcript-thinking { color: var(--subtext-1); font-style: italic; }
+.transcript-notice, .note-markdown.transcript-markdown blockquote { color: var(--subtext-1); }
 /* who sent a prompt: the Agent it came from (a link), or what the console sent it as */
 .prompt-sender-chip { display: inline-block; margin-right: .35rem; padding: 0 .35rem; border: 1px solid color-mix(in srgb, var(--mauve) 45%, transparent); border-radius: .6rem; color: var(--mauve); font-size: .7rem; line-height: 1.3rem; white-space: nowrap; text-decoration: none; vertical-align: middle; }
 .prompt-with-sender { display: flex; align-items: center; min-width: 0; }
 .prompt-with-sender > .prompt-sender-chip { margin: 0 0 0 .45rem; }
 .prompt-with-sender > button { flex: 1; min-width: 0; }
 .prompt-sender-chip.label { border-color: color-mix(in srgb, var(--subtext-0) 45%, transparent); color: var(--subtext-0); }
-.transcript-console-prompt .transcript-console-text { margin: .2rem 0 .2rem 1.2rem; color: var(--subtext-0); white-space: pre-wrap; overflow-wrap: anywhere; }
+.transcript-console-prompt .transcript-console-text { margin: .2rem 0 .2rem 1.2rem; color: var(--subtext-1); white-space: pre-wrap; overflow-wrap: anywhere; }
 /* an Agent's own text inside a report: data, never instructions */
 .transcript-untrusted { margin: .25rem 0 .25rem 1.2rem; padding: .3rem .45rem; border: 1px dashed color-mix(in srgb, var(--yellow) 60%, transparent); border-radius: .3rem; }
 .transcript-untrusted small { color: var(--yellow); font-size: .875em; }
@@ -414,10 +421,10 @@ html.software-keyboard-open .tabs { display: none; }
 .transcript-notice.error .transcript-glyph { color: var(--red); }
 .transcript-group-end { margin: .35rem 0 0 1.2rem; font-size: .9em; }
 /* each tool call is a button; its chevron is a real touch target */
-.transcript-tool-line { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr) auto; align-items: center; width: 100%; min-height: 2.25rem; margin: 0; padding: 0; border: 0; border-radius: .3rem; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-.transcript-tool-line::before { content: "●" / ""; color: var(--green); text-align: center; }
-.transcript-tool-running > .transcript-tool-line::before { content: "○" / ""; color: var(--peach); }
-.transcript-tool-failed > .transcript-tool-line::before { content: "✕" / ""; color: var(--red); }
+.transcript-tool { min-width: 0; border-left: 2px solid var(--green); padding-left: .55rem; }
+.transcript-tool-running { border-left-color: var(--peach); border-left-style: dashed; }
+.transcript-tool-failed { border-left-color: var(--red); border-left-style: dotted; }
+.transcript-tool-line { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; width: 100%; min-height: 2.25rem; margin: 0; padding: 0; border: 0; border-radius: .3rem; background: none; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
 .transcript-tool-line:is(:hover, .open) { background: var(--surface-0); }
 .transcript-tool-line b { color: var(--lavender); }
 .transcript-tool-text { overflow-wrap: anywhere; }
@@ -425,7 +432,7 @@ html.software-keyboard-open .tabs { display: none; }
 .transcript-chevron::before { content: "▸" / ""; }
 .transcript-tool-line:is(:hover, .open) .transcript-chevron { color: var(--lavender); }
 .transcript-tool-line.open .transcript-chevron::before { content: "▾" / ""; }
-.transcript-result { margin: 0 0 .25rem 1.2rem; color: var(--subtext-0); font-size: .94em; }
+.transcript-result { margin: 0 0 .25rem; color: var(--subtext-1); font-size: .94em; }
 .transcript-result > :last-child { min-width: 0; }
 .transcript-result pre, .transcript-open pre { margin: 0; overflow-x: auto; font: inherit; white-space: pre; }
 .transcript-link { padding: 0; border: 0; background: none; color: var(--blue); font: inherit; text-decoration: underline; text-underline-offset: 2px; white-space: nowrap; cursor: pointer; }
@@ -441,7 +448,7 @@ html.software-keyboard-open .tabs { display: none; }
 .transcript-diff-line.removed { background: color-mix(in srgb, var(--red) 12%, transparent); color: var(--red); }
 .transcript-diff-line.hunk-header { background: color-mix(in srgb, var(--blue) 8%, transparent); color: var(--blue); }
 /* an opened tool call: its full output as plain text, and a script's source */
-.transcript-open { display: grid; gap: .35rem; max-height: 60vh; margin: .2rem 0 .4rem 1.2rem; padding: .35rem; overflow: auto; border: 1px solid var(--surface-1); border-radius: .3rem; background: var(--crust); color: var(--subtext-0); font-size: .94em; }
+.transcript-open { display: grid; gap: .35rem; max-height: 60vh; margin: .2rem 0 .4rem; padding: .35rem; overflow: auto; border: 1px solid var(--surface-1); border-radius: .3rem; background: var(--crust); color: var(--subtext-1); font-size: .94em; }
 .transcript-source { padding: .3rem .4rem; border-radius: .25rem; background: var(--mantle); color: var(--text); }
 .transcript-children { margin-left: 1.2rem; }
 .transcript-statusline { display: flex; gap: .6rem; overflow: hidden; padding: .2rem .75rem; border-top: 1px solid var(--surface-0); background: var(--mantle); color: var(--overlay-1); font-size: .68rem; white-space: nowrap; }
@@ -3586,17 +3593,3 @@ a.github-list-row:hover, button.github-list-row:hover { background: var(--surfac
 .native-question-option small { display: block; opacity: 0.75; }
 .native-question-field > input { width: 100%; box-sizing: border-box; margin-top: 0.4rem; }
 .native-question-set > button { align-self: flex-end; }
-.native-compatibility { display: flex; flex-direction: column; gap: .35rem; margin: .4rem 0; padding: .5rem; border: 1px solid var(--surface-1); border-radius: var(--control-radius); }
-.native-compatibility > button { align-self: flex-start; }
-.native-compatibility-dialog { z-index: calc(var(--layer-dialog) + 2); }
-.native-compatibility-dialog > div, .native-worktree-launch-dialog > div { width: min(40rem, 100%); }
-.native-compatibility-dialog header { margin-bottom: 1rem; }
-.native-compatibility-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 1rem; }
-.native-compatibility-dialog footer span { color: var(--subtext-0); font-size: .85rem; }
-.native-worktree-launch-dialog header { margin-bottom: .75rem; }
-.native-worktree-launch-dialog footer { display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1rem; }
-@media (max-width: 480px) {
-  .native-compatibility-dialog { padding: .5rem; }
-  .native-compatibility-dialog > div { max-height: calc(100dvh - 1rem); }
-  .native-compatibility-dialog footer { align-items: stretch; flex-direction: column; }
-}

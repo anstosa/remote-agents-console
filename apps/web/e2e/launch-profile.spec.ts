@@ -90,6 +90,14 @@ test('launches the resolved kind in one click and lists every configured kind in
   await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'codex', sandboxed: false } }]);
 });
 
+test('launches resolved structured Codex directly without a validation chooser', async ({ page }) => {
+  const structuredCodex = adapter('/bin/codex', {}, 'structured');
+  const posts = await mount(page, { generation: 1, adapters: { codex: structuredCodex }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'codex', origin: 'worktree' })] }] });
+  await toolbar(page).getByRole('button', { name: 'Launch Codex' }).click();
+  await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'codex', sandboxed: true } }]);
+  await expect(page.getByRole('menu', { name: 'Choose agent' })).toHaveCount(0);
+});
+
 // keep the empty card's chooser beside its one-click launch
 test('empty worktree Launch dropdown chooses another configured agent', async ({ page }) => {
   const posts = await mount(page, { generation: 1, adapters: { codex, claude }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'claude', origin: 'worktree' })] }] });

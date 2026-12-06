@@ -1,20 +1,25 @@
 import { expect, test, type Page } from '@playwright/test';
-import { installPaneMock, paneConnectCount, pushBytes, seedPaneSize } from './pane-stream-mock.js';
+import { installPaneMock, paneConnectCount, paneInputText, pushBytes, seedPaneSize } from './pane-stream-mock.js';
 import { expectSplitProgressBorder } from './progress-border-assertions.js';
 
-type MockAgent = { attention?: 'working' | 'finished' | 'question'; kind?: 'claude' | 'codex' | 'pi'; panel?: 'terminal' | 'transcript'; structured?: { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; reason?: string; revision: number }; newTaskConfigured?: boolean };
-type MockOptions = { conversationName?: string; notes?: Array<{ id: string; text: string }>; transcript?: { items: unknown[]; stderr?: string } };
+type MockAgent = { attention?: 'working' | 'finished' | 'question'; kind?: 'claude' | 'codex' | 'omx' | 'pi'; manualInputOnly?: true; panel?: 'terminal' | 'transcript'; question?: { id: string; text: string; field: { kind: 'choice'; choices: string[] }; source: 'structured' | 'parsed' }; structured?: { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; reason?: string; revision: number }; newTaskConfigured?: boolean };
+type MockOptions = { conversationName?: string; notes?: Array<{ id: string; text: string }>; requests?: string[]; transcript?: { items: unknown[]; stderr?: string } };
+const nativeCapability = { launchable: true, program: '/bin/codex', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false } as const;
+const nativeOptions = { kinds: [{ kind: 'codex', optionsRevision: 'native-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable', message: 'Codex uses its native default.' }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported' } }] };
 
 // stub the routes a live Worktree agent (or, with no agent, its pinned Worktree) preloads
-async function mockConsole(page: Page, agent: MockAgent | undefined, { conversationName, notes = [], transcript }: MockOptions = {}) {
+async function mockConsole(page: Page, agent: MockAgent | undefined, { conversationName, notes = [], requests, transcript }: MockOptions = {}) {
   await page.route('**/api/**', route => {
     const request = route.request();
     const url = new URL(request.url());
+    // retain request evidence for focused interaction assertions
+    requests?.push(`${request.method()} ${url.pathname}`);
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') {
       const worktree = { id: 'cora', projectId: 'app', label: 'Cora', path: '/worktrees/cora', main: false, detached: false, locked: false, branch: 'cora', available: true, pinned: true, order: 0 };
-      const agents = agent === undefined ? [] : [{ id: 'agent-1', panel: agent.panel ?? 'terminal', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', branch: 'cora', gitStatus: { files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }, kind: agent.kind ?? 'claude', ...(agent.attention === undefined ? {} : { attention: agent.attention }), ...(agent.structured === undefined ? {} : { structured: agent.structured }), ...(agent.newTaskConfigured === undefined ? {} : { newTaskConfigured: agent.newTaskConfigured }), queuedPromptCount: 0 }];
-      return route.fulfill({ json: { generation: 1, agents, projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }] } });
+      const agents = agent === undefined ? [] : [{ id: 'agent-1', panel: agent.panel ?? 'terminal', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', branch: 'cora', gitStatus: { files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }, kind: agent.kind ?? 'claude', ...(agent.attention === undefined ? {} : { attention: agent.attention }), ...(agent.manualInputOnly === undefined ? {} : { manualInputOnly: agent.manualInputOnly, launch: { kind: agent.kind, origin: 'worktree' } }), ...(agent.question === undefined ? {} : { question: agent.question }), ...(agent.structured === undefined ? {} : { structured: agent.structured }), ...(agent.newTaskConfigured === undefined ? {} : { newTaskConfigured: agent.newTaskConfigured }), queuedPromptCount: 0 }];
+      const adapters = agent?.manualInputOnly === true ? { codex: { ...nativeCapability, transport: 'structured', transports: { tmux: nativeCapability, structured: nativeCapability } }, claude: { ...nativeCapability, program: '/bin/claude', transport: 'tmux', transports: { tmux: nativeCapability } } } : undefined;
+      return route.fulfill({ json: { generation: 1, agents, projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }], ...(adapters === undefined ? {} : { adapters }) } });
     }
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
     if (url.pathname === '/api/agents/agent-1/transcript' && transcript !== undefined) return route.fulfill({ json: transcript });
@@ -26,6 +31,8 @@ async function mockConsole(page: Page, agent: MockAgent | undefined, { conversat
     if (url.pathname === '/api/worktrees/cora/panes') return route.fulfill({ json: { panes: [] } });
     if (url.pathname === '/api/agents/agent-1/deactivate') return route.fulfill({ status: 204 });
     if (url.pathname === '/api/agents/agent-1/new-task' && request.method() === 'GET') return route.fulfill({ json: { enabled: false, reason: 'The worktree has uncommitted changes.' } });
+    if (url.pathname === '/api/launch/options') return route.fulfill({ json: nativeOptions });
+    if (url.pathname === '/api/agents/agent-1/restart' && request.method() === 'POST') return route.fulfill({ status: 202, json: { status: 'restarted', agentId: 'agent-2' } });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
 }
@@ -108,6 +115,51 @@ test('a working agent offers Cancel beside its hidden power menu', async ({ page
   const stop = await cancel.boundingBox();
   expect(stop!.x).toBeGreaterThan(expand!.x);
   await expect(agentPanel(page).locator('.agent-state-pill')).toHaveText('Working');
+});
+
+test('a manual-only Codex pane keeps terminal Input and draft state without managed prompt actions', async ({ page }) => {
+  const requests: string[] = [];
+  await installPaneMock(page);
+  await mockConsole(page, { attention: 'finished', kind: 'codex', manualInputOnly: true, question: { id: 'legacy-question', text: 'Trust these hooks?', field: { kind: 'choice', choices: ['Review hooks', 'Trust all and continue'] }, source: 'parsed' } }, { requests });
+  await page.goto('/');
+  await seedPaneSize(page, 'agent-1', 80, 24);
+  await pushBytes(page, 'agent-1', 'Ready\r\n');
+
+  const panel = agentPanel(page);
+  const notice = panel.getByRole('alert').filter({ hasText: 'terminal Input only' });
+  await expect(notice).toContainText('Restart it to switch to structured input');
+  await expect(notice.getByRole('group', { name: 'Restart agent' })).toBeVisible();
+  // stale managed questions cannot replace the draft with answer controls
+  await expect(panel.getByRole('region', { name: 'Agent question' })).toHaveCount(0);
+
+  // preserve the local composer state and its navigation while refusing every send entry point
+  const composer = panel.getByRole('region', { name: 'Prompt composer' });
+  const prompt = composer.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('keep this unsent draft');
+  await expect(composer.getByRole('button', { name: 'Prompt history (0)' })).toBeVisible();
+  await expect(composer.getByRole('button', { name: 'Queued prompts (0)' })).toBeVisible();
+  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
+  await prompt.press('Enter');
+  await expect(prompt).toHaveValue('keep this unsent draft');
+  expect(requests).not.toContain('POST /api/agents/agent-1/prompt');
+
+  // keep the Restart-as workflow but remove direct Restart and managed /clear
+  await panel.getByRole('button', { name: 'Agent power options' }).click();
+  const menu = page.getByRole('menu', { name: 'Agent power options' });
+  await expect(menu.getByRole('menuitem')).toHaveText(['Restart as…', 'Turn off']);
+  await page.keyboard.press('Escape');
+
+  // restart directly; the server owns native admission for the replacement
+  await notice.getByRole('button', { name: 'Restart as Codex' }).click();
+  await expect.poll(() => requests).toContain('POST /api/agents/agent-1/restart');
+  await expect(page.getByRole('menu', { name: 'Choose agent' })).toHaveCount(0);
+  expect(requests.some(request => request.includes('/api/launch/native-compatibility/'))).toBe(false);
+
+  // direct keyboard input continues through the pane stream rather than the retired prompt path
+  await panel.getByLabel('Live log').locator('.xterm-screen').click();
+  await page.keyboard.type('manual input');
+  await expect.poll(() => paneInputText(page, 'agent-1')).toContain('manual input');
+  expect(requests).not.toContain('POST /api/agents/agent-1/prompt');
 });
 
 test('the composer stays inside the agent panel on a phone', async ({ page }) => {

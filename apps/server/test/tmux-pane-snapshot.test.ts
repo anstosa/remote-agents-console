@@ -17,7 +17,7 @@ import { processInspector, socketFinder } from './helpers/discovery-stubs.js';
 
 const socket = { path: '/tmp/tmux-test', fingerprint: 'one', device: 1, inode: 2 };
 // include the empty session proof column and stack metadata in every row
-const row = (dead = '0', status = '', cwd = '/worktree', keyBinding = '') => ['%1', '$1', 'main', '123', cwd, 'node', 'café ☕', '', '', '', '', '', '', '', '', 'process', '', '@1', '', 'project:/worktree', 'dev', '', dead, status, keyBinding, '', 'p42', '/worktree'].join('\t') + '\n';
+const row = (dead = '0', status = '', cwd = '/worktree', keyBinding = '', reviewRun = '') => ['%1', '$1', 'main', '123', cwd, 'node', 'café ☕', '', '', '', '', '', '', '', '', 'process', '', '@1', '', 'project:/worktree', 'dev', reviewRun, dead, status, keyBinding, '', 'p42', '/worktree'].join('\t') + '\n';
 // isolate clock and command mocks
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllEnvs(); run.mockReset(); vi.mocked(socketIsCurrent).mockReset().mockResolvedValue(true); });
 
@@ -78,7 +78,8 @@ describe('shared pane snapshots', () => {
           // a successful fallback can use almost its full command budget
           if (inventories.length === 2) vi.setSystemTime(Date.now() + 1_800);
         }
-        return { ...ok, stdout: row('0', '', home).replace('\tprocess\t', '\t\t') };
+        // explicit review runs retain managed terminal delivery after ordinary codex retirement
+        return { ...ok, stdout: row('0', '', home, '', 'review-inventory').replace('\tprocess\t', '\t\t') };
       }
       // emulate one idle pane that acknowledges Enter by clearing the composer
       if (args.includes('display-message')) return { ...ok, stdout: '0\t\n' };

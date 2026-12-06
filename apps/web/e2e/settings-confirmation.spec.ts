@@ -263,9 +263,6 @@ async function setupConfirmationSettings(page: Page, files = false) {
     }
     if (path === "/api/settings/remask" && request.method() === "POST")
       return route.fulfill({ status: 204, body: "" });
-    // report no active native validation
-    if (path === "/api/launch/native-compatibility/status" && request.method() === "GET")
-      return route.fulfill({ json: null });
     return route.fulfill({
       status: 404,
       json: { error: `not mocked: ${path}` },

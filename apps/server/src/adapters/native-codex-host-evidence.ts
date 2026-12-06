@@ -2,7 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions, type NativeQuestionContextDimension, type NativeQuestionDependencyDimension, type NativeQuestionKind, type NativeQuestionLaunchContext, type NativeQuestionOmxDimension } from '../agent-compatibility/contracts.js';
+import { NativeQuestionDiscoveryProblem, nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions, type NativeQuestionContextDimension, type NativeQuestionDependencyDimension, type NativeQuestionKind, type NativeQuestionLaunchContext, type NativeQuestionOmxDimension } from '../agent-compatibility/contracts.js';
 import type { AdapterConfigs } from './types.js';
 import { hostHolderRuntime, type HostHolderRuntime } from './host-runtime.js';
 import { nativeCodexDetachedVariables, nativeCodexLaunchContext, nativeCodexProcessSpec } from './native-codex-launch.js';
@@ -257,7 +257,9 @@ function selectedOmx(hooksValue: unknown, skillsValue: unknown): SelectedOmx | u
   // malformed discovery cannot prove an OMX installation
   if (hookCatalog === undefined || skillCatalog === undefined) return undefined;
   const hooks = hookCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.hooks) ? entry.hooks.filter(isObject) : [] as Record<string, unknown>[])
-    .filter(hook => hook.source === 'plugin' && typeof hook.pluginId === 'string' && hook.pluginId.split('@')[0] === 'oh-my-codex' && hook.enabled === true && (hook.trustStatus === 'trusted' || hook.isManaged === true && hook.trustStatus === 'managed'));
+    .filter(hook => hook.source === 'plugin' && typeof hook.pluginId === 'string' && hook.pluginId.split('@')[0] === 'oh-my-codex' && hook.enabled === true);
+  // never validate a partially reviewed plugin after its hooks change
+  if (hooks.some(hook => hook.trustStatus !== 'trusted' && !(hook.isManaged === true && hook.trustStatus === 'managed'))) throw new NativeQuestionDiscoveryProblem('omx_hook_trust_required');
   const loadErrors = hookCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.errors) ? entry.errors : []);
   const skills = skillCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.skills) ? entry.skills.filter(isObject) : [] as Record<string, unknown>[])
     .filter(skill => skill.enabled === true && (skill.name === 'deep-interview' || skill.name === 'oh-my-codex:deep-interview'));
@@ -267,7 +269,7 @@ function selectedOmx(hooksValue: unknown, skillsValue: unknown): SelectedOmx | u
   const skillPaths = [...new Set(observedSkillPaths)];
   const roots = [...new Set([...hookPaths, ...skillPaths].map(pluginRoot).filter((root): root is string => root !== undefined))];
   // trust, source paths, maintained skill and one common distribution are all mandatory
-  if (hooks.length < 1 || skills.length < 1 || loadErrors.length > 0 || observedHookPaths.length !== hooks.length || observedSkillPaths.length !== skills.length || roots.length !== 1) return undefined;
+  if (!hooks.some(hook => hook.eventName === 'userPromptSubmit') || skills.length < 1 || loadErrors.length > 0 || observedHookPaths.length !== hooks.length || observedSkillPaths.length !== skills.length || roots.length !== 1) return undefined;
   const version = roots[0]!.split('/').at(-1);
   if (version === undefined || version === '') return undefined;
   return { hooks, skills, hookPaths, skillPaths, roots, version };
@@ -281,8 +283,6 @@ const verifiedModuleFiles = [
   'transports/codex-agent.js',
   'transports/native-answer-journal.js',
   'transports/native-answer-binding.js',
-  'transports/native-codex-canary.js',
-  'transports/native-canary-holder.js',
   'transports/native-codex-runtime.js',
   'transports/codex-preflight.js',
   'agent-compatibility/service.js',
@@ -367,7 +367,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     try {
       const spec = this.specFor(kind, context);
       stage = 'holder_launch';
-      holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `compatibility-${randomUUID()}`, { kind, program: spec.program, args: spec.args, env: spec.env });
+      holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `compatibility-${randomUUID()}`, { kind, program: spec.program, args: spec.args, env: spec.env, diagnostic: true });
       if (holder === undefined || !await this.windows.holderRunning(holder)) throw new Error('native Codex metadata holder unavailable');
       stage = 'holder_connect';
       const connected = await this.connect(holder.socket);
@@ -383,7 +383,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       return await this.collectLive(kind, context, connected.hello, initialized, (method, params) => client!.request(method, params));
     } catch (error) {
       // preserve only safe stage distinctions
-      if (error instanceof NativeCodexHostEvidenceError) throw error;
+      if (error instanceof NativeCodexHostEvidenceError || error instanceof NativeQuestionDiscoveryProblem) throw error;
       throw new NativeCodexHostEvidenceError(`host_evidence_${stage}`);
     } finally {
       client?.close();
@@ -400,6 +400,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       const process = await this.inspectChild(hello);
       stage = 'features';
       const features = await diagnostic(request('experimentalFeature/list', {}), this.timeoutMs);
+      // a metadata-only admission still requires the actual native input feature
+      if (!isObject(features) || !Array.isArray(features.data) || !features.data.some(feature => isObject(feature) && feature.name === 'default_mode_request_user_input' && feature.enabled === true)) throw new Error('native question feature unavailable');
       stage = 'hooks';
       const hooks = await diagnostic(request('hooks/list', { cwds: [context.cwd] }), this.timeoutMs);
       stage = 'skills';
@@ -414,6 +416,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       const version = runtimeVersion(initialized);
       // installed runtime version is diagnostic, but its absence makes this observation incomplete
       if (version === undefined || isObject(initialized) && typeof initialized.codexHome === 'string' && initialized.codexHome !== process.codexHome) throw new Error('native Codex runtime version unavailable');
+      // distinguish plugin metadata from executable version evidence
+      stage = 'omx_metadata';
       const selected = kind === 'omx' ? selectedOmx(hooks, skills) : undefined;
       if (kind === 'omx' && selected === undefined) throw new Error('native OMX metadata unavailable');
       const paths = contextPaths(process.home, process.codexHome, context.cwd);
@@ -426,6 +430,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       return this.observation(kind, context, spec, process, initialized, features, hooks, config, account, artifacts, paths, modules, version, selected);
     } catch (error) {
       // collapse every private protocol, process and filesystem failure
+      if (error instanceof NativeQuestionDiscoveryProblem) throw error;
       const detail = error instanceof NativeCodexHostInspectionError ? `_${error.reason}` : '';
       throw new NativeCodexHostEvidenceError(`host_evidence_${stage}${detail}`);
     }
@@ -492,7 +497,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     dependency.requestIdentity = [modules['transports/codex.js']!, modules['transports/native-answer-binding.js']!];
     dependency.answerJournal = [modules['transports/native-answer-journal.js']!, modules['transports/native-answer-binding.js']!];
     dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!];
-    dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/native-canary-holder.js']!, modules['transports/native-codex-canary.js']!, modules['transports/codex-preflight.js']!];
+    dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/codex-preflight.js']!];
     dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, ...artifactParts('host-holder', holder)];
     dependency.childEnvironmentSanitizationPolicy = [metadataPart('detached-environment-names', nativeCodexDetachedVariables), modules['adapters/native-codex-launch.js']!, { label: 'outside-tmux-proof', value: process.outsideTmux ? 'true' : 'false' }];
     // dimension additions must be implemented explicitly rather than silently fabricated
@@ -534,8 +539,9 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       omx.hookSourcePath = hookSources;
       omx.skill = [metadataPart('selected-skills', selected.skills)];
       omx.skillSourcePath = skillSources;
-      omx.activationReceiptContract = [modules['transports/native-codex-canary.js']!, metadataPart('hook-contract', selected.hooks)];
-      omx.nativeSkillInputContract = [modules['transports/native-codex-canary.js']!, metadataPart('skill-contract', selected.skills)];
+      // retain the manifest dimensions for old holder proofs while binding new admission to live metadata
+      omx.activationReceiptContract = [modules['adapters/native-codex-host-evidence.js']!, metadataPart('hook-contract', selected.hooks)];
+      omx.nativeSkillInputContract = [modules['transports/codex.js']!, metadataPart('skill-contract', selected.skills)];
       if (Object.keys(omx).length !== nativeQuestionOmxDimensions.length) throw new Error('native OMX evidence incomplete');
     }
     return {

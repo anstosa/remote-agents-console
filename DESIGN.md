@@ -288,7 +288,11 @@ clipped to the split. Without cached geometry, show just one new-conversation
 layout: the shared Codex/OMX banner and prompt, Claude's logo and welcome details,
 or an unbranded prompt when the agent is unknown. Match the native launch fixtures;
 do not invent messages or tool output. RAC-native structured transcripts keep their
-empty conversation layout and mounted composer. Standalone terminal placeholders
+empty conversation layout and mounted composer. The transcript uses the full panel
+width, with no outer horizontal inset, response glyph gutter, or trailing history
+padding. Answer prose uses the prompt text color; secondary response text uses
+the higher-contrast subtext color. Tool-call state appears on the left rail: solid green when
+done, dashed peach while running, and dotted red on failure. Standalone terminal placeholders
 still repeat shell commands and column-shaped output through the available height.
 Fresh stream seeds clear the skeleton; explicit failure reasons remain readable.
 All active progress surfaces use a stationary two-pixel breathing border and

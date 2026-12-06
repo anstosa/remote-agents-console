@@ -14,6 +14,55 @@ import { testWorktree } from './helpers/config.js';
 const socket={fingerprint:'socket',path:'/tmp/sock',device:1,inode:1}; const agent=stated({id:'socket:%1',pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' },home:'/tmp',title:''});
 // records every prompt a halted queue drains into Notes, in drain order (front of the queue first)
 const drainRecorder = () => { const drained: QueuedPrompt[] = []; const drain: UndeliveredDrain = async (_scope, prompt) => { drained.push(prompt); return true; }; return { drained, drain }; };
+
+// retired panes remain discoverable but cannot receive automated terminal submissions
+it.each(['codex', 'omx'] as const)('refuses managed prompts and reset commands for a manual-only %s pane', async kind => {
+  const legacy = { ...agent, kind, manualInputOnly: true as const };
+  const discovery = { worktreesNow: () => [], target: async () => ({ agent: legacy, socket }) };
+  const tmux = { pastePrompt: vi.fn(async () => true), sendKeys: vi.fn(async () => true) };
+  const service = new PromptService(discovery as never, tmux as never);
+  await expect(service.submit(legacy.id, 'ordinary prompt')).resolves.toBe(false);
+  await expect(service.submitReset(legacy.id, '/new')).resolves.toBe(false);
+  await expect(service.transport.rename(legacy.id, 'new title')).resolves.toBe('unavailable');
+  await expect(service.transport.deliver(legacy.id, '/clear', [], {}, () => {})).resolves.toEqual({ status: 'refused' });
+  expect(tmux.pastePrompt).not.toHaveBeenCalled();
+  expect(tmux.sendKeys).not.toHaveBeenCalled();
+});
+
+// existing durable prompts survive retirement without reaching the native composer
+it('recovers queued work from a manual-only pane without sending it', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'rac-retired-prompt-'));
+  const queue = new QueuedPromptService(join(directory, 'queue.json'));
+  const legacy = { ...agent, manualInputOnly: true as const };
+  const scope = `agent:${legacy.id}`;
+  const discovery = { worktreesNow: () => [], target: async () => ({ agent: legacy, socket }) };
+  const tmux = { pastePrompt: vi.fn(async () => true), sendKeys: vi.fn(async () => true) };
+  const { drained, drain } = drainRecorder();
+  const service = new PromptService(discovery as never, tmux as never, undefined, queue, drain);
+  try {
+    await queue.enqueue(scope, 'existing queued prompt');
+    await service.observe(legacy);
+    await service.observe(legacy);
+    expect(drained.map(prompt => prompt.text)).toEqual(['existing queued prompt']);
+    await expect(queue.list(scope)).resolves.toEqual([]);
+    expect(tmux.pastePrompt).not.toHaveBeenCalled();
+    expect(tmux.sendKeys).not.toHaveBeenCalled();
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
+// a target retired during answer validation must receive neither navigation nor pasted text
+it.each([0, 'Use the smaller change.'])('refuses a managed question answer after the target becomes manual-only: %s', async answer => {
+  const question = ['Which approach?', '› 1. Small', '  2. Broad', 'enter confirm'].join('\n');
+  const legacy = { ...agent, kind: 'codex' as const, manualInputOnly: true as const };
+  let reads = 0;
+  const discovery = { worktreesNow: () => [], target: async () => ({ agent: ++reads === 1 ? { ...agent, kind: 'codex' as const } : legacy, socket }) };
+  const tmux = { capture: vi.fn(async () => question), pastePrompt: vi.fn(async () => true), sendKeys: vi.fn(async () => true) };
+  const service = new PromptService(discovery as never, tmux as never);
+
+  await expect(service.answerQuestion(agent.id, inlineQuestionId('Which approach?', ['Small', 'Broad']), answer)).resolves.toBe(false);
+  expect(tmux.sendKeys).not.toHaveBeenCalled();
+  expect(tmux.pastePrompt).not.toHaveBeenCalled();
+});
 it('allows prompt attachments totaling 25 MiB', () => {
   expect(maxPromptAttachmentBytes).toBe(25 * 1024 * 1024);
 });

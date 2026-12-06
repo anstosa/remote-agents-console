@@ -27,7 +27,7 @@ import { nativeReplyScope } from '../reply-suggestions/native-scope.js';
 import { styledTerminalTail, type TerminalPreview } from '../adapters/terminal-preview.js';
 import { screensaverRuntimeIdentity } from '../screensaver/identity.js';
 import type { NativeQuestionLaunchContext, NativeQuestionProcessCompatibility } from '../agent-compatibility/contracts.js';
-import type { NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
+import { NativeQuestionAdmissionError, type NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
 import type { NativeAnswerJournal } from './native-answer-journal.js';
 import { bindNativeAnswerJournal } from './native-answer-binding.js';
 import { createCodexAgentClient } from './codex-agent.js';
@@ -44,7 +44,7 @@ export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSoc
 /** Whether a holder's process has exited, with its exit status. */
 export type HolderStatus = { dead: boolean; status?: number };
 /** The command a holder runs: the program and its arguments, its environment, and the setup run first. */
-export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; env: Record<string, string>; setup?: string };
+export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; env: Record<string, string>; setup?: string; diagnostic?: true };
 /**
  * A structured Agent as the console stores it, from launch until Close: its kind, Place, whether
  * it is Sandboxed, its current Conversation, its holder, its lifecycle, who launched it and its
@@ -143,6 +143,8 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
     if (native === undefined) return undefined;
     const spec = nativeCodexProcessSpec(configs, kind, { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }) });
     const prepared = await native.compatibility.prepareLaunch(kind, nativeCodexLaunchContext(place.home, spec, security));
+    // allow the operator to remedy the one reviewed trust refusal
+    if (prepared.state === 'refused' && prepared.readiness.state === 'unavailable' && prepared.readiness.reason === 'omx_hook_trust_required' && kind === 'omx') throw new NativeQuestionAdmissionError(prepared.readiness.reason);
     return prepared.state === 'admitted' ? await native.compatibility.consumeLaunchAdmission(prepared.admission) : undefined;
   };
   return {
@@ -487,10 +489,13 @@ export class StructuredAgents {
       if (configured === undefined && nativeDefaultValidated === true) live.desiredNativeDefault = true;
     }
     const started = await this.start(record, live, { id: record.id, kind, place, ...(resume === undefined ? {} : { resume }), ...(latest === true ? { continue: true as const } : {}), ...(entry === undefined && model === undefined ? {} : { model: { model: entry?.model ?? model!.model, ...(effort === undefined ? {} : { effort }) } }) });
+    // clean up the refused launch before returning its safe reason
     if (started === undefined) {
       records.splice(records.indexOf(record), 1);
       this.live.delete(record.id);
       this.changed();
+      // the refusal is scoped to this launch attempt
+      if (live.refusal === 'omx_hook_trust_required') throw new NativeQuestionAdmissionError(live.refusal);
     }
     return started === true ? record.id : undefined;
   }
@@ -649,7 +654,11 @@ export class StructuredAgents {
       // a replacement needs current installed proof before it can touch the existing holder
       const model = kept ?? (resume === undefined && record.role === 'conductor' ? this.conductor?.model : undefined) ?? (structuredAdapterFor(record.kind)?.launchSetsModel === true ? record.model : undefined);
       const nativeKind = record.kind === 'codex' || record.kind === 'omx';
-      nativeAdmission = nativeKind ? await this.processes.admitNative?.(record.kind as 'codex' | 'omx', place, model, record.security).catch(() => undefined) : undefined;
+      nativeAdmission = nativeKind ? await this.processes.admitNative?.(record.kind as 'codex' | 'omx', place, model, record.security).catch(error => {
+        // refuse before closing the source and retain the reviewed trust action
+        if (record.kind === 'omx' && error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') throw error;
+        return undefined;
+      }) : undefined;
       if (nativeKind && nativeAdmission === undefined) return false;
       // the old process's last events (its exit) are not this Agent's any more
       live.generation += 1;
@@ -667,12 +676,14 @@ export class StructuredAgents {
       // one that did not start, or did not report in, stays Exited, so it can be resumed again
       if (started === undefined || (record.lifecycle as AgentLifecycle) === 'failed') {
         record.lifecycle = 'exited';
-        record.reason ??= 'It could not be started again.';
+        record.reason ??= live.refusal === 'omx_hook_trust_required' ? live.refusal : 'It could not be started again.';
         const marker = record.lifecycleCommand;
         // clear a known no-effect marker for a later command
         if (marker !== undefined && marker.commandId === commandId && marker.effectGeneration === undefined) delete record.lifecycleCommand;
         await this.save();
         this.changed(live);
+        // retain the exited record before exposing a trust refusal
+        if (live.refusal === 'omx_hook_trust_required') throw new NativeQuestionAdmissionError(live.refusal);
         return false;
       }
       return started;
@@ -702,7 +713,11 @@ export class StructuredAgents {
       live.reported = resolve;
       setTimeout(() => resolve(false), this.options.reportTimeoutMs ?? 30_000).unref();
     });
-    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...tools }, event => this.observe(record, live, generation, event)).catch(() => undefined);
+    const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...tools }, event => this.observe(record, live, generation, event)).catch(error => {
+      // keep only the reviewed launch refusal and hide private process errors
+      if (record.kind === 'omx' && error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') live.refusal = error.reason;
+      return undefined;
+    });
     // closed while it started: nothing may keep running for it
     if (this.live.get(record.id) !== live || live.generation !== generation) {
       if (started !== undefined) { started.connection.close(); await this.processes.stop(started.holder, record); started.releaseAdmission?.(); }
