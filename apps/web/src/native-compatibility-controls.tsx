@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import type { LaunchSelectionTarget, ManualLaunchChoice } from '../../server/src/launch/options-types.js';
 import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
 
-type Request = (url: string, init?: RequestInit) => Promise<Response>;
+type Request = (url: string, init?: RequestInit, observeReachability?: boolean) => Promise<Response>;
 type Job = { id: string; kind: 'codex' | 'omx'; phase: 'checking' | 'waiting' | 'answering' | 'ready' | 'failed' | 'cancelled'; fields?: NativeQuestionField[]; reason?: string };
 type Readiness = { state: 'ready' | 'deferred' | 'needs-validation' | 'incompatible' | 'unavailable'; reason?: string };
 
@@ -68,7 +68,8 @@ export function NativeCompatibilityQuestionHost({ request }: { request: Request 
   // reconnect to the one server-owned validation job without starting or answering it
   useEffect(() => {
     let live = true;
-    const poll = () => void request('/api/launch/native-compatibility/status').then(async response => {
+    // passive validation status must not override the console's reachability evidence
+    const poll = () => void request('/api/launch/native-compatibility/status', { cache: 'no-store' }, false).then(async response => {
       // unavailable status leaves the last known active question visible
       if (!response.ok || !live) return;
       const next = await response.json() as Job | null;

@@ -236,6 +236,8 @@ async function setupCodeEditors(
     if (path === '/api/settings/validate') { state.validations += 1; return route.fulfill({ status: 500, json: { error: 'The editor fixture never validates.' } }); }
     // record unexpected persistence without applying it
     if (path === '/api/settings' && request.method() === 'PATCH') { state.saves += 1; return route.fulfill({ status: 500, json: { error: 'The editor fixture never saves.' } }); }
+    // report no active native validation
+    if (path === '/api/launch/native-compatibility/status' && request.method() === 'GET') return route.fulfill({ json: null });
     return route.fulfill({ status: 404, json: { error: `not mocked: ${path}` } });
   });
   await page.goto('/');

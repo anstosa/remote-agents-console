@@ -21,6 +21,8 @@ async function mockConsoleRoutes(page: Page, available: () => boolean, overrides
     if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [{ id: 'agent-1', sessionId: 'socket:$1', home: '/worktrees/cora', title: 'Ready' }], projects: [] } });
     // disable push enrollment
     if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    // report no active native validation without driving recovery
+    if (path === '/api/launch/native-compatibility/status' && route.request().method() === 'GET') return route.fulfill({ json: null });
     // authorize the mocked pane stream
     if (path === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'log-ticket' } });
     // leave saved prompts empty
