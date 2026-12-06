@@ -1,3 +1,5 @@
+import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
+import { NativeCompatibilityControls, NativeCompatibilityQuestionHost } from './native-compatibility-controls.js';
 import { cloneElement, Component, createContext, type Dispatch, lazy, type ReactElement, type ReactNode, type SetStateAction, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { createRoot } from 'react-dom/client';
@@ -113,7 +115,7 @@ const actionIconPaths = {
 type QuestionField = { kind: 'choice'; choices: string[]; descriptions?: string[] } | { kind: 'text'; multiline: boolean; prefill?: string; placeholder?: string };
 // `expiresAt` (epoch ms) is when a question lapses on its own
 // `detail` is shown in full; a `permission` question requires explicit operator consent
-type InlineQuestion = { id: string; text: string; detail?: string; permission?: true; field: QuestionField; source: 'structured' | 'parsed'; expiresAt?: number };
+type InlineQuestion = { id: string; text: string; detail?: string; permission?: true; field: QuestionField; source: 'structured' | 'parsed'; expiresAt?: number; nativeFields?: NativeQuestionField[] };
 type Stack = { actions: StackAction[]; running?: boolean; transition?: 'starting'|'migrating'; operation?: StackAction; tunnel?: boolean; processes?: StackProcessState[] };
 // `headOnOrigin` false marks a fork pull request, whose code the console opens without setup or an agent
 type PullRequestChoice = { number: number; title: string; branch: string; draft: boolean; url: string; headOnOrigin?: boolean } & Pick<PullRequestSummary, 'checks' | 'issues'>;
@@ -354,7 +356,7 @@ type ChoiceOption = { label: string; number: number; answerIndex: number; descri
 // a question as the composer renders it: its choices, or a text answer; whether it may be
 // dismissed, when it lapses, and which page of several open questions it is
 type QuestionPage = { index: number; count: number; next: () => void };
-type ChoiceQuestion = { text: string; detail?: string; permission?: true; choices: ChoiceOption[]; id: string; source: 'structured' | 'parsed'; textAnswer?: { multiline: boolean; prefill?: string; placeholder?: string }; expiresAt?: number; dismissable?: true; page?: QuestionPage };
+type ChoiceQuestion = { text: string; detail?: string; permission?: true; choices: ChoiceOption[]; id: string; source: 'structured' | 'parsed'; textAnswer?: { multiline: boolean; prefill?: string; placeholder?: string }; expiresAt?: number; dismissable?: true; page?: QuestionPage; nativeFields?: NativeQuestionField[] };
 // who sent a prompt when not the operator: another Agent (`from`), or the console on the Agent's behalf (`label`)
 type PromptSender = { from?: string; label?: 'report' | 'event' | 'run' };
 type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: Array<{ name: string; size: number }> } & PromptSender;
@@ -803,7 +805,7 @@ const choiceQuestionFromInline = (question: InlineQuestion): ChoiceQuestion => {
     const choice = choiceFromLabel(label, index);
     const description = descriptions?.[index];
     return description ? { ...choice, description } : choice;
-  }), source: question.source, ...(question.field.kind === 'text' ? { textAnswer: question.field } : {}), ...(question.expiresAt === undefined ? {} : { expiresAt: question.expiresAt }) };
+  }), source: question.source, ...(question.field.kind === 'text' ? { textAnswer: question.field } : {}), ...(question.expiresAt === undefined ? {} : { expiresAt: question.expiresAt }), ...(question.nativeFields === undefined ? {} : { nativeFields: question.nativeFields }) };
 };
 
 let csrf = '';
@@ -3510,7 +3512,7 @@ function Prompt({ id, ready = true, history, onHistoryChanged, onPromptFocus, on
   // native parsed permissions accept only their displayed choices
   const choiceOnlyParsedPermission = question?.permission === true && question.source === 'parsed' && question.textAnswer === undefined;
   // a blocked turn or permission request leaves no normal prompt to switch to
-  const answerMode = question === undefined || turnBlocked || question.permission === true || normalPromptQuestionId !== question.id;
+  const answerMode = question === undefined || turnBlocked || question.permission === true || question.nativeFields !== undefined || normalPromptQuestionId !== question.id;
   const questionNotesOpen = question !== undefined && !choiceOnlyParsedPermission && notesQuestionId === question.id;
   const dictationAvailable = promptInputMode && (question === undefined || !answerMode);
   // delayed service callbacks must see the current input owner before effects run
@@ -3993,9 +3995,9 @@ function Prompt({ id, ready = true, history, onHistoryChanged, onPromptFocus, on
     finally { setQueuedPromptAction(undefined); }
   };
   // submit one numbered or text answer without queueing a new turn
-  const answer = async (selection: number | string | { dismiss: true }) => {
+  const answer = async (selection: number | string | { dismiss: true } | { answers: Record<string, string> }): Promise<boolean> => {
     // require one current unanswered question
-    if (question === undefined || pending || (typeof selection === 'string' && !selection.trim()) || !beginPendingOperation(pendingKey, agentItemKey({ id, placeId, worktreeId }))) return;
+    if (question === undefined || pending || (typeof selection === 'string' && !selection.trim()) || !beginPendingOperation(pendingKey, agentItemKey({ id, placeId, worktreeId }))) return false;
     setAttachmentError(undefined);
     try {
       // every inline question — structured or parsed — answers through one endpoint
@@ -4006,8 +4008,10 @@ function Prompt({ id, ready = true, history, onHistoryChanged, onPromptFocus, on
       if (typeof selection === 'string') setValue(current => current === selection ? '' : current);
       // optimistically retire a parsed question the server will next report as gone
       if (question.source !== 'structured') answeredQuestionActions.get(id)?.(question);
+      return true;
     } catch {
       setAttachmentError('Unable to send this answer. The question may have changed or may not support text answers.');
+      return false;
     } finally { setPendingOperation(pendingKey, false); }
   };
   // begin dictation or silently reconnect an already-enabled logical session
@@ -4244,6 +4248,8 @@ function Prompt({ id, ready = true, history, onHistoryChanged, onPromptFocus, on
   const questionModeToggle = question === undefined || turnBlocked || question.permission === true ? null : <button type="button" className="question-mode-toggle" aria-label={`Switch to ${answerMode ? 'normal prompt' : 'answer'} mode`} onClick={() => { /* toggle detected question mode */ setNormalPromptQuestionId(answerMode ? question.id : undefined); }}>{answerMode ? 'Normal prompt' : 'Answer mode'}</button>;
   const questionNotesId = `question-notes-${id}`;
   const questionNotes = questionNotesOpen ? <div className="question-notes" id={questionNotesId}><textarea aria-label="Reply" maxLength={32_000} placeholder="Answer in your own words…" value={value} onFocus={() => { /* leave terminal input */ exitTerminalInput.get(id)?.(); }} onChange={event => { /* update note draft */ setValue(event.target.value); }} /><div className="question-notes-actions"><button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !value.trim()} aria-label="Send reply" onClick={() => { /* answer the active question directly */ void answer(value); }}><ProgressRing busy={pending} />{pending ? 'Sending' : 'Send reply'}</button></div></div> : null;
+  // native app-server questions accept only one complete explicit answer set
+  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question"><div className="question-heading"><strong>Agent question</strong></div><NativeQuestionForm key={question.id} fields={question.nativeFields} pending={pending} onAnswer={answers => answer({ answers })} />{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   // render numbered answers
   if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onFocusCapture={event => { /* acknowledge entry to the question controls */ if (!event.currentTarget.contains(event.relatedTarget)) onPromptFocus(); }} onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={pending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={pending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={pending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   const queueLabel = pending ? 'Queueing' : 'Queue';
@@ -10351,7 +10357,33 @@ const githubNewWorktree = (open: ((initial: NewWorktreeSelection) => void) | und
 type WorktreeCreated = { worktreeId: string; agentId?: string; launchError?: string; setupError?: string; fetchError?: string; moved?: true; targetResolved?: boolean; finalizationErrors?: { stage: string; message: string }[] };
 // what follows a creation: the pull request it checked out (its GitHub panel opens on it, and
 // `review` starts a Review tour), or the Issue draft its composer opens with
-type WorktreeFollowUp = { pullRequest?: number; repository?: string; review?: boolean; draft?: string };
+type DeferredNativeWorktreeLaunch = { worktreeId: string; choice: LaunchChoice & { kind: 'codex' | 'omx' } };
+type WorktreeFollowUp = { pullRequest?: number; repository?: string; review?: boolean; draft?: string; deferredNativeChoice?: DeferredNativeWorktreeLaunch['choice'] };
+const deferredNativeWorktreeLaunchKey = 'rac.deferred-native-worktree-launch:v1';
+// recover only one bounded native launch intent; the server still validates every choice field
+const savedDeferredNativeWorktreeLaunch = (): DeferredNativeWorktreeLaunch | undefined => {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(deferredNativeWorktreeLaunchKey) ?? 'null');
+    // reject malformed or non-native local records
+    if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined;
+    const record = value as { worktreeId?: unknown; choice?: unknown };
+    if (typeof record.worktreeId !== 'string' || record.worktreeId.length === 0 || record.worktreeId.length > 4_096 || record.choice === null || typeof record.choice !== 'object' || Array.isArray(record.choice)) return undefined;
+    const choice = record.choice as Record<string, unknown>;
+    if (choice.kind !== 'codex' && choice.kind !== 'omx') return undefined;
+    return { worktreeId: record.worktreeId, choice: choice as DeferredNativeWorktreeLaunch['choice'] };
+  } catch { return undefined; }
+};
+// persist or retire the exact created-worktree launch handoff across browser reloads
+const saveDeferredNativeWorktreeLaunch = (launch: DeferredNativeWorktreeLaunch | undefined): void => {
+  try {
+    // remove a completed or explicitly abandoned intent
+    if (launch === undefined) localStorage.removeItem(deferredNativeWorktreeLaunchKey);
+    else {
+      const { optionsRevision: _staleRevision, ...semanticChoice } = launch.choice;
+      localStorage.setItem(deferredNativeWorktreeLaunchKey, JSON.stringify({ ...launch, choice: semanticChoice }));
+    }
+  } catch { /* the in-memory handoff remains usable for this document */ }
+};
 // an Issue's Worktree starts with its title, link and description in the composer
 const issueDraft = (issue: { number: number; title: string; url: string }, body?: string) => `Issue #${issue.number}: ${issue.title}\n${issue.url}${body?.trim() ? `\n\n${body.trim()}` : ''}`;
 
@@ -10489,10 +10521,61 @@ const readHeldMoveInspection = (value: unknown, operationId: string, sourceWorkt
   if (result.inferredPhase === 'none' && (candidate.pathExists || candidate.registered || stash !== undefined)) return undefined;
   return result as unknown as HeldMoveInspection;
 };
+// finish a native new-worktree intent only against the exact created checkout
+function DeferredNativeWorktreeLaunchDialog({ launch, worktree, request, onLaunch, onKeep }: { launch: DeferredNativeWorktreeLaunch; worktree?: Worktree; request: (url: string, init?: RequestInit) => Promise<Response>; onLaunch: (worktree: Worktree, choice: LaunchChoice) => Promise<boolean>; onKeep: () => void }) {
+  const [exactChoice, setExactChoice] = useState<DeferredNativeWorktreeLaunch['choice']>();
+  const [readyContext, setReadyContext] = useState<string>();
+  const [launching, setLaunching] = useState(false);
+  const [error, setError] = useState<string>();
+  // keep an in-flight explicit launch in this document
+  useUiReloadBlocker(launching);
+  const kindLabel = launch.choice.kind === 'omx' ? 'OMX' : 'Codex';
+  const semanticChoiceKey = JSON.stringify(launch.choice);
+  // reissue target-bound option evidence for the actual worktree instead of reusing project evidence
+  useEffect(() => {
+    let live = true;
+    setExactChoice(undefined);
+    setReadyContext(undefined);
+    setError(undefined);
+    // discovery must identify the exact created checkout before options are read
+    if (worktree === undefined) return () => { live = false; };
+    void (async () => {
+      const response = await request('/api/launch/options', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ type: 'worktree', id: launch.worktreeId }) }).catch(() => undefined);
+      const payload = response?.ok ? await response.json().catch(() => undefined) as { kinds?: Array<{ kind?: unknown; optionsRevision?: unknown }> } | undefined : undefined;
+      const manifest = payload?.kinds?.find(candidate => candidate.kind === launch.choice.kind);
+      // an absent exact manifest leaves the worktree intact and the launch unavailable
+      if (!live) return;
+      if (typeof manifest?.optionsRevision !== 'string') { setError(`Exact ${kindLabel} launch options are unavailable. The worktree remains available without an agent.`); return; }
+      const { optionsRevision: _staleRevision, ...semanticChoice } = launch.choice;
+      setExactChoice({ ...semanticChoice, optionsRevision: manifest.optionsRevision });
+    })();
+    return () => { live = false; };
+  }, [kindLabel, launch.worktreeId, request, semanticChoiceKey, worktree?.id]);
+  // launch exactly once through the ordinary worktree endpoint after compatibility is ready
+  const start = async () => {
+    // missing discovery or readiness cannot create a child
+    if (worktree === undefined || exactChoice === undefined || readyContext === undefined || launching) return;
+    setLaunching(true);
+    setError(undefined);
+    const started = await onLaunch(worktree, exactChoice);
+    // retain the worktree-bound intent after any refused or failed launch
+    if (!started) setError(`The ${kindLabel} agent did not start. The worktree remains available without an agent.`);
+    setLaunching(false);
+  };
+  return createPortal(<div className="dialog native-worktree-launch-dialog" role="dialog" aria-modal="true" aria-labelledby="native-worktree-launch-title" onKeyDown={event => { /* require one explicit keep or launch action */ if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); } }}><div>
+    <header><div><small>{kindLabel.toUpperCase()} NATIVE QUESTIONS</small><h2 id="native-worktree-launch-title">Worktree created</h2></div></header>
+    <p>The worktree was kept without an agent. Validate native questions against this exact checkout, then launch explicitly.</p>
+    <p><code>{launch.worktreeId}</code></p>
+    {worktree === undefined ? <p role="status">Waiting for the created worktree to appear…</p> : exactChoice === undefined && error === undefined ? <p role="status">Loading exact launch options…</p> : exactChoice === undefined ? null : <NativeCompatibilityControls request={request} target={{ type: 'worktree', id: launch.worktreeId }} choice={exactChoice} onReady={setReadyContext} />}
+    {error !== undefined && <p role="alert">{error}</p>}
+    <footer><button type="button" className="outline-button" disabled={launching} onClick={onKeep}>Keep without agent</button><button type="button" className={launching ? 'progress-border progress-blue' : undefined} aria-busy={launching || undefined} disabled={worktree === undefined || exactChoice === undefined || readyContext === undefined || launching} onClick={() => void start()}><ProgressRing busy={launching} />{launching ? 'Launching…' : `Launch ${kindLabel}`}</button></footer>
+  </div></div>, document.body);
+}
 // retain ordinary creation choices while keeping held moves a distinct operation
 function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecoveryChange, serverStartedAt, reviewUnavailable, onClose, onCreated, onSelectTarget, onRefresh }: { project: Project; request: (url: string, init?: RequestInit) => Promise<Response>; initial?: NewWorktreeSelection; initialRecovery?: InterruptedHeldMove; onRecoveryChange?: (recovery: InterruptedHeldMove | undefined) => void; serverStartedAt?: number; reviewUnavailable?: string; onClose: () => void; onCreated: (result: WorktreeCreated, opened: WorktreeOpenChoice, follow: WorktreeFollowUp) => void; onSelectTarget: (target: DashboardTarget) => void; onRefresh?: () => void | Promise<void> }) {
   // keep the open worktree plan including branch and launch choices until it closes
   useUiReloadBlocker(true);
+  const adapters = useContext(AdaptersContext);
   const pullInitial = initial?.mode === 'pull-request' || initial?.mode === 'move-pull-request' ? initial : undefined;
   const heldInitial = initial?.mode === 'move-pull-request' ? initial : undefined;
   const issue = initial?.mode === 'issue' ? initial : undefined;
@@ -10605,6 +10688,10 @@ function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecov
   const reviewBlocked = forkSelected ? forkOpenReason : reviewUnavailable;
   const touring = mode === 'pull-request' && review && reviewBlocked === undefined;
   const opened = forkSelected && agentOpen(openChoice) ? worktreeOpenChoices.find(choice => choice.value === 'terminal')! : touring && openChoice.value === 'review' ? worktreeOpenChoices.find(choice => choice.value === 'empty')! : openChoice;
+  const intendedLaunchChoice = launchChoice ?? resolvedLaunchChoice(adapters, project.launch);
+  const intendedKind = intendedLaunchChoice?.kind;
+  // native child creation waits for the exact worktree returned by this mutation
+  const deferredNativeChoice = opened.value === 'agent' && (intendedKind === 'codex' || intendedKind === 'omx') && adapters?.[intendedKind]?.transport === 'structured' ? intendedLaunchChoice as DeferredNativeWorktreeLaunch['choice'] : undefined;
   // discard launch-only choices when their worktree intent changes
   useEffect(() => { setLaunchChoice(undefined); }, [mode, newBranch, existingRef, pullRequestNumber, openChoice.value]);
   const initialNotice = heldInitial === undefined && pullInitial !== undefined && pullRequestNumber === pullInitial.number && pullRequestList !== undefined && selectedPullRequest === undefined
@@ -10639,8 +10726,9 @@ function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecov
       const follow: WorktreeFollowUp = mode === 'pull-request' ? { pullRequest: selectedPullRequest!.number, repository: context?.identity.repositoryKey ?? project.github, review: touring } : issue === undefined ? {} : { draft: issueDraft(issue, await issueBody.current) };
       const endpoint = `/api/projects/${encodeURIComponent(project.id)}/worktrees${held ? '/move-pull-request' : ''}`;
       // only agent actions may carry temporary launch choices
-      const manualChoice = opened.value === 'agent' && launchChoice !== undefined ? { choice: launchChoice } : {};
-      const body = held ? { number: heldInitial!.number, sourceWorktreeId: heldInitial!.sourceWorktreeId, context, serverStartedAt, operationId, open: opened.value === 'review' ? 'empty' : opened.value, ...manualChoice } : { ...source, open: opened.value === 'review' ? 'empty' : opened.value, ...manualChoice };
+      const manualChoice = opened.value === 'agent' && deferredNativeChoice === undefined && launchChoice !== undefined ? { choice: launchChoice } : {};
+      const serverOpen = deferredNativeChoice === undefined ? opened.value === 'review' ? 'empty' : opened.value : 'empty';
+      const body = held ? { number: heldInitial!.number, sourceWorktreeId: heldInitial!.sourceWorktreeId, context, serverStartedAt, operationId, open: serverOpen, ...manualChoice } : { ...source, open: serverOpen, ...manualChoice };
       const response = await request(endpoint, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }).catch(() => undefined);
       // transport loss says nothing about whether the held move committed
       if (response === undefined) {
@@ -10671,7 +10759,7 @@ function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecov
       saveWorktreeOpen(project.id, openChoice.value);
       // a correlated committed response resolves this known operation
       if (operationId !== undefined) rememberInterrupted(undefined);
-      onCreated(payload, opened, follow);
+      onCreated(payload, opened, deferredNativeChoice === undefined ? follow : { ...follow, deferredNativeChoice });
     } finally { submitting.current = false; setPending(false); }
   };
   const noExisting = existingOptions !== undefined && existingOptions.length === 0;
@@ -10696,6 +10784,7 @@ function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecov
       return <label key={choice.value} title={reason}><input type="radio" name="new-worktree-open" value={choice.value} checked={opened === choice} disabled={reason !== undefined} onChange={() => setOpenChoice(choice)} />{choice.label}</label>;
     })}</div>
     {agentOpen(opened) && <div className="new-worktree-launch-choice"><span>Agent options</span><LaunchSplitButton label={`${project.label} worktree`} resolution={project.launch} target={{ type: 'new-worktree', projectId: project.id, mode: openChoice.value }} compact alwaysShowMenu dialogLayer disabled={pending} onLaunch={choice => setLaunchChoice(choice)} />{launchChoice !== undefined && <small>{agentKindLabel[launchChoice.kind]} selected for this worktree</small>}</div>}
+    {deferredNativeChoice !== undefined && <p className="new-worktree-note" role="status">The worktree will be created without an agent. Validate {deferredNativeChoice.kind === 'omx' ? 'OMX' : 'Codex'} native questions against the created checkout, then launch explicitly.</p>}
     {forkSelected && <p className="new-worktree-empty" role="status">{forkOpenReason}.</p>}
     {pending && project.setup && !forkSelected && <p className="new-worktree-status progress-border progress-blue" role="status" aria-busy="true"><ProgressRing busy />Running the setup command in the new worktree — this can take a minute.</p>}
     {interrupted !== undefined && <section aria-label="Interrupted move" role="status">
@@ -11019,6 +11108,12 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const [activateWorktreeId, setActivateWorktreeId] = useState<string>();
   // the Project whose "New worktree…" dialog is open, if any, and what it opens preselected on
   const [newWorktree, setNewWorktree] = useState<{ projectId: string; initial?: NewWorktreeSelection }>();
+  const [deferredNativeWorktreeLaunch, setDeferredNativeWorktreeLaunch] = useState<DeferredNativeWorktreeLaunch | undefined>(savedDeferredNativeWorktreeLaunch);
+  // keep the browser handoff and its durable reload copy in one state transition
+  const retainDeferredNativeWorktreeLaunch = (launch: DeferredNativeWorktreeLaunch | undefined) => {
+    saveDeferredNativeWorktreeLaunch(launch);
+    setDeferredNativeWorktreeLaunch(launch);
+  };
   // keep visible recovery state across dialog closure without persisting it to disk
   const [heldMoveRecoveries, setHeldMoveRecoveries] = useState<Record<string, InterruptedHeldMove>>({});
   // the Worktree whose Remove dialog is open, and the Project whose Prune confirm is open
@@ -12188,10 +12283,10 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
   };
   // start from the launcher
-  const launchWorktree = async (worktree: Worktree, choice?: LaunchChoice) => {
+  const launchWorktree = async (worktree: Worktree, choice?: LaunchChoice): Promise<boolean> => {
     const key = launchOperationKey(worktree.id);
     // prevent duplicate worktree launches
-    if (!beginPendingOperation(key, placeItemKey(worktree.id))) return;
+    if (!beginPendingOperation(key, placeItemKey(worktree.id))) return false;
     const kind = choice?.kind ?? worktree.launch?.kind;
     pendingWorktreeLaunches.set(worktree.id, { operationKey: key, ...(kind === undefined ? {} : { kind }) });
     let handedOff = false;
@@ -12205,22 +12300,26 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       if (!response.ok) {
         const message = await launchError(response);
         setLaunchErrorMessage(message);
-        return showOperationFeedback({ tone: 'error', message: `${worktree.label} could not start`, detail: message, worktreeId: worktree.id });
+        showOperationFeedback({ tone: 'error', message: `${worktree.label} could not start`, detail: message, worktreeId: worktree.id });
+        return false;
       }
       const payload = await response.json() as { agentId?: unknown };
       // require the discovered replacement agent
       if (typeof payload.agentId !== 'string') {
         const message = 'The agent started but could not be opened.';
         setLaunchErrorMessage(message);
-        return showOperationFeedback({ tone: 'error', message: `${worktree.label} could not be opened`, detail: message, worktreeId: worktree.id });
+        showOperationFeedback({ tone: 'error', message: `${worktree.label} could not be opened`, detail: message, worktreeId: worktree.id });
+        return false;
       }
       worktreeLaunched(payload.agentId, worktree, key);
       handedOff = true;
       showOperationFeedback({ tone: 'success', message: `${worktree.label} started`, detail: 'The new agent session is ready and its output is connecting.', worktreeId: worktree.id });
+      return true;
     } catch {
       const message = 'Unable to reach the console while launching the agent.';
       setLaunchErrorMessage(message);
       showOperationFeedback({ tone: 'error', message: `${worktree.label} could not start`, detail: message, worktreeId: worktree.id });
+      return false;
     } finally {
       // preserve successful handoffs until dashboard confirmation
       if (!handedOff) {
@@ -12361,6 +12460,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       return;
     }
     const finalized = result.moved !== true || (result.finalizationErrors?.length ?? 0) === 0;
+    // bind deferred native validation to the exact server-returned worktree only after setup
+    if (follow.deferredNativeChoice !== undefined && result.setupError === undefined && finalized) retainDeferredNativeWorktreeLaunch({ worktreeId: result.worktreeId, choice: follow.deferredNativeChoice });
     // the draft waits for the Worktree's Agent through the usual handoff when it is not up yet
     if (follow.draft !== undefined) setPromptDraft(result.agentId ?? worktreePromptId(result.worktreeId), current => appendTextBlock(current, follow.draft!));
     if (follow.pullRequest !== undefined) requestGithubFocus(result.worktreeId, { number: follow.pullRequest, issue: false, ...(follow.repository === undefined ? {} : { repository: follow.repository }) });
@@ -12383,7 +12484,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // the Worktree stands on origin's default as last fetched; say so without blocking
     else if (result.fetchError !== undefined) showOperationFeedback({ tone: 'error', message: 'Worktree created from origin as last fetched', detail: `Could not fetch origin: ${result.fetchError}` });
     else {
-      showOperationFeedback({ tone: 'success', message: result.moved === true ? 'PR moved to new worktree' : 'Worktree created', detail: follow.review === true ? 'Its Review tour is being prepared.' : opened.ready(result.agentId) });
+      showOperationFeedback({ tone: 'success', message: result.moved === true ? 'PR moved to new worktree' : 'Worktree created', detail: follow.deferredNativeChoice !== undefined ? 'The worktree is ready without an agent. Validate native questions here, then launch explicitly.' : follow.review === true ? 'Its Review tour is being prepared.' : opened.ready(result.agentId) });
     }
   };
   // a worktree just removed from a tab or the launcher: close everything and refresh
@@ -12582,6 +12683,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const recoveryRepository = newWorktree?.initial?.mode === 'pull-request' || newWorktree?.initial?.mode === 'move-pull-request' ? normalizeGithubRepository(newWorktree.initial.context?.identity.repositoryKey ?? newWorktreeProject?.github) : undefined;
   const recoveryKey = recoveryRepository === undefined || recoveryNumber === undefined ? undefined : JSON.stringify([recoveryRepository, 'pull', recoveryNumber]);
   const newWorktreeDialog = newWorktreeProject === undefined ? null : <NewWorktreeDialog project={newWorktreeProject} request={request} initial={newWorktree?.initial} initialRecovery={recoveryKey === undefined ? undefined : heldMoveRecoveries[recoveryKey]} onRecoveryChange={next => { /* modal closure never forgets an unresolved operation */ if (recoveryKey !== undefined) setHeldMoveRecoveries(current => { const updated = { ...current }; if (next === undefined) delete updated[recoveryKey]; else updated[recoveryKey] = next; return updated; }); }} serverStartedAt={data.serverStartedAt} onRefresh={refresh} reviewUnavailable={reviewTourUnavailableText(data.reviewTour)} onClose={() => setNewWorktree(undefined)} onCreated={(result, opened, follow) => void worktreeCreated(result, opened, follow)} onSelectTarget={target => { setNewWorktree(undefined); closeLauncher(); selectTarget(target); }} />;
+  const deferredNativeWorktree = deferredNativeWorktreeLaunch === undefined ? undefined : worktrees.find(worktree => worktree.id === deferredNativeWorktreeLaunch.worktreeId);
+  const deferredNativeWorktreeDialog = deferredNativeWorktreeLaunch === undefined ? null : <DeferredNativeWorktreeLaunchDialog launch={deferredNativeWorktreeLaunch} worktree={deferredNativeWorktree} request={request} onKeep={() => retainDeferredNativeWorktreeLaunch(undefined)} onLaunch={async (worktree, choice) => {
+    const started = await launchWorktree(worktree, choice);
+    // retire only a launch the server accepted and identified
+    if (started) retainDeferredNativeWorktreeLaunch(undefined);
+    return started;
+  }} />;
   const removeWorktreeTarget = removeWorktreeId === undefined ? undefined : allWorktrees(data).find(worktree => worktree.id === removeWorktreeId);
   const removeWorktreeDialog = removeWorktreeTarget === undefined ? null : <RemoveWorktreeDialog worktree={removeWorktreeTarget} request={request} onClose={() => setRemoveWorktreeId(undefined)} onRemoved={message => void worktreeRemoved(message)} />;
   const renameWorktreeTarget = renameWorktreeId === undefined ? undefined : allWorktrees(data).find(worktree => worktree.id === renameWorktreeId);
@@ -12933,8 +13041,9 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   })}<NotificationControl {...notificationEnrollment} /><span className="launcher" ref={phone ? undefined : launcherRef}><button ref={plusRef} className={`new-agent-tab progress-icon-button${progressBorder(creatingAgent, 'blue')}`} type="button" disabled={creatingAgent} aria-busy={creatingAgent || undefined} aria-label={creatingAgent ? 'Starting agent' : 'Launch agent'} data-context-flyout aria-expanded={launcherOpen} onClick={() => { /* toggle the launcher */ if (launcherOpen) closeLauncher(); else setLauncherOpen(true); }}><ProgressRing busy={creatingAgent} /><span className="flyout-caret" aria-hidden="true" /><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg></button></span>{launcherOpen && <FlyoutPortal onDismiss={closeLauncher}><div className="launcher-menu more-menu flyout-menu" ref={launcherMenuRef} style={launcherStyle} role="group" aria-label="Agent launcher"><div className="launcher-row"><span className="launcher-row-label launcher-symbol-label"><LauncherLabelIcon /><span>Scratch</span></span><button type="button" className="launcher-icon launcher-open-folder" aria-label="Other locations" title="Other locations" onClick={() => showOpenFolder()}><FolderIcon /></button>{launcherPlaceControls(scratchPlace)}{launcherPlaceSplit('~ Scratch', scratchPlace, data.scratchLaunch, { type: 'scratch' }, '/api/agents/launch', choice => void createAgent(choice))}</div>{data.projects.filter(project => project.implicit !== true).map(launcherProject)}</div></FlyoutPortal>}{plusAlone && <span className="tab-spacer" aria-hidden="true" />}{clientSettings && <ClientSettingsTrigger />}</>, tabsHost);
   const tabBar = <><DashboardTabSlot host={tabsHost} />{agent === undefined && item?.worktree === undefined && renderNotifications()}</>;
   const consoleClass = `console${davo.enabled && voiceOpen ? ' voice-visible' : ''}`;
-  if (items.length === 0) return withConfiguredButtons(<EditorConfiguredContext.Provider value={data.editor === true}><AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><ProjectsContext.Provider value={data.projects}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey="dashboard"><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{tabPortal}<article className="agent-view cleanup-empty-view">{<section className="log-shell"><div className="log inactive-log"><ResizableLogSplit withSettings empty={<div className="empty-workspace"><h2>No sessions</h2></div>} /></div></section>}{tabBar}{<WorkspaceToolbar cleanupControl={cleanupControl} />}{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</article></main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></ProjectsContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider></EditorConfiguredContext.Provider>);
-  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refresh} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => viewAgent(agent)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
+  const nativeCompatibilityQuestion = <NativeCompatibilityQuestionHost request={request} />;
+  if (items.length === 0) return withConfiguredButtons(<EditorConfiguredContext.Provider value={data.editor === true}><AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><ProjectsContext.Provider value={data.projects}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey="dashboard"><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{deferredNativeWorktreeDialog}{nativeCompatibilityQuestion}{tabPortal}<article className="agent-view cleanup-empty-view">{<section className="log-shell"><div className="log inactive-log"><ResizableLogSplit withSettings empty={<div className="empty-workspace"><h2>No sessions</h2></div>} /></div></section>}{tabBar}{<WorkspaceToolbar cleanupControl={cleanupControl} />}{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</article></main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></ProjectsContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider></EditorConfiguredContext.Provider>);
+  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{deferredNativeWorktreeDialog}{nativeCompatibilityQuestion}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refresh} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => viewAgent(agent)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
 }
 
 // coordinate console session and update lifecycle

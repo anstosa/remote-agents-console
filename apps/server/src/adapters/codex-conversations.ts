@@ -67,6 +67,33 @@ export function codexHome(env: NodeJS.ProcessEnv = process.env): string {
   return env.CODEX_HOME ?? join(env.HOME ?? homedir(), '.codex');
 }
 
+// a structured resume accepts only an exact top-level rollout in the same account and Place
+export async function locateCodexThread(id: string, cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  if (!validCodexThreadId(id)) return undefined;
+  const canonical = await realpath(cwd).catch(() => cwd);
+  // walk filenames first, reading metadata only for the exact candidate
+  for await (const file of rolloutFiles(codexHome(env))) {
+    if (!file.endsWith(`-${id}.jsonl`)) continue;
+    const metadata = await rolloutMetadataCache.get(file).catch(() => undefined);
+    if (metadata?.id === id && metadata.parentThreadId === undefined && (metadata.cwd === cwd || metadata.cwd === canonical)) return id;
+  }
+  return undefined;
+}
+
+// continue only the latest top-level Conversation of the requested account and Place
+export async function latestCodexThread(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<string | undefined> {
+  const canonical = await realpath(cwd).catch(() => cwd);
+  let latest: { id: string; activity: number } | undefined;
+  // bound the account-wide scan; inspect activity only for matching conversations
+  for await (const file of rolloutFiles(codexHome(env), maxCwdRolloutScans)) {
+    const metadata = await rolloutMetadataCache.get(file).catch(() => undefined);
+    if (metadata === undefined || metadata.parentThreadId !== undefined || metadata.cwd !== cwd && metadata.cwd !== canonical) continue;
+    const activity = await rolloutLastActiveAt(file);
+    if (latest === undefined || activity > latest.activity) latest = { id: metadata.id, activity };
+  }
+  return latest?.id;
+}
+
 // validate one session-relative rollout path before it reaches the filesystem
 function validRolloutRef(value: RolloutRef): boolean {
   const parts = value.relativePath.split('/');
@@ -149,9 +176,10 @@ function parseRolloutMetadata(lines: readonly string[]): RolloutMetadata | undef
     const record = JSON.parse(firstLine) as { type?: unknown; payload?: unknown };
     // require session metadata
     if (record.type !== 'session_meta' || record.payload === null || typeof record.payload !== 'object') return undefined;
-    const payload = record.payload as { id?: unknown; cwd?: unknown; originator?: unknown; parent_thread_id?: unknown; timestamp?: unknown };
-    // accept only top-level interactive Codex conversations
-    if (typeof payload.id !== 'string' || !validCodexThreadId(payload.id) || typeof payload.cwd !== 'string' || payload.originator !== 'codex-tui') return undefined;
+    const payload = record.payload as { id?: unknown; cwd?: unknown; originator?: unknown; source?: unknown; parent_thread_id?: unknown; timestamp?: unknown };
+    // recognize the managed app-server client as interactive without listing diagnostic canaries or other clients
+    const interactive = payload.originator === 'codex-tui' || payload.originator === 'remote-agent-console' && payload.source === 'vscode';
+    if (typeof payload.id !== 'string' || !validCodexThreadId(payload.id) || typeof payload.cwd !== 'string' || !interactive) return undefined;
     // the recorded session start, epoch ms; used to tell a post-reset rollout from the pre-reset one
     const createdAt = typeof payload.timestamp === 'string' ? Date.parse(payload.timestamp) : NaN;
     return { id: payload.id, cwd: payload.cwd, ...(typeof payload.parent_thread_id === 'string' ? { parentThreadId: payload.parent_thread_id } : {}), ...(Number.isFinite(createdAt) ? { createdAt } : {}) };

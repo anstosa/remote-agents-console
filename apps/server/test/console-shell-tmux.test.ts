@@ -121,7 +121,11 @@ async function openWorktreePane(socket: SocketRef, worktree: Worktree, member: {
 // Make the fixture server the console's own tmux socket for a LaunchService built afterwards. A
 // launch's own-socket commands (a new session, the free-name check) otherwise carry no `-S` and,
 // with the console's stripped environment, reach the operator's real default tmux server.
-const bridgeToFixture = (fixture: { worktreeDir: string }) => vi.stubEnv('RAC_HOST_TMUX_DIR', fixture.worktreeDir);
+const bridgeToFixture = (fixture: { worktreeDir: string }) => {
+  vi.stubEnv('RAC_HOST_TMUX_DIR', fixture.worktreeDir);
+  vi.stubEnv('RAC_HOST_REPOSITORY', fixture.worktreeDir);
+  vi.stubEnv('RAC_ADAPTER_FILES_DIR', join(fixture.worktreeDir, '.data', 'adapters'));
+};
 
 describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('Console shells (real tmux)', () => {
   beforeAll(() => { vi.stubEnv('RAC_TMUX_BIN', tmux); vi.stubEnv('RAC_INTERACTIVE_SHELL', loginShell!); });
@@ -219,7 +223,7 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('Console shells (r
     const before = (await windowIds()).length;
 
     const store = { rememberLaunchProfile: async () => {}, launchProfiles: async () => ({}) } as never;
-    const config = testConfig({ adapters: { codex: { program: '/bin/echo', args: [], env: {}, launchable: true } } } as never);
+    const config = testConfig({ adapters: { claude: { program: '/bin/echo', args: [], env: {}, launchable: true } } } as never);
     bridgeToFixture(fixture);
     const launch = new LaunchService(config as never, { find: async () => [fixture.socket] }, new TmuxAdapter(), undefined, store, () => [worktree], () => new Set());
 
@@ -244,7 +248,7 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('Console shells (r
 
       const store = { rememberLaunchProfile: async () => {}, launchProfiles: async () => ({}) } as never;
       const notes = testProject({ id: 'notes', label: 'Notes', mode: 'directory', path: home, identity: home });
-      const config = testConfig({ adapters: { codex: { program: '/bin/echo', args: [], env: {}, launchable: true } }, ...(kind === 'directory' ? { projects: [notes] } : { projects: [], scratchDirectory: kind === 'scratch' ? home : '/nonexistent-scratch' }) } as never);
+      const config = testConfig({ adapters: { claude: { program: '/bin/echo', args: [], env: {}, launchable: true } }, ...(kind === 'directory' ? { projects: [notes] } : { projects: [], scratchDirectory: kind === 'scratch' ? home : '/nonexistent-scratch' }) } as never);
       bridgeToFixture(fixture);
       const launch = new LaunchService(config as never, { find: async () => [fixture.socket] }, new TmuxAdapter(), undefined, store, () => [], () => new Set());
 

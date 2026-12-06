@@ -2,6 +2,7 @@ import { codexAdapter } from './codex.js';
 import { omxAdapter } from './omx.js';
 import { claudeAdapter, claudeStructuredAdapter } from './claude.js';
 import { piAdapter } from './pi.js';
+import { codexStructuredAdapter, omxStructuredAdapter } from './codex-structured.js';
 import type { Pane } from '../domain/models.js';
 import { agentKinds, type Adapter, type AdapterCapability, type AdapterConfigs, type AgentKind, type ReviewRuns, type StructuredAdapter, type TransportCapability } from './types.js';
 import type { Transport } from '../transports/transport.js';
@@ -44,7 +45,8 @@ export function adapterFor(kind: AgentKind): Adapter | undefined {
  * The kinds driven through a protocol client (ADR 0015). A kind here only is never recognised in
  * a pane; a kind also in `adapters` (Claude, ADR 0021) can launch over either Transport.
  */
-const structuredRegistered = [claudeStructuredAdapter, piAdapter] as const;
+// retain legacy pane discovery without offering it for new managed native launches
+const structuredRegistered = [codexStructuredAdapter, omxStructuredAdapter, claudeStructuredAdapter, piAdapter] as const;
 export const structuredAdapters: readonly StructuredAdapter[] = structuredRegistered;
 
 type ConductorAdapter = Extract<typeof structuredRegistered[number], { readonly hostsConductor: true }>;
@@ -67,6 +69,8 @@ export function structuredAdapterFor(kind: AgentKind): StructuredAdapter | undef
 export function launchTransport(kind: AgentKind, configs: AdapterConfigs): Transport | undefined {
   const tmux = adapterFor(kind) !== undefined;
   const structured = structuredAdapterFor(kind) !== undefined;
+  // native input is a hard launch requirement for both Codex-family kinds
+  if (kind === 'codex' || kind === 'omx') return 'structured';
   if (tmux && structured) return configs[kind]?.transport ?? 'tmux';
   return tmux ? 'tmux' : structured ? 'structured' : undefined;
 }
@@ -109,7 +113,8 @@ function structuredCapability(adapter: StructuredAdapter, configured: AdapterCon
     stateSource: 'reported',
     turnCapture: true,
     conversations: true,
-    naming: true,
+    // optional native methods are unavailable until a schema proof covers them
+    naming: adapter.kind !== 'codex' && adapter.kind !== 'omx',
     ...(configured?.allowedModels === undefined ? {} : { allowedModels: configured.allowedModels }),
     efforts: [...adapter.efforts],
     inlineQuestions: true,

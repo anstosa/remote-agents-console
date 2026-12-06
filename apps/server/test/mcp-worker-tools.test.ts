@@ -71,14 +71,15 @@ describe('Davo worker tools', () => {
     expect(fx.close).toHaveBeenCalledWith('worker-1');
   });
 
-  it('sandboxes only Pi, launches a structured Claude unsandboxed, and refuses a kind its config launches in a pane', async () => {
+  it('sandboxes only Pi, launches managed structured kinds unsandboxed, and refuses a kind its config launches in a pane', async () => {
     const fx = fixture();
     await call(fx, 'spawn_agent', { worktree_id: worktree.id, kind: 'pi', model: 'pi-model', request_id: 'request-1001' });
     await call(fx, 'spawn_agent', { worktree_id: worktree.id, kind: 'claude', model: 'claude-model', request_id: 'request-1002' });
-    await expect(call(fx, 'spawn_agent', { worktree_id: worktree.id, kind: 'codex', model: 'codex-model', request_id: 'request-1003' })).resolves.toMatchObject({ ok: false, error: { code: 'capability_not_supported' } });
+    await expect(call(fx, 'spawn_agent', { worktree_id: worktree.id, kind: 'codex', model: 'codex-model', request_id: 'request-1003' })).resolves.toMatchObject({ ok: true });
     expect(fx.launch.mock.calls.map(call => [call[1], call[2]?.sandboxed, call[2]?.model])).toEqual([
       ['pi', true, { model: 'pi-model' }],
-      ['claude', false, { model: 'claude-model' }]
+      ['claude', false, { model: 'claude-model' }],
+      ['codex', false, { model: 'codex-model' }]
     ]);
     const tmux = fixture({ claudeTransport: 'tmux' });
     await expect(call(tmux, 'spawn_agent', { worktree_id: worktree.id, kind: 'claude', request_id: 'request-1004' })).resolves.toMatchObject({ ok: false, error: { code: 'capability_not_supported' } });

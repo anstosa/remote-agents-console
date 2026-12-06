@@ -3577,3 +3577,26 @@ a.github-list-row:hover, button.github-list-row:hover { background: var(--surfac
   .new-worktree-launch-choice { align-items: flex-start; flex-wrap: wrap; }
   .new-worktree-launch-choice .launch-split { margin-left: 0; }
 }
+
+/* native app-server questions are one explicit form */
+.native-question-set { display: flex; flex-direction: column; gap: 0.75rem; }
+.native-question-field { min-width: 0; margin: 0; padding: 0.65rem; border: 1px solid var(--surface-1); border-radius: 0.4rem; }
+.native-question-field p { margin: 0.3rem 0 0.6rem; }
+.native-question-option { display: flex; align-items: flex-start; gap: 0.5rem; margin: 0.35rem 0; cursor: pointer; }
+.native-question-option small { display: block; opacity: 0.75; }
+.native-question-field > input { width: 100%; box-sizing: border-box; margin-top: 0.4rem; }
+.native-question-set > button { align-self: flex-end; }
+.native-compatibility { display: flex; flex-direction: column; gap: .35rem; margin: .4rem 0; padding: .5rem; border: 1px solid var(--surface-1); border-radius: var(--control-radius); }
+.native-compatibility > button { align-self: flex-start; }
+.native-compatibility-dialog { z-index: calc(var(--layer-dialog) + 2); }
+.native-compatibility-dialog > div, .native-worktree-launch-dialog > div { width: min(40rem, 100%); }
+.native-compatibility-dialog header { margin-bottom: 1rem; }
+.native-compatibility-dialog footer { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-top: 1rem; }
+.native-compatibility-dialog footer span { color: var(--subtext-0); font-size: .85rem; }
+.native-worktree-launch-dialog header { margin-bottom: .75rem; }
+.native-worktree-launch-dialog footer { display: flex; justify-content: flex-end; gap: .6rem; margin-top: 1rem; }
+@media (max-width: 480px) {
+  .native-compatibility-dialog { padding: .5rem; }
+  .native-compatibility-dialog > div { max-height: calc(100dvh - 1rem); }
+  .native-compatibility-dialog footer { align-items: stretch; flex-direction: column; }
+}

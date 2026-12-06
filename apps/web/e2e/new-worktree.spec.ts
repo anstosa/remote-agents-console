@@ -63,6 +63,146 @@ async function openNewWorktree(page: import('@playwright/test').Page) {
   return page.getByRole('dialog', { name: 'New worktree' });
 }
 
+type NativeKind = 'codex' | 'omx';
+type NativeJob = { id: string; kind: NativeKind; phase: 'checking' | 'waiting' | 'answering' | 'ready' | 'failed' | 'cancelled'; fields?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; description: string }>; isOther: boolean; isSecret: boolean }> };
+// mount one native-default project whose created checkout becomes discoverable before validation
+async function mountNativeNewWorktree(page: import('@playwright/test').Page, kind: NativeKind) {
+  const worktreeId = 'repo:/repo/wts/feature-native';
+  const capability = { launchable: true, program: '/bin/codex', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false };
+  const manifest = (optionsRevision: string) => ({ kind, optionsRevision, modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable', message: `${kind} uses its native default.` }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported' } });
+  const nativeProject = { ...dashboard.projects[0]!, launch: { kind, origin: 'project' }, worktrees: dashboard.projects[0]!.worktrees };
+  const createdWorktree = { id: worktreeId, projectId: 'repo', label: 'Repo · feature-native', path: '/repo/wts/feature-native', identity: '/repo/wts/feature-native', main: false, detached: false, locked: false, available: true, pinned: true, order: 1, branch: 'feature/native', launch: { kind, origin: 'project' } };
+  const fields = [{ id: 'colour', header: 'Colour', question: 'Which fictional colour do you prefer?', options: [{ label: 'Blue', description: 'Cool' }, { label: 'Green', description: 'Calm' }], isOther: false, isSecret: false }];
+  let created = false;
+  let proved = false;
+  let job: NativeJob | null = null;
+  const creates: unknown[] = [];
+  const optionTargets: unknown[] = [];
+  const checks: unknown[] = [];
+  const starts: unknown[] = [];
+  const answers: unknown[] = [];
+  const cancels: unknown[] = [];
+  const launches: unknown[] = [];
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // retain the ordinary authenticated dashboard surface
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+    if (path === '/api/dashboard') return route.fulfill({ json: { ...dashboard, adapters: { [kind]: { ...capability, transport: 'structured', transports: { structured: capability } } }, projects: [{ ...nativeProject, worktrees: created ? [...nativeProject.worktrees, createdWorktree] : nativeProject.worktrees }, ...dashboard.projects.slice(1)] } });
+    if (path === '/api/push/public-key') return route.fulfill({ json: {} });
+    if (path === '/api/projects/repo/branches') return route.fulfill({ json: { branches: [{ name: 'main', ref: 'main', remote: false, checkedOut: true }], base: 'main' } });
+    if (path === '/api/projects/repo/switch-prs') return route.fulfill({ json: switchPrs });
+    if (path === '/api/launch/options') {
+      const target = request.postDataJSON() as { type?: string };
+      optionTargets.push(target);
+      return route.fulfill({ json: { kinds: [manifest(target.type === 'worktree' ? 'o2.1' : 'o1.1')] } });
+    }
+    if (path === '/api/projects/repo/worktrees' && request.method() === 'POST') {
+      creates.push(request.postDataJSON());
+      created = true;
+      return route.fulfill({ status: 201, json: { worktreeId } });
+    }
+    if (path === '/api/launch/native-compatibility/status') return route.fulfill({ json: job });
+    if (path === '/api/launch/native-compatibility/check') {
+      checks.push(request.postDataJSON());
+      return route.fulfill({ json: proved ? { state: 'ready', kind, generationId: 'generation', proofId: 'proof', contextId: 'context', provedAt: new Date().toISOString() } : { state: 'needs-validation', reason: 'validation_required' } });
+    }
+    if (path === '/api/launch/native-compatibility/start') {
+      starts.push(request.postDataJSON());
+      job = { id: `canary-${starts.length}`, kind, phase: 'checking' };
+      return route.fulfill({ json: job });
+    }
+    if (path === '/api/launch/native-compatibility/answer') {
+      answers.push(request.postDataJSON());
+      job = { id: job!.id, kind, phase: 'answering' };
+      return route.fulfill({ status: 204 });
+    }
+    if (path === '/api/launch/native-compatibility/cancel') {
+      cancels.push(request.postDataJSON());
+      job = { id: job!.id, kind, phase: 'cancelled' };
+      return route.fulfill({ status: 204 });
+    }
+    if (path === `/api/worktrees/${encodeURIComponent(worktreeId)}/launch`) {
+      launches.push(request.postDataJSON());
+      return route.fulfill({ status: 201, json: { agentId: `${kind}-agent` } });
+    }
+    // unrelated dashboard reads remain inert
+    if (request.method() === 'GET') return route.fulfill({ json: {} });
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+  await page.goto('/');
+  return {
+    answers, cancels, checks, creates, launches, optionTargets, starts, worktreeId,
+    // expose only controlled server-owned compatibility transitions
+    waiting: () => { job = { id: job!.id, kind, phase: 'waiting', fields }; },
+    ready: () => { proved = true; job = { id: job!.id, kind, phase: 'ready' }; },
+    failed: () => { job = { id: job!.id, kind, phase: 'failed' }; }
+  };
+}
+
+// prove both structured defaults use the same exact-cwd two-stage path
+for (const kind of ['codex', 'omx'] as const) {
+  test(`creates empty, survives reload, validates, and explicitly launches structured ${kind}`, async ({ page }) => {
+    const fixture = await mountNativeNewWorktree(page, kind);
+    const dialog = await openNewWorktree(page);
+    await dialog.getByLabel('Branch name').fill('feature/native');
+    await expect(dialog.getByText(/will be created without an agent/u)).toBeVisible();
+    await dialog.getByRole('button', { name: 'Create worktree' }).click();
+    await expect.poll(() => fixture.creates).toEqual([{ mode: 'new', branch: 'feature/native', base: 'main', open: 'empty' }]);
+    const handoff = page.getByRole('dialog', { name: 'Worktree created' });
+    await expect(handoff).toContainText(fixture.worktreeId);
+    await expect.poll(() => fixture.checks).toHaveLength(1);
+    expect((fixture.checks[0] as { target: unknown; choice: { optionsRevision?: string } }).target).toEqual({ type: 'worktree', id: fixture.worktreeId });
+    expect((fixture.checks[0] as { choice: { optionsRevision?: string } }).choice.optionsRevision).toBe('o2.1');
+    expect(fixture.launches).toEqual([]);
+    await handoff.getByRole('button', { name: 'Validate native questions' }).click();
+    await expect.poll(() => fixture.starts).toHaveLength(1);
+    fixture.waiting();
+    await expect(page.getByRole('dialog', { name: 'Compatibility validation' })).toBeVisible();
+    await page.reload();
+    const restoredQuestion = page.getByRole('dialog', { name: 'Compatibility validation' });
+    await expect(restoredQuestion).toBeVisible();
+    await expect(restoredQuestion.getByRole('radio', { checked: true })).toHaveCount(0);
+    await restoredQuestion.getByRole('radio', { name: /Green/u }).check();
+    await restoredQuestion.getByRole('button', { name: 'Submit answer' }).click();
+    await expect.poll(() => fixture.answers).toEqual([{ id: 'canary-1', answers: { colour: 'Green' } }]);
+    expect(fixture.launches).toEqual([]);
+    fixture.ready();
+    const restoredHandoff = page.getByRole('dialog', { name: 'Worktree created' });
+    const launch = restoredHandoff.getByRole('button', { name: kind === 'omx' ? 'Launch OMX' : 'Launch Codex' });
+    await expect(launch).toBeEnabled();
+    await launch.evaluate(button => { button.click(); button.click(); });
+    await expect.poll(() => fixture.launches).toHaveLength(1);
+    expect(fixture.launches[0]).toMatchObject({ kind, optionsRevision: 'o2.1' });
+    await expect(restoredHandoff).toHaveCount(0);
+    expect(fixture.optionTargets).toContainEqual({ type: 'worktree', id: fixture.worktreeId });
+  });
+}
+
+test('cancelled and failed native validation keep the created worktree without launching', async ({ page }) => {
+  const fixture = await mountNativeNewWorktree(page, 'codex');
+  const dialog = await openNewWorktree(page);
+  await dialog.getByLabel('Branch name').fill('feature/native');
+  await dialog.getByRole('button', { name: 'Create worktree' }).click();
+  const handoff = page.getByRole('dialog', { name: 'Worktree created' });
+  await handoff.getByRole('button', { name: 'Validate native questions' }).click();
+  fixture.waiting();
+  const question = page.getByRole('dialog', { name: 'Compatibility validation' });
+  await expect(question).toBeVisible();
+  await question.getByRole('button', { name: 'Cancel validation' }).click();
+  await expect.poll(() => fixture.cancels).toEqual([{ id: 'canary-1' }]);
+  await expect(handoff).toBeVisible();
+  expect(fixture.launches).toEqual([]);
+  await expect(handoff.getByRole('button', { name: 'Validate native questions' })).toBeVisible();
+  await handoff.getByRole('button', { name: 'Validate native questions' }).click();
+  await expect.poll(() => fixture.starts).toHaveLength(2);
+  fixture.failed();
+  await expect(page.getByRole('dialog', { name: 'Compatibility validation' })).toHaveCount(0);
+  await expect(handoff).toContainText(fixture.worktreeId);
+  await expect(handoff.getByRole('button', { name: 'Launch Codex' })).toBeDisabled();
+  expect(fixture.launches).toEqual([]);
+});
+
 test('creates a worktree for a new branch with the default base pre-filled', async ({ page }) => {
   let created: unknown;
   await stub(page, body => { created = body; });

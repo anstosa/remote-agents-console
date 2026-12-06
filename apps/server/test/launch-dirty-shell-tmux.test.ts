@@ -107,12 +107,14 @@ async function fixture(scope: 'scratch' | 'worktree', viewed: boolean): Promise<
 
   vi.stubEnv('RAC_TMUX_BIN', tmux);
   vi.stubEnv('RAC_HOST_TMUX_DIR', root);
+  vi.stubEnv('RAC_HOST_REPOSITORY', root);
+  vi.stubEnv('RAC_ADAPTER_FILES_DIR', join(root, '.data', 'adapters'));
   vi.stubEnv('RAC_HOST_INTERACTIVE_SHELL', zsh);
   vi.stubEnv('RAC_HOST_PATH', '/usr/local/bin:/usr/bin:/bin');
   const socket: SocketRef = { fingerprint: `${scope}-fixture`, path: socketPath, device: 0, inode: 0 };
   const project = testProject({ id: 'weather', label: 'Weather', path: worktreeRoot, hostPath: worktreeRoot });
   const config = testConfig({
-    adapters: { codex: { program: fakeAgent, args: [], env: { RAC_READY_FILE: readyFile }, launchable: true } },
+    adapters: { claude: { program: fakeAgent, args: [], env: { RAC_READY_FILE: readyFile }, launchable: true } },
     projects: [project],
     scratchDirectory: scratchRoot
   } as never);
@@ -131,7 +133,7 @@ describe.skipIf(!tmuxSocketsWork)('LaunchService dirty shells (real tmux)', () =
     const item = await fixture(scope, viewed);
     const before = await tmuxAt(item.socket.path, 'capture-pane', '-p', '-J', '-t', item.oldPane);
 
-    await expect(scope === 'scratch' ? item.service.launchHome('codex') : item.service.launch(item.worktree.id, 'codex')).resolves.toBe(true);
+    await expect(scope === 'scratch' ? item.service.launchHome('claude') : item.service.launch(item.worktree.id, 'claude')).resolves.toBe(true);
     await vi.waitFor(async () => {
       expect(await readFile(item.readyFile, 'utf8').catch(() => '')).not.toBe('');
     }, { timeout: 10_000, interval: 50 });
