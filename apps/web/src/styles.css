@@ -380,20 +380,23 @@ html.software-keyboard-open .tabs { display: none; }
 /* a structured Agent's transcript: one group per prompt, one line per tool call */
 .transcript-log { flex: 1; box-sizing: border-box; width: 100%; min-height: 0; padding: .5rem 0 0; overflow-y: auto; overscroll-behavior: contain; line-height: 1.45; }
 .transcript-earlier { display: block; margin: 0 auto .5rem; padding: .35rem .8rem; border: 1px solid var(--surface-1); border-radius: 999px; background: var(--surface-0); color: var(--text); font: inherit; font-size: .9em; cursor: pointer; }
-.transcript-group { margin: .6rem 0 .9rem; padding-left: .55rem; border-left: 2px solid var(--surface-1); }
-/* keep spacing between turns, but not after the final response */
-.transcript-group:last-child, .transcript-group:last-child > :last-child, .transcript-group:last-child > .transcript-tool:last-child > :last-child { margin-bottom: 0; }
-.transcript-group.live { border-left-color: var(--peach); border-left-style: dashed; }
+.transcript-group { margin: .6rem 0 .9rem; }
+/* keep the final turn compact even when a working indicator follows it */
+.transcript-group:last-of-type, .transcript-group:last-of-type > :last-child, .transcript-group:last-of-type > .transcript-tool:last-child > :last-child { margin-bottom: 0; }
 .transcript-line, .transcript-result { display: grid; grid-template-columns: 1.2rem minmax(0, 1fr); margin: .15rem 0; }
+/* separate history entries without spreading out a tool's nested details */
+.transcript-group > * + :is(.transcript-line, .transcript-tool) { margin-top: .6rem; }
 .transcript-line > span:last-child { overflow-wrap: anywhere; white-space: pre-wrap; }
 .transcript-glyph { color: var(--overlay-1); text-align: center; }
 .transcript-dim, .transcript-group-end { color: var(--subtext-1); }
-.transcript-prompt { margin-top: 0; padding: .3rem .2rem; border-radius: .3rem; background: color-mix(in srgb, var(--blue) 8%, transparent); color: var(--text); }
-.transcript-prompt .transcript-glyph { color: var(--blue); }
-.transcript-steer, .transcript-steer .transcript-glyph { color: var(--mauve); }
-.transcript-answer { display: block; min-width: 0; border-left: 2px solid var(--text); }
-/* align response and tool state rails with the turn's left border */
-.transcript-group > :is(.transcript-answer, .transcript-tool) { margin-left: calc(-.55rem - 2px); padding-left: .55rem; }
+/* keep bright user bubbles right aligned without a glyph column */
+.transcript-log :is(.transcript-prompt, .transcript-steer) { display: block; box-sizing: border-box; width: fit-content; max-width: 85%; margin-left: auto; padding: .4rem .55rem; border: 0; border-radius: .3rem; background: var(--lavender); color: color-mix(in srgb, var(--lavender) 12%, black); }
+.transcript-prompt { margin-top: 0; }
+/* keep prompt metadata readable against the saturated message fill */
+:is(.transcript-prompt, .transcript-steer) .transcript-dim { color: inherit; }
+.transcript-prompt .prompt-sender-chip.label { color: inherit; border-color: currentColor; }
+/* keep responses borderless with a neutral gray message background */
+.transcript-answer { display: block; min-width: 0; padding: .4rem .55rem; border: 0; border-radius: .3rem; background: var(--surface-0); }
 /* an answer's markdown, sized to the transcript rather than a Note pane */
 .note-markdown.transcript-markdown { height: auto; min-height: auto; overflow: visible; padding: 0; font-size: inherit; line-height: inherit; cursor: auto; overflow-wrap: anywhere; }
 .transcript-answer > .transcript-markdown { color: var(--text); }
@@ -483,6 +486,11 @@ button.model-chip:hover, button.model-chip.active, .watches-chip:hover, .watches
 .model-efforts button:disabled { cursor: default; opacity: .5; }
 .launch-effort, .schedule-effort { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .2rem .5rem; color: var(--subtext-0); font-size: .7rem; }
 .transcript-status, .transcript-failure { margin: 0; padding: .5rem 1rem; color: var(--subtext-0); }
+/* use the shared motion phase so reduced-motion settings also cover feed activity */
+.transcript-working { display: flex; align-items: center; gap: .5rem; margin: .6rem 0 0; padding: .4rem .55rem; color: var(--peach); }
+.transcript-log .transcript-working > .update-progress-ring { position: static; flex: none; display: inline-flex; width: .8rem; height: .8rem; }
+.transcript-working > .update-progress-ring::before { display: none; }
+.transcript-working > .update-progress-ring::after { display: block; }
 .transcript-failure { color: var(--red); }
 .transcript-failure pre { max-height: 40vh; overflow: auto; color: var(--text); font-family: var(--font-mono); white-space: pre-wrap; }
 .transcript-exited { display: grid; gap: .5rem; padding: .6rem .75rem; border-top: 1px solid var(--surface-0); background: var(--mantle); color: var(--subtext-0); font-size: .78rem; }

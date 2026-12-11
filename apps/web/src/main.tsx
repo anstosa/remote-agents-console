@@ -9855,11 +9855,12 @@ function consolePrompt(text: string, label: PromptSender['label']): ReactNode | 
     index = end;
   }
   flush();
-  return <div className="transcript-console-prompt"><p className="transcript-line transcript-prompt"><span className="transcript-glyph" aria-hidden="true">›</span><span><span className="prompt-sender-chip label">{promptLabelNames[label]}</span> {heading}</span></p>{parts}</div>;
+  return <div className="transcript-console-prompt"><p className="transcript-line transcript-prompt"><span><span className="prompt-sender-chip label">{promptLabelNames[label]}</span> {heading}</span></p>{parts}</div>;
 }
 
-function TranscriptLine({ className, glyph, children }: { className: string; glyph: string; children: ReactNode }) {
-  return <p className={`transcript-line ${className}`}><span className="transcript-glyph" aria-hidden="true">{glyph}</span><span>{children}</span></p>;
+// reserve a glyph column only for activity rows that supply a glyph
+function TranscriptLine({ className, glyph, children }: { className: string; glyph?: string; children: ReactNode }) {
+  return <p className={`transcript-line ${className}`}>{glyph !== undefined && <span className="transcript-glyph" aria-hidden="true">{glyph}</span>}<span>{children}</span></p>;
 }
 
 // A structured Agent's transcript as a grouped log with a status line beneath. It reads the latest
@@ -9868,6 +9869,8 @@ function TranscriptLine({ className, glyph, children }: { className: string; gly
 function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, statusSettings, showThinking, onOpenDiff, onOpenFile, onOpenUrl, onMetadata }: { agent: Agent; statusVisibility?: NativeTranscriptStatusVisibility; statusSettings?: ReactNode; showThinking: boolean; onOpenDiff?: (path: string) => void; onOpenFile?: (path: string) => void; onOpenUrl?: (url: string) => boolean; onMetadata?: (agentId: string, message: string | undefined, overflows: boolean) => void }) {
   const agentId = agent.id;
   const state = agent.structured;
+  // keep activity visible even before the next transcript event arrives
+  const working = agent.attention === 'working' && (state?.lifecycle === 'live' || state?.lifecycle === 'starting');
   const [limit, setLimit] = useState(transcriptPageSize);
   const [transcript, setTranscript] = useState<TranscriptPage>();
   const log = useRef<HTMLDivElement>(null);
@@ -9885,6 +9888,7 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
     }).catch(() => { /* keep the last transcript; the next revision reads it again */ });
     return () => { cancelled = true; };
   }, [agentId, state?.revision, limit]);
+  // follow new output and activity changes without moving readers in history
   useLayoutEffect(() => {
     const list = log.current;
     if (list === null || transcript === undefined) return;
@@ -9893,7 +9897,7 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
       list.scrollTop = list.scrollHeight - anchor.current.fromBottom;
       anchor.current = undefined;
     } else if (following.current) list.scrollTop = list.scrollHeight;
-  }, [transcript]);
+  }, [transcript, working]);
   // stay at the bottom when the log shrinks, as it does when a question opens in the composer
   useEffect(() => {
     const list = log.current;
@@ -9948,7 +9952,8 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
   };
   const status = current?.status;
   const background = agent.structured?.background;
-  const showStatus = background !== undefined || status !== undefined && (statusVisibility.extension && status.extension.length > 0 || statusVisibility.cost && status.cost !== undefined || statusVisibility.context && (status.contextPercent !== undefined || status.contextTokens !== undefined));
+  // keep context visible before native usage data arrives
+  const showStatus = statusVisibility.context || background !== undefined || status !== undefined && (statusVisibility.extension && status.extension.length > 0 || statusVisibility.cost && status.cost !== undefined);
   return <div className="structured-transcript">
     <div ref={log} className="transcript-log" role="log" aria-label="Transcript" style={{ fontSize }} onContextMenu={openTranscriptSelection} onClick={openTranscriptUrl} onScroll={event => {
       // only scrolling up stops following: the scroll event from re-pinning to the bottom can arrive
@@ -9959,15 +9964,17 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
     }}>
       {current !== undefined && current.earlier > 0 && <button type="button" className="transcript-earlier" onClick={loadEarlier}>Load earlier</button>}
       {groups.map((group, index) => {
+        // hide empty startup completions without discarding paginated turn summaries
+        if (current?.earlier === 0 && group.head === undefined && group.lines.length === 0 && group.end?.outcome === 'done') return null;
         const live = index === groups.length - 1 && group.end === undefined && agent.attention === 'working';
         const toolCalls = group.end?.toolCalls ?? 0;
         return <section key={group.head?.id ?? group.lines[0]?.id ?? group.end?.id} className={`transcript-group${live ? ' live' : ''}`}>
-          {group.head !== undefined && (consolePrompt(group.head.text, group.head.label) ?? <TranscriptLine className="transcript-prompt" glyph="›">{group.head.text}{group.head.queued === true && <span className="transcript-dim"> (from the queue)</span>}</TranscriptLine>)}
+          {group.head !== undefined && (consolePrompt(group.head.text, group.head.label) ?? <TranscriptLine className="transcript-prompt">{group.head.text}{group.head.queued === true && <span className="transcript-dim"> (from the queue)</span>}</TranscriptLine>)}
           {group.lines.map(line => {
             if (line.kind === 'tool') return <TranscriptToolLine key={line.id} agentId={agentId} item={line} childrenOf={children} revision={state?.revision} onOpenDiff={onOpenDiff} />;
-            // the response uses the turn rail instead of a glyph column
+            // responses use the full message width without a glyph column
             if (line.kind === 'message') return line.role === 'user'
-              ? <TranscriptLine key={line.id} className="transcript-steer" glyph="⤷">{line.text}<span className="transcript-dim"> (steer)</span></TranscriptLine>
+              ? <TranscriptLine key={line.id} className="transcript-steer">{line.text}<span className="transcript-dim"> (steer)</span></TranscriptLine>
               : <div key={line.id} className="transcript-line transcript-answer"><div className="note-markdown transcript-markdown"><MarkdownBlocks text={line.text} onOpenFile={onOpenFile} /></div></div>;
             // a compaction's notice opens on the summary it left
             if (line.kind === 'notice') return line.detail === undefined
@@ -9982,12 +9989,15 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
       })}
       {state?.lifecycle === 'starting' && <p className="transcript-status">Starting…</p>}
       {state?.lifecycle === 'failed' && <div className="transcript-failure" role="alert"><p>{state.reason ?? 'The agent failed to start.'}</p>{current?.stderr !== undefined && current.stderr !== '' && <pre>{current.stderr}</pre>}</div>}
+      {/* keep one activity indicator after every feed entry while the agent works */}
+      {working && <p className="transcript-working progress-border progress-peach" role="status" aria-label="Agent working"><ProgressRing busy />Working…</p>}
     </div>
     {statusSettings}
     {showStatus && <div className="transcript-statusline" role="status" aria-label="Status line">
       {statusVisibility.extension && status?.extension.map((text, index) => <span key={index} className="transcript-extension-status">{text}</span>)}
       {background !== undefined && <BackgroundTasksButton tasks={background} />}
-      {statusVisibility.context && status !== undefined && (status.contextPercent !== undefined || status.contextTokens !== undefined) && <span>ctx {[status.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ')}</span>}
+      {/* distinguish unavailable context usage from a measured zero */}
+      {statusVisibility.context && <span>ctx {[status?.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status?.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ') || '—'}</span>}
       {statusVisibility.cost && status?.cost !== undefined && <span>{transcriptCost(status.cost)}</span>}
     </div>}
   </div>;

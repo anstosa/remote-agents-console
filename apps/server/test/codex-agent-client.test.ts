@@ -1309,6 +1309,45 @@ describe('structured Codex agent client', () => {
     }
   });
 
+  // skill invalidation is passive only with its exact empty native payload
+  it.each([
+    { params: {}, permitted: true },
+    { params: undefined, permitted: false },
+    { params: null, permitted: false },
+    { params: [], permitted: false },
+    { params: 'changed', permitted: false },
+    { params: { threadId: 'thread-a' }, permitted: false },
+    { params: { turnId: 'bootstrap' }, permitted: false },
+    { params: { requestId: 1 }, permitted: false },
+    { params: { unexpected: true }, permitted: false }
+  ])('fences stock pre-owner skill invalidation: $permitted ($params)', async ({ params, permitted }) => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    // stop at preparation to prove invalidation grants no owner authority
+    const prepare = vi.fn(async () => { throw new Error('fixture terminal preparation'); });
+    try {
+      const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } };
+      const f = fixture({ stockOmxActivation: { prepare, prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: 'newer' } });
+      await settle();
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      f.incoming({ method: 'skills/changed', params });
+      f.respond('thread/start', threadResult());
+      await settle();
+
+      expect(prepare).toHaveBeenCalledTimes(permitted ? 1 : 0);
+      expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      expect(warning).toHaveBeenCalledWith(`[native stock OMX launch] ${permitted ? 'bootstrap_owner_prepare' : 'pre_owner_notice_other'}`);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   // only a fresh exact resume consumes the source-proved goal absence before owner activation
   it.each([
     { resume: 'thread-a', params: { threadId: 'thread-a' }, permitted: true },
@@ -1386,6 +1425,7 @@ describe('structured Codex agent client', () => {
       { method: 'account/updated', params: { authMode: null, planType: null, reason: null } },
       { method: 'account/rateLimits/updated', params: { rateLimits: { limitId: null, limitName: null, normalModelSlug: null, primary: null, secondary: null, credits: null, individualLimit: null, spendControlReached: null, planType: null, rateLimitReachedType: null } } },
       { method: 'app/list/updated', params: { data: [] } },
+      { method: 'skills/changed', params: {} },
       { method: 'remoteControl/status/changed', params: { status: 'disabled', serverName: 'stock-server', installationId: 'stock-installation', environmentId: null } },
       { method: 'configWarning', params: { summary: 'stock warning', details: null } },
       { method: 'deprecationNotice', params: { summary: 'stock notice', details: null } },
@@ -1401,6 +1441,8 @@ describe('structured Codex agent client', () => {
     f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
     // the exact global display-only refresh may race the stopped activation turn
     f.incoming({ method: 'deprecationNotice', params: { summary: 'stock notice', details: null } });
+    // skill invalidation cannot alter the activation receipt
+    f.incoming({ method: 'skills/changed', params: {} });
     // genuine start and completion share the exact native run identity
     for (const status of ['running', 'terminal']) for (const hook of hooks) {
       const stopped = status === 'terminal' && hook.role === 'stopper';
@@ -1413,6 +1455,8 @@ describe('structured Codex agent client', () => {
     expect(prove).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thread-a', turnId: 'bootstrap', terminalTurn: 'completed-empty' }), expect.any(Function));
     expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
     expect(f.events.some(event => event.type === 'turn')).toBe(false);
+    // passive invalidation also leaves an asynchronous frozen owner proof intact
+    f.incoming({ method: 'skills/changed', params: {} });
     // an asynchronous host proof cannot authorize an altered native receipt
     if (late) f.incoming({ method: 'item/started', params: { threadId: 'thread-a', turnId: 'bootstrap', item: { id: 'unexpected', type: 'agentMessage' } } });
     resolveProof(true);
@@ -1483,6 +1527,8 @@ describe('structured Codex agent client', () => {
     expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(turnStartsBeforeAuth);
     // exact passive refresh is accepted while the holder persists its native credentials
     f.incoming({ method: 'account/updated', params: { authMode: 'chatgpt', planType: 'pro', reason: null } });
+    // skill invalidation cannot grant or revoke login authority
+    f.incoming({ method: 'skills/changed', params: {} });
     f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: authenticated ? 'idle' : 'active' } } });
     f.incoming({ method: 'account/login/completed', params: { loginId: 'login-a', success: authenticated, error: authenticated ? null : 'denied', onboardingEntrypoint: null } });
     await settle();
@@ -1553,6 +1599,8 @@ describe('structured Codex agent client', () => {
     expect(qualifyStockOmxSandboxProbe).toHaveBeenCalledTimes(1);
     expect(f.sent.some(message => message.method === 'command/exec')).toBe(false);
     await expect(f.connection.deliver('must remain refused')).resolves.toBe('refused');
+    // skill invalidation cannot authorize or fail the no-model probe
+    f.incoming({ method: 'skills/changed', params: {} });
     openCheckpoint();
     await settle();
     expect(f.request('command/exec').params).toEqual({ command: ['/usr/bin/pwd'], cwd: '/repo', outputBytesCap: 4096, timeoutMs: 10000 });
