@@ -9691,7 +9691,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       <button type="button" onClick={() => setPetSettingsOpen(false)}>Done</button>
     </section>;
     const pet = petKind === 'off' ? null : <div className={`browser-pet ${petKind}`} role="img" aria-label={petKind === 'cat' ? 'Browser cat pet' : 'Browser orb pet'}><span className="browser-pet-body" aria-hidden="true" /></div>;
-    return <AgentPanelFrame header={header('Live', menu)} composer={disconnected ?? exited ?? composer} onTurnOff={turnOff}><Transcript agent={agent} statusVisibility={nativeTranscriptAction === undefined ? undefined : statusVisibility} statusSettings={<>{statusSettings}{titleSettings}{syntaxSettings}{petSettings}</>} showThinking={showThinking} onOpenDiff={openDiff} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} onMetadata={onMetadata} />{pet}{debugView !== undefined && <AgentDebugDialog agentId={agent.id} view={debugView} onClose={() => setDebugView(undefined)} />}{mentionOpen && <WorkspaceMentionDialog controller={workspace.files} rootPath={agent.home} onMention={relativePath => { /* append only the explicit relative selection */ onAddToPrompt?.(`@${relativePath}`); setMentionOpen(false); }} onClose={() => setMentionOpen(false)} />}{nativeHookReviewOpen && (agent.kind === 'codex' || agent.kind === 'omx') && <HookTrustDialog kind={agent.kind} target={{ type: 'agent', id: agent.id }} request={request} onClose={() => setNativeHookReviewOpen(false)} />}{nativeChildrenOpen && <NativeChildrenDialog key={nativeChildSelectionRevision} agentId={agent.id} onClose={() => setNativeChildrenOpen(false)} />}{nativeTerminalDialog !== undefined && <NativeBackgroundTerminalDialog agentId={agent.id} mode={nativeTerminalDialog} onClose={() => setNativeTerminalDialog(undefined)} />}</AgentPanelFrame>;
+    return <AgentPanelFrame header={header('Live', menu)} composer={disconnected ?? exited ?? composer} onTurnOff={turnOff}><Transcript agent={agent} idle={panelState.tone === 'idle'} statusVisibility={nativeTranscriptAction === undefined ? undefined : statusVisibility} statusSettings={<>{statusSettings}{titleSettings}{syntaxSettings}{petSettings}</>} showThinking={showThinking} onOpenDiff={openDiff} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} onMetadata={onMetadata} />{pet}{debugView !== undefined && <AgentDebugDialog agentId={agent.id} view={debugView} onClose={() => setDebugView(undefined)} />}{mentionOpen && <WorkspaceMentionDialog controller={workspace.files} rootPath={agent.home} onMention={relativePath => { /* append only the explicit relative selection */ onAddToPrompt?.(`@${relativePath}`); setMentionOpen(false); }} onClose={() => setMentionOpen(false)} />}{nativeHookReviewOpen && (agent.kind === 'codex' || agent.kind === 'omx') && <HookTrustDialog kind={agent.kind} target={{ type: 'agent', id: agent.id }} request={request} onClose={() => setNativeHookReviewOpen(false)} />}{nativeChildrenOpen && <NativeChildrenDialog key={nativeChildSelectionRevision} agentId={agent.id} onClose={() => setNativeChildrenOpen(false)} />}{nativeTerminalDialog !== undefined && <NativeBackgroundTerminalDialog agentId={agent.id} mode={nativeTerminalDialog} onClose={() => setNativeTerminalDialog(undefined)} />}</AgentPanelFrame>;
   }
   // keep codex transcript shortcuts limited to codex and omx agent panels
   return <Log id={agent.id} agentKind={agent.kind} workspaceKey={workspace.viewKey} onTurnOff={turnOff} codexScrollControls={agent.kind === undefined || agent.kind === 'codex' || agent.kind === 'omx'} onQuestion={setQuestion} onMetadata={reportMetadata} onGoalResumeAvailable={setGoalResumeAvailable} onAddToPrompt={onAddToPrompt} header={header} composer={composer} notes={workspace.notes} onOpenUrl={onOpenUrl} onOpenFile={onOpenFile} processingLabel={startingNewTask ? 'Starting new task…' : undefined} processingDetail={startingNewTask ? 'Closing this session and preparing a fresh agent. This can take a few seconds.' : undefined} />;
@@ -9863,16 +9863,37 @@ function TranscriptLine({ className, glyph, children }: { className: string; gly
   return <p className={`transcript-line ${className}`}>{glyph !== undefined && <span className="transcript-glyph" aria-hidden="true">{glyph}</span>}<span>{children}</span></p>;
 }
 
+// native idle blossom from openai/codex (Apache-2.0), rust-v0.177.1 fresh_thread_header.snap
+// https://github.com/openai/codex/blob/rust-v0.177.1/codex-rs/tui/src/app/snapshots/codex_tui__app__owned_transcript__empty_state_animation_tests__fresh_thread_header.snap
+const codexEmptyBlossom = `           ⣀⣤⣤⣤⣀⣀
+        ⣠⣶⣿⣿⣿⣿⣿⣿⣿⣿⣦⣤⣤⣤⣤⣤⣤⡀
+      ⢀⣾⣿⣿⠿⠋⠉⠉⢉⣭⣿⣿⣿⣿⣿⠿⣿⣿⣿⣿⣷⣄
+     ⣀⣾⣿⣿⠃ ⣀⣴⣾⣿⣿⡿⠟⠋ ⣀⡀ ⠈⠙⢿⣿⣿⣧
+  ⣀⣶⣿⣿⣿⣿⡇ ⢸⣿⣿⡿⠛⠉⢀⣠⣴⣿⣿⣿⣷⣦⣀⠈⢻⣿⣿⡇
+ ⣰⣿⣿⡿⢿⣿⣿⡇ ⢸⣿⣿⢀⣤⣶⣿⣿⣿⠟⠛⠻⣿⣿⣿⣿⣮⣿⣿⡷
+⢰⣿⣿⡟⠁⢸⣿⣿⡇ ⢸⣿⣿⣿⣿⠿⠿⣿⣿⣿⣦⣄⡀⠈⠛⠿⣿⣿⣿⣧⡀
+⣾⣿⣿⠃ ⢸⣿⣿⡇ ⢸⣿⣿⠋⠁  ⠈⠙⢻⣿⣿⣿⣶⣤⡀ ⠹⢿⣿⣷⡄
+⢸⣿⣿⣇ ⠸⣿⣿⣷⣦⣼⣿⣿      ⢸⣿⣿⠻⢿⣿⣿⡇ ⠘⣿⣿⣿
+⠈⢿⣿⣿⣦⡀⠈⠛⠿⣿⣿⣿⣿⣄⡀  ⢀⣠⣼⣿⣿  ⣿⣿⡇  ⣿⣿⣿⠇
+  ⢻⣿⣿⣿⣷⣦⣀⠈⠙⠻⣿⣿⣿⣶⣶⣿⣿⣿⣿⣿  ⣿⣿⡇ ⣠⣿⣿⣿
+  ⢸⣿⣿⡿⢿⣿⣿⣿⣦⣠⣴⣿⣿⣿⡿⠟⠋⢸⣿⣿  ⣿⣿⣷⣴⣿⣿⣿⠃
+  ⠘⣿⣿⣷ ⠈⠛⢿⣿⣿⣿⠿⠋⠉ ⣠⣴⣿⣿⣿  ⣿⣿⣿⣿⣿⠟⠁
+   ⠻⣿⣿⣿⣤⣀ ⠈⠉ ⢀⣤⣶⣿⣿⣿⠿⠟⠁ ⣰⣿⣿⡟⠋⠁
+    ⠈⠿⣿⣿⣿⣿⣶⣾⣿⣿⣿⣿⠟⠋⠁  ⣠⣼⣿⣿⡟
+       ⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏
+              ⠈⠙⠛⠿⠿⠿⠿⠛⠉`;
+
 // A structured Agent's transcript as a grouped log with a status line beneath. It reads the latest
 // lines again whenever the revision moves, follows new lines while scrolled to the bottom, and
 // keeps its place while earlier lines load above.
-function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, statusSettings, showThinking, onOpenDiff, onOpenFile, onOpenUrl, onMetadata }: { agent: Agent; statusVisibility?: NativeTranscriptStatusVisibility; statusSettings?: ReactNode; showThinking: boolean; onOpenDiff?: (path: string) => void; onOpenFile?: (path: string) => void; onOpenUrl?: (url: string) => boolean; onMetadata?: (agentId: string, message: string | undefined, overflows: boolean) => void }) {
+function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptStatus, statusSettings, showThinking, onOpenDiff, onOpenFile, onOpenUrl, onMetadata }: { agent: Agent; idle: boolean; statusVisibility?: NativeTranscriptStatusVisibility; statusSettings?: ReactNode; showThinking: boolean; onOpenDiff?: (path: string) => void; onOpenFile?: (path: string) => void; onOpenUrl?: (url: string) => boolean; onMetadata?: (agentId: string, message: string | undefined, overflows: boolean) => void }) {
   const agentId = agent.id;
   const state = agent.structured;
   // keep activity visible even before the next transcript event arrives
   const working = agent.attention === 'working' && (state?.lifecycle === 'live' || state?.lifecycle === 'starting');
   const [limit, setLimit] = useState(transcriptPageSize);
-  const [transcript, setTranscript] = useState<TranscriptPage>();
+  // bind empty-state evidence to the revision that supplied it while preserving stale history
+  const [transcript, setTranscript] = useState<TranscriptPage & { revision: number | undefined }>();
   const log = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const lastScrollTop = useRef(0);
@@ -9884,7 +9905,7 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
     let cancelled = false;
     void request(`/api/agents/${encodeURIComponent(agentId)}/transcript?limit=${limit}`).then(response => response.ok ? response.json() : undefined).then((payload: Omit<TranscriptPage, 'agentId' | 'limit'> | undefined) => {
       if (cancelled || !Array.isArray(payload?.items)) return;
-      setTranscript({ agentId, limit, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
+      setTranscript({ agentId, limit, revision: state?.revision, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
     }).catch(() => { /* keep the last transcript; the next revision reads it again */ });
     return () => { cancelled = true; };
   }, [agentId, state?.revision, limit]);
@@ -9950,11 +9971,18 @@ function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, s
     if (list !== null) anchor.current = { limit: limit + transcriptPageSize, fromBottom: list.scrollHeight - list.scrollTop };
     setLimit(limit + transcriptPageSize);
   };
+  // only a loaded idle native conversation can display the decorative terminal blossom
+  const showEmptyBackground = idle && (agent.kind === 'codex' || agent.kind === 'omx') && state?.lifecycle === 'live' && current?.earlier === 0 && current.revision === state.revision && groups.every(group => {
+    // native startup completions are not conversation history
+    return group.head === undefined && group.lines.length === 0 && group.end?.outcome === 'done';
+  });
   const status = current?.status;
   const background = agent.structured?.background;
   // keep context visible before native usage data arrives
   const showStatus = statusVisibility.context || background !== undefined || status !== undefined && (statusVisibility.extension && status.extension.length > 0 || statusVisibility.cost && status.cost !== undefined);
   return <div className="structured-transcript">
+    {/* keep artwork outside the selectable live log and clear of input hit targets */}
+    {showEmptyBackground && <div className="codex-empty-background" aria-hidden="true" style={{ fontSize }}><pre>{codexEmptyBlossom}</pre></div>}
     <div ref={log} className="transcript-log" role="log" aria-label="Transcript" style={{ fontSize }} onContextMenu={openTranscriptSelection} onClick={openTranscriptUrl} onScroll={event => {
       // only scrolling up stops following: the scroll event from re-pinning to the bottom can arrive
       // after the log shrank again (a phone keyboard opening), which would otherwise read as the reader leaving
