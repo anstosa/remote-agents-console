@@ -1,16 +1,24 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { valid } from 'semver';
 import { NativeQuestionDiscoveryProblem, nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions, type NativeQuestionContextDimension, type NativeQuestionDependencyDimension, type NativeQuestionKind, type NativeQuestionLaunchContext, type NativeQuestionOmxDimension } from '../agent-compatibility/contracts.js';
+import { NativeHookTrustError, type NativeHookTrustCandidate, type NativeHookTrustEvidence, type NativeHookTrustSnapshot } from '../agent-compatibility/hook-trust.js';
 import type { AdapterConfigs } from './types.js';
 import { hostHolderRuntime, type HostHolderRuntime } from './host-runtime.js';
-import { nativeCodexDetachedVariables, nativeCodexLaunchContext, nativeCodexProcessSpec } from './native-codex-launch.js';
+import { nativeCodexDetachedVariables, nativeCodexLaunchContext, nativeCodexProcessSpec, nativeStockOmxCompatibilitySpec, nativeStockOmxLaunchContext, type NativeCodexProcessSpec, type NativeStockOmxProcessIdentity, type NativeStockOmxProcessSpec } from './native-codex-launch.js';
+import { hasNativeOmxWorkflowHookFloor } from './native-omx-hooks.js';
 import { adhocScratchPlace } from '../places/places.js';
+import { resolveLaunchUserHome } from '../places/launch-home.js';
 import { run, tmuxFormatLiteral } from '../tmux/command.js';
 import { CodexLineClient } from '../transports/codex.js';
-import { connectHolder, isObject, type HolderHello, type LineChannel } from '../transports/structured.js';
+import { connectHolder, isObject, type HolderHello, type LineChannel, type NativeAgentCapabilities } from '../transports/structured.js';
 import type { HolderRef, HolderWindows } from '../transports/structured-agents.js';
+import type { StockOmxForkCreatorIdentity } from '../transports/stock-omx-activation.js';
+import { decodeStockOmxHolderEndpoint, materializeStockOmxEnvironment, retireStockOmxForkCreator, stockOmxExecutionEnvironment, type StockOmxHolderEndpoint } from '../transports/stock-omx-holder-control.js';
+import { StockOmxHostCapture, type StockOmxHostCaptureScope } from '../transports/stock-omx-host-capture.js';
+import type { StockOmxOwnerHostBaseline, StockOmxProcessEvidence } from '../transports/stock-omx-owner.js';
 import type { NativeCodexHostEvidenceCollector, NativeCodexHostFileEvidence, NativeCodexHostObservation, NativeManifestEvidencePart } from './native-codex-manifest.js';
 
 export type NativeCodexProcessInspection = Readonly<{
@@ -21,14 +29,31 @@ export type NativeCodexProcessInspection = Readonly<{
   home: string;
   codexHome: string;
   outsideTmux: true;
+  stockOmx?: Readonly<{
+    root: string;
+    wrapperPid: number;
+    wrapperStartTime: string;
+    codexConfiguredProgram: NativeCodexHostFileEvidence;
+  }>;
 }>;
 
-export type NativeCodexArtifactEvidence = Readonly<{ path: string; bytes: number; contentSha256: string }>;
+export type NativeCodexProcessExpectation = Readonly<
+  | { kind: 'codex' }
+  | { kind: 'omx'; codexProgram: string; omxRoot: string }
+>;
+
+export type NativeCodexArtifactEvidence = Readonly<{
+  path: string;
+  bytes: number;
+  contentSha256: string;
+  normalizedSessionInstructions?: Readonly<{ bytes: number; contentSha256: string }>;
+}>;
 export type NativeCodexArtifactInspection = Readonly<{ files: NativeCodexArtifactEvidence[]; absent: string[]; trees: NativeCodexArtifactEvidence[] }>;
+export type NativeCodexFeatureCapabilities = NativeAgentCapabilities;
 
 export interface NativeCodexHostInspector {
   // bind the holder child to its actual app-server descendant and executable files
-  inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string): Promise<NativeCodexProcessInspection>;
+  inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string, expectation?: NativeCodexProcessExpectation): Promise<NativeCodexProcessInspection>;
   // hash exact host paths and bounded selected distribution trees
   inspectArtifacts(required: readonly string[], optional: readonly string[], trees: readonly string[]): Promise<NativeCodexArtifactInspection>;
 }
@@ -46,11 +71,30 @@ export type NativeCodexHostEvidenceOptions = Readonly<{
   client?: (channel: LineChannel) => NativeCodexMetadataClient;
   readModule?: (relativePath: string) => Promise<Buffer>;
   timeoutMs?: number;
+  stockCapture?: Pick<StockOmxHostCapture, 'baseline'>;
+  stockContainedEnvironment?: boolean;
+  retireStockCreator?: typeof retireStockOmxForkCreator;
 }>;
 
 const maximumMetadataBytes = 512 * 1024;
+const mandatoryProjectionVersion = 'native-question-admission/v2';
 const maximumHostOutputBytes = 256 * 1024;
 const maximumArtifactPaths = 128;
+
+// reduce one independently captured process to the public holder retirement identity
+function stockRetirementProcess(value: StockOmxProcessEvidence): StockOmxForkCreatorIdentity['wrapper'] {
+  return { pid: value.pid, startTime: value.startTime, bootId: value.bootId, uid: value.uid };
+}
+
+// bind metadata-only cleanup to the frozen preLaunch pointer and process pair
+function stockRetirementIdentity(baseline: StockOmxOwnerHostBaseline): StockOmxForkCreatorIdentity {
+  return {
+    stateRoot: baseline.stateRoot,
+    ownerId: baseline.before.value.session_id,
+    wrapper: stockRetirementProcess(baseline.wrapper),
+    child: stockRetirementProcess(baseline.child),
+  };
+}
 
 export class NativeCodexHostEvidenceError extends Error {
   readonly code = 'compatibility_probe_unavailable';
@@ -62,6 +106,11 @@ export class NativeCodexHostEvidenceError extends Error {
 class NativeCodexHostInspectionError extends Error {
   // carry only a fixed helper outcome, never private output
   constructor(readonly reason: string) { super('native Codex host inspection unavailable'); }
+}
+
+class NativeStockMetadataError extends Error {
+  // retain only a fixed stage for the caller's content-free error boundary
+  constructor(readonly stage: string) { super('native stock OMX metadata unavailable'); }
 }
 
 // quote one fixed host-shell value
@@ -79,9 +128,12 @@ function hostJson(output: string): unknown {
 // validate one host-produced artifact
 function artifact(value: unknown): NativeCodexArtifactEvidence | undefined {
   const record = isObject(value) ? value : undefined;
+  const normalized = isObject(record?.normalizedSessionInstructions) ? record.normalizedSessionInstructions : undefined;
   // accept only absolute paths and cryptographic content metadata
-  if (record === undefined || typeof record.path !== 'string' || !record.path.startsWith('/') || !Number.isSafeInteger(record.bytes) || Number(record.bytes) < 0 || typeof record.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(record.contentSha256)) return undefined;
-  return { path: record.path, bytes: Number(record.bytes), contentSha256: record.contentSha256 };
+  if (record === undefined || typeof record.path !== 'string' || !record.path.startsWith('/') || !Number.isSafeInteger(record.bytes) || Number(record.bytes) < 0 || typeof record.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(record.contentSha256)
+      || normalized !== undefined && (!Number.isSafeInteger(normalized.bytes) || Number(normalized.bytes) < 0 || typeof normalized.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(normalized.contentSha256))) return undefined;
+  return { path: record.path, bytes: Number(record.bytes), contentSha256: record.contentSha256,
+    ...(normalized === undefined ? {} : { normalizedSessionInstructions: { bytes: Number(normalized.bytes), contentSha256: normalized.contentSha256 as string } }) };
 }
 
 /** Actual host namespace inspector using the verified holder Node and tmux bridge. */
@@ -99,20 +151,31 @@ export class TmuxNativeCodexHostInspector implements NativeCodexHostInspector {
   }
 
   // inspect the unique deepest app-server process below one exact holder child
-  async inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string): Promise<NativeCodexProcessInspection> {
+  async inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string, expectation: NativeCodexProcessExpectation = { kind: 'codex' }): Promise<NativeCodexProcessInspection> {
     // require a stable holder lifetime and configured absolute executable
     if (!Number.isSafeInteger(child.pid) || child.pid <= 1 || child.startTime === undefined || !/^\d+$/u.test(child.startTime) || !configuredProgram.startsWith('/')) throw new Error('native Codex host process unavailable');
-    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},detached=${JSON.stringify(nativeCodexDetachedVariables)};
+    // stock OMX additionally requires one absolute configured Codex program and root
+    if (expectation.kind === 'omx' && (!expectation.codexProgram.startsWith('/') || !expectation.omxRoot.startsWith('/'))) throw new Error('native Codex host process unavailable');
+    // stock direct OMX emits a child-only HUD marker; without tmux or a leader pane it is not authority
+    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},mode=${JSON.stringify(expectation.kind)},codexProgram=${JSON.stringify(expectation.kind === 'omx' ? expectation.codexProgram : '')},expectedOmxRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.omxRoot : '')},detached=${JSON.stringify(nativeCodexDetachedVariables)};
 const stat=p=>{const s=fs.readFileSync('/proc/'+p+'/stat','utf8'),f=s.slice(s.lastIndexOf(')')+2).trim().split(/\\s+/);return{ppid:Number(f[1]),startTime:f[19]}};if(stat(root).startTime!==expected)process.exit(2);
 const rows=[];for(const name of fs.readdirSync('/proc').filter(x=>/^\\d+$/.test(x))){try{const pid=Number(name),s=stat(pid),argv=fs.readFileSync('/proc/'+pid+'/cmdline').toString().split('\\0').filter(Boolean);rows.push({pid,...s,argv})}catch{}}
 const by=new Map(rows.map(x=>[x.pid,x])),depth=p=>{let d=0,n=by.get(p),seen=new Set;while(n&&n.pid!==root&&!seen.has(n.pid)){seen.add(n.pid);n=by.get(n.ppid);d++}return n?.pid===root?d:-1};
-const found=rows.filter(x=>depth(x.pid)>=0&&x.argv.includes('app-server')&&x.argv.includes('--listen')).sort((a,b)=>depth(b.pid)-depth(a.pid));if(!found.length||found[1]&&depth(found[1].pid)===depth(found[0].pid))process.exit(3);const native=found[0];
-const raw=fs.readFileSync('/proc/'+native.pid+'/environ').toString().split('\\0').filter(Boolean),names=raw.map(x=>x.split('=',1)[0]);if(detached.some(x=>names.includes(x)))process.exit(4);const env=Object.fromEntries(raw.map(x=>{const i=x.indexOf('=');return[x.slice(0,i),x.slice(i+1)]}));
+const configuredEntry=fs.realpathSync(program),wrapper=by.get(root);if(!wrapper)process.exit(2);let entry=configuredEntry;if(mode==='omx'){const sequence=['--direct','app-server','--listen','stdio://'],at=wrapper.argv.findIndex((value,index)=>sequence.every((part,offset)=>wrapper.argv[index+offset]===part));if(at<1)process.exit(10);entry=fs.realpathSync(wrapper.argv[at-1])}
+const minimumDepth=mode==='omx'?1:0,found=rows.filter(x=>depth(x.pid)>=minimumDepth&&x.argv.includes('app-server')&&x.argv.includes('--listen')).sort((a,b)=>depth(b.pid)-depth(a.pid));if(!found.length||found[1]&&depth(found[1].pid)===depth(found[0].pid))process.exit(3);const native=found[0];
+const readEnv=pid=>Object.fromEntries(fs.readFileSync('/proc/'+pid+'/environ').toString().split('\\0').filter(Boolean).map(x=>{const i=x.indexOf('=');return[x.slice(0,i),x.slice(i+1)]}));const env=readEnv(native.pid),names=Object.keys(env),allowedOmx=new Set(['OMX_CODEX_LAUNCH_ID','OMX_ENTRY_PATH','OMX_SESSION_ID']);if(mode==='omx'){const original=readEnv(root);if(env.OMX_TMUX_HUD_OWNER==='1'&&!Object.hasOwn(original,'OMX_TMUX_HUD_OWNER')&&!['TMUX','TMUX_PANE','OMX_TMUX_HUD_LEADER_PANE'].some(x=>names.includes(x)))allowedOmx.add('OMX_TMUX_HUD_OWNER')}const invalidDetached=detached.filter(x=>names.includes(x)&&!(mode==='omx'&&allowedOmx.has(x)));if(invalidDetached.length){process.stdout.write(JSON.stringify({refusal:'detached',names:invalidDetached}));process.exit(0)};if(mode==='omx'&&(env.OMX_ROOT!==expectedOmxRoot||env.OMX_STATE_ROOT!==expectedOmxRoot))process.exit(11);
 const hashFile=p=>{const fd=fs.openSync(p,'r'),h=crypto.createHash('sha256'),b=Buffer.alloc(65536);let total=0,n;try{while((n=fs.readSync(fd,b,0,b.length,null))>0){h.update(b.subarray(0,n));total+=n}}finally{fs.closeSync(fd)}return{total,digest:h.digest('hex')}};
 const file=(p,shown=p)=>{const s=fs.statSync(p,{bigint:true}),h=hashFile(p);if(!s.isFile())process.exit(5);return{path:shown,device:String(s.dev),inode:String(s.ino),mode:Number(s.mode),size:Number(s.size),modifiedNs:String(s.mtimeNs),contentSha256:h.digest}};
-const entry=fs.realpathSync(program),nativePath=fs.realpathSync('/proc/'+native.pid+'/exe');process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(program,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome:env.CODEX_HOME||env.HOME+'/.codex',outsideTmux:true}));`;
+const nativePath=fs.realpathSync('/proc/'+native.pid+'/exe'),wrapperExecutable=fs.statSync('/proc/'+root+'/exe',{bigint:true}),nativeExecutable=fs.statSync('/proc/'+native.pid+'/exe',{bigint:true});
+// a same-executable stock descendant is still the JavaScript launcher, not the native app-server
+if(mode==='omx'&&wrapperExecutable.dev===nativeExecutable.dev&&wrapperExecutable.ino===nativeExecutable.ino)process.exit(12);
+const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapperStartTime:wrapper.startTime,codexConfiguredProgram:file(codexProgram,codexProgram)}:undefined;process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(program,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome:env.CODEX_HOME||env.HOME+'/.codex',outsideTmux:true,...(stockOmx?{stockOmx}:{})}));`;
     const value = await this.hostNode(script);
     const record = isObject(value) ? value : undefined;
+    // disclose only fixed forbidden variable names, never environment values
+    if (record?.refusal === 'detached' && Array.isArray(record.names) && record.names.length > 0 && record.names.every(name => typeof name === 'string' && nativeCodexDetachedVariables.includes(name as typeof nativeCodexDetachedVariables[number]))) {
+      throw new NativeCodexHostInspectionError(`detached_${record.names.join('_').toLowerCase()}`);
+    }
     const runtime = isObject(record?.runtime) ? record.runtime : undefined;
     // retain only exact manifest file shapes from the helper
     const file = (candidate: unknown): NativeCodexHostFileEvidence | undefined => {
@@ -123,7 +186,20 @@ const entry=fs.realpathSync(program),nativePath=fs.realpathSync('/proc/'+native.
     const configured = file(record?.configuredProgram), entrypoint = file(record?.entrypoint), nativeExecutable = file(record?.nativeExecutable);
     // missing home, detached environment or artifact proof fails closed
     if (runtime === undefined || configured === undefined || entrypoint === undefined || nativeExecutable === undefined || typeof record?.home !== 'string' || !record.home.startsWith('/') || typeof record.codexHome !== 'string' || !record.codexHome.startsWith('/') || record.outsideTmux !== true) throw new Error('native Codex host process unavailable');
-    return { runtime: runtime as NativeCodexHostObservation['runtime'], configuredProgram: configured, entrypoint, nativeExecutable, home: record.home, codexHome: record.codexHome, outsideTmux: true };
+    const stock = isObject(record.stockOmx) ? record.stockOmx : undefined;
+    const codexConfiguredProgram = file(stock?.codexConfiguredProgram);
+    // stock wrapper evidence must bind the root process and configured Codex descendant source
+    if (expectation.kind === 'omx' && (stock?.root !== expectation.omxRoot || stock.wrapperPid !== child.pid || stock.wrapperStartTime !== child.startTime || codexConfiguredProgram === undefined)) throw new Error('native Codex host process unavailable');
+    return {
+      runtime: runtime as NativeCodexHostObservation['runtime'],
+      configuredProgram: configured,
+      entrypoint,
+      nativeExecutable,
+      home: record.home,
+      codexHome: record.codexHome,
+      outsideTmux: true,
+      ...(expectation.kind === 'omx' ? { stockOmx: { root: expectation.omxRoot, wrapperPid: child.pid, wrapperStartTime: child.startTime, codexConfiguredProgram: codexConfiguredProgram! } } : {}),
+    };
   }
 
   // hash required and optional files plus selected distribution trees
@@ -132,7 +208,24 @@ const entry=fs.realpathSync(program),nativePath=fs.realpathSync('/proc/'+native.
     // prevent an unbounded or nonabsolute host scan
     if (paths.length > maximumArtifactPaths || paths.some(path => !path.startsWith('/') || Buffer.byteLength(path) > 4096)) throw new Error('native Codex host artifacts unavailable');
     const script = `const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto'),required=${JSON.stringify(required)},optional=${JSON.stringify(optional)},roots=${JSON.stringify(trees)};
-const hashFile=p=>{const fd=fs.openSync(p,'r'),h=crypto.createHash('sha256'),b=Buffer.alloc(65536);let total=0,n;try{while((n=fs.readSync(fd,b,0,b.length,null))>0){h.update(b.subarray(0,n));total+=n;if(total>67108864)process.exit(8)}}finally{fs.closeSync(fd)}return{path:p,bytes:total,contentSha256:h.digest('hex')}};
+// project only stock OMX's optional bounded directory/file inventory inside its exact generated runtime block
+const projectCodebaseMap=text=>{
+  const startMarker='<!-- OMX:RUNTIME:START -->\\n<session_context>\\n',endMarker='\\n</session_context>\\n<!-- OMX:RUNTIME:END -->',start=text.indexOf(startMarker),end=text.indexOf(endMarker);
+  // ambiguous runtime markers retain every original byte
+  if(start<0||end<=start||text.indexOf(startMarker,start+startMarker.length)!==-1||text.indexOf(endMarker,end+endMarker.length)!==-1)return text;
+  const body=text.slice(start+startMarker.length,end),header='\\n\\n**Codebase Map:**\\n',at=body.indexOf(header);
+  // recognize exactly one distinct optional generated section
+  if(at<0||body.indexOf(header,at+header.length)!==-1)return text;
+  const finish=body.indexOf('\\n\\n',at+header.length);
+  // stock runtime always retains a subsequent required section
+  if(finish<0)return text;
+  const map=body.slice(at+header.length,finish),lines=map.split('\\n'),shape=/^  (?:(?:[A-Za-z0-9._@+\\-]+\\/)+|\\(root\\)): [A-Za-z0-9._@+\\-]+(?:, [A-Za-z0-9._@+\\-]+)*$/u;
+  // only bounded source inventory lines are informational; free-form text remains exact
+  if(map.length<1||map.length>1000||lines.length>28||!lines.every(line=>shape.test(line)))return text;
+  return text.slice(0,start+startMarker.length)+body.slice(0,at)+body.slice(finish)+text.slice(end)
+};
+const normalizedSessionInstructions=p=>{const b=fs.readFileSync(p);if(b.length>65536)return;const text=b.toString('utf8');if(!Buffer.from(text,'utf8').equals(b))return;const pattern=/^(<!-- OMX:RUNTIME:START -->\\n<session_context>\\n\\*\\*Session:\\*\\* )(omx-[0-9]+-[a-z0-9]{6})( \\| )([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z)$/mu,match=pattern.exec(text);if(!match||match[2]!==path.basename(path.dirname(p)))return;const normalized=projectCodebaseMap(text.replace(pattern,'$1<rac-isolated-omx-session>$3<rac-isolated-omx-started-at>')),bytes=Buffer.byteLength(normalized);return{bytes,contentSha256:crypto.createHash('sha256').update(normalized).digest('hex')}};
+const hashFile=p=>{const fd=fs.openSync(p,'r'),h=crypto.createHash('sha256'),b=Buffer.alloc(65536);let total=0,n;try{while((n=fs.readSync(fd,b,0,b.length,null))>0){h.update(b.subarray(0,n));total+=n;if(total>67108864)process.exit(8)}}finally{fs.closeSync(fd)}const normalized=normalizedSessionInstructions(p);return{path:p,bytes:total,contentSha256:h.digest('hex'),...(normalized?{normalizedSessionInstructions:normalized}:{})}};
 const evidence=p=>{const s=fs.lstatSync(p);if(s.isFile())return hashFile(p);if(!s.isSymbolicLink())process.exit(6);const target=fs.readlinkSync(p),resolved=fs.realpathSync(p),f=hashFile(resolved),h=crypto.createHash('sha256').update(JSON.stringify(['symlink',target,f.contentSha256])).digest('hex');return{path:p,bytes:f.bytes,contentSha256:h}};
 const files=[],absent=[];for(const p of [...required,...optional]){try{files.push(evidence(p))}catch(e){if(optional.includes(p)&&e.code==='ENOENT')absent.push(p);else process.exit(7)}}
 // reject tree links whose transitive target cannot be proved within this bounded distribution
@@ -210,9 +303,232 @@ function metadataPart(label: string, value: unknown): NativeManifestEvidencePart
   return { label, bytes: Buffer.byteLength(serialized), contentSha256: createHash('sha256').update(serialized).digest('hex') };
 }
 
+// normalize only Codex's source-proved environment-derived terminal presentation token in its User-Agent
+function stableInitializeProtocol(value: unknown): unknown {
+  const response = isObject(value) ? value : undefined;
+  const userAgent = typeof response?.userAgent === 'string' ? response.userAgent : undefined;
+  if (response === undefined || userAgent === undefined) return value;
+  const match = /^(\S+\/\S+ \([^\r\n]{1,512}; [^\r\n]{1,128}\)) (\S{1,256}) \(remote-agent-console; 1\.0\.0\)$/u.exec(userAgent);
+  // an unknown future format remains exact and therefore fail-closed across wrapper lifetimes
+  if (match === null) return value;
+  return { ...response, userAgent: `${match[1]} <terminal-presentation> (remote-agent-console; 1.0.0)` };
+}
+
+type InitializeProtocolFields = Readonly<Record<string, string>>;
+
+// retain only per-field hashes so cross-lifetime diagnostics never retain private initialize values
+function initializeProtocolFields(value: unknown): InitializeProtocolFields | undefined {
+  const response = isObject(value) ? value : undefined;
+  if (response === undefined) return undefined;
+  const fields: Record<string, string> = Object.create(null);
+  // bound and hash every actual field while preserving unknown newer fields internally
+  for (const key of Object.keys(response)) fields[key] = createHash('sha256').update(canonical(response[key])).digest('hex');
+  return fields;
+}
+
+// identify only one fixed initialize subfield category and never its value or an unknown field name
+function initializeProtocolMismatch(expected: InitializeProtocolFields | undefined, actual: unknown): string | undefined {
+  const observed = initializeProtocolFields(actual);
+  if (expected === undefined || observed === undefined) return 'malformed';
+  const known = new Map([
+    ['serverInfo', 'server_info'], ['userAgent', 'user_agent'], ['codexHome', 'codex_home'],
+    ['platformFamily', 'platform_family'], ['platformOs', 'platform_os'],
+  ]);
+  // documented fields retain distinct content-free categories
+  for (const [field, category] of known) if (expected[field] !== observed[field]) return category;
+  const expectedKeys = Object.keys(expected).sort();
+  const observedKeys = Object.keys(observed).sort();
+  // unknown newer fields remain exact but collapse to one non-leaking category
+  if (expectedKeys.length !== observedKeys.length || expectedKeys.some((key, index) => key !== observedKeys[index] || expected[key] !== observed[key])) return 'other_fields';
+  return undefined;
+}
+
+const stockSessionInstructions = '<rac-isolated-omx-session-model-instructions>';
+
+// recognize only the session instruction path generated by the current stock OMX launcher
+function stockSessionInstructionsPath(value: unknown, stockRoot: string | undefined): string | undefined {
+  // direct Codex evidence and malformed stock responses have no projectable coordinate
+  if (stockRoot === undefined) return undefined;
+  const response = isObject(value) ? value : undefined;
+  const config = isObject(response?.config) ? response.config : undefined;
+  const instructions = config?.model_instructions_file;
+  const prefix = `${stockRoot}/.omx/state/sessions/`;
+  // the coordinate must stay below the exact isolated root and end at the generated file
+  if (typeof instructions !== 'string' || !instructions.startsWith(prefix) || !instructions.endsWith('/AGENTS.md')) return undefined;
+  const session = instructions.slice(prefix.length, -'/AGENTS.md'.length);
+  return /^omx-[0-9]+-[a-z0-9]{6}$/u.test(session) ? instructions : undefined;
+}
+
+// remove only OMX's proved per-launch instruction coordinate from stock compatibility evidence
+function stableConfigEvidence(value: unknown, stockRoot: string | undefined, instructionsArtifact: NativeCodexArtifactEvidence | undefined): unknown {
+  // direct Codex evidence and malformed stock responses retain native bytes exactly
+  if (stockRoot === undefined) return value;
+  const response = isObject(value) ? value : undefined;
+  const config = isObject(response?.config) ? response.config : undefined;
+  // incomplete layer provenance cannot authorize a compatibility projection
+  if (response === undefined || config === undefined || !Array.isArray(response.layers) || !isObject(response.origins)) return value;
+  const instructions = stockSessionInstructionsPath(value, stockRoot);
+  const normalizedInstructions = instructionsArtifact?.normalizedSessionInstructions;
+  // executable guidance must match its path id and strict timestamp line before the remaining bytes may be projected
+  if (instructions === undefined || instructionsArtifact?.path !== instructions || normalizedInstructions === undefined
+      || !Number.isSafeInteger(normalizedInstructions.bytes) || normalizedInstructions.bytes < 0 || !/^[a-f0-9]{64}$/u.test(normalizedInstructions.contentSha256)) return value;
+  const sessionName = canonical({ type: 'sessionFlags' });
+  const candidates = response.layers.map((layerValue, index) => ({ index, layer: isObject(layerValue) ? layerValue : undefined }))
+    .filter(candidate => candidate.layer !== undefined && canonical(candidate.layer.name) === sessionName);
+  // duplicate session layers are ambiguous and therefore remain unmodified
+  if (candidates.length !== 1) return value;
+  const selected = candidates[0]!;
+  const layerConfig = isObject(selected.layer!.config) ? selected.layer!.config : undefined;
+  const nativeVersion = selected.layer!.version;
+  // the effective coordinate must come from this exact native session layer
+  if (layerConfig === undefined || layerConfig.model_instructions_file !== instructions || typeof nativeVersion !== 'string') return value;
+  const instructionOrigin = response.origins.model_instructions_file;
+  // the native origin must point to the same exact layer generation
+  if (!isObject(instructionOrigin) || canonical(instructionOrigin.name) !== sessionName || instructionOrigin.version !== nativeVersion) return value;
+  const projectedInstructions = `${stockSessionInstructions}:${normalizedInstructions.bytes}:${normalizedInstructions.contentSha256}`;
+  const projectedLayerConfig = { ...layerConfig, model_instructions_file: projectedInstructions };
+  const projectedVersion = createHash('sha256').update(canonical(projectedLayerConfig)).digest('hex');
+  const layers = response.layers.map((layerValue, index) => index === selected.index ? { ...selected.layer, config: projectedLayerConfig, version: projectedVersion } : layerValue);
+  let validOrigins = true;
+  const origins = Object.fromEntries(Object.entries(response.origins).map(([key, originValue]) => {
+    const origin = isObject(originValue) ? originValue : undefined;
+    // only metadata naming the exact projected native layer may follow its projected version
+    if (origin === undefined || canonical(origin.name) !== sessionName) return [key, originValue];
+    if (origin.version !== nativeVersion) {
+      validOrigins = false;
+      return [key, originValue];
+    }
+    return [key, { ...origin, version: projectedVersion }];
+  }));
+  // inconsistent origin generations remain exact and fail closed
+  if (!validOrigins) return value;
+  return { ...response, config: { ...config, model_instructions_file: projectedInstructions }, origins, layers };
+}
+
+// diagnostic categories are fixed public configuration names, never private paths, keys or values
+const stockConfigDiagnosticKeys = ['model', 'model_reasoning_effort', 'model_instructions_file', 'sandbox_mode', 'sandbox_workspace_write', 'approval_policy', 'permissions', 'projects', 'features', 'hooks', 'plugins', 'mcp_servers', 'shell_environment_policy', 'tui', 'personality'] as const;
+type StockConfigDiagnostics = Readonly<Record<string, string>>;
+
+// retain only bounded hashes of configuration sections for advisory mismatch diagnosis
+function stockConfigDiagnostics(value: unknown, instructionProjected: boolean): StockConfigDiagnostics {
+  const response = isObject(value) ? value : {};
+  const config = isObject(response.config) ? response.config : {};
+  const layers = Array.isArray(response.layers) ? response.layers : [];
+  const result: Record<string, string> = {};
+  const known = new Set<string>(stockConfigDiagnosticKeys);
+  // distinguish missing and present fields without exposing either value
+  const hash = (section: unknown): string => createHash('sha256').update(canonical(section === undefined ? ['missing'] : ['present', section])).digest('hex');
+  // each known effective field and its layer contributions receive independent evidence
+  for (const name of stockConfigDiagnosticKeys) {
+    result[`effective_${name}`] = hash(config[name]);
+    result[`layer_${name}`] = hash(layers.map(layer => isObject(layer) && isObject(layer.config) && Object.hasOwn(layer.config, name) ? ['present', layer.config[name]] : ['missing']));
+  }
+  // unfamiliar fields remain exact in admission and are grouped only for safe diagnosis
+  const otherConfig = (entry: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(entry).filter(([key]) => !known.has(key)));
+  result.effective_other = hash(otherConfig(config));
+  result.layer_other = hash(layers.map(layer => isObject(layer) && isObject(layer.config) ? otherConfig(layer.config) : layer));
+  result.layer_provenance = hash(layers.map(layer => isObject(layer) ? Object.fromEntries(Object.entries(layer).filter(([key]) => key !== 'config' && key !== 'version')) : layer));
+  result.layer_versions = hash(layers.map(layer => isObject(layer) ? ['version', layer.version ?? null] : null));
+  result.origins = hash(response.origins);
+  result.response_other = hash(Object.fromEntries(Object.entries(response).filter(([key]) => !['config', 'layers', 'origins'].includes(key))));
+  result.instruction_projection = hash(instructionProjected);
+  return Object.freeze(result);
+}
+
+// parse one hook row without granting future unknown handler types write authority
+function hookTrustCandidate(value: unknown): NativeHookTrustCandidate | undefined {
+  const hook = isObject(value) ? value : undefined;
+  // require every identity and state field used by review or commit
+  if (hook === undefined || typeof hook.key !== 'string' || typeof hook.currentHash !== 'string' || !/^sha256:[a-f0-9]{64}(?:\/sha256:[a-f0-9]{64})?$/u.test(hook.currentHash) || typeof hook.eventName !== 'string' || typeof hook.source !== 'string' || !stableHookSources.has(hook.source) || typeof hook.sourcePath !== 'string' || !hook.sourcePath.startsWith('/') || typeof hook.handlerType !== 'string' || typeof hook.trustStatus !== 'string' || !stableHookTrust.has(hook.trustStatus) || typeof hook.enabled !== 'boolean' || typeof hook.isManaged !== 'boolean' || hook.matcher !== null && hook.matcher !== undefined && typeof hook.matcher !== 'string' || hook.pluginId !== null && hook.pluginId !== undefined && typeof hook.pluginId !== 'string') return undefined;
+  // known command handlers must show the exact command under review
+  if (hook.handlerType === 'command' && typeof hook.command !== 'string') return undefined;
+  // known MCP handlers must show both exact routing names under review
+  if (hook.handlerType === 'mcpTool' && (typeof hook.server !== 'string' || typeof hook.tool !== 'string')) return undefined;
+  return Object.freeze({
+    key: hook.key,
+    currentHash: hook.currentHash,
+    event: hook.eventName,
+    source: hook.source,
+    sourcePath: hook.sourcePath,
+    handler: hook.handlerType,
+    trustStatus: hook.trustStatus,
+    enabled: hook.enabled,
+    isManaged: hook.isManaged,
+    ...(typeof hook.matcher === 'string' ? { matcher: hook.matcher } : {}),
+    ...(typeof hook.pluginId === 'string' ? { pluginId: hook.pluginId } : {}),
+    ...(typeof hook.command === 'string' ? { command: hook.command } : {}),
+    ...(typeof hook.server === 'string' ? { server: hook.server } : {}),
+    ...(typeof hook.tool === 'string' ? { tool: hook.tool } : {})
+  });
+}
+
+// bind a reviewed inventory to one actual profile and executable file identity
+function hookTrustSnapshot(value: unknown, cwd: string, process: NativeCodexProcessInspection): NativeHookTrustSnapshot {
+  const response = isObject(value) ? value : undefined;
+  const entries = Array.isArray(response?.data) ? response.data : [];
+  const entry = entries.length === 1 && isObject(entries[0]) ? entries[0] : undefined;
+  const hooks = Array.isArray(entry?.hooks) ? entry.hooks.map(hookTrustCandidate) : [];
+  // incomplete, warning-bearing, duplicate or malformed discovery cannot become trust authority
+  if (entry === undefined || entry.cwd !== cwd || !Array.isArray(entry.errors) || entry.errors.length !== 0 || !Array.isArray(entry.warnings) || entry.warnings.length !== 0 || !Array.isArray(entry.hooks) || hooks.some(hook => hook === undefined) || new Set(hooks.map(hook => hook!.key)).size !== hooks.length) throw new NativeHookTrustError('hook_trust_inventory_unavailable', 503);
+  const binding = createHash('sha256').update(canonical({ codexHome: process.codexHome, configuredProgram: process.configuredProgram, entrypoint: process.entrypoint, nativeExecutable: process.nativeExecutable })).digest('hex');
+  return Object.freeze({ profile: process.codexHome, binding, hooks: hooks as NativeHookTrustCandidate[] });
+}
+
+// compare every reviewed hook field, including unselected rows and executable binding
+function sameHookTrustSnapshot(left: NativeHookTrustSnapshot, right: NativeHookTrustSnapshot): boolean {
+  return canonical(left) === canonical(right);
+}
+
+// classify one stale hook review without logging commands, paths, hashes or executable identities
+function hookTrustSnapshotMismatch(current: NativeHookTrustSnapshot, reviewed: NativeHookTrustSnapshot): string {
+  if (current.profile !== reviewed.profile) return 'profile';
+  if (current.binding !== reviewed.binding) return 'binding';
+  if (current.hooks.length !== reviewed.hooks.length) return 'hook_count';
+  // compare only fixed mismatch categories for rows at the native display order
+  for (let index = 0; index < current.hooks.length; index += 1) {
+    const observed = current.hooks[index]!;
+    const expected = reviewed.hooks[index]!;
+    if (observed.key !== expected.key) return 'hook_key';
+    if (observed.currentHash !== expected.currentHash) {
+      const [observedDeclaration, observedContent] = observed.currentHash.split('/', 2);
+      const [expectedDeclaration, expectedContent] = expected.currentHash.split('/', 2);
+      if (observedDeclaration !== expectedDeclaration) return 'declaration_hash';
+      if (observedContent !== expectedContent) return 'content_hash';
+      return 'hash';
+    }
+    const { currentHash: _observedHash, ...observedMetadata } = observed;
+    const { currentHash: _expectedHash, ...expectedMetadata } = expected;
+    if (canonical(observedMetadata) !== canonical(expectedMetadata)) return 'hook_metadata';
+  }
+  return 'unknown';
+}
+
+// independently restrict native writes to explicit, enabled, unmanaged supported hooks
+function nativeTrustable(hook: NativeHookTrustCandidate): boolean {
+  return /^sha256:[a-f0-9]{64}(?:\/sha256:[a-f0-9]{64})?$/u.test(hook.currentHash) && hook.enabled && !hook.isManaged && hook.source !== 'unknown' && (hook.trustStatus === 'untrusted' || hook.trustStatus === 'modified') && (hook.handler === 'command' && hook.command !== undefined || hook.handler === 'mcpTool' && hook.server !== undefined && hook.tool !== undefined);
+}
+
+// project only the mandatory native-question feature from the dual-use catalog
+function mandatoryFeatureProjection(value: unknown): Readonly<{ projection: string; nativeQuestion: Readonly<{ name: string; enabled: true }> }> | undefined {
+  const response = isObject(value) ? value : undefined;
+  const matches = Array.isArray(response?.data) ? response.data.filter(feature => isObject(feature) && feature.name === 'default_mode_request_user_input') : [];
+  // duplicates or disabled state cannot prove one mandatory feature contract
+  if (matches.length !== 1 || matches[0]!.enabled !== true) return undefined;
+  return { projection: mandatoryProjectionVersion, nativeQuestion: { name: 'default_mode_request_user_input', enabled: true } };
+}
+
 // convert one host artifact into path and content evidence
 function artifactParts(label: string, value: NativeCodexArtifactEvidence): NativeManifestEvidencePart[] {
   return [{ label: `${label}-path`, value: value.path }, { label: `${label}-content`, bytes: value.bytes, contentSha256: value.contentSha256 }];
+}
+
+// bind one inspected executable path, inode generation and exact content
+function hostFileParts(label: string, value: NativeCodexHostFileEvidence): NativeManifestEvidencePart[] {
+  return [
+    { label: `${label}-path`, value: value.path },
+    { label: `${label}-stat`, value: `${value.device}:${value.inode}:${value.mode}:${value.modifiedNs}` },
+    { label: `${label}-content`, bytes: value.size, contentSha256: value.contentSha256 },
+  ];
 }
 
 // find the selected plugin distribution root from a maintained source path
@@ -235,10 +551,31 @@ function runtimeVersion(initialized: unknown): string | undefined {
   const response = isObject(initialized) ? initialized : undefined;
   const server = isObject(response?.serverInfo) ? response.serverInfo : undefined;
   const direct = typeof server?.version === 'string' ? server.version : typeof response?.version === 'string' ? response.version : undefined;
-  // older app-server builds report a user-agent version
-  const agent = typeof response?.userAgent === 'string' ? /(?:^|\/)(\d[^\s/]*)(?:\s|$)/u.exec(response.userAgent)?.[1] : undefined;
+  // older app-server builds report a leading user-agent version rather than a terminal version
+  const agent = typeof response?.userAgent === 'string' ? /^(?:[^\s/]+\/)?(\d[^\s/]*)(?:\s|$)/u.exec(response.userAgent)?.[1] : undefined;
   const value = direct ?? agent;
   return value !== undefined && value.length > 0 && value.length <= 128 ? value : undefined;
+}
+
+// compare a stable protocol floor without imposing any upper version bound
+function stableFeatureFloor(version: string): boolean {
+  // reattached holders retain the native user-agent suffix after the client prefix
+  // compare only its leading runtime token and never the terminal or client version
+  const retained = /^(\S+) \([^()]+; [^()]+\) [^()\s]+ \(remote-agent-console; [^()\s]+\)$/u.exec(version);
+  const token = retained?.[1] ?? version;
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/u.exec(token);
+  // malformed or non-printable labels cannot prove optional protocol methods
+  if (match === null || /[\u0000-\u001f\u007f]/u.test(version) || /\s/u.test(token) || valid(token) === null) return false;
+  const current = match.slice(1).map(Number);
+  const floor = [0, 174, 0];
+  // compare only the documented stable floor and accept every newer version
+  for (let index = 0; index < floor.length; index += 1) {
+    // any newer component satisfies the floor
+    if (current[index]! > floor[index]!) return true;
+    // any older component misses the floor
+    if (current[index]! < floor[index]!) return false;
+  }
+  return true;
 }
 
 // run one bounded metadata RPC, never a user decision
@@ -246,6 +583,105 @@ async function diagnostic<T>(operation: Promise<T>, timeoutMs: number): Promise<
   let timer: ReturnType<typeof setTimeout> | undefined;
   try { return await Promise.race([operation, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('native Codex metadata unavailable')), timeoutMs); })]); }
   finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+const stableHookEvents = new Set(['preModelRequest', 'postModelRequest', 'preToolUse', 'permissionRequest', 'postToolUse', 'preCompact', 'postCompact', 'sessionStart', 'sessionEnd', 'userPromptSubmit', 'subagentStart', 'subagentStop', 'stop', 'interrupt']);
+const stableHookSources = new Set(['system', 'user', 'project', 'mdm', 'sessionFlags', 'plugin', 'cloudRequirements', 'cloudManagedConfig', 'legacyManagedConfigFile', 'legacyManagedConfigMdm', 'unknown']);
+const stableHookTrust = new Set(['managed', 'untrusted', 'trusted', 'modified']);
+const safeMetadataToken = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
+
+// prove the bounded config projection needed by both redacted config and MCP summaries
+function readableConfig(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  // config values remain private but their container and layer schema must be complete
+  if (!isObject(response?.config) || !isObject(response.origins) || !Array.isArray(response.layers) || response.layers.length > 64) return false;
+  const servers = response.config.mcp_servers;
+  // absent MCP config is a valid empty catalog
+  if (servers === undefined || servers === null) return true;
+  // private entries must be bounded objects with only a valid optional enabled flag inspected
+  if (!isObject(servers) || Object.keys(servers).length > 256) return false;
+  return Object.values(servers).every(server => isObject(server) && (server.enabled === undefined || typeof server.enabled === 'boolean'));
+}
+
+// prove one exact workspace hook response without reading executable metadata into capability state
+function readableHooks(value: unknown, cwd: string): boolean {
+  const response = isObject(value) ? value : undefined;
+  // discovery must contain one unambiguous bounded workspace entry
+  if (!Array.isArray(response?.data) || response.data.length > 64) return false;
+  const entries = response.data.filter(entry => isObject(entry) && entry.cwd === cwd);
+  // load diagnostics are counted later but never displayed verbatim
+  if (entries.length !== 1 || !isObject(entries[0]) || !Array.isArray(entries[0].hooks) || !Array.isArray(entries[0].errors) || !Array.isArray(entries[0].warnings) || entries[0].hooks.length > 512) return false;
+  return entries[0].hooks.every(hook => isObject(hook) && typeof hook.eventName === 'string' && stableHookEvents.has(hook.eventName) && typeof hook.source === 'string' && stableHookSources.has(hook.source) && typeof hook.trustStatus === 'string' && stableHookTrust.has(hook.trustStatus) && typeof hook.enabled === 'boolean');
+}
+
+// prove a bounded local plugin catalog using only fields the redacted display accepts
+function readablePlugins(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  // remote catalog data and marketplace paths are outside this read surface
+  if (!Array.isArray(response?.marketplaces) || response.marketplaces.length > 64) return false;
+  let total = 0;
+  // validate every local marketplace page before enabling its display
+  for (const rawMarketplace of response.marketplaces) {
+    const marketplace = isObject(rawMarketplace) ? rawMarketplace : undefined;
+    // an incomplete marketplace cannot prove a safe parser contract
+    if (marketplace === undefined || typeof marketplace.name !== 'string' || !Array.isArray(marketplace.plugins) || marketplace.plugins.length > 512) return false;
+    // accept only printable bounded plugin presentation fields
+    for (const rawPlugin of marketplace.plugins) {
+      const plugin = isObject(rawPlugin) ? rawPlugin : undefined;
+      total += 1;
+      // local version and name are the only strings later exposed
+      if (plugin === undefined || typeof plugin.name !== 'string' || plugin.name.trim() === '' || plugin.name.length > 256 || /[\u0000-\u001f\u007f]/u.test(plugin.name) || typeof plugin.installed !== 'boolean' || typeof plugin.enabled !== 'boolean' || plugin.localVersion !== undefined && plugin.localVersion !== null && (typeof plugin.localVersion !== 'string' || plugin.localVersion.trim() === '' || plugin.localVersion.length > 256 || /[\u0000-\u001f\u007f]/u.test(plugin.localVersion)) || total > 255) return false;
+    }
+  }
+  return true;
+}
+
+// prove the historical usage bucket without accepting account or credit metadata as capability evidence
+function readableUsage(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  const limits = isObject(response?.rateLimits) ? response.rateLimits : undefined;
+  // one missing stable bucket cannot support a truthful usage read
+  if (limits === undefined) return false;
+  // validate one optional stable usage window without reading account metadata
+  const window = (candidate: unknown): boolean => candidate === undefined || candidate === null || isObject(candidate) && Number.isSafeInteger(candidate.usedPercent) && Number(candidate.usedPercent) >= 0 && Number(candidate.usedPercent) <= 100 && (candidate.windowDurationMins === undefined || candidate.windowDurationMins === null || Number.isSafeInteger(candidate.windowDurationMins) && Number(candidate.windowDurationMins) >= 0) && (candidate.resetsAt === undefined || candidate.resetsAt === null || Number.isSafeInteger(candidate.resetsAt) && Number(candidate.resetsAt) >= 0);
+  return window(limits.primary) && window(limits.secondary);
+}
+
+// prove the bounded thread-list page used to discover exact direct children later
+function readableThreadList(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  // capability discovery requests one row and validates the stable ownership fields
+  if (!Array.isArray(response?.data) || response.data.length > 1 || response.nextCursor !== undefined && response.nextCursor !== null && (typeof response.nextCursor !== 'string' || response.nextCursor.length === 0 || response.nextCursor.length > 4096)) return false;
+  return response.data.every(thread => isObject(thread) && typeof thread.id === 'string' && safeMetadataToken.test(thread.id) && typeof thread.cwd === 'string' && (thread.parentThreadId === null || thread.parentThreadId === undefined || typeof thread.parentThreadId === 'string') && isObject(thread.status) && typeof thread.status.type === 'string' && thread.source !== undefined);
+}
+
+// prove the stable feature-list projection without accepting descriptions or announcements
+function readableFeatureList(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  const stages = new Set(['beta', 'underDevelopment', 'stable', 'deprecated', 'removed']);
+  // one bounded page must contain only stable keys, fixed stages and booleans
+  if (!Array.isArray(response?.data) || response.data.length > 100 || response.nextCursor !== undefined && response.nextCursor !== null && (typeof response.nextCursor !== 'string' || response.nextCursor.length === 0 || response.nextCursor.length > 4096)) return false;
+  return response.data.every(feature => isObject(feature) && typeof feature.name === 'string' && safeMetadataToken.test(feature.name) && typeof feature.stage === 'string' && stages.has(feature.stage) && typeof feature.enabled === 'boolean' && typeof feature.defaultEnabled === 'boolean');
+}
+
+// prove the bounded stock experimental collaboration catalog without exposing hidden instructions
+function readableCollaborationModes(value: unknown): boolean {
+  const response = isObject(value) ? value : undefined;
+  // stock returns one bounded data array and no capability or effective-turn claims
+  if (!Array.isArray(response?.data) || response.data.length > 64) return false;
+  const names = new Set<string>();
+  // every preset must retain the generated mask shape and a unique safe name
+  for (const row of response.data) {
+    const preset = isObject(row) ? row : undefined;
+    const name = typeof preset?.name === 'string' && safeMetadataToken.test(preset.name) ? preset.name : undefined;
+    // nullable mask fields may override only the generated mode, model and effort values
+    if (name === undefined || names.has(name)
+        || preset?.mode !== undefined && preset.mode !== null && preset.mode !== 'plan' && preset.mode !== 'default'
+        || preset?.model !== undefined && preset.model !== null && (typeof preset.model !== 'string' || !safeMetadataToken.test(preset.model))
+        || preset?.reasoning_effort !== undefined && preset.reasoning_effort !== null && (typeof preset.reasoning_effort !== 'string' || !safeMetadataToken.test(preset.reasoning_effort))) return false;
+    names.add(name);
+  }
+  return true;
 }
 
 type SelectedOmx = { hooks: Record<string, unknown>[]; skills: Record<string, unknown>[]; hookPaths: string[]; skillPaths: string[]; roots: string[]; version: string };
@@ -268,8 +704,8 @@ function selectedOmx(hooksValue: unknown, skillsValue: unknown): SelectedOmx | u
   const hookPaths = [...new Set(observedHookPaths)];
   const skillPaths = [...new Set(observedSkillPaths)];
   const roots = [...new Set([...hookPaths, ...skillPaths].map(pluginRoot).filter((root): root is string => root !== undefined))];
-  // trust, source paths, maintained skill and one common distribution are all mandatory
-  if (!hooks.some(hook => hook.eventName === 'userPromptSubmit') || skills.length < 1 || loadErrors.length > 0 || observedHookPaths.length !== hooks.length || observedSkillPaths.length !== skills.length || roots.length !== 1) return undefined;
+  // workflow hook floor, source paths, maintained skill and one common distribution are mandatory
+  if (!hasNativeOmxWorkflowHookFloor(hooks) || skills.length < 1 || loadErrors.length > 0 || observedHookPaths.length !== hooks.length || observedSkillPaths.length !== skills.length || roots.length !== 1) return undefined;
   const version = roots[0]!.split('/').at(-1);
   if (version === undefined || version === '') return undefined;
   return { hooks, skills, hookPaths, skillPaths, roots, version };
@@ -281,15 +717,19 @@ const verifiedModuleFiles = [
   'transports/structured-agents.js',
   'transports/codex.js',
   'transports/codex-agent.js',
+  'transports/stock-omx-observation.js',
   'transports/native-answer-journal.js',
   'transports/native-answer-binding.js',
+  'transports/native-launch-error.js',
   'transports/native-codex-runtime.js',
   'transports/codex-preflight.js',
   'agent-compatibility/service.js',
   'agent-compatibility/manifest.js',
   'agent-compatibility/store.js',
   'adapters/codex-structured.js',
+  'adapters/host-runtime.js',
   'adapters/native-codex-launch.js',
+  'adapters/native-omx-hooks.js',
   'adapters/native-codex-manifest.js',
   'adapters/native-codex-host-evidence.js'
 ] as const;
@@ -314,7 +754,7 @@ function contextPaths(home: string, codexHome: string, cwd: string): { optional:
 }
 
 /** Disposable holder-backed metadata observation source for compatibility discovery. */
-export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector {
+export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector, NativeHookTrustEvidence {
   readonly bridgeIdentity: string;
   private readonly runtime: HostHolderRuntime;
   private readonly inspector: NativeCodexHostInspector;
@@ -322,6 +762,11 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   private readonly createClient: (channel: LineChannel) => NativeCodexMetadataClient;
   private readonly readModule: (relativePath: string) => Promise<Buffer>;
   private readonly timeoutMs: number;
+  private readonly stockCapture: Pick<StockOmxHostCapture, 'baseline'> | undefined;
+  private readonly stockContainedEnvironment: boolean;
+  private readonly retireStockCreator: typeof retireStockOmxForkCreator;
+  private stockInitializeBaseline: InitializeProtocolFields | undefined;
+  private readonly stockConfigDiagnosticBaselines = new Map<string, StockConfigDiagnostics>();
 
   // bind discovery to the same holder runtime and adapter configuration as normal launches
   constructor(private readonly windows: HolderWindows, private readonly configs: AdapterConfigs, options: NativeCodexHostEvidenceOptions = {}) {
@@ -348,6 +793,9 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     });
     this.readModule = options.readModule ?? defaultReadModule;
     this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.stockCapture = options.stockCapture;
+    this.stockContainedEnvironment = options.stockContainedEnvironment === true;
+    this.retireStockCreator = options.retireStockCreator ?? retireStockOmxForkCreator;
     // diagnostic deadlines remain bounded and positive
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 60_000) throw new RangeError('invalid native Codex host evidence timeout');
   }
@@ -357,6 +805,170 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     const program = this.configs.codex?.program;
     if (program === undefined || !program.startsWith('/')) throw new NativeCodexHostEvidenceError('host_evidence_process_identity');
     return await this.inspector.inspectProcess(child, program);
+  }
+
+  // inspect the opt-in wrapper root plus its unique Codex app-server descendant
+  async inspectStockOmxChild(child: Pick<HolderHello, 'pid' | 'startTime'>, identity: NativeStockOmxProcessIdentity): Promise<NativeCodexProcessInspection> {
+    const wrapper = this.configs.omx?.program;
+    const codex = this.configs.codex?.program;
+    // the retained launch identity cannot select different configured executables
+    if (wrapper === undefined || codex === undefined || identity.wrapperProgram !== wrapper || identity.codexProgram !== codex || join(identity.omxRoot, '.omx', 'state') !== identity.stateRoot) throw new NativeCodexHostEvidenceError('host_evidence_process_identity');
+    const deadline = Date.now() + Math.min(this.timeoutMs, 12_000);
+    // the holder hello can precede the stock wrapper's native child exec
+    for (;;) {
+      try {
+        return await this.inspector.inspectProcess(child, wrapper, { kind: 'omx', codexProgram: codex, omxRoot: identity.omxRoot });
+      } catch (error) {
+        // retry only the exact startup topology or same-executable launcher gaps, with the same immutable wrapper birth
+        if (!(error instanceof NativeCodexHostInspectionError) || !['helper_exit_3', 'helper_exit_10', 'helper_exit_12'].includes(error.reason) || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+    }
+  }
+
+  // compare one actual stock child only with the most recent same-profile metadata initialize response
+  stockInitializeProtocolMismatch(initialized: unknown): string | undefined {
+    return initializeProtocolMismatch(this.stockInitializeBaseline, initialized);
+  }
+
+  // negotiate optional stable features on the exact initialized child without mutating it
+  async featureCapabilities(initialized: unknown, cwd: string, request: (method: string, params?: unknown) => Promise<unknown>): Promise<NativeCodexFeatureCapabilities> {
+    const version = runtimeVersion(initialized);
+    const stable = version !== undefined && stableFeatureFloor(version);
+    const optionalTimeoutMs = Math.min(this.timeoutMs, 1_000);
+    const [modelList, skillsList, configRead, hooksList, pluginsList, usageRead, childrenList, featureList, collaborationModeList] = await Promise.all([
+      (async (): Promise<boolean> => {
+        try {
+          const value = await diagnostic(request('model/list', { limit: 100 }), optionalTimeoutMs);
+          const response = isObject(value) ? value : undefined;
+          // one well-formed bounded page proves the read method and response shape
+          return Array.isArray(response?.data) && response.data.length <= 100 && response.data.every(model => isObject(model) && (typeof model.id === 'string' || typeof model.model === 'string')) && (response.nextCursor === undefined || response.nextCursor === null || typeof response.nextCursor === 'string');
+        } catch {
+          // an optional metadata failure leaves only this row unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        try {
+          const value = await diagnostic(request('skills/list', { cwds: [cwd], forceReload: false }), optionalTimeoutMs);
+          const response = isObject(value) ? value : undefined;
+          const entries = Array.isArray(response?.data) ? response.data.filter(entry => isObject(entry) && entry.cwd === cwd) : [];
+          const entry = entries.length === 1 && isObject(entries[0]) ? entries[0] : undefined;
+          // exact workspace skills must have complete path-bearing metadata and no load errors
+          return entry !== undefined && Array.isArray(entry.errors) && entry.errors.length === 0 && Array.isArray(entry.skills) && entry.skills.length <= 512 && entry.skills.every(skill => isObject(skill) && typeof skill.name === 'string' && typeof skill.path === 'string' && typeof skill.enabled === 'boolean');
+        } catch {
+          // an optional metadata failure leaves only this row unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // supported read metadata is negotiated from the actual native response
+        try {
+          const value = await diagnostic(request('config/read', { cwd, includeLayers: true }), optionalTimeoutMs);
+          return readableConfig(value);
+        } catch {
+          // private config discovery failure disables both redacted dependent reads
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // hook read capability comes from its actual response
+        try {
+          const value = await diagnostic(request('hooks/list', { cwds: [cwd] }), optionalTimeoutMs);
+          return readableHooks(value, cwd);
+        } catch {
+          // hook metadata failure leaves only the hook view unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // local-only marketplace selection forbids network refetch and remote catalogs
+        try {
+          const value = await diagnostic(request('plugin/list', { cwds: [cwd], forceRefetch: false, marketplaceKinds: ['local'] }), optionalTimeoutMs);
+          return readablePlugins(value);
+        } catch {
+          // plugin discovery failure leaves only the local catalog unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // usage is read-only and never calls the reset-credit mutation
+        try {
+          const value = await diagnostic(request('account/rateLimits/read'), optionalTimeoutMs);
+          return readableUsage(value);
+        } catch {
+          // an unavailable account snapshot leaves usage disabled
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // thread discovery is account- and cwd-scoped before any child ownership filtering
+        try {
+          const value = await diagnostic(request('thread/list', { archived: false, currentAccountOnly: true, cwd, limit: 1, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc' }), optionalTimeoutMs);
+          return readableThreadList(value);
+        } catch {
+          // thread metadata failure leaves only the subagent overview unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // global feature discovery proves the read schema before a selected thread exists
+        try {
+          const value = await diagnostic(request('experimentalFeature/list', { limit: 100 }), optionalTimeoutMs);
+          return readableFeatureList(value);
+        } catch {
+          // feature metadata failure leaves only the inventory unavailable
+          return false;
+        }
+      })(),
+      (async (): Promise<boolean> => {
+        // collaboration discovery is experimental but read-only in the installed generated schema
+        try {
+          const value = await diagnostic(request('collaborationMode/list', {}), optionalTimeoutMs);
+          return readableCollaborationModes(value);
+        } catch {
+          // an unavailable experimental catalog leaves Plan staging disabled
+          return false;
+        }
+      })()
+    ]);
+    return {
+      modelList,
+      skillsList,
+      skillsTypedInput: stable && skillsList,
+      threadSetName: stable,
+      threadCompactStart: stable,
+      threadGoalGet: stable,
+      threadGoalSet: stable,
+      threadGoalClear: stable,
+      threadFork: stable,
+      turnStartModel: stable && modelList,
+      turnStartServiceTier: stable && modelList,
+      turnSteer: stable,
+      nativeWarningsRead: stable,
+      nativeDebugConfigRead: configRead,
+      nativeMcpRead: configRead,
+      nativePluginsRead: pluginsList,
+      nativeUsageRead: usageRead,
+      nativeHooksRead: hooksList,
+      // app/list can refresh external sources even when the stable bundle exposes it
+      nativeAppsRead: false,
+      nativeChildrenRead: childrenList,
+      nativeFeatureRead: featureList,
+      // these controls are bounded inspection or next-turn staging paths, not shared-profile write authority
+      ...(stable && configRead ? {
+        stockConfigSummaryStage: true,
+        stockThreadSettingsUpdate: true,
+        stockPermissionsRead: true,
+        stockImportPreview: true,
+        stockAccountRead: true,
+        stockSandboxReadiness: true,
+        stockRuntimeRead: true,
+        stockFeedbackPreview: true,
+      } : {}),
+      collaborationModeList: collaborationModeList,
+      turnStartCollaborationMode: stable && collaborationModeList
+    };
   }
 
   // collect only metadata and host identities; never start a thread or turn
@@ -392,20 +1004,265 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     }
   }
 
-  // reproduce the manifest on the actual already-initialized child before any user turn
-  async collectLive(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>): Promise<NativeCodexHostObservation> {
-    let stage = 'process_identity';
+  // collect stock-wrapper metadata in one caller-generated isolated OMX root
+  async collectStock(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec): Promise<NativeCodexHostObservation> {
+    try {
+      return await this.withStockMetadataClient(context, spec, 'stock-compatibility', async ({ selected, hello, initialized, request }) =>
+        await this.collectLiveStock(context, selected, hello, initialized, request, true));
+    } catch (error) {
+      // preserve only safe stage distinctions
+      if (error instanceof NativeCodexHostEvidenceError || error instanceof NativeQuestionDiscoveryProblem) throw error;
+      const stage = error instanceof NativeStockMetadataError ? error.stage : 'context';
+      throw new NativeCodexHostEvidenceError(`host_evidence_stock_${stage}`);
+    }
+  }
+
+  // own one metadata-only stock wrapper until exact graceful retirement is proved
+  private async withStockMetadataClient<T>(
+    context: NativeQuestionLaunchContext,
+    spec: NativeStockOmxProcessSpec,
+    label: string,
+    operation: (session: Readonly<{
+      selected: NativeStockOmxProcessSpec;
+      process: NativeCodexProcessInspection;
+      hello: HolderHello;
+      initialized: unknown;
+      request: (method: string, params?: unknown) => Promise<unknown>;
+    }>) => Promise<T>,
+  ): Promise<T> {
+    let holder: HolderRef | undefined;
+    let client: NativeCodexMetadataClient | undefined;
+    let endpoint: StockOmxHolderEndpoint | undefined;
+    let retirementIdentity: StockOmxForkCreatorIdentity | undefined;
+    let stage = 'context';
+    try {
+      const selected = this.stockSpecFor(context, spec);
+      stage = 'explicit_environment';
+      // metadata for contained launches uses the same explicit nonsecret environment rather than ambient shell settings
+      const environment = this.stockContainedEnvironment
+        ? stockOmxExecutionEnvironment(materializeStockOmxEnvironment(selected.env, selected.env.HOME || await resolveLaunchUserHome(), globalThis.process.env.RAC_HOST_PATH))
+        : undefined;
+      stage = 'holder_launch';
+      holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `${label}-${randomUUID()}`, {
+        kind: 'omx', program: selected.program,
+        // the outer env process discards ambient variables before the exact reviewed stock argv executes
+        args: environment === undefined ? selected.args : ['-i', ...Object.entries(environment).sort(([left], [right]) => left.localeCompare(right)).map(([name, value]) => `${name}=${value}`), selected.program, ...selected.args],
+        env: environment ?? selected.env,
+        diagnostic: true, stockOmxHolder: { stateRoot: selected.stockOmx.stateRoot },
+      });
+      // only a live disposable wrapper may supply probe metadata
+      if (holder?.host !== true || holder.nativeOmx !== undefined || holder.stockOmx !== undefined || holder.stockOmxHolder === undefined || !await this.windows.holderRunning(holder)) throw new Error('native stock OMX metadata holder unavailable');
+      endpoint = decodeStockOmxHolderEndpoint(holder.stockOmxHolder);
+      if (endpoint.stateRoot !== selected.stockOmx.stateRoot || dirname(endpoint.socket) !== dirname(holder.socket) || endpoint.socket === holder.socket) throw new Error('native stock OMX metadata holder unavailable');
+      stage = 'holder_connect';
+      const connected = await this.connect(holder.socket);
+      // process evidence requires the holder's stable child birth
+      if (connected === undefined) throw new Error('native stock OMX holder connection unavailable');
+      stage = 'holder_child_birth';
+      if (connected.hello.startTime === undefined) throw new Error('native stock OMX holder identity unavailable');
+      stage = 'process_identity';
+      const process = await this.inspectStockOmxChild(connected.hello, selected.stockOmx);
+      stage = 'prelaunch_baseline';
+      const baseline = await this.captureStockBaseline(context, selected, connected.hello, process);
+      retirementIdentity = stockRetirementIdentity(baseline);
+      client = this.createClient(connected.channel);
+      stage = 'initialize';
+      const initialized = await diagnostic(client.request('initialize', { clientInfo: { name: 'remote-agent-console', title: 'Remote Agent Console', version: '1.0.0' }, capabilities: { experimentalApi: true, requestAttestation: false } }), this.timeoutMs);
+      client.notify('initialized');
+      // a profile change after inspection cannot authorize metadata or writes
+      if (isObject(initialized) && typeof initialized.codexHome === 'string' && initialized.codexHome !== process.codexHome) throw new NativeHookTrustError('hook_trust_profile_changed', 409);
+      this.stockInitializeBaseline = initializeProtocolFields(initialized);
+      return await operation({ selected, process, hello: connected.hello, initialized, request: (method, params) => client!.request(method, params) });
+    } catch (error) {
+      // preserve typed application errors and attach only a fixed stage otherwise
+      if (error instanceof NativeCodexHostEvidenceError || error instanceof NativeQuestionDiscoveryProblem || error instanceof NativeHookTrustError || error instanceof NativeStockMetadataError) throw error;
+      // preserve a bounded host helper exit code for disposable diagnosis
+      throw new NativeStockMetadataError(error instanceof NativeCodexHostInspectionError ? `${stage}_${error.reason}` : stage);
+    } finally {
+      // protocol closure never substitutes for exact wrapper retirement proof
+      try { client?.close(); } catch { /* continue exact holder retirement */ }
+      if (holder !== undefined && endpoint !== undefined && retirementIdentity !== undefined) {
+        const retirement = await this.retireStockCreator(endpoint, retirementIdentity).catch(() => undefined);
+        // a missing EOF receipt leaves the pane intact for bounded diagnosis
+        if (retirement === undefined) throw new NativeStockMetadataError('retirement');
+        try {
+          await this.windows.closeHolder(holder);
+        } catch {
+          throw new NativeStockMetadataError('pane_cleanup');
+        }
+      }
+    }
+  }
+
+  // freeze the metadata-only wrapper and child before any native initialization request
+  private async captureStockBaseline(
+    context: NativeQuestionLaunchContext,
+    spec: NativeStockOmxProcessSpec,
+    hello: Pick<HolderHello, 'pid' | 'startTime'>,
+    process: NativeCodexProcessInspection,
+  ): Promise<StockOmxOwnerHostBaseline> {
+    const stock = process.stockOmx;
+    // host capture may only follow the exact wrapper and child already proved by inspection
+    if (stock === undefined || hello.startTime === undefined || stock.root !== spec.stockOmx.omxRoot
+        || stock.wrapperPid !== hello.pid || stock.wrapperStartTime !== hello.startTime
+        || process.runtime.pid <= 1 || !/^\d+$/u.test(process.runtime.startTime)) {
+      throw new Error('native stock OMX preLaunch identity unavailable');
+    }
+    const scope: StockOmxHostCaptureScope = {
+      stateRoot: spec.stockOmx.stateRoot, workspace: context.cwd,
+      wrapperPid: stock.wrapperPid, wrapperStartTime: stock.wrapperStartTime,
+      childPid: process.runtime.pid, childStartTime: process.runtime.startTime,
+    };
+    const baseline = await (this.stockCapture ?? new StockOmxHostCapture()).baseline(scope);
+    // an injected or host-returned baseline cannot redirect the cleanup identity
+    if (baseline.stateRoot !== scope.stateRoot || baseline.workspace !== scope.workspace
+        || baseline.wrapper.pid !== scope.wrapperPid || baseline.wrapper.startTime !== scope.wrapperStartTime
+        || baseline.child.pid !== scope.childPid || baseline.child.startTime !== scope.childStartTime) {
+      throw new Error('native stock OMX preLaunch baseline changed');
+    }
+    return baseline;
+  }
+
+  // inspect current hook metadata through a disposable verified same-profile app-server
+  async hookTrustSnapshot(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeHookTrustSnapshot> {
+    return await this.withHookTrustClient(kind, context, async (process, request) => await this.readHookTrust(context, process, request));
+  }
+
+  // re-read exact metadata, consume current controller authority and write only selected hashes
+  async trustReviewedHooks(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
+    return await this.withHookTrustClient(kind, context, async (process, request) => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize));
+  }
+
+  // inspect stock OMX hooks through the same isolated wrapper lifetime as compatibility discovery
+  async stockHookTrustSnapshot(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec): Promise<NativeHookTrustSnapshot> {
+    try {
+      return await this.withStockMetadataClient(context, spec, 'stock-hook-review', async ({ process, request }) => await this.readHookTrust(context, process, request));
+    } catch (error) {
+      // retain reviewed hook failures and collapse wrapper details
+      if (error instanceof NativeHookTrustError) throw error;
+      // a fixed lifecycle stage is useful to distinguish unavailable stock metadata gates
+      const diagnosticStage = error instanceof NativeStockMetadataError ? error.stage : error instanceof NativeCodexHostEvidenceError ? error.reason : 'metadata_unavailable';
+      console.warn(`[native stock OMX hook review] ${diagnosticStage}`);
+      throw new NativeHookTrustError('hook_trust_unavailable', 503);
+    }
+  }
+
+  // apply one reviewed stock OMX hook selection through a freshly proved wrapper
+  async trustReviewedStockHooks(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
+    try {
+      return await this.withStockMetadataClient(context, spec, 'stock-hook-commit', async ({ process, request }) => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize));
+    } catch (error) {
+      // retain authorization and write ambiguity while collapsing wrapper details
+      if (error instanceof NativeHookTrustError) throw error;
+      throw new NativeHookTrustError('hook_trust_unavailable', 503);
+    }
+  }
+
+  // parse one current native hook inventory against the inspected profile
+  private async readHookTrust(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>): Promise<NativeHookTrustSnapshot> {
+    return hookTrustSnapshot(await diagnostic(request('hooks/list', { cwds: [context.cwd] }), this.timeoutMs), context.cwd, process);
+  }
+
+  // preserve exact reread, controller fencing, write acknowledgement and readback semantics
+  private async writeReviewedHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
+    const current = await this.readHookTrust(context, process, request);
+    // any executable, profile, hash, handler or unselected-row drift invalidates the review
+    if (!sameHookTrustSnapshot(current, reviewed)) {
+      console.warn(`[native hook trust commit] ${hookTrustSnapshotMismatch(current, reviewed)}`);
+      throw new NativeHookTrustError('hook_trust_stale_review', 409);
+    }
+    const selected = new Set(selectedKeys);
+    // selection must be exact, unique and independently trustable at the write boundary
+    if (selected.size !== selectedKeys.length || selected.size < 1 || selected.size > current.hooks.length || [...selected].some(key => !current.hooks.some(hook => hook.key === key && nativeTrustable(hook)))) throw new NativeHookTrustError('hook_trust_invalid_selection', 400);
+    const value = Object.fromEntries(current.hooks.filter(hook => selected.has(hook.key)).map(hook => [hook.key, { trusted_hash: hook.currentHash }]));
+    // fence browser takeover/logout synchronously immediately before the exact RPC dispatch
+    if (!authorize()) throw new NativeHookTrustError('hook_trust_authorization_lost', 409);
+    let written: unknown;
+    try {
+      written = await diagnostic(request('config/batchWrite', { edits: [{ keyPath: 'hooks.state', value, mergeStrategy: 'upsert' }], reloadUserConfig: true }), this.timeoutMs);
+    } catch {
+      // an attempted write with no authoritative response is ambiguous and must never be retried
+      throw new NativeHookTrustError('hook_trust_write_unverified', 503);
+    }
+    // require the native write acknowledgement before reading the effective state back
+    if (!isObject(written) || written.status !== 'ok' || typeof written.version !== 'string' || written.filePath !== join(process.codexHome, 'config.toml')) throw new NativeHookTrustError('hook_trust_write_unverified', 503);
+    let after: NativeHookTrustSnapshot;
+    try {
+      after = await this.readHookTrust(context, process, request);
+    } catch {
+      // failed post-write discovery cannot distinguish success from an unchanged profile
+      throw new NativeHookTrustError('hook_trust_write_unverified', 503);
+    }
+    const expected = Object.freeze({ ...current, hooks: current.hooks.map(hook => selected.has(hook.key) ? Object.freeze({ ...hook, trustStatus: 'trusted' }) : hook) });
+    // readback must prove exactly the selected hashes became trusted and nothing else changed
+    if (!sameHookTrustSnapshot(after, expected)) throw new NativeHookTrustError('hook_trust_write_unverified', 503);
+    return after;
+  }
+
+  // own the entire disposable holder lifetime for one review or commit operation
+  private async withHookTrustClient<T>(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, operation: (process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<T>): Promise<T> {
+    let holder: HolderRef | undefined;
+    let client: NativeCodexMetadataClient | undefined;
     try {
       const spec = this.specFor(kind, context);
-      const process = await this.inspectChild(hello);
+      holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `hook-review-${randomUUID()}`, { kind, program: spec.program, args: spec.args, env: spec.env, diagnostic: true });
+      // only a live disposable holder may expose the selected profile
+      if (holder === undefined || !await this.windows.holderRunning(holder)) throw new NativeHookTrustError('hook_trust_unavailable', 503);
+      const connected = await this.connect(holder.socket);
+      // bind every RPC to a stable inspected holder child
+      if (connected === undefined || connected.hello.startTime === undefined) throw new NativeHookTrustError('hook_trust_unavailable', 503);
+      const process = await this.inspectChild(connected.hello);
+      // an explicitly selected profile must match the inspected process environment exactly
+      if (spec.env.CODEX_HOME !== undefined && spec.env.CODEX_HOME !== process.codexHome) throw new NativeHookTrustError('hook_trust_profile_changed', 409);
+      client = this.createClient(connected.channel);
+      const initialized = await diagnostic(client.request('initialize', { clientInfo: { name: 'remote-agent-console', title: 'Remote Agent Console', version: '1.0.0' }, capabilities: { experimentalApi: true, requestAttestation: false } }), this.timeoutMs);
+      client.notify('initialized');
+      // an app-server reporting a different profile cannot review or mutate this inspected child
+      if (isObject(initialized) && typeof initialized.codexHome === 'string' && initialized.codexHome !== process.codexHome) throw new NativeHookTrustError('hook_trust_profile_changed', 409);
+      return await operation(process, (method, params) => client!.request(method, params));
+    } catch (error) {
+      // retain only reviewed content-free hook errors at this boundary
+      if (error instanceof NativeHookTrustError) throw error;
+      throw new NativeHookTrustError('hook_trust_unavailable', 503);
+    } finally {
+      client?.close();
+      // remove only the disposable metadata holder used by this operation
+      if (holder !== undefined) await this.windows.closeHolder(holder).catch(() => undefined);
+    }
+  }
+
+  // reproduce the manifest on the actual already-initialized child before any user turn
+  async collectLive(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>): Promise<NativeCodexHostObservation> {
+    return await this.collectLiveResolved(kind, context, async () => ({ spec: this.specFor(kind, context), process: await this.inspectChild(hello) }), initialized, request);
+  }
+
+  // reproduce the stock OMX manifest on an actual already-initialized wrapper child
+  async collectLiveStock(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>, metadataBaseline = false): Promise<NativeCodexHostObservation> {
+    return await this.collectLiveResolved('omx', context, async () => {
+      const selected = this.stockSpecFor(context, spec);
+      return { spec: selected, manifestSpec: nativeStockOmxCompatibilitySpec(selected), process: await this.inspectStockOmxChild(hello, selected.stockOmx) };
+    }, initialized, request, metadataBaseline);
+  }
+
+  // share one metadata projection after the selected process topology is proven
+  private async collectLiveResolved(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, resolve: () => Promise<Readonly<{ spec: NativeCodexProcessSpec; process: NativeCodexProcessInspection; manifestSpec?: NativeCodexProcessSpec }>>, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>, metadataBaseline = false): Promise<NativeCodexHostObservation> {
+    let stage = 'process_identity';
+    try {
+      const { spec, process, manifestSpec = spec } = await resolve();
       stage = 'features';
       const features = await diagnostic(request('experimentalFeature/list', {}), this.timeoutMs);
+      const mandatoryFeature = mandatoryFeatureProjection(features);
       // a metadata-only admission still requires the actual native input feature
-      if (!isObject(features) || !Array.isArray(features.data) || !features.data.some(feature => isObject(feature) && feature.name === 'default_mode_request_user_input' && feature.enabled === true)) throw new Error('native question feature unavailable');
-      stage = 'hooks';
-      const hooks = await diagnostic(request('hooks/list', { cwds: [context.cwd] }), this.timeoutMs);
-      stage = 'skills';
-      const skills = await diagnostic(request('skills/list', { cwds: [context.cwd], forceReload: true }), this.timeoutMs);
+      if (mandatoryFeature === undefined) throw new Error('native question feature unavailable');
+      let hooks: unknown = { data: [] };
+      let skills: unknown = { data: [] };
+      // only OMX admission depends on selected trusted hook and skill metadata
+      if (kind === 'omx') {
+        stage = 'hooks';
+        hooks = await diagnostic(request('hooks/list', { cwds: [context.cwd] }), this.timeoutMs);
+        stage = 'skills';
+        skills = await diagnostic(request('skills/list', { cwds: [context.cwd], forceReload: true }), this.timeoutMs);
+      }
       stage = 'config';
       const config = await diagnostic(request('config/read', { cwd: context.cwd, includeLayers: true }), this.timeoutMs);
       // distinguish account switches without hashing rotating credentials
@@ -421,13 +1278,15 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       const selected = kind === 'omx' ? selectedOmx(hooks, skills) : undefined;
       if (kind === 'omx' && selected === undefined) throw new Error('native OMX metadata unavailable');
       const paths = contextPaths(process.home, process.codexHome, context.cwd);
-      const required = [this.runtime.holder, ...(selected?.hookPaths ?? []), ...(selected?.skillPaths ?? [])];
+      const instructions = stockSessionInstructionsPath(config, process.stockOmx?.root);
+      // capture generated executable guidance independently before removing only its launch coordinate
+      const required = [this.runtime.holder, ...(selected?.hookPaths ?? []), ...(selected?.skillPaths ?? []), ...(instructions === undefined ? [] : [instructions])];
       stage = 'host_artifacts';
       const artifacts = await this.inspector.inspectArtifacts(required, paths.optional, selected?.roots ?? []);
       stage = 'module_artifacts';
       const modules = await this.moduleEvidence();
       stage = 'observation';
-      return this.observation(kind, context, spec, process, initialized, features, hooks, config, account, artifacts, paths, modules, version, selected);
+      return this.observation(kind, context, manifestSpec, process, initialized, mandatoryFeature, config, account, artifacts, paths, modules, version, selected, metadataBaseline);
     } catch (error) {
       // collapse every private protocol, process and filesystem failure
       if (error instanceof NativeQuestionDiscoveryProblem) throw error;
@@ -438,8 +1297,14 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
 
   // compile and compare the exact selected launch context, including security policy
   private specFor(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): ReturnType<typeof nativeCodexProcessSpec> {
-    const spec = nativeCodexProcessSpec(this.configs, kind, { ...(context.model === undefined ? {} : { model: { model: context.model, ...(context.reasoningEffort === undefined ? {} : { effort: context.reasoningEffort }) } }), ...(context.security === undefined ? {} : { security: context.security }) });
+    const spec = nativeCodexProcessSpec(this.configs, kind, { ...(context.model === undefined ? {} : { model: { model: context.model, ...(context.reasoningEffort === undefined ? {} : { effort: context.reasoningEffort }) } }), ...(context.security === undefined ? {} : { security: context.security }), ...(context.responseOrigin === undefined ? {} : { responseOrigin: context.responseOrigin }) });
     if (canonical(nativeCodexLaunchContext(context.cwd, spec, context.security)) !== canonical(context)) throw new Error('native Codex launch context changed');
+    return spec;
+  }
+
+  // bind a stock process spec to its exact isolated launch context without changing shared context shape
+  private stockSpecFor(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec): NativeStockOmxProcessSpec {
+    if (canonical(nativeStockOmxLaunchContext(context.cwd, spec, context.security)) !== canonical(context)) throw new Error('native stock OMX launch context changed');
     return spec;
   }
 
@@ -472,31 +1337,52 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   private observation(
     kind: NativeQuestionKind,
     context: NativeQuestionLaunchContext,
-    spec: ReturnType<typeof nativeCodexProcessSpec>,
+    spec: NativeCodexProcessSpec,
     process: NativeCodexProcessInspection,
     initialized: unknown,
-    features: unknown,
-    hooks: unknown,
+    mandatoryFeature: NonNullable<ReturnType<typeof mandatoryFeatureProjection>>,
     config: unknown,
     account: unknown,
     artifacts: NativeCodexArtifactInspection,
     paths: ReturnType<typeof contextPaths>,
     modules: Record<string, NativeManifestEvidencePart>,
     version: string,
-    selected: SelectedOmx | undefined
+    selected: SelectedOmx | undefined,
+    metadataBaseline = false
   ): NativeCodexHostObservation {
     const holder = artifacts.files.find(item => item.path === this.runtime.holder);
     if (holder === undefined) throw new Error('native holder evidence unavailable');
+    const instructions = stockSessionInstructionsPath(config, process.stockOmx?.root);
+    const instructionArtifact = instructions === undefined ? undefined : artifacts.files.find(item => item.path === instructions);
+    const configEvidence = stableConfigEvidence(config, process.stockOmx?.root, instructionArtifact);
+    // diagnostic comparisons are advisory and never change the admitted manifest
+    if (kind === 'omx') {
+      try {
+        const key = createHash('sha256').update(canonical(context)).digest('hex');
+        const observed = stockConfigDiagnostics(configEvidence, configEvidence !== config);
+        // retain only a bounded same-context metadata summary, never raw configuration
+        if (metadataBaseline) {
+          this.stockConfigDiagnosticBaselines.delete(key);
+          this.stockConfigDiagnosticBaselines.set(key, observed);
+          if (this.stockConfigDiagnosticBaselines.size > 32) this.stockConfigDiagnosticBaselines.delete(this.stockConfigDiagnosticBaselines.keys().next().value!);
+        } else {
+          const baseline = this.stockConfigDiagnosticBaselines.get(key);
+          const changed = baseline === undefined ? [] : Object.keys(observed).filter(category => observed[category] !== baseline[category]);
+          // report only fixed category names; concurrent metadata remains diagnostic only
+          if (changed.length > 0) console.warn(`[native stock OMX config] ${changed.join(',')}`);
+        }
+      } catch { /* diagnostic failure must not change launch admission */ }
+    }
     const dependency = {} as Record<Exclude<NativeQuestionDependencyDimension, 'hostExecutableContent' | 'hostExecutableEntrypoint'>, NativeManifestEvidencePart[]>;
-    dependency.appServerProtocol = [metadataPart('initialize-protocol', initialized), modules['transports/codex.js']!];
-    dependency.appServerSchema = [metadataPart('config-schema', config), metadataPart('feature-schema', features), modules['transports/codex.js']!];
+    dependency.appServerProtocol = [metadataPart('initialize-protocol', process.stockOmx === undefined ? initialized : stableInitializeProtocol(initialized)), modules['transports/codex.js']!];
+    dependency.appServerSchema = [metadataPart('config-schema', configEvidence), metadataPart('mandatory-feature-schema', mandatoryFeature), modules['transports/codex.js']!];
     // unrelated skill enumeration is not part of the native question protocol; only the maintained OMX skill is
-    dependency.effectiveFeatureSurface = [metadataPart('features', features), metadataPart('hooks', hooks), metadataPart('native-question-skill', selected?.skills ?? [])];
+    dependency.effectiveFeatureSurface = [metadataPart('mandatory-projection', mandatoryFeature), metadataPart('selected-omx-hooks', selected?.hooks ?? []), metadataPart('selected-omx-skill', selected?.skills ?? [])];
     dependency.holderProtocol = [...artifactParts('host-holder', holder), modules['transports/holder.js']!, modules['transports/structured.js']!];
-    dependency.structuredClient = [modules['transports/codex.js']!, modules['transports/codex-agent.js']!, modules['transports/structured.js']!, modules['transports/structured-agents.js']!, modules['adapters/codex-structured.js']!];
+    dependency.structuredClient = [modules['transports/codex.js']!, modules['transports/codex-agent.js']!, modules['transports/stock-omx-observation.js']!, modules['transports/structured.js']!, modules['transports/structured-agents.js']!, modules['adapters/codex-structured.js']!];
     dependency.requestIdentity = [modules['transports/codex.js']!, modules['transports/native-answer-binding.js']!];
     dependency.answerJournal = [modules['transports/native-answer-journal.js']!, modules['transports/native-answer-binding.js']!];
-    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!];
+    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, ...(process.stockOmx === undefined ? [] : hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram))];
     dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/codex-preflight.js']!];
     dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, ...artifactParts('host-holder', holder)];
     dependency.childEnvironmentSanitizationPolicy = [metadataPart('detached-environment-names', nativeCodexDetachedVariables), modules['adapters/native-codex-launch.js']!, { label: 'outside-tmux-proof', value: process.outsideTmux ? 'true' : 'false' }];
@@ -511,9 +1397,9 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     manifestContext.home = [{ label: 'effective-home', value: process.home }];
     manifestContext.codexHome = [{ label: 'effective-codex-home', value: process.codexHome }];
     manifestContext.profile = [{ label: 'launch-profile', value: context.profile ?? 'native-default' }, metadataPart('process-spec', spec)];
-    manifestContext.configLayers = [metadataPart('effective-config-layers', config)];
+    manifestContext.configLayers = [metadataPart('effective-config-layers', configEvidence)];
     manifestContext.cwd = [{ label: 'effective-cwd', value: context.cwd }];
-    manifestContext.projectTrust = [metadataPart('effective-project-trust', config)];
+    manifestContext.projectTrust = [metadataPart('effective-project-trust', configEvidence)];
     manifestContext.repoLocalConfig = this.hostParts('repo-config', paths.repositoryConfig, artifacts);
     manifestContext.instructions = this.hostParts('instructions', paths.instructions, artifacts);
     manifestContext.interactionMode = [{ label: 'interaction-mode', value: context.interactionMode }];

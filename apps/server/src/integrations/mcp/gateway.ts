@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { MaintenanceGate } from '../../maintenance/gate.js';
 import type { IntegrationConfig } from '../../config/schema.js';
 import type { OrchestrationResult, OrchestrationService } from '../../orchestration/index.js';
 import type { IntegrationAuditService } from '../audit/service.js';
@@ -16,7 +17,7 @@ export type IntegrationToolActivity = {
   start: (event: { correlationId: string; tool: string; leaseKey: string }) => Promise<string | undefined>;
   finish: (handle: string, event: { correlationId: string; tool: string; outcome: IntegrationToolActivityOutcome }) => Promise<void>;
 };
-export type IntegrationGatewayOptions = { config: IntegrationConfig; tools?: McpToolCells; agentsEnabled?: boolean; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
+export type IntegrationGatewayOptions = { maintenance?: MaintenanceGate; config: IntegrationConfig; tools?: McpToolCells; agentsEnabled?: boolean; instanceId: string; orchestration: OrchestrationService; policy: IntegrationPolicyService; audit: Pick<IntegrationAuditService, 'record'>; control: IntegrationControlService; activity?: IntegrationToolActivity; developerTools?: () => readonly DeveloperTool[]; forward?: (instanceId: string, principal: IntegrationPrincipal, name: string, args: Record<string, unknown>, context: FederationForwardContext) => Promise<ToolCallResult | undefined> };
 type MutationArguments = Record<string, unknown> & { request_id: string };
 
 // route all transports through one policy boundary
@@ -41,11 +42,21 @@ export class IntegrationGateway {
     return [...definitions.values()];
   }
 
-  // validate, authorize, execute, and audit one tool call
+  // the exact server-owned tool definition separates read-only and mutating admission
   async call(principal: IntegrationPrincipal, name: string, rawArguments: unknown): Promise<ToolCallResult> {
+    const definition = this.definitions(principal).find(tool => tool.name === name);
+    const effect = async () => await this.callAdmitted(principal, name, rawArguments, definition);
+    const maintenance = this.options.maintenance;
+    // read and unknown calls keep their original checks; no alternate mutation dispatch exists
+    if (maintenance === undefined || definition === undefined || definition.risk === 'read') return await effect();
+    const admitted = await maintenance.withAdmission(effect);
+    return admitted.ok ? admitted.value : errorResult('maintenance_in_progress', 'New tool mutations are unavailable during maintenance.', randomBytes(12).toString('base64url'), true);
+  }
+
+  // validate, authorize, execute, and audit one tool call under its actual owner lease
+  private async callAdmitted(principal: IntegrationPrincipal, name: string, rawArguments: unknown, definition: IntegrationTool | undefined): Promise<ToolCallResult> {
     const started = Date.now();
     const correlationId = randomBytes(12).toString('base64url');
-    const definition = this.definitions(principal).find(tool => tool.name === name);
     const rawRecord = rawArguments !== null && typeof rawArguments === 'object' && !Array.isArray(rawArguments) ? { ...(rawArguments as Record<string, unknown>) } : undefined;
     const instanceId = rawRecord?.instance_id;
     // validate local tool arguments separately

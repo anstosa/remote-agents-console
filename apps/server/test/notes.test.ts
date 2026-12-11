@@ -5,9 +5,9 @@ import { describe, expect, it } from 'vitest';
 import { WorktreeNoteService, type WorktreeNote, type WorktreeNoteDeletion } from '../src/notes/service.js';
 
 // narrow successful deletions for restoration fixtures
-function requireDeletion(deletion: WorktreeNoteDeletion | 'locked' | undefined): WorktreeNoteDeletion {
+function requireDeletion(deletion: WorktreeNoteDeletion | 'locked' | 'schedule-running' | undefined): WorktreeNoteDeletion {
   // fail before reading a token from a refused deletion
-  if (deletion === undefined || deletion === 'locked') throw new Error('expected note deletion');
+  if (deletion === undefined || deletion === 'locked' || deletion === 'schedule-running') throw new Error('expected note deletion');
   return deletion;
 }
 
@@ -224,6 +224,25 @@ describe('worktree notes', () => {
       await service.setSchedule('cora', note!.id, daily);
       await service.deleteWithUndo('cora', note!.id);
       await expect(service.list('cora')).resolves.toEqual([]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  it.each(['running', 'needs-input'] as const)('preserves a managed %s Run across schedule and note mutations', async status => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-active-schedule-notes-'));
+    const file = join(directory, 'notes.json');
+    try {
+      const service = new WorktreeNoteService(file);
+      const note = await service.create('cora', 'Awaiting operator');
+      const daily = { cron: '0 9 * * *', kind: 'codex', target: { worktreeId: 'wt-main' }, enabled: true, updatedAt: '2026-09-06T09:00:00-07:00' } as const;
+      await service.setSchedule('cora', note!.id, daily);
+      const active = { at: '2026-09-06T16:00:00.000Z', status, agentId: 'agent-1', startedAt: '2026-09-06T16:00:01.000Z', sawWorking: true } as const;
+      await service.recordLastRun('cora', note!.id, active);
+
+      const paused = { ...daily, enabled: false, updatedAt: '2026-09-06T10:00:00-07:00' } as const;
+      await expect(service.setSchedule('cora', note!.id, paused)).resolves.toBeUndefined();
+      await expect(service.removeSchedule('cora', note!.id)).resolves.toBeUndefined();
+      await expect(service.deleteWithUndo('cora', note!.id)).resolves.toBe('schedule-running');
+      await expect(new WorktreeNoteService(file).resolve('cora', note!.id)).resolves.toMatchObject({ note: { schedule: { enabled: true, lastRun: active } } });
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 

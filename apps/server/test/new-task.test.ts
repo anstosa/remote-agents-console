@@ -1,10 +1,12 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NewTaskService } from '../src/new-task/service.js';
+import { NewTaskOperationStore } from '../src/new-task/store.js';
 import { testConfig, testWorktree } from './helpers/config.js';
 
 const worktree = testWorktree({ id: 'proj:/worktrees/cora', projectId: 'proj', label: 'Cora', path: '/worktrees/cora', hostPath: '/home/ubuntu/cora', pinned: false, newTask: 'detach && new {taskId}' });
@@ -175,5 +177,71 @@ describe('new task', () => {
 
     await expect(service.available(agent.id)).resolves.toEqual({ enabled: true });
     await expect(service.start(agent.id)).resolves.toBe(true);
+  });
+
+  // preserve the tagged task window while retrying only an exact failed holder close
+  it('recovers a structured partial close without starting a duplicate task', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-new-task-operation-'));
+    homes.push(root);
+    const operationFile = join(root, 'operations.json');
+    const structuredAgent = { ...agent, transport: 'structured', panel: 'structured', pane: undefined, kind: 'codex', attention: 'finished', placeId: worktree.id, structured: { lifecycle: 'live', revision: 1, switchable: false } } as never;
+    const identity = { agent: structuredAgent, processGeneration: 7, holder: { pid: 4321, startTime: '98765', pane: '%4', socket: '/tmp/holder.sock' } };
+    let current: typeof identity | undefined = identity;
+    let closeSucceeds = false;
+    const closes: Array<{ id: string; options: unknown }> = [];
+    const structured = {
+      agent: async () => current?.agent,
+      workspaceIdentity: async () => current,
+      close: async (id: string, options: unknown) => {
+        closes.push({ id, options });
+        if (!closeSucceeds) return false;
+        current = undefined;
+        return true;
+      }
+    };
+    const taskWindow = { pane: '%9', socket, session: '$1', cwd: worktree.hostPath!, placeId: worktree.id, operationId: '', taskFingerprint: '' };
+    const opened: string[] = [];
+    let durableWindow: typeof taskWindow | undefined;
+    const windows = {
+      findNewTaskWindow: async () => durableWindow === undefined ? { status: 'absent' as const } : { status: 'found' as const, window: durableWindow },
+      openNewTaskWindow: async (_worktree: unknown, operationId: string, fingerprint: string, task: string) => {
+        opened.push(task);
+        durableWindow = { ...taskWindow, operationId, taskFingerprint: fingerprint };
+        return durableWindow;
+      },
+      verifyNewTaskWindow: async () => true
+    };
+    const discovery = { target: async () => undefined, worktreesNow: () => [worktree] };
+    const first = new NewTaskService(config, discovery as never, {} as never, cleanCommand, { structured: structured as never, windows: windows as never, operations: new NewTaskOperationStore(operationFile) });
+
+    const partial = await first.startDetailed(agent.id);
+    expect(partial).toMatchObject({ status: 'task_started_original_close_failed', original: { agentId: agent.id }, task: { pane: '%9' }, reason: 'original_close_failed' });
+    expect(opened).toHaveLength(1);
+    expect(closes).toEqual([{ id: agent.id, options: { expectedGeneration: 7, requireIdle: true } }]);
+
+    closeSucceeds = true;
+    const second = new NewTaskService(config, discovery as never, {} as never, cleanCommand, { structured: structured as never, windows: windows as never, operations: new NewTaskOperationStore(operationFile) });
+    const completed = await second.startDetailed(agent.id, partial.status === 'task_started_original_close_failed' ? partial.operationId : undefined);
+    expect(completed).toMatchObject({ status: 'task_started', operationId: partial.status === 'task_started_original_close_failed' ? partial.operationId : '' });
+    expect(opened).toHaveLength(1);
+    expect(closes).toHaveLength(2);
+  });
+
+  // refuse a changed holder generation before creating a task window
+  it('does not resume a prepared operation against a replacement structured holder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-new-task-generation-'));
+    homes.push(root);
+    const store = new NewTaskOperationStore(join(root, 'operations.json'));
+    const fingerprint = createHash('sha256').update(JSON.stringify([worktree.id, worktree.identity, worktree.newTask])).digest('hex');
+    const operation = await store.create({ operationId: 'operation-one', agentId: agent.id, processGeneration: 4, holderPid: 100, holderStartTime: '200', placeId: worktree.id, worktreeId: worktree.id, taskFingerprint: fingerprint, taskId: 'task-id-1' });
+    const replacement = { agent: { ...agent, transport: 'structured', panel: 'structured', kind: 'codex', attention: 'finished', placeId: worktree.id }, processGeneration: 5, holder: { pid: 101, startTime: '201', pane: '%5', socket: '/tmp/other.sock' } };
+    const windows = { findNewTaskWindow: vi.fn(async () => ({ status: 'absent' as const })), openNewTaskWindow: vi.fn(), verifyNewTaskWindow: vi.fn() };
+    const structured = { agent: async () => replacement.agent, workspaceIdentity: async () => replacement, close: vi.fn() };
+    const discovery = { target: async () => undefined, worktreesNow: () => [worktree] };
+    const service = new NewTaskService(config, discovery as never, {} as never, cleanCommand, { structured: structured as never, windows: windows as never, operations: store });
+
+    await expect(service.startDetailed(agent.id, operation.operationId)).resolves.toEqual({ status: 'refused', reason: 'new_task_agent_changed', operationId: operation.operationId });
+    expect(windows.openNewTaskWindow).not.toHaveBeenCalled();
+    expect(structured.close).not.toHaveBeenCalled();
   });
 });

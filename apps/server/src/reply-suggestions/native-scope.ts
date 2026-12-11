@@ -639,6 +639,8 @@ export async function nativeReplyScope(kind: NativeKind, process: ProcessIdentit
   if (kind === 'codex') {
     // reject wrappers and another CLI kind
     if (!isCodexCommand(initial.comm, initial.argv)) return undefined;
+    // a structured route must come from the direct app-server, not an unrelated terminal
+    if (transport === 'structured' && (!initial.argv.includes('app-server') || argumentValue(initial.argv, '--listen') !== 'stdio://')) return undefined;
     // bind a reported conversation to the process's open rollout
     if (conversationId !== undefined && !await holdsConversation(procRoot, initial.pid, conversationId)) return undefined;
     return await resolvedScope('codex', initial, environment);

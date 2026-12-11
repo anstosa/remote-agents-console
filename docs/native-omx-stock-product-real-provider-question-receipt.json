@@ -1,0 +1,79 @@
+{
+  "activeBytes": 73141061,
+  "allocatedBytesAtReady": 11948032,
+  "allocatedBytesRemoved": 78626816,
+  "authentication": {
+    "accountType": "chatgpt",
+    "additionalThreadStartRequests": 0,
+    "additionalTurnStartRequests": 0,
+    "freshDeviceLogin": true,
+    "privateAuthFile": true,
+    "sameSelectedHolder": true
+  },
+  "blockedBrowserHousekeeping": {
+    "notification-dismiss": 5,
+    "push-receipts": 4,
+    "theme": 4
+  },
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:eaa5e5a6805633dabca1b13c69cfc19617fed4d3aa0aa7bcc98832d4286c6094"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "contained": true,
+  "egressEvidence": {
+    "authConnectAccepted": 4,
+    "authConnectDenied": 0,
+    "connectDeniedTotal": 21,
+    "connectionLimit": 8,
+    "maxObservedConnections": 3,
+    "modelConnectAccepted": 8,
+    "modelConnectDeniedAfterGate": 0,
+    "modelConnectRefusedBeforeGate": 7,
+    "otherConnectDenied": 14,
+    "ownerGateResult": "opened",
+    "schema": "rac-stock-omx-egress-evidence/v1",
+    "totalTransferBytes": 939476,
+    "transferLimitBytes": 67108864
+  },
+  "evidenceBytesRemoved": 53248,
+  "fixtureRemoved": true,
+  "gateReceiptSha256": "860c31bf187764a1a672ff0359e256ce84a444f06a0f720ed02ea96a724cb729",
+  "gracefulRacClose": true,
+  "kernelActiveCeilingBytes": 285212672,
+  "ownerReceiptSha256": "sha256:275a7b159e67730131baf6afd79f212c82a19d34fe8073bb31f07d23342ed80d",
+  "provider": "stock-omx",
+  "quarantineBytes": 0,
+  "question": {
+    "answerDigest": "e0c26952f779f3163e4218aaa28bfd8de51b5182484c50e77acb93367066fc79",
+    "explicitUiAnswer": true,
+    "genuineStop": true,
+    "genuineUserPromptSubmit": true,
+    "journalState": "resolved",
+    "nativeQuestionObserved": true,
+    "nativeTurnStatus": "completed",
+    "noDefaultChoice": true,
+    "operatorAnswers": 1,
+    "promptSha256": "15fba31c260c1160813a5f9bbb8ec3f6c89ec2cab3b09899814350c10bd883c2",
+    "renderedQuestion": true,
+    "requestIdSha256": "5feceb66ffc86f38d952786c6d696c79c2dbc239dd4e91b46729d73a27fb57e9",
+    "turnIdSha256": "5a2337990096db29d7b4062f955e2dadec2efb49321ece4269ff1b70896076f9"
+  },
+  "retainedRawBytes": 0,
+  "retirementDigest": "sha256:9feb568f98b1856c8d8592f7cb3d329e3eda57a8289b56033fac9cb83615c986",
+  "reviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "sampledTmpfsPeakBytes": 111431680,
+  "schema": "rac-stock-omx-product-real-provider/v1",
+  "sharedRootIdentitiesUnchanged": true,
+  "sharedRootIdentityCount": 12,
+  "status": "complete",
+  "trustDigest": "sha256:5812f41ea65abb5e80c3c2360aec7b8149ea997c9894b318588a98bfe04df477"
+}

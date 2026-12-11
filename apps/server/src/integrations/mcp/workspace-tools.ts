@@ -449,6 +449,8 @@ function registerNotes(ctx: RegistryContext): void {
     const at = await noteAt(deps, value.worktree_id as string, principal);
     const deletion = await deps.notes.deleteWithUndo(at.key, value.note_id as string);
     if (deletion === 'locked') throw failure('invalid_state', 'Note is locked');
+    // retain the exact managed holder and question
+    if (deletion === 'schedule-running') throw failure('invalid_state', 'Note schedule run is in progress');
     if (deletion === undefined) throw failure('not_found', 'Note unavailable');
     pruneNoteUndos((deps.now ?? Date.now)());
     noteUndos.set(deletion.undoToken, { owner: stableOwner(principal), worktreeId: value.worktree_id as string, expiresAt: (deps.now ?? Date.now)() + 60_000 });
@@ -1267,6 +1269,8 @@ function registerLegacyDavoNotes(ctx: RegistryContext): void {
     const at = await noteAt(deps, value.worktree_id as string, principal);
     const deleted = await deps.notes.deleteWithUndo(at.key, value.note_id as string);
     if (deleted === 'locked') throw failure('invalid_state', 'Note is locked');
+    // retain the exact managed holder and question
+    if (deleted === 'schedule-running') throw failure('invalid_state', 'Note schedule run is in progress');
     if (deleted === undefined) throw failure('not_found', 'Note unavailable');
     return { deleted: true };
   } });

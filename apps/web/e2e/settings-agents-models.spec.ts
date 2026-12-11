@@ -528,6 +528,26 @@ test('locks adapter card collapse during a pending save before remasking normall
   await expect(pi.getByLabel('Arg 1', { exact: true })).toHaveValue('--draft-value');
 });
 
+// disclose the fixed OMX sandbox state without editing configuration
+test('shows OMX sandbox off and disabled without affecting Pi sandbox settings', async ({ page }) => {
+  const { settings, saves, source } = await setupAgentModels(page, {
+    conductorEnabled: false,
+    adapters: { omx: {} }
+  });
+  const omx = settings.locator('details[data-settings-path="adapters.omx"]');
+  await omx.locator('summary').click();
+  const sandbox = omx.getByRole('switch', { name: 'Sandbox', exact: true });
+  await expect(sandbox).toBeVisible();
+  await expect(sandbox).not.toBeChecked();
+  await expect(sandbox).toBeDisabled();
+  await expect(omx).toContainText('OMX v1 tools run without filesystem confinement.');
+  await expect(omx).toContainText('Approvals and hook trust are separate.');
+  await expect(settings.getByRole('switch', { name: 'Pi sandbox policy overrides', exact: true })).toBeEnabled();
+  await expect(settings.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+  expect(source.value.adapters.omx).toEqual({});
+  expect(saves).toEqual([]);
+});
+
 // sandbox policy lists stay flat while argument ordering remains editable
 test('renders Pi sandbox policy as flat non-reorderable lists', async ({ page }) => {
   const { settings } = await setupAgentModels(page, {

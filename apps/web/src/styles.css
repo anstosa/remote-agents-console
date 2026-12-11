@@ -491,6 +491,22 @@ button.model-chip:hover, button.model-chip.active, .watches-chip:hover, .watches
 .transcript-exited-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 .transcript-exited-actions button { min-height: 2.25rem; }
 .agent-debug-dialog pre { padding: .8rem 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-mention-dialog > div { width: min(40rem, calc(100vw - 1rem)); max-height: min(42rem, calc(100dvh - 1rem)); }
+.workspace-mention-location { display: flex; align-items: center; gap: .6rem; padding: .7rem 1rem; border-bottom: 1px solid var(--surface-1); }
+.workspace-mention-location code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-mention-dialog ul { min-height: 8rem; margin: 0; padding: .35rem; list-style: none; overflow: auto; }
+.workspace-mention-dialog li button { display: grid; grid-template-columns: 1.1rem minmax(7rem, auto) minmax(0, 1fr); align-items: center; width: 100%; gap: .5rem; padding: .45rem .6rem; text-align: left; }
+.workspace-mention-dialog li button small { overflow: hidden; color: var(--subtext-1); text-overflow: ellipsis; white-space: nowrap; }
+.workspace-mention-dialog > div > p { padding: 1rem; }
+.workspace-mention-dialog footer { gap: 1rem; }
+.workspace-mention-dialog footer span { margin-right: auto; color: var(--subtext-1); font-size: .78rem; }
+.notes-presets { width: min(32rem, calc(100vw - 1rem)); padding: .7rem; }
+.notes-presets fieldset { display: grid; gap: .35rem; max-height: min(22rem, 45dvh); margin: .5rem 0; padding: .45rem; border: 0; overflow: auto; }
+.notes-presets fieldset label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: .55rem; align-items: start; padding: .45rem; border-radius: .35rem; }
+.notes-presets fieldset label:has(input:checked) { background: var(--surface-0); }
+.notes-presets fieldset label span { display: grid; min-width: 0; gap: .15rem; }
+.notes-presets fieldset label small { overflow: hidden; color: var(--subtext-1); text-overflow: ellipsis; white-space: nowrap; }
+.notes-presets-actions { display: flex; justify-content: flex-end; gap: .5rem; padding-top: .5rem; }
 .log-output.agent-panel::after { content: none; }
 .agent-panel .agent-panel-title { flex: 0 1 auto; min-width: 0; max-width: 28ch; overflow: hidden; padding: 0 .2rem; color: var(--text); font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
 /* the Agent switcher: the title as a button, with the Place's Agent count and an "another Agent
@@ -2699,10 +2715,13 @@ body:has(.dialog) > .toast-region { z-index: calc(var(--layer-dialog) + 1); }
 .launch-card-main > .launch-row:not(:disabled):hover { background: transparent; }
 .launch-agent-identity { display: flex; align-items: baseline; gap: .4rem; min-width: 0; overflow: hidden; white-space: nowrap; }
 .launch-agent-identity > strong { min-width: 0; color: var(--text); font-size: .82rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-/* leave the name beside its icon and span both columns with diagnostics */
+/* reserve a hook-control column only when that control is present */
 .launch-card-main > .launch-card-summary { display: grid !important; grid-template-columns: auto minmax(0, 1fr); row-gap: .12rem; }
+.launch-card-main > .launch-card-summary:has(.launch-hook-review) { grid-template-columns: auto minmax(0, 1fr) auto; }
 /* size the menu from its controls, not long diagnostic text */
 .launch-card-main .launch-agent-error { display: block; grid-column: 1 / -1; min-width: 0; contain: inline-size; color: var(--red); font: 600 .62rem var(--font-mono); white-space: normal; overflow-wrap: anywhere; }
+/* diagnostics end at the identity when a separate hook-review control is present */
+.launch-card-main > .launch-card-summary:has(.launch-hook-review) > .launch-agent-error { grid-column: 1 / 3; }
 /* size the chooser from its controls rather than incidental metadata text */
 .launch-card-controls { z-index: 2; display: grid; grid-template-columns: minmax(6rem, 1fr); grid-auto-flow: column; grid-auto-columns: max-content; box-sizing: border-box; width: 100%; min-width: 0; grid-column: 1; align-items: center; gap: .3rem; padding: 0 .35rem .28rem; }
 /* wrap only when the viewport cannot fit the standard controls on one line */
@@ -2718,7 +2737,9 @@ body:has(.dialog) > .toast-region { z-index: calc(var(--layer-dialog) + 1); }
 .launch-model-trigger .launch-chevron-icon { width: .72rem; }
 .launch-card-main :is(.launch-security-trigger, .launch-agent-accounts, .launch-agent-update) { width: var(--standard-control-size); min-width: var(--standard-control-size); flex: none; padding: 0; }
 .launch-security-trigger.dangerous { border-color: var(--red) !important; color: var(--red) !important; }
-.launch-security-icon, .launch-account-icon, .launch-update-icon { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.launch-security-icon, .launch-account-icon, .launch-update-icon, .launch-hooks-icon { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
+.launch-card-summary .launch-hook-review { display: inline-flex; min-width: 0; min-height: 1.2rem; align-items: center; gap: .25rem; padding: .05rem .3rem; border: 1px solid var(--surface-2); border-radius: calc(var(--control-radius) - .1rem); background: transparent; box-shadow: none; color: var(--subtext-0); font: 700 .62rem/1 var(--font-mono); }
+.launch-card-summary .launch-hook-review:hover { border-color: var(--lavender); background: var(--surface-0); color: var(--text); filter: none; }
 /* keep nested dismissal targets out of menu button hover styles */
 .launch-card-main .launch-card-backdrop { position: fixed; inset: 0; z-index: 4; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; cursor: default; }
 .launch-card-popover { position: fixed; top: calc(var(--standard-control-size) + .62rem); right: .35rem; z-index: 5; display: grid; grid-template-columns: minmax(0, 1fr); width: max-content; max-width: calc(100vw - 1rem); max-height: min(27rem, 70dvh, var(--flyout-available-height, 70dvh)); gap: .55rem; overflow-x: hidden; overflow-y: auto; padding: .65rem; border: 1px solid color-mix(in srgb, var(--lavender) 55%, var(--surface-2)); border-radius: var(--control-radius); background: var(--mantle); box-shadow: 0 .7rem 1.8rem #0008; }
@@ -3593,3 +3614,55 @@ a.github-list-row:hover, button.github-list-row:hover { background: var(--surfac
 .native-question-option small { display: block; opacity: 0.75; }
 .native-question-field > input { width: 100%; box-sizing: border-box; margin-top: 0.4rem; }
 .native-question-set > button { align-self: flex-end; }
+
+/* keep structured file references inline with transcript prose */
+.transcript-file-link { display: inline; border: 0; background: none; padding: 0; color: var(--lavender); font: inherit; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+
+/* mark browser-local modal editing without covering the draft's text */
+.composer-vim-indicator {
+  align-self: flex-start;
+  margin: 2px 4px;
+  padding: 2px 6px;
+  font-size: .72rem;
+  color: inherit;
+  border: 1px solid currentColor;
+  border-radius: 3px;
+  background: transparent;
+  opacity: .8;
+}
+
+/* optional transcript widgets remain a compact, non-modal browser control */
+.native-transcript-status-settings, .browser-title-settings, .syntax-theme-settings, .browser-pet-settings {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 6px 10px;
+}
+.native-transcript-status-settings label, .browser-title-settings label, .syntax-theme-settings label, .browser-pet-settings label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* a bounded original companion stays decorative and clear of transcript controls */
+.browser-pet { position: absolute; z-index: 1; right: 1rem; bottom: .7rem; width: 2.4rem; height: 2.4rem; pointer-events: none; filter: drop-shadow(0 .2rem .35rem color-mix(in srgb, var(--crust) 70%, transparent)); }
+.browser-pet-body { position: absolute; inset: .35rem; border: 2px solid var(--lavender); background: color-mix(in srgb, var(--mauve) 36%, var(--mantle)); }
+.browser-pet.cat .browser-pet-body { border-radius: 42% 42% 48% 48%; }
+.browser-pet.cat .browser-pet-body::before, .browser-pet.cat .browser-pet-body::after { content: ''; position: absolute; top: -.55rem; width: .7rem; height: .7rem; border: 2px solid var(--lavender); border-right: 0; border-bottom: 0; background: inherit; transform: rotate(45deg); }
+.browser-pet.cat .browser-pet-body::before { left: -.05rem; }
+.browser-pet.cat .browser-pet-body::after { right: -.05rem; }
+.browser-pet.orb .browser-pet-body { border-radius: 50%; box-shadow: inset .35rem .35rem 0 color-mix(in srgb, var(--blue) 40%, transparent), 0 0 .7rem color-mix(in srgb, var(--lavender) 55%, transparent); }
+
+/* native children remain a read-only browser with no input or selection mutation */
+.native-children-dialog > div { width: min(58rem, calc(100vw - 1rem)); height: min(40rem, calc(100dvh - 1rem)); }
+.native-children-body { display: grid; grid-template-columns: minmax(11rem, 15rem) minmax(0, 1fr); min-height: 0; overflow: hidden; }
+.native-children-body nav { display: flex; flex-direction: column; gap: .25rem; min-height: 0; padding: .5rem; overflow-y: auto; border-right: 1px solid var(--surface-1); }
+.native-children-body nav button { display: grid; gap: .2rem; justify-items: start; padding: .55rem; border: 1px solid transparent; background: transparent; color: var(--text); text-align: left; }
+.native-children-body nav button[aria-current='true'] { border-color: var(--lavender); background: color-mix(in srgb, var(--lavender) 12%, transparent); }
+.native-children-body nav small, .native-child-state { color: var(--subtext-0); }
+.native-children-body > section { min-width: 0; min-height: 0; padding: .75rem; overflow: auto; }
+.native-child-message { display: grid; gap: .3rem; margin: 0 0 .75rem; padding: .65rem; border-left: 2px solid var(--blue); background: color-mix(in srgb, var(--surface-0) 50%, transparent); }
+.native-child-message.assistant { border-left-color: var(--green); }
+.native-child-message pre { margin: 0; color: var(--text); font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 600px) { .native-children-body { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); } .native-children-body nav { flex-direction: row; border-right: 0; border-bottom: 1px solid var(--surface-1); overflow-x: auto; } }

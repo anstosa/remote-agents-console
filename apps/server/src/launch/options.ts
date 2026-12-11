@@ -14,7 +14,7 @@ import { hostCodexCatalogDeadlineMs, probeClaudeCatalog, probeCodexCatalog, prob
 import { inheritedHomeEnvironment } from '../places/launch-home.js';
 
 /** the server-resolved launch context used for catalog and restart defaults. */
-export type LaunchOptionsContext = { targetId?: string; cwd: string; hostCwd?: string; home?: string; currentKind?: AgentKind; currentModel?: ModelSetting; restart?: boolean };
+export type LaunchOptionsContext = { targetId?: string; cwd: string; hostCwd?: string; home?: string; responseOrigin?: string; currentKind?: AgentKind; currentModel?: ModelSetting; restart?: boolean };
 /** a bounded catalog result for one exact configured native context. */
 export type LaunchCatalogSnapshot = { models: LaunchCatalogModel[]; defaultModel?: ModelSetting; effortDefaults?: Record<string, string>; status: 'ready' | 'unavailable' | 'unsupported'; message?: string };
 
@@ -517,7 +517,7 @@ export class LaunchOptionsService {
   private key(kind: AgentKind, context: LaunchOptionsContext): string {
     const config = this.configs[kind];
     const native = kind === 'omx' || kind === 'claude' || kind === 'codex' && process.env.RAC_HOST_TMUX_DIR !== undefined ? createHash('sha256').update(JSON.stringify([config?.program, config?.args, config?.env, process.env.RAC_HOST_PATH, process.env.RAC_HOST_NODE_BIN, process.env.RAC_HOST_REPOSITORY, process.env.RAC_HOST_TMUX_DIR])).digest('hex') : '';
-    return `${kind}\u0000${context.cwd}\u0000${context.home ?? ''}\u0000${context.hostCwd ?? ''}\u0000${native}`;
+    return `${kind}\u0000${context.cwd}\u0000${context.home ?? ''}\u0000${context.hostCwd ?? ''}\u0000${context.responseOrigin ?? ''}\u0000${native}`;
   }
 
   // share exact host discovery between the catalog and model grammar checks

@@ -9,6 +9,7 @@ import type { LaunchService } from './launch/service.js';
 import { LatestViewportScheduler, type PaneViewportCoordinator } from './logs/viewport-scheduler.js';
 import { boundedViewport } from './logs/viewport.js';
 import type { Place } from './places/places.js';
+import type { MaintenanceGate } from './maintenance/gate.js';
 import type { PromptService } from './prompts/service.js';
 import { createPaneOutputBatcher } from './pane-output-batcher.js';
 import type { TmuxAdapter } from './tmux/adapter.js';
@@ -40,6 +41,7 @@ export type PaneSessionDependencies = {
   paneStream: PaneStreamProvider;
   paneViewports: PaneViewportCoordinator;
   prompts: PromptService;
+  maintenance?: MaintenanceGate;
 };
 
 export type PaneSession = {
@@ -330,7 +332,14 @@ export function openPaneSession(deps: PaneSessionDependencies, transport: PaneTr
     // stream is fine then, and reconnecting would only loop until the mode is left
     const refused = async () => { if (await tmux.heldPaneMode(socketRef, pane).catch(() => undefined) === undefined) transport.close(1011); };
     const handleInput = async (bytes: Buffer): Promise<void> => {
-      if (!isAgentPane) { if (!await paneClient.sendInput(pane, bytes)) await refused(); return; }
+      if (!isAgentPane) {
+        // existing workspace shells are not a bypass around the admission epoch
+        const lease = deps.maintenance?.enterAdmission();
+        if (lease !== undefined && !lease.ok) { transport.close(1008); return; }
+        try { if (!await paneClient.sendInput(pane, bytes)) await refused(); }
+        finally { if (lease?.ok) lease.release(); }
+        return;
+      }
       const release = prompts.beginAgentMutation(id);
       // a restart reservation holds the lock; refuse with a policy close (1008), not 1011
       if (release === undefined) { transport.close(1008); return; }

@@ -1,0 +1,127 @@
+{
+  "schema": "rac-stock-omx-bootstrap-actual-receipt/v1",
+  "approvedReviewDigest": "sha256:2fe79c338aad3177e33e389bdcde1aff74467d9f13686e7bf51a0561d5b88646",
+  "receipt": {
+    "activationNotice": "supervisor-stdout-flushed",
+    "cleanup": {
+      "remainingOwnedPids": [],
+      "remainingPrivatePostBaselineProcesses": 0,
+      "sessionEnd": true,
+      "socket": "not-applicable"
+    },
+    "diagnostics": {
+      "stderrBytes": 140,
+      "stderrCategory": "other-redacted",
+      "stderrSha256": "ac18eb9142ac1e0a32e693f909fbdfd95d3a47b4e6e604ef4cfc044bf92824a1",
+      "stdoutDiagnosticBytes": 0,
+      "stdoutDiagnosticCategory": "empty",
+      "stdoutDiagnosticSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "gate": "unexpected-event",
+    "modelRequests": 0,
+    "nativeNotifications": [
+      {
+        "method": "thread/started"
+      },
+      {
+        "method": "warning"
+      },
+      {
+        "method": "thread/status/changed"
+      },
+      {
+        "itemCount": 0,
+        "method": "turn/started",
+        "turnStatus": "inProgress"
+      },
+      {
+        "displayOrder": 4,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/started",
+        "status": "running"
+      },
+      {
+        "displayOrder": 5,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/started",
+        "status": "running"
+      },
+      {
+        "displayOrder": 4,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/completed",
+        "status": "completed"
+      },
+      {
+        "displayOrder": 5,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/completed",
+        "status": "stopped"
+      },
+      {
+        "method": "thread/status/changed"
+      },
+      {
+        "itemCount": 0,
+        "method": "turn/completed",
+        "turnStatus": "completed"
+      }
+    ],
+    "quarantineCount": 0,
+    "reason": "unexpected activation notification: warning",
+    "removedBytes": 1409690,
+    "reviewDigest": "sha256:2fe79c338aad3177e33e389bdcde1aff74467d9f13686e7bf51a0561d5b88646",
+    "reviewedHookCount": 10,
+    "schema": "rac-stock-omx-bootstrap-review-report/v1",
+    "shutdown": {
+      "mechanism": "stdin-eof",
+      "returnCode": 0
+    },
+    "status": "blocked-on-named-evidence",
+    "threadStartRequests": 1,
+    "transport": "initialized",
+    "trustWrites": 1,
+    "trustedReadbackCount": 10,
+    "turnStartRequests": 1
+  },
+  "environment": [
+    {
+      "harness": "ready",
+      "browserAuthenticated": true,
+      "visibleAgents": 0,
+      "privateNamespaces": [
+        "pid",
+        "net",
+        "mnt",
+        "ipc"
+      ],
+      "freeBytes": {
+        "guest": 281215107072,
+        "backing": 60679835648
+      },
+      "activeBytesAtReady": 11567104
+    },
+    {
+      "fixtureRemoved": true,
+      "allocatedBytesAtReady": 11567104,
+      "allocatedBytesRemoved": 11571200,
+      "retainedRawBytes": 0,
+      "quarantineBytes": 0,
+      "gracefulRacClose": true,
+      "sampledTmpfsPeakBytes": 34254848,
+      "evidenceBytesRemoved": 20480,
+      "kernelActiveCeilingBytes": 79691776
+    },
+    {
+      "sharedRootIdentityCount": 12,
+      "sharedRootIdentitiesUnchanged": true
+    }
+  ],
+  "ownerAdmission": false,
+  "scopeDisposed": true,
+  "classification": "Observed native completion and stop; strict collector rejected warning before native owner sidecar read. This is a probe evidence gap, not a stock feature contradiction."
+}

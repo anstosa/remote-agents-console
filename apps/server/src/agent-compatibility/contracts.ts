@@ -59,6 +59,7 @@ export type NativeQuestionLaunchContext = Readonly<{
   profile?: string;
   model?: string;
   reasoningEffort?: string;
+  responseOrigin?: string;
   security?: Readonly<NativeLaunchSecurity>;
 }>;
 
@@ -111,11 +112,13 @@ export type NativeQuestionReason =
   | 'installed_context_changed'
   | 'compatibility_probe_unavailable'
   | 'compatibility_store_unavailable'
+  | 'host_bridge_build_mismatch'
+  | 'omx_workflow_launch_unproved'
   | 'omx_hook_trust_required';
 
 // a reviewed, content-free discovery problem that can be shown to the operator
 export class NativeQuestionDiscoveryProblem extends Error {
-  constructor(readonly reason: 'omx_hook_trust_required') { super(reason); }
+  constructor(readonly reason: 'omx_hook_trust_required' | 'omx_workflow_launch_unproved' | 'host_bridge_build_mismatch') { super(reason); }
 }
 
 export type NativeQuestionAdmissionReadiness =

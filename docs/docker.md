@@ -127,7 +127,14 @@ command Watch holders before reconnecting. This also rotates legacy holders
 that have no recorded sandbox generation.
 
 On the target host, install the checkout's pinned dependencies and build the
-server before rebuilding Compose:
+server before rebuilding Compose. This also applies to managed native Codex
+and OMX: their host helper closure must match the container's compiled modules
+byte for byte. A stale or missing host build fails new native launches closed
+with `host_bridge_build_mismatch`; it is not a reason to bypass the proof or
+close a surviving holder. For a local rebuild from an already installed
+checkout, use `pnpm deploy:local` (host build, Compose rebuild, service status).
+
+For a fresh checkout:
 
 ```bash
 pnpm install --frozen-lockfile
@@ -348,6 +355,23 @@ docker compose down -v              # also removes the Codex login volume
 
 Set `CODEX_VERSION` in the shell or `.env` before building to use a different
 Codex package version. The image default is defined in `compose.yaml`.
+
+Set `RAC_ENABLE_STOCK_OMX=1` in the installation's ignored `.env` to opt
+into the contained stock OMX preview. The default remains disabled. New
+launches still require native admission, exact hook trust, and contained
+holder ownership; an unavailable provider leaves new OMX admission closed.
+Configure the host profile explicitly as an absolute `adapters.omx.env.CODEX_HOME`.
+Remove obsolete adapter `setup` commands that create or export `OMX_ROOT`;
+the stock provider owns the conversation root and does not accept arbitrary
+setup shell commands. A historical conversation without a verified stock
+root must be opened in plain Codex or replaced with an explicit New OMX
+conversation; it is never silently adopted.
+The preview is not full feature parity: command and attachment execution,
+remaining approval/workflow cases, and crash recovery are not fully
+qualified. Keep the setting enabled while stock OMX holders exist, because
+their reattachment requires the stock provider. Do not change the sandbox
+or trust policy to enable the preview. Perform upgrades only in a settled
+maintenance window, preserving existing holder identities.
 
 ## Remote deployment
 

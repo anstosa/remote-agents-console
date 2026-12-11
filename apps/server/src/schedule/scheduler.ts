@@ -1,15 +1,16 @@
 import { dueInstant } from './cron.js';
 import type { Schedule } from './types.js';
+import type { MaintenanceGate } from '../maintenance/gate.js';
 
 /** One scheduled note the tick evaluates: its persistence key, its id and its Schedule. */
 export type ScheduledNote = { key: string; note: { id: string; schedule?: Schedule } };
 /** Run one Note's Schedule once at the instant `at`; the outcome is recorded by the runner itself. */
 export type ScheduleRunner = (key: string, noteId: string, at: string) => Promise<unknown>;
 /**
- * Advance one in-flight managed Run (its `lastRun.status` is `running`): observe its pane and, when it
- * has finished (or timed out, or its pane is gone), record a terminal status and close the pane. A no-op
- * for a Run that is still working. Kept separate from {@link ScheduleRunner} so the tick can reconcile a
- * running Note without ever re-dispatching it.
+ * Advance one in-flight managed Run (its `lastRun.status` is `running` or `needs-input`): observe its
+ * pane and, when it has finished (or timed out, or its pane is gone), record a terminal status and close
+ * the pane. A no-op for a Run that is still working or still awaiting its operator. Kept separate from
+ * {@link ScheduleRunner} so the tick can reconcile an active Note without ever re-dispatching it.
  */
 export type ScheduleReconciler = (key: string, noteId: string) => Promise<unknown>;
 
@@ -19,9 +20,10 @@ export type ScheduleReconciler = (key: string, noteId: string) => Promise<unknow
  * stopped on close. Each tick evaluates every scheduled note against the no-catch-up anchor
  * (`bootAt`, the Schedule's `updatedAt` and its last Run), collapses any backlog into a single due
  * instant, and runs the due Schedules one after another so per-worktree launch serialization is
- * never tripped by the scheduler itself. A Note whose last Run is still `running` is reconciled (its
- * managed pane watched to completion and closed) and never re-dispatched, so one Run per Note holds
- * across the whole managed lifecycle. `tick(now)` is exposed so tests drive it without timers.
+ * never tripped by the scheduler itself. A Note whose last Run is still `running` or `needs-input` is
+ * reconciled (its managed pane watched through an explicit answer to completion) and never
+ * re-dispatched, so one Run per Note holds across the whole managed lifecycle. `tick(now)` is exposed
+ * so tests drive it without timers.
  */
 export class Scheduler {
   private timer?: ReturnType<typeof setInterval>;
@@ -37,7 +39,8 @@ export class Scheduler {
     private readonly run: ScheduleRunner,
     private readonly bootAt: Date,
     private readonly intervalMs = 60 * 1_000,
-    private readonly reconcile: ScheduleReconciler = async () => {}
+    private readonly reconcile: ScheduleReconciler = async () => {},
+    private readonly maintenance?: MaintenanceGate
   ) {}
 
   start(): void {
@@ -61,9 +64,9 @@ export class Scheduler {
     for (const flightKey of this.dispatched.keys()) if (!live.has(flightKey)) this.dispatched.delete(flightKey);
     for (const { key, note } of scheduled) {
       const schedule = note.schedule;
-      // an in-flight managed Run is reconciled first — even if its Schedule was since paused or its
-      // cron edited — and never re-dispatched, so exactly one managed Run is alive per Note at a time
-      if (schedule?.lastRun?.status === 'running') { await this.reconcile(key, note.id).catch(() => undefined); continue; }
+      // an in-flight managed Run, including one awaiting its operator, keeps its exact holder
+      const active = schedule?.lastRun?.status === 'running' || schedule?.lastRun?.status === 'needs-input';
+      if (active) { await this.reconcile(key, note.id).catch(() => undefined); continue; }
       if (schedule === undefined || !schedule.enabled) continue;
       const due = dueInstant(schedule, now, this.bootAt);
       if (due === undefined) continue;
@@ -71,8 +74,14 @@ export class Scheduler {
       const flightKey = `${key}:${note.id}`;
       // a due instant is attempted once per process even if recording its outcome fails downstream
       if (this.dispatched.get(flightKey) === at) continue;
-      this.dispatched.set(flightKey, at);
-      await this.run(key, note.id, at).catch(() => undefined);
+      // mark the instant only inside the admission that dispatches it
+      const dispatch = async () => {
+        this.dispatched.set(flightKey, at);
+        await this.run(key, note.id, at).catch(() => undefined);
+      };
+      // nested launch owners reuse this exact live admission until the runner settles
+      if (this.maintenance === undefined) await dispatch();
+      else await this.maintenance.withAdmission(dispatch);
     }
   }
 

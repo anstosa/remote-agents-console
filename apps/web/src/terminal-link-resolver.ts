@@ -15,6 +15,21 @@ const openingFileFragment = /\(([A-Za-z0-9_@.+/#:-]+) *$/u;
 const fileFragment = /^[A-Za-z0-9_@.+/#:-]+$/u;
 const maxFilePathCharacters = 512;
 
+// share the terminal's path grammar with normal structured transcript text
+export function plainOutputFileLinks(text: string): Array<{ start: number; end: number; path: string }> {
+  const spans: Array<{ start: number; end: number; path: string }> = [];
+  // retain exact visible offsets without guessing wrapped paths
+  for (const match of text.matchAll(new RegExp(fileMention))) {
+    const mention = match[1]!;
+    const start = (match.index ?? 0) + match[0].length - mention.length;
+    const path = filePath(mention);
+    // preserve the same file preview bounds as terminal links
+    if (path.length > 0 && path.length <= maxFilePathCharacters) spans.push({ start, end: start + mention.length, path });
+  }
+  return spans;
+}
+
+
 // remove display-only source line annotations from file targets
 const filePath = (value: string) => value.replace(/^@/u, '').replace(/^file:\/\//u, '').replace(/#L\d+(?:-L\d+)?$/iu, '').replace(/:\d+(?::\d+)?$/u, '');
 

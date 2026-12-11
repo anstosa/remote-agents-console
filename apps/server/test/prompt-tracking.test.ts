@@ -36,6 +36,35 @@ afterEach(async () => {
 
 // exercise exact request identity independently of button orchestration
 describe('tracked prompt lifecycle', () => {
+  // admit native structured work and forward only its validated identity callback
+  it('routes structured model work through the transport-neutral Calendar boundary', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-prompt-structured-calendar-'));
+    directories.push(directory);
+    const agent = testAgent('codex', directory);
+    const admit = vi.fn(async () => undefined);
+    const beforeSend = vi.fn(async () => ({}));
+    const observeStructured = vi.fn(async () => undefined);
+    const invalid = vi.fn(async () => undefined);
+    const calendar = { admit, beforeSend, observeStructured, pending: async () => [], observe: async () => undefined, missing: async () => undefined, invalid, handOver: async () => undefined };
+    const deliver = vi.fn(async (_agentId: string, prompt: string) => ({ status: 'submitted' as const, instant: false, prompt }));
+    const structured = {
+      owns: async () => true, target: async () => ({ agent }), gate: async () => 'none', held: () => false, mark: async () => ({}), deliver,
+      observe: async () => undefined, externalReset: async () => false, recoverAnswer: async () => 'settled', clearDraft: async () => true,
+      answer: async () => false, interrupt: async () => 'not-working', close: async () => false, latestAnswer: async () => undefined,
+      recentLines: async () => undefined, previewOutput: async () => undefined, previewAnswer: async () => undefined
+    };
+    const service = new PromptService({ worktreesNow: () => [] } as never, {} as never, undefined, undefined, undefined, () => codexAdapter, undefined, undefined, calendar, undefined, structured as never);
+    const tracked = await service.submitTracked(agent.id, 'native work');
+    expect(tracked?.requestId).toBeDefined();
+    expect(admit).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: tracked!.requestId, agentId: agent.id, kind: 'codex', transport: 'structured' }));
+    expect(beforeSend).not.toHaveBeenCalled();
+    const event = { activityId: tracked!.requestId, agentId: agent.id, kind: 'codex' as const, processProofId: 'proof_0123456789abcdef01234567', holderPid: 42, holderStartTime: '123456', processGeneration: 7, conversationId: 'thread', turnId: 'turn', type: 'started' as const, at: '2026-10-23T17:00:01.000Z' };
+    await service.observeStructuredCalendar(event);
+    expect(observeStructured).toHaveBeenCalledExactlyOnceWith(event);
+    await service.invalidateStructuredCalendar(tracked!.requestId, 'missing_lifecycle_evidence');
+    expect(invalid).toHaveBeenCalledExactlyOnceWith(tracked!.requestId, 'missing_lifecycle_evidence');
+  });
+
   // keep a tracked prompt bound past unrelated work and human waits
   it('completes only its own Codex rollout after queued dispatch', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-prompt-tracking-'));

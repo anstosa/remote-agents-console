@@ -10,6 +10,9 @@ import { maxPromptAttachmentBytes, promptAttachmentData, promptAttachmentName, t
  * prompt then names. Shared by every Transport.
  */
 
+// pair shared staging with its agent-visible host namespace
+export type AttachmentStagingWorkspace = { workspace: string; hostWorkspace: string | undefined };
+
 const attachmentIgnoreRule = '/node_modules/.remote-agent-console/';
 
 // keep staged attachments outside Git status

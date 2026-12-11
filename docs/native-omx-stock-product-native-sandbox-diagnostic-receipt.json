@@ -1,0 +1,86 @@
+{
+  "activeBytes": 63512676,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:e25017a775799d255a36d6f1f2e2ec2e9f8c07277aa68aaae48865b4a2a2e5e9"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "configuredPolicyOverrides": 0,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 11968512,
+    "allocatedBytesRemoved": 68976640,
+    "evidenceBytesRemoved": 61440,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 112840704
+  },
+  "modelRequests": 0,
+  "nativeAssetMetadata": {
+    "aliasOwnerLockObserved": false,
+    "metadataComplete": true,
+    "nativeExecutableMatches": true,
+    "nativeExecuteBits": true,
+    "nativeMountExecAllowed": true,
+    "noNewPrivileges": true,
+    "restrictedLsmProfile": true,
+    "seccompActive": true
+  },
+  "nativeSandbox": {
+    "category": "request-refused",
+    "rpcRefusal": {
+      "boundary": "exec-start-failed",
+      "classification": {
+        "bubblewrapFailure": false,
+        "missingFile": false,
+        "namespaceFailure": false,
+        "permissionDenied": true,
+        "sandboxSetup": false
+      },
+      "code": -32603
+    },
+    "status": "failed"
+  },
+  "nativeSandboxFeasible": false,
+  "provider": "stock-omx",
+  "quarantineCount": 0,
+  "retainedSession": {
+    "closeMutationCount": 1,
+    "inspectMutationCount": 0,
+    "noRepeatedLoginTrustOrLaunch": true,
+    "ordinaryPromptAdmissions": 0,
+    "sameAgentThreadAndProcessGeneration": true,
+    "sameBrowserDevice": true,
+    "sameOwnerReceipt": "sha256:12f3c01c31810ddf0b47a6ee1540a28f9273d6ee056bba76076bf28300107533",
+    "separateBrowserProcesses": 3
+  },
+  "sameStoppedOwner": true,
+  "schema": "rac-stock-omx-product-native-sandbox-preflight-report/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "status": "sandbox-unavailable",
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:bfdcde03e0757719cbee0e3ab6bc299b1ae996a637ce73a6e7a939bae203614d",
+    "writes": 10
+  }
+}

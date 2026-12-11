@@ -1,0 +1,72 @@
+{
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "cleanup": {
+    "remainingPrivatePostBaselineProcesses": 0
+  },
+  "configuredPolicyOverrides": 0,
+  "containedQualificationScope": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 11952128,
+    "allocatedBytesRemoved": 13717504,
+    "evidenceBytesRemoved": 28672,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 33382400
+  },
+  "modelRequests": 0,
+  "nativeSandboxFeasible": true,
+  "quarantineCount": 0,
+  "results": {
+    "nativeSandboxLaunch": {
+      "classification": {
+        "bubblewrapFailure": false,
+        "missingFile": false,
+        "namespaceFailure": false,
+        "permissionDenied": false,
+        "sandboxSetup": false
+      },
+      "exitCode": 0,
+      "expectedOutput": true,
+      "timedOut": false
+    },
+    "sharedAttachmentRead": {
+      "classification": {
+        "bubblewrapFailure": false,
+        "missingFile": false,
+        "namespaceFailure": false,
+        "permissionDenied": false,
+        "sandboxSetup": false
+      },
+      "exitCode": 0,
+      "expectedOutput": true,
+      "timedOut": false
+    },
+    "workspaceRead": {
+      "classification": {
+        "bubblewrapFailure": false,
+        "missingFile": false,
+        "namespaceFailure": false,
+        "permissionDenied": false,
+        "sandboxSetup": false
+      },
+      "exitCode": 0,
+      "expectedOutput": true,
+      "timedOut": false
+    }
+  },
+  "schema": "rac-stock-omx-product-sandbox-preflight/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "status": "complete",
+  "stockCli": true,
+  "trustWrites": 0
+}

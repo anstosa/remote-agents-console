@@ -11,6 +11,7 @@ import type { HolderRef, HolderStatus } from '../transports/structured-agents.js
 import type { LineChannel } from '../transports/structured.js';
 import { standInRequest, type PullRequestState, type ReviewRequest, type WatchGithub } from './github.js';
 import { setAside } from '../set-aside.js';
+import type { MaintenanceGate } from '../maintenance/gate.js';
 
 export type WatchOwner = { kind: 'agent'; agentId: string } | { kind: 'davo-local'; principalOwnerKey: string } | { kind: 'davo-remote'; principalOwnerKey: string; originInstanceId: string; originStableOwnerId: string };
 export type DavoWatchOwner = Exclude<WatchOwner, { kind: 'agent' }>;
@@ -58,6 +59,7 @@ export type WatchOptions = {
   davoOwnerPresent?: (owner: DavoWatchOwner) => Promise<boolean>;
   davoOwnerAdmit?: (owner: DavoWatchOwner) => Promise<{ ok: true } | { ok: false; code: 'owner_presence_capacity' | 'owner_presence_unavailable' }>;
   davoOwnerForgotten?: (owner: DavoWatchOwner) => void;
+  maintenance?: MaintenanceGate;
 };
 
 const maxWatches = 50;
@@ -150,6 +152,14 @@ export class Watches {
   }
 
   private now(): number { return (this.options.now ?? Date.now)(); }
+
+  // retain one exact admission through a complete new Watch effect
+  private async withMaintenanceAdmission<T>(refused: T, operation: () => Promise<T>): Promise<T> {
+    // legacy construction remains unchanged until the shared gate is injected
+    if (this.options.maintenance === undefined) return await operation();
+    const admitted = await this.options.maintenance.withAdmission(operation);
+    return admitted.ok ? admitted.value : refused;
+  }
 
   /** Re-arm the command Watches (a reboot ended their windows), deliver what waits, and poll GitHub from now on. */
   async start(): Promise<void> {
@@ -418,6 +428,11 @@ export class Watches {
   }
 
   async watchCommand(owner: string, command: string, description: string): Promise<{ watch_id: string } | WatchRefusal> {
+    return await this.withMaintenanceAdmission({ refused: 'Maintenance is in progress; the command Watch was not created.' }, async () => await this.watchCommandAdmitted(owner, command, description));
+  }
+
+  // create and arm one command Watch under the same live admission
+  private async watchCommandAdmitted(owner: string, command: string, description: string): Promise<{ watch_id: string } | WatchRefusal> {
     const full = await this.full(owner);
     if (full !== undefined) return full;
     if ((await this.list(owner)).filter(watch => watch.kind === 'command').length >= maxCommands) return { refused: `An Agent may run at most ${maxCommands} command Watches; remove one with unwatch first.` };
@@ -636,19 +651,23 @@ export class Watches {
         else if (status.dead) { await this.exited(watch, status.status); return true; }
       }
       if (holder === undefined) {
-        const sandbox = watch.owner.kind === 'agent' ? await this.options.sandboxOf(watch.owner.agentId) : undefined;
-        // never open a holder after sandbox lookup crossed shutdown
-        if (this.closed) return true;
-        const opened = sandbox === undefined ? undefined : await commands.open(sandbox.place, watch.id, watch.command, sandbox.kind);
-        // dispose only an unpersisted holder opened after shutdown
-        if (this.closed) {
-          if (opened !== undefined) await commands.close(opened);
-          return true;
-        }
+        const opened = await this.withMaintenanceAdmission<HolderRef | undefined>(undefined, async () => {
+          const sandbox = watch.owner.kind === 'agent' ? await this.options.sandboxOf(watch.owner.agentId) : undefined;
+          // never open a holder after sandbox lookup crossed shutdown
+          if (this.closed) return undefined;
+          const created = sandbox === undefined ? undefined : await commands.open(sandbox.place, watch.id, watch.command, sandbox.kind);
+          // dispose only an unpersisted holder opened after shutdown
+          if (this.closed) {
+            if (created !== undefined) await commands.close(created);
+            return undefined;
+          }
+          if (created === undefined) return undefined;
+          // removed while its window opened: nothing may keep running for it
+          if (watch.ended === true) { await commands.close(created); return undefined; }
+          await this.mutate(() => { watch.holder = created; watch.read = 0; });
+          return created;
+        });
         if (opened === undefined) { console.warn(`[watches] ${watch.id}: its command's window could not be opened; trying again at the next check`); return false; }
-        // removed while its window opened: nothing may keep running for it
-        if (watch.ended === true) { await commands.close(opened); return true; }
-        await this.mutate(() => { watch.holder = opened; watch.read = 0; });
         // leave the newly durable holder for replacement-console reattachment
         if (this.closed) return true;
         holder = opened;
@@ -823,14 +842,20 @@ export class Watches {
         for (const watch of [...await this.load()]) {
           // Davo records are delivered only through signed-prefix MCP reads
           if (watch.owner.kind !== 'agent') continue;
-          const sent = watch.outbox.some(text => this.unconfirmed.has(text)) ? new Set(await this.options.sent(watch.owner.agentId).catch(() => [])) : new Set<string>();
+          const agentId = watch.owner.agentId;
+          const sent = watch.outbox.some(text => this.unconfirmed.has(text)) ? new Set(await this.options.sent(agentId).catch(() => [])) : new Set<string>();
           while (watch.outbox.length > 0) {
             const text = watch.outbox[0]!;
-            // a submit that failed may have queued it before it failed, so the next try looks first
-            const queued = sent.has(text) || await this.options.submit(watch.owner.agentId, text).catch(() => { this.unconfirmed.add(text); return undefined; }) !== undefined;
-            if (!queued) break;
-            this.unconfirmed.delete(text);
-            await this.mutate(() => { watch.outbox.shift(); });
+            const delivered = await this.withMaintenanceAdmission(false, async () => {
+              // a submit that failed may have queued it before it failed, so the next try looks first
+              const queued = sent.has(text) || await this.options.submit(agentId, text).catch(() => { this.unconfirmed.add(text); return undefined; }) !== undefined;
+              if (!queued) return false;
+              this.unconfirmed.delete(text);
+              await this.mutate(() => { watch.outbox.shift(); });
+              return true;
+            });
+            // retain the exact outbox row for an open epoch to retry
+            if (!delivered) break;
           }
         }
         await this.mutate(watches => {

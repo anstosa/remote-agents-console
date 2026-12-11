@@ -1,0 +1,64 @@
+{
+  "activeBytes": 63403331,
+  "allocatedBytesAtReady": 11948032,
+  "allocatedBytesRemoved": 68853760,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "bootstrap": {
+    "activationInputPersisted": false,
+    "assistantMessages": 0,
+    "operatorPromptWrites": 0,
+    "ordinaryPromptAdmissions": 0,
+    "sourceBoundActivationInput": true,
+    "stoppedByCommittedOwnerProof": true,
+    "visibleStoppedLifecycle": true
+  },
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:eaa5e5a6805633dabca1b13c69cfc19617fed4d3aa0aa7bcc98832d4286c6094"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "evidenceBytesRemoved": 49152,
+  "fixtureRemoved": true,
+  "gracefulRacClose": true,
+  "hookInventory": {
+    "count": 10,
+    "digest": "sha256:139267c24c325b015729b8060033a8d31870aed571a6e275c98062528bdaab2d"
+  },
+  "kernelActiveCeilingBytes": 285212672,
+  "liveOwnerVerified": true,
+  "modelRequests": 0,
+  "new": {
+    "genuine": true,
+    "ownerReceipt": "sha256:2b23ce515f7131cf51cbb54f18a66f2773cb2de7931d3ab502bc5cb4e536f6ef",
+    "transport": "structured"
+  },
+  "provider": "stock-omx",
+  "quarantineBytes": 0,
+  "quarantineCount": 0,
+  "renderedAgentPanel": true,
+  "retainedRawBytes": 0,
+  "sampledTmpfsPeakBytes": 110809088,
+  "schema": "rac-stock-omx-product-activation-report/v1",
+  "sharedRootIdentitiesUnchanged": true,
+  "sharedRootIdentityCount": 12,
+  "status": "complete",
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:4b24552adde4f32eb372dd4c18a641f0f27aa00bec94dfb21d406337735d79b5",
+    "writes": 10
+  }
+}

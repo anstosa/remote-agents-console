@@ -1,0 +1,65 @@
+{
+  "activeBytes": 63502550,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:e25017a775799d255a36d6f1f2e2ec2e9f8c07277aa68aaae48865b4a2a2e5e9"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "configuredPolicyOverrides": 0,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 11964416,
+    "allocatedBytesRemoved": 68968448,
+    "evidenceBytesRemoved": 61440,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 105926656
+  },
+  "modelRequests": 0,
+  "nativeSandbox": {
+    "category": "request-refused",
+    "status": "failed"
+  },
+  "nativeSandboxFeasible": false,
+  "provider": "stock-omx",
+  "quarantineCount": 0,
+  "retainedSession": {
+    "closeMutationCount": 1,
+    "inspectMutationCount": 0,
+    "noRepeatedLoginTrustOrLaunch": true,
+    "ordinaryPromptAdmissions": 0,
+    "sameAgentThreadAndProcessGeneration": true,
+    "sameBrowserDevice": true,
+    "sameOwnerReceipt": "sha256:796566c4fb257fba1bc160a6c1c8b2112481ce6eeaf99c48eadec5ae9456fca1",
+    "separateBrowserProcesses": 3
+  },
+  "sameStoppedOwner": true,
+  "schema": "rac-stock-omx-product-native-sandbox-preflight-report/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "status": "sandbox-unavailable",
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:6dd6acec8006ddb2fee94d36e2038e11a4c1d03f901d0c656ddb1cfd9a506ad3",
+    "writes": 10
+  }
+}

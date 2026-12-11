@@ -5,6 +5,7 @@ import { useViewportFlyout } from './viewport-flyout.js';
 import { usePhoneLayout } from './panel-header.js';
 import { FlyoutBackdrop } from './flyout-portal.js';
 import { SettingsSelect } from './settings/select.js';
+import { HookTrustDialog, type HookTrustKind } from './hook-trust-dialog.js';
 import type { EffortSelection, LaunchCatalogModel, LaunchKindManifest, LaunchOptionsResponse, LaunchSelectionTarget, ManualLaunchChoice, ModelSelection, NativeLaunchSecurity } from '../../server/src/launch/options-types.js';
 
 // The closed registry of agent kinds, in resolution/priority order (duplicated from the
@@ -70,8 +71,10 @@ export const launchRequestInit = (choice: LaunchChoice): RequestInit => ({ metho
 // sandbox line per kind and state — copy from the effort's Launch profile section
 export const sandboxCopy = (kind: AgentKind, capability: TransportCapability | undefined, sandboxed: boolean): string => {
   if (capability === undefined) return '';
-  // Codex (and OMX, which runs Codex) names its own sandbox; other kinds say nothing until chunk 4 arms `sandbox`
-  if (!capability.sandbox) return kind === 'codex' || kind === 'omx' ? "Uses Codex's own sandbox" : '';
+  // disclose the fixed OMX v1 filesystem mode separately from Codex
+  if (kind === 'omx') return 'OMX v1 tools run without filesystem confinement.';
+  // codex names its native sandbox while unsupported kinds say nothing
+  if (!capability.sandbox) return kind === 'codex' ? "Uses Codex's own sandbox" : '';
   if (capability.sandboxUnavailableReason !== undefined) return kind === 'claude' ? `Sandbox as configured in Claude — ${capability.sandboxUnavailableReason}` : `Sandbox unavailable — ${capability.sandboxUnavailableReason}`;
   if (sandboxed) return kind === 'claude' ? 'Sandbox enforced by console' : 'Tool commands sandboxed by console';
   return kind === 'claude' ? 'Sandbox disabled for this launch' : 'Tool commands unsandboxed for this launch';
@@ -91,6 +94,8 @@ const ShieldIcon = ({ dangerous = false }: { dangerous?: boolean }) => <svg clas
 const AccountIcon = () => <svg className="launch-account-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21v-2a8 8 0 0 1 16 0v2" /></svg>;
 // identify version installation without adding row text
 const UpdateIcon = () => <svg className="launch-update-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M5 20h14" /></svg>;
+// identify native hook review without terminal imagery
+const HooksIcon = () => <svg className="launch-hooks-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4v5m6-5v5M7 9h10v2a5 5 0 0 1-5 5v4m-4 0h8" /></svg>;
 const ModelIcon = () => <svg className="launch-model-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="7" cy="7" r="3" /><circle cx="17" cy="7" r="3" /><circle cx="12" cy="17" r="3" /><path d="m9.5 8.5 1.6 5.5m3.4-5.5L12.9 14" /></svg>;
 
 // identify each native security axis
@@ -351,6 +356,7 @@ type AgentLaunchCardProps = {
   accountName?: string;
   updateControl?: ReactNode;
   accountControl?: ReactNode;
+  hookControl?: ReactNode;
   onLaunch: (choice: LaunchChoice) => void;
 };
 
@@ -367,6 +373,7 @@ function AgentLaunchCard({
   accountName,
   updateControl,
   accountControl,
+  hookControl,
   onLaunch,
 }: AgentLaunchCardProps) {
   const [model, setModel] = useState<ModelSelection>(
@@ -450,6 +457,11 @@ function AgentLaunchCard({
       control.options.find((option) => option.id === security[control.id])
         ?.risk === "danger",
   );
+  // distinguish OMX's fixed dangerous default from an authored dangerous change
+  const dangerousOverride = kind !== 'omx' ? dangerous : manifest.security.controls.some(control =>
+    security[control.id] !== manifest.security.defaults[control.id] && control.options.some(option => option.id === security[control.id] && option.risk === 'danger')
+  );
+  const securityRiskLabel = dangerousOverride ? ': dangerous override' : dangerous ? ': unsandboxed' : '';
   // enforce currently active manifest constraints in the draft
   const activeConstraints = manifest.security.constraints.filter(constraint => Object.entries(constraint.when).every(([axis, value]) => security[axis] === value));
   const disabledSecurityAxes = activeConstraints.flatMap(constraint => constraint.disables);
@@ -535,6 +547,7 @@ function AgentLaunchCard({
             </span>
           )}
         </span>
+        {hookControl}
         {/* span the icon and identity columns with each distinct diagnostic */}
         {launchUnavailableReason !== undefined && launchUnavailableReason !== versionError && <small className="launch-agent-error">{launchUnavailableReason}</small>}
         {versionError !== undefined && <small className="launch-agent-error" role="alert" aria-label={`${agentKindLabel[kind]} agent version error: ${versionError}`}>{versionError}</small>}
@@ -572,7 +585,7 @@ function AgentLaunchCard({
           type="button"
           className={`launch-card-trigger launch-security-trigger${dangerous ? " dangerous" : ""}`}
           data-context-flyout
-          aria-label={`${agentKindLabel[kind]} security${dangerous ? ": dangerous override" : ""}`}
+          aria-label={`${agentKindLabel[kind]} security${securityRiskLabel}`}
           aria-haspopup="dialog"
           aria-expanded={panel === "security"}
           disabled={securityDisabled}
@@ -744,8 +757,9 @@ function AgentLaunchCard({
           <p className="launch-card-popover-title">
             Security · this launch only
           </p>
+          {/* keep OMX's single filesystem mode informational while approvals remain selectable */}
           {manifest.security.controls.map((control) => (
-            <fieldset key={control.id} className="launch-security-control" disabled={disabledSecurityAxes.includes(control.id)}>
+            <fieldset key={control.id} className="launch-security-control" disabled={disabledSecurityAxes.includes(control.id) || (kind === 'omx' && control.id === 'filesystem' && control.options.length === 1)}>
               <legend>
                 <span className="launch-security-axis">
                   <SecurityAxisIcon icon={control.icon} />
@@ -828,8 +842,13 @@ export function LaunchMenu({
   const settings = showAgentSettings ? sharedSettings : undefined;
   const accounts = showAgentSettings ? providedAccounts : undefined;
   const [localAccountsView, setLocalAccountsView] = useState<AgentKind>();
+  const [hookReviewKind, setHookReviewKind] = useState<HookTrustKind>();
   const accountsView = controlledAccountsView ?? localAccountsView;
   const setAccountsView = onAccountsViewChange ?? setLocalAccountsView;
+  const request = useContext(LaunchOptionsContext);
+  const targetKey = target === undefined ? '' : JSON.stringify(target);
+  // retire an open review when its launch target changes
+  useEffect(() => { setHookReviewKind(undefined); }, [targetKey]);
   // load selected account names for toolbar rows
   useEffect(() => {
     // skip consoles without account controls
@@ -991,6 +1010,18 @@ export function LaunchMenu({
                 <span className="flyout-caret" aria-hidden="true" />
                 <AccountIcon />
               </button>}
+              hookControl={(kind === 'codex' || kind === 'omx') && target !== undefined && request !== undefined ? <button
+                type="button"
+                role="menuitem"
+                className="launch-hook-review"
+                data-context-flyout
+                aria-label={`Review ${agentKindLabel[kind]} hooks`}
+                title={`Review ${agentKindLabel[kind]} hooks`}
+                onClick={() => setHookReviewKind(kind)}
+              >
+                <HooksIcon />
+                <span>Hooks</span>
+              </button> : undefined}
               onLaunch={onLaunch}
             />
           </div>
@@ -1023,6 +1054,7 @@ export function LaunchMenu({
         </p>
       )}
       <LaunchMenuEntries entries={entries} />
+      {hookReviewKind !== undefined && target !== undefined && request !== undefined && <HookTrustDialog kind={hookReviewKind} target={target} request={request} onClose={() => setHookReviewKind(undefined)} />}
     </>
   );
 }
@@ -1087,13 +1119,13 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
       const target = event.target;
       if (!(target instanceof Node)) return;
       // keep the account submenu behind its own rename and login dialogs
-      if (target instanceof Element && target.closest('[data-launch-submenu-dialog]')) return;
+      if (target instanceof Element && target.closest('[data-launch-submenu-dialog], [data-split-confirmation-overlay]')) return;
       if (anchorRef.current?.contains(target) || flyoutRef.current?.contains(target)) return;
       closeMenu();
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       // leave account dialogs to their own escape handling
-      if (event.defaultPrevented || event.key !== 'Escape' || document.querySelector('[data-launch-submenu-dialog]')) return;
+      if (event.defaultPrevented || event.key !== 'Escape' || document.querySelector('[data-launch-submenu-dialog], [data-split-confirmation-overlay]')) return;
       event.preventDefault();
       closeMenuFromKeyboard();
     };

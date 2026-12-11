@@ -371,7 +371,8 @@ describe('Since my review availability and start', () => {
     const clone = `${work}-clone`;
     roots.push(origin, clone);
     await out(work, 'init', '--bare', origin);
-    await out(origin, 'fetch', work, 'main:refs/heads/main', 'feature:refs/heads/feature');
+    // fully qualify sources so fetch pruning recognizes the advertised refs
+    await out(origin, 'fetch', work, 'refs/heads/main:refs/heads/main', 'refs/heads/feature:refs/heads/feature');
     await execute('/usr/bin/git', ['clone', '--no-local', '--branch', 'feature', origin, clone], { env: pinnedEnv });
     // upstream moves on; the author rebases onto it, amends the reviewed commit, and force-pushes
     await out(work, 'switch', 'main');
@@ -379,7 +380,7 @@ describe('Since my review availability and start', () => {
     await out(work, 'switch', 'feature');
     await out(work, 'reset', '--hard', 'main');
     await commitLines(work, 'amended', lines({ 2: 'amended 2', 5: 'fixed 5', 8: 'upstream 8' }));
-    await out(origin, 'fetch', work, '+main:refs/heads/main', '+feature:refs/heads/feature');
+    await out(origin, 'fetch', work, '+refs/heads/main:refs/heads/main', '+refs/heads/feature:refs/heads/feature');
     // the checkout takes only the new PR head, as a pull request switch does: its origin/main is stale
     await out(clone, 'fetch', 'origin', '+refs/heads/feature:refs/remotes/origin/feature');
     await out(clone, 'reset', '--hard', 'origin/feature');

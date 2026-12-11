@@ -13,7 +13,7 @@ import { useViewportFlyout } from '../viewport-flyout.js';
 import type { CodeViewLineSelection, DiffLineAnnotation, SelectedLineRange } from '@pierre/diffs';
 import { CodeView, type CodeViewHandle, type CodeViewItem, type CodeViewReactOptions, type FileDiffMetadata } from '@pierre/diffs/react';
 import { openSelectionContextMenu, preserveContextMenuPress, useSelectionActions, type SelectionActions, type SelectionContextMode } from '../selection-context-menu.js';
-import { useColorTheme } from '../color-theme.js';
+import { useSyntaxThemeType } from '../syntax-theme.js';
 import { PanelHeader, PanelIcon, panelIcons, usePanelExpand } from '../panel-header.js';
 import { useTerminalFontSize } from '../terminal-font-size.js';
 import { groupComparisonFiles, previewImageByteLimit, type CodePanelCommit, type CodePanelMode, type CodePanelState, type CodePanelView, type CodePanelViewMode, type ExpandedLines, type ScrollAnchor, type ComparisonChange, type ComparisonFile, type ComparisonFileContents, type ComparisonPatch, type FilePreviewView, type PreviewImage, type RevisionFile } from './comparison.js';
@@ -233,7 +233,7 @@ export default function CodePanel(props: CodePanelProps) {
 
 function CodePanelView({ mode, commit, state, patch, selectedPath, filePreview, prAvailable, branch, review, loadFile, onSelectFile, onClearFile, onSetMode, loadCommits, onSelectCommit, onCloseFile, onClose, onRetry, deleteFile, onOpenInEditor, savedView, onSaveView, ask }: CodePanelProps) {
   const selectionActions = useSelectionActions();
-  const theme = useColorTheme();
+  const syntaxTheme = useSyntaxThemeType();
   const fontSize = useTerminalFontSize();
   const [supportingExpanded, setSupportingExpanded] = useShowSupporting();
   // the Workspace's expansion, which promotes this panel over its siblings
@@ -548,7 +548,7 @@ function CodePanelView({ mode, commit, state, patch, selectedPath, filePreview, 
   const options = useMemo<PanelOptions>(() => {
     const rememberExpanded = rememberExpandedLines(expandedLines);
     return {
-      ...codeViewBaseOptions(theme === 'latte' ? 'light' : 'dark', fontSize),
+      ...codeViewBaseOptions(syntaxTheme, fontSize),
       ...asking,
       overflow: wrapLines ? 'wrap' : 'scroll',
       diffStyle: effectiveSplit ? 'split' : 'unified',
@@ -566,7 +566,7 @@ function CodePanelView({ mode, commit, state, patch, selectedPath, filePreview, 
     };
     // `asking` follows startAsk and effectiveMode
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [theme, fontSize, wrapLines, effectiveSplit, effectiveMode, loadDiffFiles, expandedLines, startAsk, styleMovedLines]);
+  }, [syntaxTheme, fontSize, wrapLines, effectiveSplit, effectiveMode, loadDiffFiles, expandedLines, startAsk, styleMovedLines]);
 
   // The topmost item and how far into it we have scrolled: the last rendered item whose top has
   // passed the viewport top.
@@ -1035,11 +1035,11 @@ function CommitRowsLoading() {
 // the back action returns to the source panel or comparison
 // reuse the highlighted file renderer in an independent preview split
 export function PreviewPanel({ filePreview, onBack, onClose, onRetry, onEdit, onOpenInEditor }: { filePreview: FilePreviewView; onBack: () => void; onClose: () => void; onRetry: () => void; onEdit?: () => void; onOpenInEditor?: (target: EditorTarget) => void }) {
-  const theme = useColorTheme();
+  const syntaxTheme = useSyntaxThemeType();
   const fontSize = useTerminalFontSize();
   const expanded = usePanelExpand('preview')?.expanded === true;
   // keep syntax highlighting consistent with the code split
-  const options = useMemo<PanelOptions>(() => codeViewBaseOptions(theme === 'latte' ? 'light' : 'dark', fontSize), [theme, fontSize]);
+  const options = useMemo<PanelOptions>(() => codeViewBaseOptions(syntaxTheme, fontSize), [syntaxTheme, fontSize]);
   return <HighlightPool><FileView key={filePreview.path} panelKey="preview" filePreview={filePreview} options={options} style={codeViewStyle(fontSize) as CSSProperties} expanded={expanded} onBack={onBack} onClose={onClose} onRetry={onRetry} onEdit={onEdit} onOpenInEditor={onOpenInEditor} /></HighlightPool>;
 }
 

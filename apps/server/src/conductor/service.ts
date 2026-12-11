@@ -4,6 +4,7 @@ import type { AgentLifecycle } from '../domain/models.js';
 import type { PushMessage } from '../notifications.js';
 import type { Place } from '../places/places.js';
 import type { StructuredAgents } from '../transports/structured-agents.js';
+import type { MaintenanceGate } from '../maintenance/gate.js';
 
 // after this many exits within the window the Conductor stays Exited until the operator resumes it
 const maxExits = 3;
@@ -76,8 +77,17 @@ export class Conductor {
     private readonly notify: (message: PushMessage) => void,
     // the console's state for the Conductor's summary when it compacts
     private readonly handoff: (conductorId: string) => Promise<string>,
-    private readonly now: () => number = () => Date.now()
+    private readonly now: () => number = () => Date.now(),
+    private readonly maintenance?: MaintenanceGate
   ) {}
+
+  // retain one exact admission through a complete automatic lifecycle effect
+  private async withMaintenanceAdmission<T>(operation: () => Promise<T>): Promise<{ admitted: true; value: T } | { admitted: false }> {
+    // legacy construction remains unchanged until the shared gate is injected
+    if (this.maintenance === undefined) return { admitted: true, value: await operation() };
+    const admitted = await this.maintenance.withAdmission(operation);
+    return admitted.ok ? { admitted: true, value: admitted.value } : { admitted: false };
+  }
 
   /** Bring the Conductor up as configured, and keep it up from now on. */
   async start(): Promise<void> {
@@ -135,14 +145,21 @@ export class Conductor {
     // at most one, at the configured Project; any other is turned off
     const kept = conductors.find(agent => agent.placeId === this.placeId && agent.kind === config?.kind);
     this.id = config === undefined ? undefined : kept?.id;
-    for (const agent of conductors) if (agent !== kept) await this.agents.close(agent.id, { retired: true });
+    for (const agent of conductors) {
+      // refuse retirement without stopping the existing holder
+      if (agent !== kept && !(await this.withMaintenanceAdmission(async () => await this.agents.close(agent.id, { retired: true }))).admitted) { this.fingerprint = undefined; return; }
+    }
     if (config === undefined) return;
     const lifecycle = kept?.structured?.lifecycle;
     // an unavailable Project leaves it off: nothing is launched, and one still running (its holder
     // outlived a console restart) is stopped, its record and queue kept for when the Project is back
     if (config.unavailable !== undefined) {
       // one busy with an operation is stopped once that ends (its end is a change)
-      if (kept !== undefined && !down(lifecycle) && !await this.agents.stop(kept.id, `Its Project is unavailable: ${config.unavailable}`)) this.fingerprint = undefined;
+      if (kept !== undefined && !down(lifecycle)) {
+        const stopped = await this.withMaintenanceAdmission(async () => await this.agents.stop(kept.id, `Its Project is unavailable: ${config.unavailable}`));
+        // retry both maintenance refusal and an owner-level busy refusal
+        if (!stopped.admitted || !stopped.value) this.fingerprint = undefined;
+      }
       return;
     }
     const before = this.seen;
@@ -167,8 +184,13 @@ export class Conductor {
       }
     }
     const place = kept === undefined ? await this.place() : undefined;
-    if (place !== undefined) await this.agents.launch(place, config.kind, { sandboxed: true, role: 'conductor' });
-    else if (kept !== undefined) await this.agents.restart(kept.id);
+    const started = await this.withMaintenanceAdmission(async () => {
+      // launch a missing Conductor or restart the retained exited one
+      if (place !== undefined) return await this.agents.launch(place, config.kind, { sandboxed: true, role: 'conductor' });
+      return kept === undefined ? undefined : await this.agents.restart(kept.id);
+    });
+    // leave reconciliation due when maintenance refused the lifecycle effect
+    if (!started.admitted) { this.fingerprint = undefined; return; }
     this.seen = 'starting';
     // what this did is reconciled afresh, even if it changed nothing
     this.fingerprint = undefined;

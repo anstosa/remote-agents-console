@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { NativeQuestionDiscoveryProblem } from './contracts.js';
+import { NativeQuestionDiscoveryProblem, nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions } from './contracts.js';
 import type {
   NativeQuestionAdmissionReadiness,
   NativeQuestionDiscovery,
@@ -27,7 +27,7 @@ export type NativeQuestionAdmissionToken = Readonly<{
 
 export type NativeQuestionPreparedLaunch =
   | Readonly<{ state: 'admitted'; admission: NativeQuestionAdmissionToken }>
-  | Readonly<{ state: 'refused'; readiness: NativeQuestionReadiness }>;
+  | Readonly<{ state: 'refused'; readiness: NativeQuestionReadiness; mismatch?: string }>;
 
 type AdmissionRecord = Readonly<{
   kind: NativeQuestionKind;
@@ -40,6 +40,7 @@ type AdmissionRecord = Readonly<{
 type Inspection = Readonly<{
   installed?: NativeQuestionInstalledContext;
   readiness: NativeQuestionAdmissionReadiness;
+  mismatch?: string;
 }>;
 
 export type NativeQuestionCompatibilityServiceOptions = Readonly<{
@@ -52,15 +53,16 @@ export type NativeQuestionCompatibilityServiceOptions = Readonly<{
 
 // carry one safe refusal reason across internal launch boundaries
 export class NativeQuestionAdmissionError extends Error {
-  constructor(readonly reason: NativeQuestionReason | 'invalid_admission') {
+  constructor(readonly reason: NativeQuestionReason | 'invalid_admission', readonly mismatch?: string) {
     super('native question admission refused');
     this.name = 'NativeQuestionAdmissionError';
   }
 }
 
-// carry only the reviewed OMX trust reason across discovery failures
+// carry only reviewed content-free reasons across discovery failures
 function discoveryReason(kind: NativeQuestionKind, error: unknown): NativeQuestionReason {
-  return kind === 'omx' && error instanceof NativeQuestionDiscoveryProblem ? error.reason : 'compatibility_probe_unavailable';
+  if (error instanceof NativeQuestionDiscoveryProblem && (error.reason === 'host_bridge_build_mismatch' || kind === 'omx' && (error.reason === 'omx_hook_trust_required' || error.reason === 'omx_workflow_launch_unproved'))) return error.reason;
+  return 'compatibility_probe_unavailable';
 }
 
 // choose the newest exact admission for one installed context
@@ -68,6 +70,23 @@ function matchingProof(records: readonly NativeQuestionProofRecord[], installed:
   return records
     .filter(record => record.kind === installed.manifest.kind && record.installedGeneration === installed.installedGeneration && record.contextClass === installed.contextClass)
     .sort((left, right) => nativeQuestionProofTimestamp(right).localeCompare(nativeQuestionProofTimestamp(left)) || right.proofId.localeCompare(left.proofId))[0];
+}
+
+// identify only the fixed manifest dimension that changed, never either opaque identity
+function installedContextMismatch(left: NativeQuestionInstalledContext, right: NativeQuestionInstalledContext): string {
+  // context-class drift takes priority because it changes the selected execution context
+  for (const dimension of nativeQuestionContextDimensions) {
+    if (left.manifest.context[dimension] !== right.manifest.context[dimension]) return `ctx_${dimension.replace(/[A-Z]/gu, letter => `_${letter.toLowerCase()}`)}`;
+  }
+  // executable and protocol changes are reported only by their public dimension name
+  for (const dimension of nativeQuestionDependencyDimensions) {
+    if (left.manifest.dependencies[dimension] !== right.manifest.dependencies[dimension]) return `dep_${dimension.replace(/[A-Z]/gu, letter => `_${letter.toLowerCase()}`)}`;
+  }
+  // OMX inventory changes remain distinct from generic native dependencies
+  for (const dimension of nativeQuestionOmxDimensions) {
+    if (left.manifest.omx?.[dimension] !== right.manifest.omx?.[dimension]) return `omx_${dimension.replace(/[A-Z]/gu, letter => `_${letter.toLowerCase()}`)}`;
+  }
+  return 'manifest';
 }
 
 // project private full hashes into short opaque API identifiers
@@ -102,7 +121,7 @@ export class NativeQuestionCompatibilityService {
   async prepareLaunch(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeQuestionPreparedLaunch> {
     const inspection = await this.inspect(kind, context);
     // refuse without creating a token when discovery or authenticated storage is unavailable
-    if (inspection.readiness.state !== 'ready' || inspection.installed === undefined) return { state: 'refused', readiness: this.publicReadiness(inspection.readiness) };
+    if (inspection.readiness.state !== 'ready' || inspection.installed === undefined) return { state: 'refused', readiness: this.publicReadiness(inspection.readiness), ...(inspection.mismatch === undefined ? {} : { mismatch: inspection.mismatch }) };
     this.pruneAdmissions();
     // bound unconsumed internal authority
     if (this.admissions.size >= maximumOutstandingAdmissions) return { state: 'refused', readiness: { state: 'unavailable', reason: 'compatibility_store_unavailable' } };
@@ -128,7 +147,11 @@ export class NativeQuestionCompatibilityService {
         throw new NativeQuestionAdmissionError(discoveryReason(admission.kind, error));
       }
       // reject any relevant change after token issuance
-      if (!equivalentNativeQuestionContext(admission.installed, current)) throw new NativeQuestionAdmissionError('installed_context_changed');
+      if (!equivalentNativeQuestionContext(admission.installed, current)) {
+        const mismatch = installedContextMismatch(admission.installed, current);
+        console.warn(`[native question admission] ${mismatch}`);
+        throw new NativeQuestionAdmissionError('installed_context_changed', mismatch);
+      }
       let records: NativeQuestionProofRecord[];
       try {
         records = await this.store.all();
@@ -193,7 +216,15 @@ export class NativeQuestionCompatibilityService {
     if (!await this.verifyLiveProof(proof)) return false;
     try {
       const installed = createNativeQuestionInstalledContext(actual, proof.kind);
-      return installed.installedGeneration === proof.processLaunchGeneration && installed.contextClass === proof.contextClass;
+      const record = (await this.store.all()).find(candidate => candidate.proofId === proof.processProofId
+        && candidate.installedGeneration === proof.processLaunchGeneration && candidate.contextClass === proof.contextClass);
+      // a missing immutable proof cannot supply a comparison baseline
+      if (record === undefined) return false;
+      const expected = { manifest: record.manifest, installedGeneration: record.installedGeneration, contextClass: record.contextClass };
+      const matches = installed.installedGeneration === expected.installedGeneration && installed.contextClass === expected.contextClass;
+      // expose only the fixed public dimension name, never either opaque identity
+      if (!matches) console.warn(`[native question spawned] ${installedContextMismatch(expected, installed)}`);
+      return matches;
     } catch { return false; }
   }
 
@@ -238,7 +269,11 @@ export class NativeQuestionCompatibilityService {
       return { installed, readiness: { state: 'unavailable', reason: discoveryReason(kind, error) } };
     }
     // do not persist discovery metadata that changed during inspection
-    if (!equivalentNativeQuestionContext(installed, current)) return { installed, readiness: { state: 'unavailable', reason: 'installed_context_changed' } };
+    if (!equivalentNativeQuestionContext(installed, current)) {
+      const mismatch = installedContextMismatch(installed, current);
+      console.warn(`[native question admission] ${mismatch}`);
+      return { installed, readiness: { state: 'unavailable', reason: 'installed_context_changed' }, mismatch };
+    }
     try {
       const proof = await this.store.admit(current, this.now().toISOString(), `proof_${randomBytes(12).toString('hex')}`, this.retainedProofs());
       return { installed: current, readiness: this.ready(kind, current, proof) };

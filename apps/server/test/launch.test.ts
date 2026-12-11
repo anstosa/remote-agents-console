@@ -121,6 +121,40 @@ describe('LaunchService', () => {
     expect(panes.enter).not.toHaveBeenCalled();
   });
 
+  // create a tagged task window inside the one existing Place session without disturbing siblings
+  it('opens New Task in the authoritative Workspace session only', async () => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
+    const worktree = cora({ hostPath: '/home/ubuntu/cora' });
+    const operationId = 'operation-one';
+    const fingerprint = 'a'.repeat(64);
+    run.mockImplementation(async (_binary: string, args: string[]) => {
+      // return the existing exact Place mark
+      if (args.includes('show-options')) return { code: 0, stdout: `${worktree.id}\n`, stderr: '' };
+      // create only one new window beside the existing panes
+      if (args.includes('new-window')) return { code: 0, stdout: '%9\n', stderr: '' };
+      // verify the pane after all task ownership marks are written
+      if (args.includes('display-message') && args.includes('%9')) return { code: 0, stdout: `%9\t$1\t0\t${worktree.hostPath}\tshell\t${operationId}\t${fingerprint}\n`, stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const panes = {
+      listPanes: async () => [
+        { paneId: '%4', sessionId: '$1', pid: 100, path: worktree.hostPath!, command: 'holder', title: '', role: 'holder', placeMark: worktree.id, socket },
+        { paneId: '%5', sessionId: '$1', pid: 101, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket },
+        { paneId: '%6', sessionId: '$1', pid: 102, path: worktree.hostPath!, command: 'zsh', title: '', role: 'shell', placeMark: worktree.id, socket }
+      ]
+    };
+    const service = new LaunchService(tmuxAgent, { find: async () => [socket] }, panes as never, undefined, undefined, () => [worktree]);
+
+    await expect(service.openNewTaskWindow(worktree, operationId, fingerprint, 'new task-one')).resolves.toMatchObject({ pane: '%9', session: '$1', operationId, taskFingerprint: fingerprint });
+
+    const created = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
+    expect(created).toEqual(expect.arrayContaining(['-S', socket.path, 'new-window', '-d', '-t', '$1', '-c', worktree.hostPath!]));
+    const commands = run.mock.calls.map(call => call[1] as string[]);
+    expect(commands.some(args => args.includes('new-session') || args.includes('rename-session') || args.includes('kill-session'))).toBe(false);
+    expect(commands.find(args => args.includes('@rac_new_task_operation'))).toEqual(expect.arrayContaining(['@rac_new_task_operation', operationId, '@rac_new_task_fingerprint', fingerprint]));
+  });
+
   it('launches configured Codex worktrees through the interactive zsh environment', () => {
     const command = expandCommand('codex', { identity: '/worktrees/cora' });
 
@@ -1001,20 +1035,34 @@ describe('LaunchService', () => {
     const second: SocketRef = { fingerprint: 'second', path: '/host-tmux/second', device: 1, inode: 2 };
     const worktree = cora({ id: 'alex', label: 'Alex', path: '/worktrees/alex', hostPath: '/home/ubuntu/alex' });
     const started: string[] = [];
+    let releaseFirst!: () => void;
+    // hold the first scan until concurrency has been observed
+    const firstRead = new Promise<void>(resolve => { releaseFirst = resolve; });
     const finder = { find: async () => [first, second] };
     const pane = (socket: SocketRef, id: string) => ({ paneId: id, sessionId: '$1', pid: 123, path: '/home/ubuntu/alex', command: 'zsh', title: '', placeMark: worktree.id, socket });
     const panes = {
-      // the first socket answers last; a sequential scan would still finish it first, a concurrent scan must not wait to start the second
-      listPanes: async (socket: SocketRef) => { started.push(socket.fingerprint); await new Promise(resolve => setTimeout(resolve, socket === first ? 20 : 0)); return [pane(socket, socket === first ? '%1' : '%2')]; },
+      // prove concurrent dispatch without depending on timer scheduling
+      listPanes: async (socket: SocketRef) => {
+        started.push(socket.fingerprint);
+        // a sequential implementation cannot start the second scan yet
+        if (socket === first) await firstRead;
+        return [pane(socket, socket === first ? '%1' : '%2')];
+      },
       pastePrompt: vi.fn(async () => true),
       enter: vi.fn(async () => true)
     };
     const service = new LaunchService(tmuxAgent, finder, panes as never, undefined, undefined, () => [worktree]);
 
     const launch = service.launch('alex');
-    // both scans must start before the slow first socket resolves (20ms); a sequential scan would leave 'second' unstarted
-    await new Promise(resolve => setTimeout(resolve, 5));
-    expect(started).toEqual(['first', 'second']);
+    // the second scan must start while the first remains blocked
+    try {
+      await vi.waitFor(() => expect(started).toEqual(['first', 'second']));
+    } finally {
+      // release pending work even when the concurrency assertion fails
+      releaseFirst();
+      // drain the fixture before shared mocks can be reset
+      await launch.catch(() => undefined);
+    }
     await expect(launch).resolves.toBe(true);
     expect(run).toHaveBeenCalledWith('/usr/bin/tmux', expect.arrayContaining(['-S', '/host-tmux/first', 'new-window', '-d', '-t', '$1']));
     expect(panes.pastePrompt).not.toHaveBeenCalled();
@@ -1964,7 +2012,7 @@ describe('the console\'s private directory', () => {
     const worktree = cora({ path: '/host/cora', identity: '/host/cora', hostPath: undefined });
     const service = new LaunchService({ ...codex, launchHome: '/home/ubuntu' } as never, undefined, undefined, undefined, undefined, () => [worktree]);
 
-    const opened = await service.openHolderWindow(worktreePlace(worktree), 'agent-1', { program: '/host/bin/node', args: ['/host/pi.js'], env: { HOME: '/home/ubuntu', RAC_LAUNCH_NONCE: 'n1' } });
+    const opened = await service.openHolderWindow(worktreePlace(worktree), 'agent-1', { program: '/host/bin/node', args: ['/host/pi.js'], env: { HOME: '/home/ubuntu', RAC_LAUNCH_NONCE: 'n1' }, setup: 'prepare-native-profile' });
 
     expect(opened).toMatchObject({
       agentId: 'agent-1',
@@ -1981,6 +2029,7 @@ describe('the console\'s private directory', () => {
     expect(respawned).toEqual(expect.arrayContaining(['-S', '/host-tmux/default', 'respawn-pane', '-k', '-t', '%9', '-c', '/host/cora', '--']));
     expect(respawned.join(' ')).toContain('/host/bin/node /host/holder.js');
     expect(respawned.join(' ')).toContain('/host/bin/node /host/pi.js');
+    expect(respawned.at(-1)).toContain('eval prepare-native-profile &&');
     expect(respawned.at(-1)).toContain('export PATH=');
     expect(respawned.at(-1)).toContain("export HOME='/home/ubuntu'");
   });
@@ -2007,6 +2056,128 @@ describe('the console\'s private directory', () => {
     const respawned = run.mock.calls.find(call => (call[1] as string[]).includes('respawn-pane'))?.[1] as string[];
     expect(respawned.join(' ')).toContain('/host/bin/node /host/holder.js');
     expect(respawned.join(' ')).toContain('/host/bin/claude -p');
+  });
+
+  // long diagnostic labels must not exhaust the unix socket path budget
+  it('uses a short unique stock metadata socket while retaining the exact diagnostic pane id', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'rac-stock-metadata-'));
+    tempDirs.push(parent);
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    process.env.RAC_HOST_REPOSITORY = parent;
+    process.env.RAC_ADAPTER_FILES_DIR = join(parent, '.data', 'adapters');
+    process.env.RAC_HOST_INTERACTIVE_SHELL = '/usr/bin/zsh';
+    hostHolderRuntime.mockReturnValue({ node: '/host/bin/node', holder: '/host/holder.js', modules: '/host/modules', fingerprint: 'a'.repeat(64) });
+    run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%11' : '', stderr: '' }));
+    const worktree = cora({ path: '/host/cora', identity: '/host/cora', hostPath: undefined });
+    const service = new LaunchService({ ...codex, launchHome: '/home/ubuntu' } as never, undefined, undefined, undefined, undefined, () => [worktree]);
+    const agentId = 'stock-compatibility-b2ceb27c-2ca3-4853-ab79-6cd3b6d9c425';
+    expect(Buffer.byteLength(join(parent, '.data/structured/holders', `${agentId}.sock`))).toBeGreaterThan(107);
+    const opened = await service.openHolderWindow(worktreePlace(worktree), agentId, { kind: 'omx', program: '/usr/bin/env', args: ['/host/bin/omx', '--direct', 'app-server', '--listen', 'stdio://'], env: { HOME: '/home/ubuntu' }, diagnostic: true, stockOmxHolder: { stateRoot: join(parent, 'state') } });
+    expect(opened).toMatchObject({ agentId, host: true, pane: '%11', socket: expect.stringMatching(/\/s-[a-f0-9]{32}\.sock$/u) });
+    expect(Buffer.byteLength(opened!.socket)).toBeLessThanOrEqual(107);
+    expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes(agentId))).toBe(true);
+  });
+
+  it('reserves and opens one contained stock holder with its exact durable endpoint', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'rac-stock-contained-'));
+    tempDirs.push(parent);
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    process.env.RAC_HOST_REPOSITORY = parent;
+    process.env.RAC_ADAPTER_FILES_DIR = join(parent, '.data', 'adapters');
+    process.env.RAC_HOST_INTERACTIVE_SHELL = '/usr/bin/zsh';
+    process.env.RAC_HOST_PATH = '/reviewed/stock/bin:/usr/bin:/bin';
+    hostHolderRuntime.mockReturnValue({ node: '/host/bin/node', holder: '/host/holder.js', modules: '/host/modules', fingerprint: 'a'.repeat(64) });
+    let attempt: Awaited<ReturnType<LaunchService['reserveStockOmxAttempt']>>;
+    run.mockImplementation(async (_binary: string, args: string[]) => ({
+      code: 0,
+      stdout: args.includes('new-session') ? '%12'
+        : args.includes('display-message') ? `%12 holder contained-agent ${attempt?.gateGeneration ?? ''} 0 0\n` : '',
+      stderr: '',
+    }));
+    const worktree = cora({ path: '/host/cora', identity: '/host/cora', hostPath: undefined });
+    const place = worktreePlace(worktree);
+    const service = new LaunchService({ ...codex, launchHome: '/home/ubuntu' } as never, undefined, undefined, undefined, undefined, () => [worktree]);
+    const omxRoot = join(parent, 'profile');
+    const stateRoot = join(omxRoot, '.omx', 'state');
+    attempt = await service.reserveStockOmxAttempt(place, 'contained-agent', stateRoot);
+    expect(attempt).toMatchObject({
+      agentId: 'contained-agent',
+      baseDirectory: join(parent, '.data', 'structured', 'stock-omx-launch-attempts'),
+      endpoint: { stateRoot, socket: expect.stringMatching(/\/holders\/c-[0-9a-f-]{36}\.sock$/u) },
+    });
+    // preclaim recovery reuses only the same never-issued attempt for this exact agent/root
+    expect(await service.reserveStockOmxAttempt(place, 'contained-agent', stateRoot)).toEqual(attempt);
+    await expect(service.openHolderWindow(place, 'contained-agent', {
+      kind: 'omx', program: '/usr/bin/env', args: ['/usr/bin/omx'], env: { HOME: '/home/ubuntu' },
+      stockOmxHolder: { stateRoot },
+    })).resolves.toBeUndefined();
+    expect(hostHolderRuntime).not.toHaveBeenCalled();
+    const spec = {
+      program: '/usr/bin/env',
+      args: ['/usr/bin/omx', '--direct', 'app-server', '--listen', 'stdio://'],
+      env: { HOME: '/home/ubuntu', CODEX_HOME: join(parent, 'codex-home') },
+      stockOmx: {
+        omxRoot, stateRoot, wrapperProgram: '/usr/bin/omx', codexProgram: '/usr/bin/codex',
+        bootstrapStopper: {
+          eventName: 'sessionStart' as const, source: 'sessionFlags' as const, sessionFlagGroupOrder: 0,
+          matcher: 'startup|resume|clear' as const, command: '/usr/bin/false', async: false as const,
+          onFailure: 'block' as const, timeoutSec: 10 as const,
+        },
+      },
+    };
+    await expect(service.openHolderWindow(place, 'contained-agent', {
+      kind: 'omx', ...spec, stockOmxHolder: { stateRoot, attempt: attempt! },
+    })).resolves.toBeUndefined();
+    expect(hostHolderRuntime).not.toHaveBeenCalled();
+    const opened = await service.openHolderWindow(place, 'contained-agent', {
+      kind: 'omx', ...spec, stockOmxHolder: { stateRoot, attempt: attempt!, spec },
+    });
+    expect(opened).toMatchObject({
+      agentId: 'contained-agent', host: true, pane: '%12',
+      stockOmxHolder: attempt!.endpoint, stockOmxAttempt: attempt,
+    });
+    expect(hostHolderRuntime).toHaveBeenCalledWith(process.env, undefined, [
+      'transports/stock-omx-containment.js',
+      'transports/stock-omx-launch-attempt.js',
+      'transports/stock-omx-holder-control.js',
+    ]);
+    const respawned = run.mock.calls.find(call => (call[1] as string[]).includes('respawn-pane'))?.[1] as string[];
+    expect(respawned.at(-1)).toContain('--stock-omx-contained-holder');
+    expect(respawned.at(-1)).toContain(join(attempt!.attemptDirectory, 'holder-launch.json'));
+    expect(respawned.at(-1)).not.toContain('/usr/bin/omx --direct');
+    const descriptorPath = join(attempt!.attemptDirectory, 'holder-launch.json');
+    expect((await stat(descriptorPath)).mode & 0o777).toBe(0o600);
+    const descriptor = JSON.parse(await readFile(descriptorPath, 'utf8')) as { spec: { env: Record<string, string> } };
+    expect(descriptor.spec.env).toMatchObject({
+      PATH: '/reviewed/stock/bin:/usr/bin:/bin', HOME: '/home/ubuntu', CODEX_HOME: join(parent, 'codex-home'),
+    });
+    const route = JSON.parse(await readFile(join(attempt!.attemptDirectory, 'holder-route.json'), 'utf8')) as Record<string, unknown>;
+    expect(route).toMatchObject({
+      attemptId: attempt!.attemptId, claimId: attempt!.claimId, agentId: 'contained-agent',
+      dataSocket: opened!.socket, controlSocket: attempt!.endpoint.socket, pane: '%12',
+      generationTag: attempt!.gateGeneration,
+    });
+    const tagCall = run.mock.calls.find(([, args]) => Array.isArray(args) && args.includes('@rac_stock_omx_attempt_generation'));
+    const respawnCall = run.mock.calls.find(([, args]) => Array.isArray(args) && args.includes('respawn-pane'));
+    expect(tagCall).toBeDefined();
+    expect(respawnCall).toBeDefined();
+    expect(run.mock.invocationCallOrder[run.mock.calls.indexOf(tagCall!)]).toBeLessThan(run.mock.invocationCallOrder[run.mock.calls.indexOf(respawnCall!)]!);
+    await service.closeHolder(opened!);
+    expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes('kill-pane') && args.includes('%12'))).toBe(true);
+    expect(run.mock.calls.some(([, args]) => Array.isArray(args) && args.includes('kill-window') && args.includes('%12'))).toBe(false);
+
+    // a successful fallback to another pane cannot authorize its cleanup
+    run.mockClear();
+    run.mockImplementation(async (_program, args) => ({ code: 0, stdout: args.includes('display-message') ? `%99 holder contained-agent ${attempt!.gateGeneration} 0 0\n` : '', stderr: '' }));
+    await expect(service.closeHolder(opened!)).resolves.toBeUndefined();
+    expect(run.mock.calls.some(([, args]) => args.includes('list-panes') && args.includes('-f'))).toBe(true);
+    expect(run.mock.calls.some(([, args]) => args.includes('kill-pane'))).toBe(false);
+
+    // an existing exact pane with unverified metadata must still fail closed
+    run.mockClear();
+    run.mockImplementation(async (_program, args) => ({ code: 0, stdout: args.includes('display-message') ? `%99 holder contained-agent ${attempt!.gateGeneration} 0 0\n` : args.includes('list-panes') ? '%12\n' : '', stderr: '' }));
+    await expect(service.closeHolder(opened!)).rejects.toThrow('could not be verified');
+    expect(run.mock.calls.some(([, args]) => args.includes('kill-pane'))).toBe(false);
   });
 
   // resolve blank holder homes from proven runtime authority without using Docker's account
@@ -2069,6 +2240,26 @@ describe('the console\'s private directory', () => {
     expect(run.mock.calls.map(call => call[1])).toEqual([
       expect.arrayContaining(['-S', '/host-tmux/default', 'display-message', '-p', '-t', '%8']),
       ['-S', '/host-tmux/default', 'kill-window', '-t', '%8']
+    ]);
+  });
+
+  // consume one unforgeable close receipt before running an operator-configured host teardown
+  it('runs host teardown only after this instance verified and closed the exact holder', async () => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('display-message') ? 'holder agent-1 0 ' : '', stderr: '' }));
+    const service = new LaunchService({ adapters: { claude: { program: codexProgram, args: [], env: {}, launchable: true, teardown: 'remove-state #(literal)' } }, projects: [] } as never);
+    const exact = { agentId: 'agent-1', socket: '/shared/agent-1.sock', pane: '%8', host: true as const, tmuxSocket: '/host-tmux/default' };
+
+    await expect(service.runHolderTeardown(exact, 'claude', '/host/cora')).resolves.toBe(false);
+    await service.closeHolder(exact);
+    await expect(service.runHolderTeardown({ ...exact }, 'claude', '/host/cora')).resolves.toBe(false);
+    await expect(service.runHolderTeardown(exact, 'claude', '/host/cora')).resolves.toBe(true);
+    await expect(service.runHolderTeardown(exact, 'claude', '/host/cora')).resolves.toBe(false);
+
+    expect(run.mock.calls.map(call => call[1])).toEqual([
+      expect.arrayContaining(['-S', '/host-tmux/default', 'display-message', '-p', '-t', '%8']),
+      ['-S', '/host-tmux/default', 'kill-window', '-t', '%8'],
+      ['-S', '/host-tmux/default', 'run-shell', "cd -- '/host/cora' && eval 'remove-state ##(literal)'"]
     ]);
   });
 });

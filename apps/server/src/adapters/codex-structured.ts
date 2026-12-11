@@ -13,6 +13,7 @@ const structured = (kind: 'codex' | 'omx'): StructuredAdapter => ({
   efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'],
   conversations,
   steers: false,
+  attachments: true,
   pinned: () => undefined,
   launchSetsModel: true
 });

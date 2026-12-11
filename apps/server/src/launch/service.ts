@@ -1,10 +1,11 @@
 import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { resolveAgentProgram, type ValidatedConfig } from '../config/schema.js';
 import { run, tmuxFormatLiteral, tmuxLiteralArg } from '../tmux/command.js';
 import { TmuxAdapter } from '../tmux/adapter.js';
-import { hostCommand, hostInteractiveShellPath, interactiveShellBootstrap, interactiveShellName, interactiveShellPath } from '../tmux/interactive-shell.js';
+import { hostCommand, hostInteractiveShellPath, interactiveShellBootstrap, interactiveShellName, interactiveShellPath, interactiveShellQuote } from '../tmux/interactive-shell.js';
 import { availableSessionName, worktreeSessionName } from '../tmux/session-name.js';
 import { recolorConsolePanes, terminalColorFallbackArgv, type PaneTheme } from '../tmux/terminal-colors.js';
 import { holderAgentOption, holderPaneRole, processPaneRole } from '../tmux/stack-sessions.js';
@@ -13,7 +14,7 @@ import { projectIdOf, worktreeHostRoot, worktreeMatchesWorkspace } from '../work
 import { adapterCapabilities, adapterFor, launchTransport, structuredAdapterFor } from '../adapters/registry.js';
 import { adapterFileContext, hostVisibleRepoRoot, renderAdapterFiles } from '../adapters/files.js';
 import { hostPiRuntime, verifyHostPiNode } from '../adapters/pi-runtime.js';
-import { hostHolderRuntime, verifyHostNode } from '../adapters/host-runtime.js';
+import { hostHolderRuntime, stockOmxContainedHolderModules, verifyHostNode } from '../adapters/host-runtime.js';
 import { canonical, staticPolicy } from '../adapters/pi-sandbox.js';
 import { agentKinds, type AgentKind, type LaunchInput, type LaunchMode, type LaunchSpec, type ReplacedFlagValue, type SandboxSettings } from '../adapters/types.js';
 import { resolveLaunchProfile, type LaunchResolution, type LaunchScope } from './resolution.js';
@@ -22,6 +23,17 @@ import type { Pane, SocketRef, Worktree } from '../domain/models.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
 import { holderArgv, type ModelSetting } from '../transports/structured.js';
 import type { HolderLaunch, HolderRef, HolderStatus, HolderWindows } from '../transports/structured-agents.js';
+import { nativeOmxHostModules, prepareNativeOmxHolderLaunch } from '../adapters/native-omx-launch.js';
+import { createStockOmxHolderEndpoint, materializeStockOmxEnvironment, stockOmxContainedHolderArguments, stockOmxHolderArguments, writeStockOmxContainedHolderLaunchDescriptor } from '../transports/stock-omx-holder-control.js';
+import {
+  persistStockOmxContainedHolderRoute,
+  readStockOmxLaunchAttemptEvidence,
+  reserveStockOmxLaunchAttempt,
+  validateStockOmxLaunchAttempt,
+  type StockOmxContainedHolderRoute,
+  type StockOmxLaunchAttempt,
+} from '../transports/stock-omx-launch-attempt.js';
+import { findUnissuedStockOmxLaunchAttempt } from '../transports/stock-omx-attempt-pool.js';
 import { isFullGitSha } from '../git/revision.js';
 import { accountHome, configuredPlaces, placeHostRoot, scratchHome, scratchPlaceLabel, scratchProjectId, worktreePlace, type Place } from '../places/places.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
@@ -31,6 +43,7 @@ import { resolveAllowedLaunchModel } from './options.js';
 import type { NativeLaunchSecurity, PreparedLaunchChoice } from './options-types.js';
 import { claudeReplyObserverConfiguration } from '../reply-suggestions/claude-observer.js';
 import { withCodexResponseUrlContext } from '../adapters/response-urls.js';
+import type { MaintenanceGate } from '../maintenance/gate.js';
 
 /** How a structured Agent launches: resuming one Conversation, continuing the latest, or a new one on a chosen model; Sandboxed or not. */
 export type StructuredLaunchOptions = { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; nativeDefaultValidated?: true };
@@ -82,6 +95,7 @@ export type ReviewRunLaunch = { runId: string; label: string; extraArgs: string[
 const reviewRunIdPattern = /^[A-Za-z0-9_-]{8,64}$/u;
 type AdapterFileRender = { ok: true; files?: Record<string, string>; key: string } | { ok: false; key: string };
 type AdapterFileCache = { promise: Promise<AdapterFileRender> };
+const stockOmxAttemptGenerationOption = '@rac_stock_omx_attempt_generation';
 
 // Drop the replaced flags from the operator's arguments, each with its value (a following
 // token that is not itself a flag, or an attached `--flag=value`/`-fvalue`), so a run's own flag
@@ -113,6 +127,10 @@ type ChosenLaunchInput = LaunchInput & { model?: ModelSetting; prepared?: Prepar
 
 // one tmux session on its socket: the session a launch or a Console shell at a Place joins
 export type TmuxSession = { socket: SocketRef; session: string };
+
+// one exact task-owned pane inside an existing Place-marked Workspace session
+export type NewTaskWindow = { pane: string; socket: SocketRef; session: string; cwd: string; placeId: string; operationId: string; taskFingerprint: string };
+export type NewTaskWindowLookup = { status: 'found'; window: NewTaskWindow } | { status: 'absent' } | { status: 'unverified' };
 
 // where a launch runs: the folder tmux opens it in (the host-visible one under the bridge) and
 // the HOME its shell exports (`$HOME` leaves a local shell's own)
@@ -146,6 +164,8 @@ const updateAdvisorReplacedFlags = new Map<string, ReplacedFlagValue>([
 
 export class LaunchService implements HolderWindows {
   private pending = new Set<string>();
+  // authorize one host teardown only after this instance verified and closed that exact holder object
+  private readonly closedHolderReceipts = new WeakSet<object>();
   // the configured Scratch folder's realpath, resolved once
   private scratchHomeValue?: Promise<string | undefined>;
   private readonly tmux = process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux'; private readonly hostSocket = process.env.RAC_HOST_TMUX_DIR === undefined ? undefined : join(process.env.RAC_HOST_TMUX_DIR, 'default');
@@ -163,7 +183,16 @@ export class LaunchService implements HolderWindows {
   // `openTerminals` returns the `fingerprint\0paneId` keys of panes a browser currently has
   // open as a Terminal (a live pane-socket subscriber); Remove's blind kill skips them.
   // `placeAgentSession` finds the session of a live Agent at a Place, which a Place launch joins.
-  constructor(private readonly config: ValidatedConfig, private readonly finder: SocketFinder = new ProcSocketFinder(), private readonly panes: TmuxAdapter = new TmuxAdapter(), private readonly paneRoot: (path: string) => Promise<string> = workspaceRoot, private readonly worktreeStore: WorktreeLaunchStore = new WorktreeLaunchStore(), private readonly discoveredWorktrees: () => Worktree[] = () => [], private readonly openTerminals: () => ReadonlySet<string> = () => new Set(), private readonly placeAgentSession: (placeId: string) => Promise<TmuxSession | undefined> = async () => undefined, private readonly root = `/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, private readonly launchStructured: (place: Place, kind: AgentKind, options: StructuredLaunchOptions) => Promise<boolean> = async () => false) {}
+  constructor(private readonly config: ValidatedConfig, private readonly finder: SocketFinder = new ProcSocketFinder(), private readonly panes: TmuxAdapter = new TmuxAdapter(), private readonly paneRoot: (path: string) => Promise<string> = workspaceRoot, private readonly worktreeStore: WorktreeLaunchStore = new WorktreeLaunchStore(), private readonly discoveredWorktrees: () => Worktree[] = () => [], private readonly openTerminals: () => ReadonlySet<string> = () => new Set(), private readonly placeAgentSession: (placeId: string) => Promise<TmuxSession | undefined> = async () => undefined, private readonly root = `/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, private readonly launchStructured: (place: Place, kind: AgentKind, options: StructuredLaunchOptions) => Promise<boolean> = async () => false, private readonly maintenance?: MaintenanceGate) {}
+
+  // keep one admitted owner lease through the complete async pane effect
+  private async withMaintenanceAdmission<T>(refused: T, operation: () => Promise<T>): Promise<T> {
+    // legacy construction remains unchanged until the shared gate is injected
+    if (this.maintenance === undefined) return await operation();
+    const admitted = await this.maintenance.withAdmission(operation);
+    // rejected work must not reserve, enqueue or create a pane
+    return admitted.ok ? admitted.value : refused;
+  }
 
   // start new panes in `theme` and recolour the panes already started in the other one; passes
   // run one at a time, each in the latest theme, so a quick double toggle cannot end mismatched
@@ -507,6 +536,78 @@ export class LaunchService implements HolderWindows {
     return member === undefined ? undefined : { socket: member.socket, session: member.sessionId };
   }
 
+  // prove one existing session still carries the exact Place mark
+  private async placeSessionMarked(placeId: string, session: TmuxSession): Promise<boolean> {
+    const marked = await run(this.tmux, ['-S', session.socket.path, 'show-options', '-v', '-t', session.session, '@rac_place']).catch(() => undefined);
+    return marked?.code === 0 && marked.stdout.trim() === placeId;
+  }
+
+  // prove a task pane still has its immutable console marks, Place session, cwd and liveness
+  async verifyNewTaskWindow(window: NewTaskWindow): Promise<boolean> {
+    const socket = (await this.finder.find()).find(candidate => candidate.fingerprint === window.socket.fingerprint && candidate.path === window.socket.path);
+    // reject a restarted or missing tmux server before addressing its pane id
+    if (socket === undefined || !await this.placeSessionMarked(window.placeId, { socket, session: window.session })) return false;
+    const format = '#{pane_id}\t#{session_id}\t#{pane_dead}\t#{pane_current_path}\t#{@rac_role}\t#{@rac_new_task_operation}\t#{@rac_new_task_fingerprint}';
+    const shown = await run(this.tmux, ['-S', socket.path, 'display-message', '-p', '-t', window.pane, format]).catch(() => undefined);
+    // require every exact task marker on one live pane in the same session
+    if (shown?.code !== 0) return false;
+    const [pane, session, dead, cwd, role, operationId, taskFingerprint] = shown.stdout.trimEnd().split('\t');
+    return pane === window.pane && session === window.session && dead === '0' && cwd === window.cwd && role === 'shell' && operationId === window.operationId && taskFingerprint === window.taskFingerprint;
+  }
+
+  // recover one unique task pane by its server-owned operation tag without creating another
+  async findNewTaskWindow(placeId: string, operationId: string, taskFingerprint: string, cwd: string): Promise<NewTaskWindowLookup> {
+    const matches: NewTaskWindow[] = [];
+    // inspect only panes already inside this Place-marked Workspace
+    for (const pane of await this.markedPanes({ id: placeId })) {
+      const candidate: NewTaskWindow = { pane: pane.paneId, socket: pane.socket, session: pane.sessionId, cwd, placeId, operationId, taskFingerprint };
+      const marks = await run(this.tmux, ['-S', pane.socket.path, 'display-message', '-p', '-t', pane.paneId, '#{@rac_new_task_operation}\t#{@rac_new_task_fingerprint}']).catch(() => undefined);
+      // retain only panes carrying this operation's exact tags
+      if (marks?.code === 0 && marks.stdout.trimEnd() === `${operationId}\t${taskFingerprint}`) matches.push(candidate);
+    }
+    // distinguish safe absence from a stale or duplicate task target
+    if (matches.length === 0) return { status: 'absent' };
+    if (matches.length !== 1 || !await this.verifyNewTaskWindow(matches[0]!)) return { status: 'unverified' };
+    return { status: 'found', window: matches[0]! };
+  }
+
+  // start one task-owned shell window beside existing holders and panes without changing the session
+  async openNewTaskWindow(worktree: Worktree, operationId: string, taskFingerprint: string, task: string): Promise<NewTaskWindow | undefined> {
+    return await this.withMaintenanceAdmission<NewTaskWindow | undefined>(undefined, async () => await this.openNewTaskWindowAdmitted(worktree, operationId, taskFingerprint, task));
+  }
+
+  // keep the admitted task-window lifecycle in one owner method
+  private async openNewTaskWindowAdmitted(worktree: Worktree, operationId: string, taskFingerprint: string, task: string): Promise<NewTaskWindow | undefined> {
+    const key = `new-task:${operationId}`;
+    // serialize duplicate requests for the same durable operation
+    if (this.pending.has(key)) return undefined;
+    this.pending.add(key);
+    try {
+      const joined = await this.placeSession(worktree);
+      // never create a second Workspace session for New Task
+      if (joined === undefined || !await this.placeSessionMarked(worktree.id, joined)) return undefined;
+      const path = worktreeHostRoot(worktree);
+      const home = dirname(path);
+      const shell = this.hostSocket === undefined ? this.localShell : this.hostShell;
+      const command = hostCommand(`cd -- ${interactiveShellQuote(path, shell)} && eval ${interactiveShellQuote(task, shell)}`, home, undefined, shell);
+      const argv = terminalColorFallbackArgv(this.hostSocket === undefined ? this.tmux : 'tmux', this.paneTheme, [shell, '-lc', interactiveShellBootstrap(command, home, shell, true)]);
+      const pane = await this.openPane(joined, path, argv, worktree.identity);
+      // leave the selected Agent untouched when preparation fails
+      if (pane === undefined) return undefined;
+      const configured = await this.finishCreatedPane(joined.socket.path, pane, worktree.identity, async () =>
+        (await run(this.tmux, ['-S', joined.socket.path, 'set-option', '-p', '-t', pane, '@rac_role', 'shell', ';', 'set-option', '-p', '-t', pane, '@rac_pane_name', 'New task', ';', 'set-option', '-p', '-t', pane, '@rac_new_task_operation', tmuxLiteralArg(operationId), ';', 'set-option', '-p', '-t', pane, '@rac_new_task_fingerprint', tmuxLiteralArg(taskFingerprint)])).code === 0);
+      // finishCreatedPane already removed an incompletely marked window
+      if (!configured) return undefined;
+      const window: NewTaskWindow = { pane, socket: joined.socket, session: joined.session, cwd: path, placeId: worktree.id, operationId, taskFingerprint };
+      // retain only a live pane whose exact marks and Workspace still verify
+      if (await this.verifyNewTaskWindow(window)) return window;
+      await run(this.tmux, ['-S', joined.socket.path, 'kill-pane', '-t', pane]).catch(() => undefined);
+      return undefined;
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
   // kill every idle interactive shell sitting exactly in this Worktree in its Workspace session —
   // remove's first step, so a removed checkout leaves no dangling shell pane behind. A running
   // agent does not report the shell command, so its pane is never touched.
@@ -595,9 +696,16 @@ export class LaunchService implements HolderWindows {
     const resolved = await this.resolveLaunchKind(scope, kind);
     // refuse an unconfigured or unlaunchable kind
     if (resolved === undefined) return false;
-    const launched = await this.launchInPlace(place, resolved, model, sandboxed, prepared, spawnedBy);
+    // structured transport owns its own admission through holder creation
+    if (launchTransport(resolved, this.config.adapters) === 'structured') return await this.launchInPlaceRemembering(place, scope, resolved, model, sandboxed, prepared, spawnedBy);
+    return await this.withMaintenanceAdmission(false, async () => await this.launchInPlaceRemembering(place, scope, resolved, model, sandboxed, prepared, spawnedBy));
+  }
+
+  // retain the pane launch's admission through its launch-profile completion
+  private async launchInPlaceRemembering(place: Place, scope: string, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string): Promise<boolean> {
+    const launched = await this.launchInPlace(place, kind, model, sandboxed, prepared, spawnedBy);
     // a one-off scratch choice or a conductor worker does not change later launches
-    if (launched && scope !== scratchLaunchKey && spawnedBy === undefined) await this.worktreeStore.rememberLaunchProfile(scope, resolved).catch(() => {});
+    if (launched && scope !== scratchLaunchKey && spawnedBy === undefined) await this.worktreeStore.rememberLaunchProfile(scope, kind).catch(() => {});
     return launched;
   }
 
@@ -614,6 +722,11 @@ export class LaunchService implements HolderWindows {
     // setup remains tied to its configured executable
     const command = composeLaunch(program, [], operatorArgs, {}, configured?.env, program === configured?.program ? configured.setup : undefined, updateAdvisorArgs);
     const label = updateAdvisorPendingLabel(targetSha);
+    return await this.withMaintenanceAdmission(false, async () => await this.launchUpdateAdvisorAdmitted(repository, command, label));
+  }
+
+  // keep the admitted advisor lifecycle through pane metadata completion
+  private async launchUpdateAdvisorAdmitted(repository: string, command: string, label: string): Promise<boolean> {
     // the advisor is a modal flow, never part of a Place: its own uniquely named session every time
     const key = `advisor:${repository}:${label}`;
     if (this.pending.has(key)) return false;
@@ -659,6 +772,13 @@ export class LaunchService implements HolderWindows {
 
   // launch into a directory-Project or Scratch Place without modifying an idle shell's input
   private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
+    // the structured owner retains its own admission across holder creation
+    if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume);
+    return await this.withMaintenanceAdmission(false, async () => await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume));
+  }
+
+  // perform one launch only while its owning admission remains live
+  private async launchInPlaceAdmitted(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
     if (this.pending.has(place.id)) { console.warn(`[launch] ${place.home}: a launch is already in progress`); return false; }
     this.pending.add(place.id);
     try {
@@ -753,6 +873,12 @@ export class LaunchService implements HolderWindows {
     const worktree = this.worktreeById(worktreeId);
     const resumable = review.conversationId === undefined || adapterFor(kind)?.conversations?.validId(review.conversationId) === true;
     if (worktree === undefined || !this.isLaunchableKind(kind) || !reviewRunIdPattern.test(review.runId) || !resumable) { console.warn(`[launch] review run: cannot launch ${kind} in ${worktreeId}`); return false; }
+    return await this.withMaintenanceAdmission(false, async () => await this.launchReviewRunAdmitted(worktree, kind, review));
+  }
+
+  // retain review admission while waiting for and completing its exact pane
+  private async launchReviewRunAdmitted(worktree: Worktree, kind: AgentKind, review: ReviewRunLaunch): Promise<boolean> {
+    const worktreeId = worktree.id;
     if (!await this.waitForLaunchSlot(worktreeId)) { console.warn(`[launch] ${worktree.identity}: a review run waited too long for another launch`); return false; }
     this.pending.add(worktreeId);
     try {
@@ -816,13 +942,21 @@ export class LaunchService implements HolderWindows {
     // start", so without this the operator has nothing to diagnose from — the cause
     // never leaves this method (see the sibling logs in dispatchWorktreeLaunch).
     if (worktree === undefined) { console.warn(`[launch] no worktree matches id ${worktreeId}`); return false; }
+    const kind = await this.resolveLaunchKind(worktreeId, input.kind);
+    // refuse an unconfigured or unlaunchable kind
+    if (kind === undefined) { console.warn(`[launch] ${worktree.identity}: no launchable agent kind (check adapters.*.launchable and the agent binary)`); return false; }
+    // the structured owner retains its own admission across holder creation
+    if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchWorktreeAdmitted(worktree, input, kind);
+    return await this.withMaintenanceAdmission(false, async () => await this.launchWorktreeAdmitted(worktree, input, kind));
+  }
+
+  // perform one worktree launch only while its owning admission remains live
+  private async launchWorktreeAdmitted(worktree: Worktree, input: { mode: LaunchMode; conversationId?: string; sandboxed?: boolean; kind?: AgentKind; model?: ModelSetting; kept?: ModelSetting; spawnedBy?: string; prepared?: PreparedLaunchChoice }, kind: AgentKind): Promise<boolean> {
+    const worktreeId = worktree.id;
     // serialize each worktree launch
     if (this.pending.has(worktreeId)) { console.warn(`[launch] ${worktree.identity}: a launch is already in progress`); return false; }
     this.pending.add(worktreeId);
     try {
-      const kind = await this.resolveLaunchKind(worktreeId, input.kind);
-      // refuse an unconfigured or unlaunchable kind
-      if (kind === undefined) { console.warn(`[launch] ${worktree.identity}: no launchable agent kind (check adapters.*.launchable and the agent binary)`); return false; }
       // validate policy before launching a replacement process
       const structured = launchTransport(kind, this.config.adapters) === 'structured';
       const keepRestored = input.prepared?.keepCurrent === true || (structured && input.mode !== 'fresh' && input.model === undefined && input.prepared === undefined);
@@ -920,6 +1054,11 @@ export class LaunchService implements HolderWindows {
   async startWorktreeShell(worktree: Worktree): Promise<boolean> {
     // preserve completed worktree creation when its account is offline
     if (this.config.launchHome === null) return false;
+    return await this.withMaintenanceAdmission(false, async () => await this.startWorktreeShellAdmitted(worktree));
+  }
+
+  // retain admission through session creation and all ownership marks
+  private async startWorktreeShellAdmitted(worktree: Worktree): Promise<boolean> {
     const name = await this.availableSessionName(worktreeSessionName(worktreeHostRoot(worktree)));
     const { cwd, argv } = this.consoleShellCommand(worktreePlace(worktree), '');
     const pane = await this.openPane(name, cwd, argv, worktree.identity);
@@ -956,6 +1095,11 @@ export class LaunchService implements HolderWindows {
   async createConsoleShell(place: ConsoleShellPlace, name: string, command = '', keyBinding?: string): Promise<string | undefined> {
     // refuse before session lookup or pane creation under an unknown account
     if (this.config.launchHome === null) return undefined;
+    return await this.withMaintenanceAdmission<string | undefined>(undefined, async () => await this.createConsoleShellAdmitted(place, name, command, keyBinding));
+  }
+
+  // retain admission through shell creation and optional command metadata
+  private async createConsoleShellAdmitted(place: ConsoleShellPlace, name: string, command = '', keyBinding?: string): Promise<string | undefined> {
     const { cwd, argv } = this.consoleShellCommand(place, command);
     const joined = await this.placeSession(place);
     const pane = joined !== undefined
@@ -1023,6 +1167,21 @@ export class LaunchService implements HolderWindows {
     return directories.at(-1)!;
   }
 
+  // reserve one private armed attempt before any contained stock holder can spawn
+  async reserveStockOmxAttempt(place: Place, agentId: string, stateRoot: string): Promise<StockOmxLaunchAttempt | undefined> {
+    // durable stock attempts exist only in the canonical host-visible repository state
+    if (this.hostSocket === undefined || place.home !== placeHostRoot(place)) return undefined;
+    const repository = process.env.RAC_HOST_REPOSITORY?.trim();
+    // a missing or relative repository cannot supply a shared holder coordinate
+    if (repository === undefined || !isAbsolute(repository)) throw new Error('Host bridge requires absolute RAC_HOST_REPOSITORY');
+    const privateRoot = join(repository, '.data', 'structured');
+    const holders = await this.privateDirectory('holders', privateRoot);
+    const attempts = await this.privateDirectory('stock-omx-launch-attempts', privateRoot);
+    // a crash before claim or holder publication can reuse only its exact armed allocation
+    const reservation = { agentId, holderDirectory: holders, stateRoot };
+    return await findUnissuedStockOmxLaunchAttempt(attempts, reservation) ?? await reserveStockOmxLaunchAttempt(attempts, reservation);
+  }
+
   // Open a structured Agent's holder window in its Place's Workspace session, creating the session
   // when the Place has none (ADR 0016). The holder serves the launch's stdio on a socket in the
   // console's private directory. The window is tagged while it runs a placeholder, so it is never
@@ -1039,7 +1198,24 @@ export class LaunchService implements HolderWindows {
     if (environment.HOME === undefined) Object.assign(environment, inheritedHomeEnvironment({}, await resolveLaunchUserHome()));
     // a bridged shell must protect and load the host account rather than the container account
     if (host && (environment.HOME === undefined || !isAbsolute(environment.HOME) || /[\u0000-\u001f\u007f]/u.test(environment.HOME))) throw new Error(`Host bridge requires a proven host home or an absolute adapters.${kind}.env.HOME`);
-    const runtime = host ? kind === 'pi' ? hostPiRuntime() : hostHolderRuntime() : undefined;
+    // genuine OMX uses a separately verified compiled host bridge, never the direct holder fallback
+    if (launch.nativeOmx !== undefined && (kind !== 'omx' || !host)) return undefined;
+    // stock lifecycle control is opt-in and cannot share patched authority
+    if (launch.stockOmxHolder !== undefined && (kind !== 'omx' || !host || launch.nativeOmx !== undefined)) return undefined;
+    const stockAttempt = launch.stockOmxHolder?.attempt;
+    const stockSpec = launch.stockOmxHolder?.spec;
+    const containedStock = stockAttempt !== undefined || stockSpec !== undefined;
+    // the old uncontained holder remains diagnostic-only; product launches require a reservation
+    if (launch.stockOmxHolder !== undefined && !containedStock && launch.diagnostic !== true) return undefined;
+    // an attempted contained launch is all-or-nothing and never falls back to the diagnostic route
+    if (containedStock && (stockAttempt === undefined || stockSpec === undefined || launch.diagnostic === true
+        || stockAttempt.agentId !== agentId || stockAttempt.endpoint.stateRoot !== launch.stockOmxHolder?.stateRoot
+        || stockSpec.stockOmx.stateRoot !== launch.stockOmxHolder?.stateRoot
+        || !isDeepStrictEqual({ program: launch.program, args: launch.args, env: launch.env, ...(launch.setup === undefined ? {} : { setup: launch.setup }) },
+          { program: stockSpec.program, args: stockSpec.args, env: stockSpec.env, ...(stockSpec.setup === undefined ? {} : { setup: stockSpec.setup }) }))) return undefined;
+    if (stockAttempt !== undefined && await validateStockOmxLaunchAttempt(stockAttempt) !== 'armed') return undefined;
+    const holderModules = launch.nativeOmx !== undefined ? nativeOmxHostModules : containedStock ? stockOmxContainedHolderModules : [];
+    const runtime = host ? kind === 'pi' ? hostPiRuntime() : hostHolderRuntime(process.env, undefined, holderModules) : undefined;
     // a bridged launch must never fall back to container-only runtime paths
     if (host && runtime === undefined) throw new Error(`${kind === 'pi' ? 'Pi host bridge' : 'Host bridge'} runtime is unavailable`);
     // revalidate executable topology before every holder launch
@@ -1048,32 +1224,129 @@ export class LaunchService implements HolderWindows {
     if (host && kind !== 'pi') await verifyHostNode(runtime!.node);
     // bridged holder sockets need one path visible unchanged on both sides
     const privateRoot = host ? join(process.env.RAC_HOST_REPOSITORY!.trim(), '.data', 'structured') : this.root;
-    const socket = join(privateRoot, 'holders', `${agentId}.sock`);
+    // stock metadata labels are longer than a normal agent id; keep the socket name bounded
+    const socketName = launch.stockOmxHolder !== undefined && launch.diagnostic === true ? `s-${randomBytes(16).toString('hex')}.sock` : `${agentId}.sock`;
+    const socket = join(privateRoot, 'holders', socketName);
     // linux unix sockets leave one byte for the terminator
     if (Buffer.byteLength(socket) > 107) { console.warn(`[launch] ${place.home}: holder socket path is too long`); return undefined; }
-    await this.privateDirectory('holders', privateRoot);
-    const [node, ...holder] = runtime === undefined ? holderArgv(socket, [launch.program, ...launch.args]) : [runtime.node, runtime.holder, socket, '--', launch.program, ...launch.args];
-    const command = composeLaunch(node!, holder, [], environment, {}, launch.setup);
+    const holders = await this.privateDirectory('holders', privateRoot);
+    // contained stock reuses its pre-spawn endpoint; diagnostics allocate their legacy endpoint here
+    const stockEndpoint = stockAttempt?.endpoint ?? (launch.stockOmxHolder === undefined ? undefined : createStockOmxHolderEndpoint(holders, launch.stockOmxHolder.stateRoot));
     const cwd = placeHostRoot(place);
+    let containedSpec = stockSpec;
+    // containment receives only the reviewed host path and exact explicit profile homes
+    if (stockSpec !== undefined) {
+      containedSpec = { ...stockSpec, env: materializeStockOmxEnvironment(stockSpec.env, environment.HOME, process.env.RAC_HOST_PATH) };
+    }
+    // only the exact private descriptor crosses the contained holder argv boundary
+    const stockDescriptor = stockAttempt === undefined || containedSpec === undefined ? undefined
+      : await writeStockOmxContainedHolderLaunchDescriptor(stockAttempt.attemptDirectory, cwd, containedSpec);
+    // pass only the server-owned descriptor and exact private socket to the durable host wrapper
+    const omx = launch.nativeOmx === undefined ? undefined : await prepareNativeOmxHolderLaunch(holders, agentId, cwd, launch.nativeOmx);
+    const omxRuntime = runtime !== undefined && 'modules' in runtime ? runtime : undefined;
+    // only the already verified host node and independently qualified launcher entrypoint may supervise OMX
+    if (omx !== undefined && (omxRuntime === undefined || launch.program !== omxRuntime.node
+      || launch.nativeOmx === undefined || launch.args.length !== 4
+      || launch.args[0] !== launch.nativeOmx.artifacts.launcher.entrypoint || launch.args[1] !== 'native-app-server'
+      || launch.args[2] !== '--control-fd' || launch.args[3] !== '3')) { await omx.removeUnstarted(); return undefined; }
+    const argv = omx === undefined ? [launch.program, ...launch.args] : [
+      omxRuntime!.node, join(omxRuntime!.modules, 'transports/native-omx-host-bridge.js'),
+      '--launch-descriptor', omx.descriptorPath, '--control-socket', omx.control.socket,
+      '--owner-dir', omx.control.ownerDirectory, '--', launch.program, ...launch.args,
+    ];
+    const [node, ...holder] = runtime === undefined ? holderArgv(socket, argv) : [runtime.node, runtime.holder,
+      ...(stockDescriptor !== undefined ? stockOmxContainedHolderArguments(socket, stockDescriptor)
+        : stockEndpoint === undefined ? [socket, '--', ...argv] : stockOmxHolderArguments(socket, stockEndpoint, argv))];
+    const command = composeLaunch(node!, holder, [], environment, {}, launch.setup);
     // disposable native probes must never compete for or join a workspace session
     const joined = launch.diagnostic === true ? undefined : await this.placeSession(place);
     const tmuxSocket = joined?.socket.path ?? this.hostSocket;
+    // every contained route records one explicit host tmux socket before a pane can start
+    if (stockAttempt !== undefined && tmuxSocket === undefined) return undefined;
     const socketArgs = tmuxSocket === undefined ? [] : ['-S', tmuxSocket];
     const sessionBase = launch.diagnostic === true ? `rac-native-${agentId}` : placeSessionName(place);
     const pane = await this.openPane(joined ?? await this.availableSessionName(sessionBase), cwd, holderPlaceholder, place.home);
-    if (pane === undefined) return undefined;
+    // only a never-started fresh launch may remove its exact descriptor here
+    if (pane === undefined) { await omx?.removeUnstarted(); return undefined; }
     const account = host ? environment.HOME! : this.agentHome(place.kind === 'worktree' ? place.projectId : undefined);
     const launchArgv = host ? this.hostShellArgv(expandHomeCommand(command, cwd), account) : [this.localShell, '-lc', interactiveShellBootstrap(expandHomeCommand(command, cwd), '$HOME', this.localShell)];
-    const started = await this.finishCreatedPane(tmuxSocket, pane, place.home, async () =>
-      (await run(this.tmux, [...socketArgs, 'set-option', '-w', '-t', pane, 'remain-on-exit', 'on', ';', 'set-option', '-p', '-t', pane, '@rac_role', holderPaneRole, ';', 'set-option', '-p', '-t', pane, holderAgentOption, agentId])).code === 0
-      && (launch.diagnostic === true || joined !== undefined || await this.markSessionPlace(tmuxSocket, pane, place.id))
-      && (await run(this.tmux, [...socketArgs, 'respawn-pane', '-k', '-t', pane, '-c', tmuxFormatLiteral(cwd), '--', ...launchArgv])).code === 0);
-    return started ? { agentId, socket, pane, ...(host ? { host: true as const, sandboxGeneration } : {}), ...(tmuxSocket === undefined ? {} : { tmuxSocket }) } : undefined;
+    const route: StockOmxContainedHolderRoute | undefined = stockAttempt === undefined ? undefined : {
+      schema: 'rac-stock-omx-contained-holder-route/v1', attemptId: stockAttempt.attemptId,
+      claimId: stockAttempt.claimId, agentId, dataSocket: socket, controlSocket: stockAttempt.endpoint.socket,
+      pane, tmuxSocket: tmuxSocket!, generationTag: stockAttempt.gateGeneration,
+    };
+    const started = await this.finishCreatedPane(tmuxSocket, pane, place.home, async () => {
+      const marks = [
+        ...socketArgs, 'set-option', '-w', '-t', pane, 'remain-on-exit', 'on',
+        ';', 'set-option', '-p', '-t', pane, '@rac_role', holderPaneRole,
+        ';', 'set-option', '-p', '-t', pane, holderAgentOption, agentId,
+        ...(route === undefined ? [] : [';', 'set-option', '-p', '-t', pane, stockOmxAttemptGenerationOption, route.generationTag]),
+      ];
+      // metadata and the unique attempt tag precede durable route publication
+      if ((await run(this.tmux, marks)).code !== 0
+          || launch.diagnostic !== true && joined === undefined && !await this.markSessionPlace(tmuxSocket, pane, place.id)) return false;
+      if (route !== undefined) {
+        await persistStockOmxContainedHolderRoute(stockAttempt!, route);
+        // a changed pane cannot consume the now-durable start coordinate
+        if (await this.stockAttemptPane(stockAttempt!, route) === undefined) return false;
+      }
+      return (await run(this.tmux, [...socketArgs, 'respawn-pane', '-k', '-t', pane, '-c', tmuxFormatLiteral(cwd), '--', ...launchArgv])).code === 0;
+    });
+    // only an unconsumed exact descriptor may be removed after a failed pane start
+    if (!started) await omx?.removeUnstarted();
+    return started ? { agentId, socket, pane, ...(host ? { host: true as const, sandboxGeneration } : {}), ...(tmuxSocket === undefined ? {} : { tmuxSocket }), ...(omx === undefined ? {} : { nativeOmx: omx.control }), ...(stockEndpoint === undefined ? {} : { stockOmxHolder: stockEndpoint }), ...(stockAttempt === undefined ? {} : { stockOmxAttempt: stockAttempt }) } : undefined;
+  }
+
+  // resolve one durable contained route only while its exact pane generation tag remains attached
+  private async stockAttemptPane(
+    attempt: StockOmxLaunchAttempt,
+    route: StockOmxContainedHolderRoute,
+  ): Promise<{ socketArgs: string[] } & HolderStatus | undefined> {
+    const retained = await readStockOmxLaunchAttemptEvidence(attempt);
+    // cleanup authority is the immutable attempt file, never a caller-reconstructed holder
+    if (!isDeepStrictEqual(retained.holderRoute, route)) throw new Error('The stock OMX holder route changed.');
+    const socketArgs = ['-S', route.tmuxSocket];
+    const marks = await run(this.tmux, [...socketArgs, 'display-message', '-p', '-t', route.pane,
+      `#{pane_id} #{@rac_role} #{${holderAgentOption}} #{${stockOmxAttemptGenerationOption}} #{pane_dead} #{pane_dead_status}`]).catch(() => undefined);
+    const [observedPane, role, agentId, generationTag, dead, status] = marks?.code === 0 ? marks.stdout.trim().split(' ') : [];
+    // absence is proven only by a successful exact pane inventory on the retained tmux server
+    // tmux can return the current pane when the requested pane no longer exists
+    if (marks?.code !== 0 || observedPane !== route.pane) {
+      const panes = await run(this.tmux, [...socketArgs, 'list-panes', '-a', '-f', `#{==:#{pane_id},${route.pane}}`, '-F', '#{pane_id}']).catch(() => undefined);
+      // the filtered query proves only this exact id absent without returning sibling inventory
+      if (panes?.code === 0 && panes.stdout.trim() === '') return undefined;
+      throw new Error('The stock OMX holder pane could not be verified.');
+    }
+    // pane id reuse or changed metadata never inherits cleanup authority
+    if (role !== holderPaneRole || agentId !== route.agentId || generationTag !== route.generationTag) {
+      throw new Error('The stock OMX holder pane generation changed.');
+    }
+    return { socketArgs, dead: dead === '1', ...(status === undefined || status === '' || Number.isNaN(Number(status)) ? {} : { status: Number(status) }) };
+  }
+
+  // close only the exact pane journaled before contained respawn; sibling panes remain untouched
+  async closeStockOmxAttemptRoute(attempt: StockOmxLaunchAttempt, route: StockOmxContainedHolderRoute): Promise<boolean> {
+    const pane = await this.stockAttemptPane(attempt, route);
+    // already absent is a terminal exact cleanup outcome, not permission to enumerate another pane
+    if (pane === undefined) return true;
+    if ((await run(this.tmux, [...pane.socketArgs, 'kill-pane', '-t', route.pane])).code === 0) return true;
+    // a disappearance racing the exact kill is successful only after the same route proves absence
+    return await this.stockAttemptPane(attempt, route) === undefined;
   }
 
   // the tmux arguments that reach a holder's pane, or none once the pane is not that holder's any
   // more: a tmux server restart reuses pane ids
   private async holderPane(holder: HolderRef): Promise<{ socketArgs: string[] } & HolderStatus | undefined> {
+    if (holder.stockOmxAttempt !== undefined) {
+      const route = (await readStockOmxLaunchAttemptEvidence(holder.stockOmxAttempt)).holderRoute;
+      // every persisted holder field must remain the pre-respawn route selected by the attempt
+      if (route === undefined || holder.host !== true || holder.agentId !== route.agentId
+          || holder.socket !== route.dataSocket || holder.pane !== route.pane || holder.tmuxSocket !== route.tmuxSocket
+          || !isDeepStrictEqual(holder.stockOmxHolder, holder.stockOmxAttempt.endpoint)) {
+        throw new Error('The stock OMX holder reference changed.');
+      }
+      return await this.stockAttemptPane(holder.stockOmxAttempt, route);
+    }
     // old bridged records without a socket marker still resolve only on the configured host socket
     const socketPath = holder.tmuxSocket ?? this.hostSocket;
     const socketArgs = socketPath === undefined ? [] : ['-S', socketPath];
@@ -1114,7 +1387,23 @@ export class LaunchService implements HolderWindows {
   async closeHolder(holder: HolderRef): Promise<void> {
     const socketArgs = (await this.holderPane(holder))?.socketArgs;
     // generation rotation must not claim success after a failed host stop
-    if (socketArgs !== undefined && (await run(this.tmux, [...socketArgs, 'kill-window', '-t', holder.pane])).code !== 0) throw new Error('The holder window could not be closed.');
+    if (socketArgs === undefined) return;
+    const action = holder.stockOmxAttempt === undefined ? 'kill-window' : 'kill-pane';
+    if ((await run(this.tmux, [...socketArgs, action, '-t', holder.pane])).code !== 0) throw new Error('The holder window could not be closed.');
+    this.closedHolderReceipts.add(holder);
+  }
+
+  // run this kind's configured teardown on the host only after closing this exact verified holder
+  async runHolderTeardown(holder: HolderRef, kind: AgentKind, home: string): Promise<boolean> {
+    // consume the in-memory close receipt even when later validation refuses the command
+    if (!this.closedHolderReceipts.delete(holder)) return false;
+    const socket = holder.tmuxSocket ?? this.hostSocket;
+    const teardown = this.config.adapters[kind]?.teardown;
+    // never use a holder-supplied socket or a caller-supplied generic command
+    if (this.hostSocket === undefined || socket !== this.hostSocket || teardown === undefined) return false;
+    // protect operator commands from tmux format substitution, as TmuxAdapter.runShell does
+    const literal = expandCommand(teardown, { identity: home }).replaceAll('#', '##');
+    return (await run(this.tmux, ['-S', socket, 'run-shell', literal]).catch(() => undefined))?.code === 0;
   }
 
 }

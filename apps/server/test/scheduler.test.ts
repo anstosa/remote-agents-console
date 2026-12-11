@@ -99,6 +99,17 @@ describe('Scheduler', () => {
     expect(run).not.toHaveBeenCalled();
   });
 
+  it('reconciles a needs-input Note without dispatching another Run', async () => {
+    const run = vi.fn().mockResolvedValue(undefined);
+    const reconcile = vi.fn().mockResolvedValue(undefined);
+    const awaiting = note('awaiting');
+    awaiting.note.schedule!.lastRun = { at: '2026-01-05T17:00:00.000Z', status: 'needs-input', agentId: 'agent-1', startedAt: '2026-01-05T09:00:00-08:00', sawWorking: true };
+    const scheduler = new Scheduler(async () => [awaiting], run, boot, undefined, reconcile);
+    await scheduler.tick(new Date('2026-01-06T10:00:00-08:00'));
+    expect(reconcile).toHaveBeenCalledWith('proj', 'awaiting');
+    expect(run).not.toHaveBeenCalled();
+  });
+
   it('reconciles a running Note even when its Schedule was since paused', async () => {
     const run = vi.fn().mockResolvedValue(undefined);
     const reconcile = vi.fn().mockResolvedValue(undefined);

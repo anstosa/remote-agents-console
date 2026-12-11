@@ -3,7 +3,7 @@ import { expect, test, type Page } from '@playwright/test';
 // A structured (Pi) Agent's composer: Steer while it works, its pending steers, the steers a cancel
 // gives back, its paged Inline questions, and text it offers for the draft.
 
-type Question = { id: string; text: string; field: { kind: 'choice'; choices: string[] } | { kind: 'text'; multiline: boolean; prefill?: string; placeholder?: string }; expiresAt?: number; nativeFields?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; description: string }>; isOther: boolean; isSecret: boolean }> };
+type Question = { id: string; text: string; permission?: true; detail?: string; field: { kind: 'choice'; choices: string[] } | { kind: 'text'; multiline: boolean; prefill?: string; placeholder?: string }; expiresAt?: number; nativeFields?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; description: string }>; isOther: boolean; isSecret: boolean }> };
 type Structured = { questions?: Question[]; steers?: string[]; draft?: { id: number; text: string } };
 
 // stub a console whose one Worktree runs a Pi Agent that can steer; steers, cancels and answers are recorded
@@ -180,5 +180,25 @@ for (const width of [1280, 390]) {
     await question.getByRole('button', { name: 'Submit answers' }).click();
     await expect.poll(() => posts).toEqual([{ path: 'question', body: { questionId: 'native-set', answers: { colour: 'Blue', reason: 'fixture answer' } } }]);
     await expect(question.getByRole('status')).toHaveText('Answer accepted. Waiting for agent confirmation.');
+  });
+}
+
+// retain permission identity and preview in the native aggregate form on desktop and mobile
+for (const width of [1280, 390]) {
+  test(`shows exact native approval preview with explicit controls on ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const choices = ['Approve once', 'Decline', 'Cancel'];
+    const nativeFields = [{ id: 'decision', header: 'Approval', question: 'Approve this command?', options: choices.map(label => ({ label, description: '' })), isOther: false, isSecret: false }];
+    const posts = await mockPi(page, { attention: 'question', structured: { questions: [{ id: 'native-approval', text: 'Approve this command?', permission: true, detail: 'pwd', field: { kind: 'choice', choices }, nativeFields }] } });
+    await page.goto('/');
+    const form = page.getByRole('region', { name: 'Permission request' });
+    await expect(form).toBeVisible();
+    await expect(form.locator('.question-detail')).toHaveText('pwd');
+    await expect(form.getByRole('button', { name: 'Submit answer' })).toBeDisabled();
+    // prove that no decision was automatically selected
+    for (const choice of choices) await expect(form.getByRole('radio', { name: choice, exact: true })).not.toBeChecked();
+    await form.getByRole('radio', { name: 'Decline', exact: true }).check();
+    await form.getByRole('button', { name: 'Submit answer' }).click();
+    await expect.poll(() => posts).toEqual([{ path: 'question', body: { questionId: 'native-approval', answers: { decision: 'Decline' } } }]);
   });
 }

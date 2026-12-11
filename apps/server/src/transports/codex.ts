@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isObject, type LineChannel } from './structured.js';
 
@@ -18,6 +19,9 @@ export type NativeCodexInteractiveRequest = NativeCodexQuestionRequest | NativeC
 export type NativeCodexAnswers = Record<string, { answers: [string] }>;
 
 const maxLineBytes = 4 * 1024 * 1024;
+// match the holder's bounded line budget for exact full-history replies
+const maxHistoryLineBytes = 64 * 1024 * 1024;
+const historyMethods = new Set(['thread/resume', 'thread/read', 'thread/turns/list']);
 const maxPendingRequests = 128;
 const maxServerRequests = 32;
 const approvalChoices = [
@@ -136,13 +140,18 @@ function validNativeApproval(request: CodexServerRequest, result: unknown): bool
 const validId = (value: unknown): value is CodexRpcId => typeof value === 'number' ? Number.isSafeInteger(value) : typeof value === 'string' && value.length > 0 && value.length <= 256;
 
 // classify by envelope shape before considering any request id
-export function parseCodexRpcLine(line: string): CodexRpcEnvelope {
+export function parseCodexRpcLine(line: string, historyResponse?: (id: string) => boolean): CodexRpcEnvelope {
+  const bytes = Buffer.byteLength(line);
+  const large = bytes > maxLineBytes;
   // reject malformed or oversized input without exposing its contents
-  if (Buffer.byteLength(line) > maxLineBytes) throw new Error('Codex app-server protocol line exceeds the limit');
+  if (large && (historyResponse === undefined || bytes > maxHistoryLineBytes)) throw new Error('Codex app-server protocol line exceeds the limit');
   let value: unknown;
   try { value = JSON.parse(line) as unknown; } catch { throw new Error('Codex app-server sent invalid JSON'); }
   // the protocol permits an absent jsonrpc field but not a different version
   if (!isObject(value) || ('jsonrpc' in value && value.jsonrpc !== '2.0')) throw new Error('Codex app-server sent an invalid envelope');
+  // larger frames must be successful thread snapshots or turn pages for an exact pending history request
+  if (large && ('method' in value || 'error' in value || typeof value.id !== 'string' || !historyResponse?.(value.id) || !isObject(value.result)
+      || !isObject(value.result.thread) && !Array.isArray(value.result.data))) throw new Error('Codex app-server protocol line exceeds the limit');
   // a server request always has a method even when its id is numeric
   if ('method' in value) {
     if (typeof value.method !== 'string' || value.method.length === 0 || value.method.length > 256 || 'result' in value || 'error' in value) throw new Error('Codex app-server sent an invalid method envelope');
@@ -160,11 +169,75 @@ export function parseCodexRpcLine(line: string): CodexRpcEnvelope {
   return 'error' in value ? { kind: 'error', id: value.id, error: value.error } : { kind: 'response', id: value.id, result: value.result };
 }
 
-type Pending = { resolve(value: unknown): void; reject(error: Error): void };
+type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; diagnoseStockSandboxProbe?: true };
+
+/** Content-free client error that retains only a native JSON-RPC code. */
+export class CodexRpcRequestError extends Error {
+  // discard native messages and data because they may contain private payloads
+  constructor(readonly code?: number) { super('Codex app-server rejected the request'); }
+}
+
+export type StockOmxSandboxProbeClassification = Readonly<{
+  permissionDenied: boolean;
+  sandboxSetup: boolean;
+  namespaceFailure: boolean;
+  bubblewrapFailure: boolean;
+  missingFile: boolean;
+}>;
+
+export type StockOmxSandboxProbeRpcRefusal = Readonly<{
+  boundary: 'local-environment-unavailable' | 'exec-build-failed' | 'managed-proxy-failed' | 'exec-start-failed' | 'invalid-params' | 'other';
+  code?: number;
+  classification: StockOmxSandboxProbeClassification;
+}>;
+
+// classify only a small fixed vocabulary without preserving private diagnostics
+export function classifyStockOmxSandboxProbeOutput(output: string): StockOmxSandboxProbeClassification {
+  return {
+    permissionDenied: /permission denied|access denied|operation not permitted/iu.test(output),
+    sandboxSetup: /sandbox setup|sandbox initialization|failed to (initialize|launch|run|start) sandbox|sandbox error|sandbox failed/iu.test(output),
+    namespaceFailure: /namespace failed|namespace: operation not permitted|creating new namespace|unshare failed/iu.test(output),
+    bubblewrapFailure: /bwrap:|bubblewrap:/iu.test(output),
+    missingFile: /no such file|file not found|not a directory/iu.test(output),
+  };
+}
+
+/** The fixture-only error retains a bounded projection, never native message or data. */
+export class StockOmxSandboxProbeRpcError extends CodexRpcRequestError {
+  // retain only the typed projection alongside the ordinary error shape
+  constructor(readonly rpcRefusal: StockOmxSandboxProbeRpcRefusal) { super(rpcRefusal.code); }
+}
+
+// recognize only either exact fixed fixture request
+function isFixedStockSandboxProbe(method: string, params: unknown): boolean {
+  return method === 'command/exec' && isObject(params)
+    && (Object.keys(params).sort().join('\0') === 'command\0cwd\0outputBytesCap\0timeoutMs'
+      || Object.keys(params).sort().join('\0') === 'command\0cwd\0outputBytesCap\0sandboxPolicy\0timeoutMs'
+        && isObject(params.sandboxPolicy) && Object.keys(params.sandboxPolicy).join('\0') === 'type'
+        && params.sandboxPolicy.type === 'dangerFullAccess')
+    && Array.isArray(params.command) && params.command.length === 1 && params.command[0] === '/usr/bin/pwd'
+    && typeof params.cwd === 'string' && isAbsolute(params.cwd) && params.cwd.length <= 4096 && !/[\u0000-\u001f\u007f]/u.test(params.cwd)
+    && params.outputBytesCap === 4096 && params.timeoutMs === 10000;
+}
+
+// project known native refusal boundaries before discarding the original error envelope
+function projectStockSandboxProbeRefusal(code: number | undefined, rawMessage: unknown): StockOmxSandboxProbeRpcRefusal {
+  const message = typeof rawMessage === 'string' && Buffer.byteLength(rawMessage) <= 4096 ? rawMessage : '';
+  const boundedCode = code !== undefined && code >= -2_147_483_648 && code <= 2_147_483_647 ? code : undefined;
+  const boundary = boundedCode === -32602 ? 'invalid-params'
+    : message === 'local environment is not configured' ? 'local-environment-unavailable'
+    : message.startsWith('exec failed:') ? 'exec-build-failed'
+    : message.startsWith('failed to start managed network proxy:') ? 'managed-proxy-failed'
+    : message.startsWith('failed to spawn command:') ? 'exec-start-failed'
+    : 'other';
+  return { boundary, ...(boundedCode === undefined ? {} : { code: boundedCode }), classification: classifyStockOmxSandboxProbeOutput(message) };
+}
+
 type CodexRpcHandlers = {
   request(request: CodexServerRequest): void;
   notification(notification: CodexRpcNotification): void;
   failed(error: Error): void;
+  diagnoseStockSandboxProbe?: true;
 };
 
 /**
@@ -190,7 +263,9 @@ export class CodexLineClient {
     if (this.closed || this.pending.size >= maxPendingRequests) return Promise.reject(new Error('Codex app-server client is unavailable'));
     const id = `${this.prefix}-${++this.nextId}`;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      // only the injected fixture mode can project errors from this fixed request
+      const diagnoseStockSandboxProbe = this.handlers.diagnoseStockSandboxProbe === true && isFixedStockSandboxProbe(method, params);
+      this.pending.set(id, { method, resolve, reject, ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
       // treat a failed write as an uncertain transport failure
       try { this.channel.send(JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) })); }
       catch { this.fail(new Error('Codex app-server request write failed')); }
@@ -244,7 +319,9 @@ export class CodexLineClient {
   private receive(line: string): void {
     if (this.closed) return;
     try {
-      const message = parseCodexRpcLine(line);
+      // decode a larger line only while a bounded history response is outstanding
+      const historyPending = Buffer.byteLength(line) > maxLineBytes && [...this.pending.values()].some(pending => historyMethods.has(pending.method));
+      const message = parseCodexRpcLine(line, historyPending ? id => historyMethods.has(this.pending.get(id)?.method ?? '') : undefined);
       if (message.kind === 'request') {
         // identical replay is harmless, but a changed request cannot be answered
         const previous = this.incoming.get(message.id);
@@ -267,7 +344,17 @@ export class CodexLineClient {
         const pending = this.pending.get(message.id);
         if (pending === undefined) return;
         this.pending.delete(message.id);
-        if (message.kind === 'error') pending.reject(new Error('Codex app-server rejected the request'));
+        // retain only content-free native error classification for bounded fallback decisions
+        if (message.kind === 'error') {
+          const detail = isObject(message.error) ? message.error : undefined;
+          const codeValue = detail?.code;
+          // retain only a numeric classification and discard arbitrary error content
+          const code = Number.isSafeInteger(codeValue) ? Number(codeValue) : undefined;
+          // preserve ordinary errors unchanged outside the exact fixture request
+          pending.reject(pending.diagnoseStockSandboxProbe === true
+            ? new StockOmxSandboxProbeRpcError(projectStockSandboxProbeRefusal(code, detail?.message))
+            : new CodexRpcRequestError(code));
+        }
         else pending.resolve(message.result);
       }
     } catch {

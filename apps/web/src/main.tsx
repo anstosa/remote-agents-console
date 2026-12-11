@@ -1,3 +1,4 @@
+import { HookTrustDialog } from './hook-trust-dialog.js';
 import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
 import { cloneElement, Component, createContext, type Dispatch, lazy, type ReactElement, type ReactNode, type SetStateAction, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
@@ -42,8 +43,10 @@ import { StackIcon, stackGlyphs, type ProcessAction, type StackHandlers } from '
 import { isPromptKeyboardTarget, useWorkspaceCycleKeys } from './tab-navigation.js';
 import { isVimCommand } from './terminal-navigation.js';
 import { confirmKey, KeyboardLayer, KeyPicker, keyTarget, shortcutSettingsNavigationEvent, terminalBindingAction, useKeyAction, useKeyActions, type KeyPickerOption } from './keyboard.js';
+import { composerVimEdit, type ComposerVimMode } from './composer-vim.js';
 import type { KeysConfig } from '../../server/src/config/keys.js';
 import { applyColorTheme, useColorTheme } from './color-theme.js';
+import { applyStoredSyntaxTheme, setSyntaxThemePreference, useSyntaxThemePreference } from './syntax-theme.js';
 import { serverPreferences, ServerPreferencesProvider, useServerPreferences, type FileOpenAction } from './server-preferences.js';
 import { applyReducedMotion, prefersReducedMotion } from './reduced-motion.js';
 import { isRestoringCoverFocus, useFullscreenAction } from './fullscreen-loader.js';
@@ -64,6 +67,7 @@ import type { NotificationEvent, NotificationState } from '../../server/src/noti
 import { ScheduleEditor, defaultScheduleCron, lastRunNeedsAttention, scheduleInvalid, type Schedule, type ScheduleAdapterOption, type ScheduleSetBody, type ScheduleTarget, type ScheduleTargetOption } from './schedule-editor.js';
 import { useBrowserPermissionBroker } from './browser-permissions.js';
 import { FilesPanel } from './files-panel/files-panel.js';
+import { WorkspaceMentionDialog } from './workspace-mention.js';
 import { useFilePreview, type FilePreviewController } from './file-preview.js';
 import { saveFilesOpen, useFilesController, type FilesController } from './files-panel/controller.js';
 import type { FileEntry } from './files-panel/contracts.js';
@@ -407,9 +411,23 @@ type CodexAccountLogin = { loginId: string; verificationUrl: string; userCode: s
 type CodexAccountLoginStatus = { status: 'pending'|'succeeded'|'failed'; account?: CodexAccount; activeChanged?: true; error?: string };
 // The prompt box's `$skill`/`/slash` catalog is served per Agent by the server
 // from the addressed Agent's Adapter (ADR 0002); the web no longer hard-codes it.
-type PromptCommand = { value: string; description?: string };
+type PromptCommandDescriptor = { rowId: string; actionId: string; actionKind: 'read' | 'mutation' | 'browser' | 'prompt' | 'unavailable' | 'excluded'; effectScope: string; authority: string; precondition: string; confirmation: string };
+type PromptCommand = { value: string; description?: string; unavailable?: string; descriptor?: PromptCommandDescriptor; actionRevision?: string };
+type NativeActionRef = Readonly<{ actionId: string; actionRevision: string }>;
 type CommandToken = { start: number; end: number; prefix: '$'|'/'; query: string };
 const validCommandValue = /^[$/][^\s]+$/u;
+const browserLocalPromptCommands = new Set(['/copy', '/export', '/keymap', '/vim', '/config', '/theme', '/resume', '/diff', '/mention', '/agent', '/agents', '/raw', '/presets', '/quit', '/exit', '/statusline', '/voice', '/title', '/pets', '/review', '/worktree', '/ps', '/hooks trust']);
+// recognize only exact browser controls without swallowing command arguments
+const isBrowserLocalPromptCommand = (value: string): boolean => browserLocalPromptCommands.has(value);
+// retain only a complete server-owned command descriptor
+const promptCommandDescriptor = (value: unknown): PromptCommandDescriptor | undefined => {
+  // reject partial metadata so it can never authorize a submit
+  if (value === null || typeof value !== 'object') return undefined;
+  const descriptor = value as Partial<PromptCommandDescriptor>;
+  // every descriptor field participates in the server-defined row identity
+  if (typeof descriptor.rowId !== 'string' || typeof descriptor.actionId !== 'string' || !['read', 'mutation', 'browser', 'prompt', 'unavailable', 'excluded'].includes(descriptor.actionKind ?? '') || typeof descriptor.effectScope !== 'string' || typeof descriptor.authority !== 'string' || typeof descriptor.precondition !== 'string' || typeof descriptor.confirmation !== 'string') return undefined;
+  return descriptor as PromptCommandDescriptor;
+};
 const commandTokenAt = (value: string, cursor: number): CommandToken | undefined => {
   const before = value.slice(0, cursor);
   const match = /(?:^|\s)([$/])([^\s]*)$/u.exec(before);
@@ -2101,6 +2119,9 @@ function ServerUpdateDialog({ open, minimized, onMinimize, onClose, onUpdateFail
 }
 
 // share the global settings panel with the active workspace split and tab trigger
+// operator-only browser command navigation does not mutate settings
+const nativeSettingsNavigationEvent = 'rac:open-native-settings';
+const nativeWorkspaceNavigationEvent = 'rac:open-workspace-selector';
 const ClientSettingsSplitContext = createContext<{ open: boolean; page: ReactNode; trigger: ReactNode; close: () => Promise<boolean> } | null>(null);
 
 // keep global notices below visible settings navigation and file actions
@@ -2322,8 +2343,18 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
       setRequestedSection(current => ({ id: 'keyboard', request: (current?.request ?? 0) + 1, workspaceKey: owner }));
       setSettingsSplitOpen(owner, true);
     };
+    // open only an allowlisted browser section for native presentation commands
+    const openNativeSettings = (event: Event) => {
+      const section = (event as CustomEvent<unknown>).detail;
+      if (section !== 'interface' && section !== 'agents' && section !== 'root') return;
+      const owner = currentWorkspace.current;
+      // exact section requests never fall back to an unrelated settings page
+      if (section !== 'root') setRequestedSection(current => ({ id: section, request: (current?.request ?? 0) + 1, workspaceKey: owner }));
+      setSettingsSplitOpen(owner, true);
+    };
     window.addEventListener(shortcutSettingsNavigationEvent, openShortcuts);
-    return () => window.removeEventListener(shortcutSettingsNavigationEvent, openShortcuts);
+    window.addEventListener(nativeSettingsNavigationEvent, openNativeSettings);
+    return () => { window.removeEventListener(shortcutSettingsNavigationEvent, openShortcuts); window.removeEventListener(nativeSettingsNavigationEvent, openNativeSettings); };
   }, []);
   // consume a navigation request only after the target section accepts it
   const consumeSettingsSection = useCallback((request: number) => {
@@ -3201,12 +3232,13 @@ type RestartAs = { label: string; resolution?: LaunchResolution; target: LaunchS
 type NewTaskPower = { agentId: string; worktreeId?: string; configured: boolean; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void };
 // the Conductor's menu offers only Restart and Compact: it has no Clear and no Turn off.
 // `onCompact` (a structured Agent's) opens a page asking for optional instructions for the summary.
-type AgentPowerMenuProps = { pending: boolean; progressColor?: ProgressColor; hidden?: boolean; disabledReason?: string; className?: string; onTurnOff?: () => void; onRestart?: () => void; onClear?: () => void; onCompact?: (instructions?: string) => void; restartAs?: RestartAs; newTask?: NewTaskPower };
+type AgentPowerMenuProps = { pending: boolean; progressColor?: ProgressColor; hidden?: boolean; disabledReason?: string; className?: string; onTurnOff?: () => void; onRestart?: () => void; onClear?: () => void; onCompact?: (instructions?: string) => void; compactInstructionsSupported?: boolean; restartAs?: RestartAs; newTask?: NewTaskPower };
 // as the server allows
 const maxCompactInstructions = 4000;
 // keep task availability and the handoff alive while the power flyout closes
 function useNewTaskPowerOption(task: NewTaskPower | undefined, open: boolean, closeMenu: () => void): ReactNode {
   const [availability, setAvailability] = useState<NewTaskAvailability>();
+  const [retryTask, setRetryTask] = useState<{ agentId: string; operationId: string }>();
   const [loading, setLoading] = useState(false);
   const agentId = task?.agentId;
   const worktreeId = task?.worktreeId;
@@ -3245,14 +3277,31 @@ function useNewTaskPowerOption(task: NewTaskPower | undefined, open: boolean, cl
   // replace the current Agent with a fresh task
   const start = async () => {
     // require live availability and one pending operation
-    if (task === undefined || !configured || starting || !availability?.enabled || !beginPendingOperation(operationKey, worktreeId === undefined ? `agent-${agentId}` : placeItemKey(worktreeId))) return;
+    if (task === undefined || !configured || starting || (!availability?.enabled && retryTask?.agentId !== task.agentId) || !beginPendingOperation(operationKey, worktreeId === undefined ? `agent-${agentId}` : placeItemKey(worktreeId))) return;
     // track replacement of a known worktree
     if (worktreeId !== undefined) pendingNewTaskSources.set(worktreeId, task.agentId);
     closeMenu();
     task.onOperationFeedback({ tone: 'pending', message: 'Starting a new task…', detail: 'Closing the current session and preparing a fresh agent. You can keep using other tabs.', worktreeId });
     try {
       // give chunked transports an explicit json media type and body
-      const response = await request(`/api/agents/${encodeURIComponent(task.agentId)}/new-task`, emptyJsonMutation('POST'));
+      const operationId = retryTask?.agentId === task.agentId ? retryTask.operationId : undefined;
+      const response = await request(`/api/agents/${encodeURIComponent(task.agentId)}/new-task`, operationId === undefined ? emptyJsonMutation('POST') : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ operationId }) });
+      const outcome = await response.clone().json().catch(() => undefined) as { status?: string; operationId?: string; reason?: string; task?: { pane?: string } } | undefined;
+      // a started task is retained even if the original native holder could not close
+      if (outcome?.status === 'task_started_original_close_failed' && typeof outcome.operationId === 'string') {
+        clearTask();
+        setRetryTask({ agentId: task.agentId, operationId: outcome.operationId });
+        setAvailability({ enabled: true, reason: 'Retry closing the original agent; the existing task will not be started twice.' });
+        task.onOperationFeedback({ tone: 'error', message: 'Task started; original agent is still open', detail: 'Retry New Task to close only the original agent. The task shell has been retained.', worktreeId });
+        return;
+      }
+      // the native path starts a task-owned shell, not a replacement agent
+      if (response.ok && outcome?.status === 'task_started' && typeof outcome.task?.pane === 'string') {
+        clearTask();
+        setRetryTask(undefined);
+        task.onOperationFeedback({ tone: 'success', message: 'New task started', detail: 'Task shell created in the current workspace.', worktreeId });
+        return;
+      }
       // surface a rejected replacement
       if (!response.ok) {
         clearTask();
@@ -3281,7 +3330,7 @@ function useNewTaskPowerOption(task: NewTaskPower | undefined, open: boolean, cl
   const busy = loading || starting;
   // starting mutations override availability reads
   const busyClass = progressBorder(starting, 'blue').trim() || undefined;
-  return <div className="new-task-option" role="none"><button type="button" role="menuitem" className={busyClass} title={reason} aria-label={starting ? 'Starting New Task' : loading ? 'Loading New Task availability' : 'New Task'} aria-busy={busy || undefined} disabled={loading || !availability?.enabled || starting} onClick={() => void start()}><ProgressRing busy={starting} />{loading && !starting ? <Skeleton /> : <><MoreMenuIcon name="new-task" />{starting ? 'Starting New Task' : 'New Task'}</>}</button></div>;
+  return <div className="new-task-option" role="none"><button type="button" role="menuitem" className={busyClass} title={reason} aria-label={starting ? 'Starting New Task' : loading ? 'Loading New Task availability' : 'New Task'} aria-busy={busy || undefined} disabled={loading || (!availability?.enabled && retryTask?.agentId !== agentId) || starting} onClick={() => void start()}><ProgressRing busy={starting} />{loading && !starting ? <Skeleton /> : <><MoreMenuIcon name="new-task" />{starting ? 'Starting New Task' : 'New Task'}</>}</button></div>;
 }
 // render configured-agent power choices
 function AgentPowerMenu(props: AgentPowerMenuProps) {
@@ -3309,9 +3358,10 @@ function AgentPowerMenu(props: AgentPowerMenuProps) {
   const stateActions = <>{onRestart !== undefined && <button type="button" role="menuitem" onClick={() => choose(onRestart)}><svg className="more-menu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.3-5.7L20 7.6M20 3v4.6h-4.6" /></svg>Restart</button>}{restartAs !== undefined && <button type="button" role="menuitem" data-context-flyout aria-haspopup="menu" onClick={() => setView('restart-as')}><svg className="more-menu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 1-2.3-5.7L20 7.6M20 3v4.6h-4.6" /></svg>Restart as…</button>}{props.onCompact !== undefined && <button type="button" role="menuitem" data-context-flyout aria-haspopup="dialog" onClick={() => setView('compact')}><svg className="more-menu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4l5 5m0-4v4H5M20 4l-5 5m0-4v4h4M4 20l5-5m0 4v-4H5M20 20l-5-5m0 4v-4h4" /></svg>Compact…</button>}{props.onClear !== undefined && <button type="button" role="menuitem" onClick={() => choose(props.onClear!)}><svg className="more-menu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m4 15 8-8 5 5-8 8H4v-5Zm7-7 5 5M10 20h10" /></svg>Clear</button>}</>;
   const restartAsPage = restartAs === undefined ? null : <LaunchMenu verb="Restart" label={restartAs.label} resolution={restartAs.resolution} target={restartAs.target} onLaunch={choice => choose(() => restartAs.onLaunch(choice))} />;
   const onCompact = props.onCompact;
-  const compactPage = onCompact === undefined ? null : <form className="agent-compact-form" onSubmit={event => { event.preventDefault(); choose(() => onCompact(instructions.trim() || undefined)); }}>
-    <label htmlFor="agent-compact-instructions">Instructions for the summary <small>(optional)</small></label>
+  const compactPage = onCompact === undefined ? null : <form className="agent-compact-form" onSubmit={event => { event.preventDefault(); choose(() => onCompact(props.compactInstructionsSupported === false ? undefined : instructions.trim() || undefined)); }}>
+    {props.compactInstructionsSupported !== false && <><label htmlFor="agent-compact-instructions">Instructions for the summary <small>(optional)</small></label>
     <textarea id="agent-compact-instructions" autoFocus value={instructions} maxLength={maxCompactInstructions} placeholder="e.g. Keep the release plan and the open PR numbers" onChange={event => setInstructions(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); event.currentTarget.form?.requestSubmit(); } }} />
+    </>}
     <p>Summarizes the conversation so far to free context. Prompts wait in the queue until it is done.</p>
     <button type="submit">Compact</button>
   </form>;
@@ -3466,12 +3516,16 @@ function SuggestedReplyPill({ label, text, disabled, editDisabled = false, disab
 
 // render the agent panel's composer: prompt history above attach on the left, the prompt, and
 // queued prompts above send on the right; a detected question swaps in the answer layout
-function Prompt({ id, ready = true, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
+function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
   // the notes this composer saves into, and the notes fly-out to refresh: the Place's (a Worktree's
   // Place id is its Worktree id), keyed as the Workspace's notes are
   const notesPlaceId = placeId ?? worktreeId;
   const notesViewId = notesPlaceId ?? `agent:${id}`;
   const [value, setValue] = usePromptDraft(id);
+  const [vimMode, setVimMode] = useState<ComposerVimMode>();
+  const [vimDelete, setVimDelete] = useState(false);
+  // modal editing is opt-in and never affects answer forms or terminals
+  const toggleVim = () => { setVimMode(current => current === undefined ? 'normal' : undefined); setVimDelete(false); };
   const selectionActions = useSelectionActions();
   // use the shared mobile text-editing breakpoint
   const phone = usePhoneLayout();
@@ -3565,13 +3619,14 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
       if (cancelled || payload === null || typeof payload !== 'object' || !Array.isArray((payload as { commands?: unknown }).commands)) return;
       const catalog = (payload as { commands: unknown[] }).commands.flatMap(command => {
         if (command === null || typeof command !== 'object') return [];
-        const { value, description } = command as { value?: unknown; description?: unknown };
-        return typeof value === 'string' && validCommandValue.test(value) ? [{ value, ...(typeof description === 'string' ? { description } : {}) }] : [];
+        const { value, description, unavailable, descriptor: descriptorValue, actionRevision } = command as { value?: unknown; description?: unknown; unavailable?: unknown; descriptor?: unknown; actionRevision?: unknown };
+        const descriptor = promptCommandDescriptor(descriptorValue);
+        return typeof value === 'string' && validCommandValue.test(value) ? [{ value, ...(typeof description === 'string' ? { description } : {}), ...(typeof unavailable === 'string' ? { unavailable } : {}), ...(descriptor === undefined ? {} : { descriptor }), ...(typeof actionRevision === 'string' ? { actionRevision } : {}) }] : [];
       });
       setPromptCommands(catalog);
     }).catch(() => {});
     return () => { cancelled = true; };
-  }, [id, ready]);
+  }, [id, ready, commandRevision]);
   // refresh only a live agent queue
   const refreshQueuedPrompts = useCallback(async () => {
     // wait for dashboard confirmation
@@ -3879,11 +3934,19 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
   const submit = async (suggestion?: string) => {
     const submittedValue = suggestion ?? value;
     const submittedAttachments = suggestion === undefined ? attachments : [];
+    const submittedCommandName = /^\/[a-z][a-z0-9-]*/u.exec(submittedValue.trim())?.[0];
+    const exactCommand = submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedCommandName) : undefined;
+    // stop is browser-owned only when the current exact native row requires explicit confirmation
+    const nativeStop = submittedValue.trim() === '/stop' && exactCommand !== undefined && exactCommand.unavailable === undefined && exactCommand.actionRevision !== undefined
+      && exactCommand.descriptor?.actionKind === 'mutation' && exactCommand.descriptor.authority === 'operator-confirmation'
+      && exactCommand.descriptor.confirmation === 'explicit' && exactCommand.descriptor.precondition === 'idle';
     // preserve startup and manual-only drafts on enter
     if (!ready || submissionDisabled || pending || (!submittedValue && submittedAttachments.length === 0)) return;
     stopVoice();
     // share the existing submission lock
     if (!beginPendingOperation(pendingKey, agentItemKey({ id, placeId, worktreeId }))) return;
+    // a browser shutdown transfers the workspace lock to the exact lifecycle action
+    let ownsSubmission = true;
     // recover only a draft that was actually removed
     const restoreSubmission = () => {
       // a failed direct send has not modified the draft
@@ -3901,11 +3964,34 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
     }
     setAttachmentError(undefined);
     try {
+      // browser-local copy/export never reaches an agent or its prompt queue
+      if (onLocalOperatorCommand !== undefined && (isBrowserLocalPromptCommand(submittedValue.trim()) || nativeStop) && submittedAttachments.length === 0) {
+        // keep draft editing inside the currently mounted composer
+        if (submittedValue.trim() === '/vim') { toggleVim(); return; }
+        // dictation starts only from this explicit submitted browser gesture
+        if (submittedValue.trim() === '/voice') {
+          // recognition must start from the cleared composer, not the consumed command draft
+          promptValue.current = '';
+          if (!startVoice()) { restoreSubmission(); setAttachmentError('Browser dictation is unavailable for this prompt.'); }
+          return;
+        }
+        // release this prompt reservation before the synchronous shutdown reservation
+        if (submittedValue.trim() === '/quit' || submittedValue.trim() === '/exit') {
+          setPendingOperation(pendingKey, false);
+          ownsSubmission = false;
+        }
+        if (!await onLocalOperatorCommand(submittedValue.trim())) { restoreSubmission(); setAttachmentError('The local transcript action could not be completed.'); }
+        return;
+      }
       const payload = await Promise.all(submittedAttachments.map(encodeAttachment));
-      const response = await request(`/api/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: submittedValue, attachments: payload }) });
+      // bind only current server-owned slash actions, never browser controls or typed prompts
+      const nativeAction = exactCommand?.value.startsWith('/') === true && exactCommand.actionRevision !== undefined && exactCommand.descriptor !== undefined && (exactCommand.descriptor.actionKind === 'read' || exactCommand.descriptor.actionKind === 'mutation')
+        ? { actionId: exactCommand.descriptor.actionId, actionRevision: exactCommand.actionRevision }
+        : undefined;
+      const response = await request(`/api/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: submittedValue, attachments: payload, ...(nativeAction === undefined ? {} : { nativeAction }) }) });
       if (!response.ok) {
         restoreSubmission();
-        setAttachmentError(submittedAttachments.length > 0 ? 'Unable to queue the prompt with these attachments.' : 'Unable to queue the prompt.');
+        setAttachmentError(onLocalOperatorCommand !== undefined && /^[!/]/u.test(submittedValue.trimStart()) ? await launchError(response) : submittedAttachments.length > 0 ? 'Unable to queue the prompt with these attachments.' : 'Unable to queue the prompt.');
       } else {
         // release the composer after acceptance
         void Promise.all([onHistoryChanged(), refreshQueuedPrompts()]).catch(() => {});
@@ -3914,7 +4000,7 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
       restoreSubmission();
       setAttachmentError(suggestion === undefined ? 'Unable to read the selected attachments.' : 'Unable to queue the prompt.');
     }
-    finally { setPendingOperation(pendingKey, false); }
+    finally { if (ownsSubmission) setPendingOperation(pendingKey, false); }
   };
   const moveQueuedPrompt = async (queued: QueuedPrompt, direction: 'earlier' | 'later') => {
     if (queuedPromptAction !== undefined) return;
@@ -4115,7 +4201,7 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
   // keep file intake one step above lifecycle controls
   const attachmentButton = <button className="attachment-button icon-button" type="button" disabled={attachmentInputDisabled} aria-label="Attach files" title="Attach files" onClick={attachFiles}><MoreMenuIcon name="attachment" /></button>;
   const selectCommand = (command: PromptCommand) => {
-    if (commandToken === undefined) return;
+    if (commandToken === undefined || command.unavailable !== undefined) return;
     const next = `${value.slice(0, commandToken.start)}${command.value}${value.slice(commandToken.end)}`;
     const cursor = commandToken.start + command.value.length;
     setValue(next);
@@ -4242,13 +4328,31 @@ function Prompt({ id, ready = true, submissionDisabled = false, history, onHisto
   const pendingSteers = steering?.pending ?? [];
   // while the Agent works: its pending steers, and the tappable Steer hint, in the corner of the draft
   const steerBar = steering !== undefined && <div className="steer-bar">{pendingSteers.length > 0 && <span className="steer-pending" role="status">{pendingSteers.length} steer pending</span>}<button type="button" className="steer-hint" disabled={submissionDisabled || pending || !value.trim() || attachments.length > 0} onClick={() => void steerPrompt()}>Alt+Enter steers</button></div>;
-  const composer = <div className="prompt-composer" ref={commandAnchorRef} onAnimationEnd={finishVoiceBounce}><textarea ref={promptInput} data-prompt-id={id} className={listening ? 'voice-listening' : undefined} aria-label="Prompt" aria-description={supportsSpeechRecognition ? 'Swipe up to toggle dictation. Swipe down to unfocus.' : 'Swipe down to unfocus.'} aria-autocomplete="list" data-context-flyout aria-expanded={commandToken !== undefined} aria-controls={commandToken === undefined ? undefined : `prompt-commands-${id}`} aria-activedescendant={commandOptions[activeCommand] === undefined ? undefined : `prompt-command-${id}-${activeCommand}`} value={value} onFocus={() => { exitTerminalInput.get(id)?.(); onPromptFocus(); }} onBlur={() => setCommandToken(undefined)} onCopy={flashCopiedPromptSelection} onPaste={pasteAttachments} onPointerDownCapture={event => { /* acknowledge a prompt that already owns focus */ if (event.button === 0 && document.activeElement === event.currentTarget) onPromptFocus(); /* preserve desktop context menus */ if (!phone) preserveContextMenuPress(event); }} onMouseDownCapture={phone ? undefined : preserveContextMenuPress} onTouchStart={beginPromptSwipe} onTouchEnd={endPromptSwipe} onTouchCancel={cancelPromptSwipe} onScroll={cancelPromptSwipe} onContextMenu={event => { /* native text editing cancels pending prompt gestures */ cancelPromptSwipe(); openPromptContextMenu(event); }} onKeyDown={event => { const plainArrow = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowDown') { event.preventDefault(); setActiveCommand(current => (current + 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowUp') { event.preventDefault(); setActiveCommand(current => (current + commandOptions.length - 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'Enter') { event.preventDefault(); selectCommand(commandOptions[activeCommand] ?? commandOptions[0]!); } else if (plainArrow && event.key === 'ArrowUp' && (historyIndex.current !== undefined || event.currentTarget.selectionStart === event.currentTarget.selectionEnd && !value.slice(0, event.currentTarget.selectionStart).includes('\n'))) { event.preventDefault(); recallPrompt(-1); } else if (plainArrow && event.key === 'ArrowDown' && historyIndex.current !== undefined) { event.preventDefault(); recallPrompt(1); } else if (event.key === 'Escape' && commandToken !== undefined) { event.preventDefault(); setCommandToken(undefined); } else if (event.key === 'Tab') { event.preventDefault(); setValue(current => current + '\t'); } else if (event.key === 'Enter') { event.preventDefault(); /* disabled or remapped modified enter must never submit a prompt */ if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && steering !== undefined) { void steerPrompt(); return; } if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return; /* forward plain blank Enter to output */ else if (!event.metaKey && !event.altKey && !value && attachments.length === 0) terminalInputs.get(id)?.('\r'); /* preserve mobile multiline entry */ else if (window.matchMedia('(max-width: 600px)').matches) insertPromptText(event.currentTarget, '\n'); else void submit(); } }} onChange={updatePrompt} />{listening && <span className="prompt-recording-indicator" role="status" aria-label="Dictation recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V5ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" /></svg><span className="sr-only">Dictation recording</span></span>}{commandToken !== undefined && <FlyoutPortal onDismiss={() => setCommandToken(undefined)}><div ref={commandFlyoutRef} className="command-menu" style={commandFlyoutStyle} id={`prompt-commands-${id}`} role="listbox" aria-label={`${commandToken.prefix} commands`}>{commandOptions.length > 0 ? commandOptions.map((command, index) => <button key={command.value} id={`prompt-command-${id}-${index}`} type="button" role="option" aria-selected={index === activeCommand} className={index === activeCommand ? 'active' : ''} onMouseDown={event => event.preventDefault()} onClick={() => selectCommand(command)}><code>{command.value}</code><span>{command.description}</span></button>) : <span className="command-menu-empty">No matching commands</span>}</div></FlyoutPortal>}{steerBar}</div>;
+  // handle normal-mode editing before existing composer submission shortcuts
+  const handleVimKey = (event: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    if (vimMode === undefined || event.ctrlKey || event.metaKey || event.altKey || event.nativeEvent.isComposing) return false;
+    // let Escape close an open command list before leaving insert mode
+    if (vimMode === 'insert' && event.key === 'Escape' && commandToken !== undefined) return false;
+    const edit = composerVimEdit(value, event.currentTarget.selectionStart, event.key, vimMode, vimDelete);
+    if (!edit.consumed) return false;
+    event.preventDefault();
+    setVimMode(edit.mode);
+    setVimDelete(edit.pendingDelete === true);
+    setCommandToken(undefined);
+    if (edit.value !== value) setValue(edit.value);
+    // make consecutive normal-mode keys observe the new caret before React repaints
+    event.currentTarget.setSelectionRange(edit.cursor, edit.cursor);
+    window.requestAnimationFrame(() => promptInput.current?.setSelectionRange(edit.cursor, edit.cursor));
+    return true;
+  };
+  const composer = <div className="prompt-composer" ref={commandAnchorRef} onAnimationEnd={finishVoiceBounce}><textarea ref={promptInput} data-prompt-id={id} className={listening ? 'voice-listening' : undefined} aria-label="Prompt" aria-description={supportsSpeechRecognition ? 'Swipe up to toggle dictation. Swipe down to unfocus.' : 'Swipe down to unfocus.'} aria-autocomplete="list" data-context-flyout aria-expanded={commandToken !== undefined} aria-controls={commandToken === undefined ? undefined : `prompt-commands-${id}`} aria-activedescendant={commandOptions[activeCommand] === undefined ? undefined : `prompt-command-${id}-${activeCommand}`} value={value} onFocus={() => { exitTerminalInput.get(id)?.(); onPromptFocus(); }} onBlur={() => setCommandToken(undefined)} onCopy={flashCopiedPromptSelection} onPaste={pasteAttachments} onPointerDownCapture={event => { /* acknowledge a prompt that already owns focus */ if (event.button === 0 && document.activeElement === event.currentTarget) onPromptFocus(); /* preserve desktop context menus */ if (!phone) preserveContextMenuPress(event); }} onMouseDownCapture={phone ? undefined : preserveContextMenuPress} onTouchStart={beginPromptSwipe} onTouchEnd={endPromptSwipe} onTouchCancel={cancelPromptSwipe} onScroll={cancelPromptSwipe} onContextMenu={event => { /* native text editing cancels pending prompt gestures */ cancelPromptSwipe(); openPromptContextMenu(event); }} onKeyDown={event => { if (handleVimKey(event)) return; const plainArrow = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowDown') { event.preventDefault(); setActiveCommand(current => (current + 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowUp') { event.preventDefault(); setActiveCommand(current => (current + commandOptions.length - 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'Enter') { event.preventDefault(); selectCommand(commandOptions[activeCommand] ?? commandOptions[0]!); } else if (plainArrow && event.key === 'ArrowUp' && (historyIndex.current !== undefined || event.currentTarget.selectionStart === event.currentTarget.selectionEnd && !value.slice(0, event.currentTarget.selectionStart).includes('\n'))) { event.preventDefault(); recallPrompt(-1); } else if (plainArrow && event.key === 'ArrowDown' && historyIndex.current !== undefined) { event.preventDefault(); recallPrompt(1); } else if (event.key === 'Escape' && commandToken !== undefined) { event.preventDefault(); setCommandToken(undefined); } else if (event.key === 'Tab') { event.preventDefault(); setValue(current => current + '\t'); } else if (event.key === 'Enter') { event.preventDefault(); /* disabled or remapped modified enter must never submit a prompt */ if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && steering !== undefined) { void steerPrompt(); return; } if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return; /* forward plain blank Enter to output */ else if (!event.metaKey && !event.altKey && !value && attachments.length === 0) terminalInputs.get(id)?.('\r'); /* preserve mobile multiline entry */ else if (window.matchMedia('(max-width: 600px)').matches) insertPromptText(event.currentTarget, '\n'); else void submit(); } }} onChange={updatePrompt} />{vimMode !== undefined && <button type="button" className="composer-vim-indicator" aria-label="Disable Vim-style editing" title="Disable Vim-style editing; i enters insert mode and Escape enters normal mode" onClick={toggleVim}>Vim · {vimMode}</button>}{listening && <span className="prompt-recording-indicator" role="status" aria-label="Dictation recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V5ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" /></svg><span className="sr-only">Dictation recording</span></span>}{commandToken !== undefined && <FlyoutPortal onDismiss={() => setCommandToken(undefined)}><div ref={commandFlyoutRef} className="command-menu" style={commandFlyoutStyle} id={`prompt-commands-${id}`} role="listbox" aria-label={`${commandToken.prefix} commands`}>{commandOptions.length > 0 ? commandOptions.map((command, index) => <button key={command.value} id={`prompt-command-${id}-${index}`} type="button" role="option" aria-selected={index === activeCommand} disabled={command.unavailable !== undefined} title={command.unavailable} className={index === activeCommand ? 'active' : ''} onMouseDown={event => event.preventDefault()} onClick={() => selectCommand(command)}><code>{command.value}</code><span>{command.unavailable ?? command.description}</span></button>) : <span className="command-menu-empty">No matching commands</span>}</div></FlyoutPortal>}{steerBar}</div>;
   // keep permission consent inside its explicit answer controls
   const questionModeToggle = question === undefined || turnBlocked || question.permission === true ? null : <button type="button" className="question-mode-toggle" aria-label={`Switch to ${answerMode ? 'normal prompt' : 'answer'} mode`} onClick={() => { /* toggle detected question mode */ setNormalPromptQuestionId(answerMode ? question.id : undefined); }}>{answerMode ? 'Normal prompt' : 'Answer mode'}</button>;
   const questionNotesId = `question-notes-${id}`;
   const questionNotes = questionNotesOpen ? <div className="question-notes" id={questionNotesId}><textarea aria-label="Reply" maxLength={32_000} placeholder="Answer in your own words…" value={value} onFocus={() => { /* leave terminal input */ exitTerminalInput.get(id)?.(); }} onChange={event => { /* update note draft */ setValue(event.target.value); }} /><div className="question-notes-actions"><button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !value.trim()} aria-label="Send reply" onClick={() => { /* answer the active question directly */ void answer(value); }}><ProgressRing busy={pending} />{pending ? 'Sending' : 'Send reply'}</button></div></div> : null;
   // native app-server questions accept only one complete explicit answer set
-  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question"><div className="question-heading"><strong>Agent question</strong></div><NativeQuestionForm key={question.id} fields={question.nativeFields} pending={pending} onAnswer={answers => answer({ answers })} />{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
+  // preserve the exact native approval detail alongside the one-shot decision controls
+  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label={question.permission ? "Permission request" : "Agent question"}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? "Permission request" : "Agent question"}</strong>{question.permission && question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div></div><NativeQuestionForm key={question.id} fields={question.nativeFields} pending={pending} onAnswer={answers => answer({ answers })} />{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   // render numbered answers
   if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onFocusCapture={event => { /* acknowledge entry to the question controls */ if (!event.currentTarget.contains(event.relatedTarget)) onPromptFocus(); }} onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={pending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={pending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={pending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   const queueLabel = pending ? 'Queueing' : 'Queue';
@@ -4562,9 +4666,8 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
   useEffect(() => () => { loadGeneration.current += 1; }, []);
 
   // open immediately so the fetch has a visible skeleton destination
-  const toggle = () => {
-    // a second click dismisses the current surface
-    if (menuOpen) { closeMenu(); return; }
+  const openMenu = () => {
+    if (menuOpen || resourceBase === undefined) return;
     setQuery('');
     setScope('cwd');
     setShowAll(false);
@@ -4572,6 +4675,25 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
     setMenuOpen(true);
     void load();
   };
+  // open the existing conversation owner directly in its current-name editor
+  const openName = () => {
+    // naming needs one live persistence context
+    if (resourceBase === undefined) return false;
+    setQuery('');
+    setScope('cwd');
+    setShowAll(false);
+    setMenuOpen(true);
+    void load().then(rows => {
+      // ignore a closed or replaced conversation surface
+      if (contextRef.current !== contextIdentity) return;
+      const current = rows?.find(conversation => conversation.current);
+      setNameDraft(current?.name ?? '');
+      setEditingKey(current === undefined ? 'current' : `${current.kind}:${current.id}`);
+    });
+    return true;
+  };
+  // a second click dismisses the current surface
+  const toggle = () => { if (menuOpen) closeMenu(); else openMenu(); };
 
   // why one row cannot be resumed, or `undefined` when it can: the current Conversation, a
   // Scratch/orphaned row with no home Worktree, or a kind whose program is not configured here
@@ -4694,7 +4816,7 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
   };
 
   // hide conversations without any persistence context
-  if (resourceBase === undefined) return { control: null, currentName: undefined };
+  if (resourceBase === undefined) return { control: null, currentName: undefined, openMenu, openName };
   const ownRows = (conversations ?? []).filter(conversation => !conversation.reviewRun);
   const consoleNamedCount = ownRows.filter(conversation => conversation.consoleNamed).length;
   const currentConversation = conversations?.find(conversation => conversation.current);
@@ -4748,7 +4870,7 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
       {resume?.newInPlace === true && agentId !== undefined && <button className={`log-control conversations-new${progressBorder(startingNew, 'blue')}`} type="button" aria-busy={startingNew || undefined} disabled={startingNew} onClick={() => void startNew()}><ProgressRing busy={startingNew} />New conversation</button>}
     </div></FlyoutPortal>}
   </div>;
-  return { control, currentName };
+  return { control, currentName, openMenu, openName };
 }
 
 // manage persistent worktree notes
@@ -4763,6 +4885,8 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
   const notesRef = useRef(notes);
   notesRef.current = notes;
   const [menuOpen, setMenuOpen] = useState(false);
+  const [menuMode, setMenuMode] = useState<'notes' | 'presets'>('notes');
+  const [presetSelectionId, setPresetSelectionId] = useState<string>();
   const [activeNote, setActiveNote] = useState<WorktreeNote>();
   const expanded = expansion.expanded === 'note';
   const { setExpanded: setPanelExpanded } = expansion;
@@ -5269,7 +5393,20 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
     const loaded = await load();
     if (loaded === undefined) return;
     setMenuError('');
+    setMenuMode('notes');
     setMenuOpen(true);
+  };
+  // open a bounded reusable-prompt chooser backed by saved Notes
+  const openPresets = async () => {
+    await onPromptHistoryChanged?.();
+    const loaded = await load();
+    // retain the current view when Notes authority is unavailable
+    if (loaded === undefined) return false;
+    setMenuError('');
+    setPresetSelectionId(undefined);
+    setMenuMode('presets');
+    setMenuOpen(true);
+    return true;
   };
   const changeDraft = (text: string) => {
     const note = activeNoteRef.current;
@@ -5816,7 +5953,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
   };
 
   // hide notes without any persistence context
-  if (resourceBase === undefined) return { active: false, appendToActive, canAppendToActive, canCreate: false, canClose: false, close, control: null, createWithText: create, pane: null, toggleMenu: undefined };
+  if (resourceBase === undefined) return { active: false, appendToActive, canAppendToActive, canCreate: false, canClose: false, close, control: null, createWithText: create, pane: null, toggleMenu: undefined, openPresets: undefined };
   const noteCount = notes?.length ?? 0;
   const noteCounts = { shared: 0, locked: 0, other: 0 };
   // count each note once, with sharing taking precedence over locking
@@ -5833,6 +5970,26 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
   const highlightLatestResponse = latestResponseAvailable && substantialResponse === latestAssistantMessage && latestAssistantMessageOverflows;
   const notesLabel = dirtyCount === 0 ? `Notes (${noteCount})` : `Notes (${noteCount}; ${dirtyCount} unsaved)`;
   const noteMenuBusy = attachmentPending || noteMetadataPending || deleteBusy || renameBusy || menuRunningId !== undefined;
+  const selectedPreset = notes?.find(note => note.id === presetSelectionId);
+  const selectedPresetCommand = selectedPreset !== undefined && /^[!/]/u.test(selectedPreset.text.trimStart());
+  const selectedPresetCommandBlocked = selectedPresetCommand && (selectedPreset.attachments?.length ?? 0) > 0;
+  // dispatch ordinary prompts through Notes while loading commands for normal composer authority
+  const useSelectedPreset = () => {
+    const note = selectedPreset;
+    // require an explicit saved Note selection
+    if (note === undefined) return;
+    const command = /^[!/]/u.test(note.text.trimStart());
+    // command attachments cannot be preserved by a text-only composer handoff
+    if (command && (note.attachments?.length ?? 0) > 0) { setMenuError('Command presets with attachments must be opened from Notes. Nothing was sent.'); return; }
+    if (command) {
+      // an existing draft would make the command ordinary prose instead of an exact operator action
+      if (promptNote === undefined || onAddToPrompt === undefined || getPromptDraft(promptNote.id).trim() !== '') { setMenuError('Clear the current prompt before loading this command preset. Nothing was sent.'); return; }
+      onAddToPrompt(note.text);
+      setMenuOpen(false);
+      return;
+    }
+    void runNote(note);
+  };
   // retain recovered-prompt attention while the notes list acknowledges it
   const control = <div className="notes-control" ref={anchorRef}>
     {/* let primary presses leave the prompt and dismiss the mobile keyboard */}
@@ -5844,7 +6001,20 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
         {noteCounts.other > 0 && <span className="saved-prompts-count notes-count notes-count-other">{noteCounts.other}</span>}
       </span>}
     {loading && notesProgressKind === 'loading' && <Skeleton className="notes-button-skeleton" />}</button>
-    {menuOpen && <FlyoutPortal onDismiss={() => setMenuOpen(false)}><div ref={flyoutRef} className="notes-menu" style={flyoutStyle} aria-label={worktreeId === undefined ? 'Scratch notes' : 'Worktree notes'}>
+    {menuOpen && <FlyoutPortal onDismiss={() => setMenuOpen(false)}><div ref={flyoutRef} className={`notes-menu${menuMode === 'presets' ? ' notes-presets' : ''}`} style={flyoutStyle} role={menuMode === 'presets' ? 'dialog' : undefined} aria-label={menuMode === 'presets' ? 'Prompt presets' : worktreeId === undefined ? 'Scratch notes' : 'Worktree notes'}>
+      {menuMode === 'presets' ? <>
+        <p className="note-menu-hint">Choose one saved Note to send as a reusable prompt. Nothing runs until you select Run.</p>
+        {menuError && <p className="note-menu-error" role="alert">{menuError}</p>}
+        {notes?.length === 0 ? <p>No saved Notes are available.</p> : <fieldset disabled={noteMenuBusy}><legend>Saved Notes</legend>
+          {/* choose only a saved note identity from the existing Notes authority */}
+          {notes?.map(note => {
+            const label = noteName(note);
+            return <label key={note.id}><input type="radio" name={`prompt-preset-${worktreeId ?? agentId ?? 'workspace'}`} checked={presetSelectionId === note.id} disabled={!noteHasContent(note)} onChange={() => setPresetSelectionId(note.id)} /><span><strong>{label}</strong><small>{notePreview(note.text)}</small></span></label>;
+          })}
+        </fieldset>}
+        {selectedPresetCommandBlocked && <p className="note-menu-error" role="alert">Command presets with attachments must be opened from Notes. They are never sent automatically.</p>}
+        <div className="notes-presets-actions"><button type="button" disabled={noteMenuBusy} onClick={() => setMenuOpen(false)}>Cancel</button><button type="button" className={progressBorder(menuRunningId !== undefined, 'blue')} aria-busy={menuRunningId !== undefined || undefined} disabled={noteMenuBusy || presetSelectionId === undefined || selectedPresetCommandBlocked} onClick={useSelectedPreset}><ProgressRing busy={menuRunningId !== undefined} />{selectedPresetCommand ? 'Load into prompt' : 'Run'}</button></div>
+      </> : <>
       <div className="note-capture-actions">
         <button className="log-control save-latest-response" disabled={!latestResponseAvailable || noteMenuBusy || menuRenameDraft !== undefined} onClick={() => {
           // save only an available response
@@ -5889,6 +6059,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
         })()}<span className="note-menu-name">{label}</span>{note.source === 'conductor' && <span className="prompt-sender-chip label" title="The Conductor wrote this Note; it is yours once you save it">Conductor</span>}{note.source?.startsWith('agent:') === true && <span className="prompt-sender-chip label" title="An Agent wrote this Note; it is yours once you save it">Agent</span>}</button><span className="note-menu-actions"><button className={`log-control note-menu-run progress-icon-button${launchAndRunMode ? ' note-menu-launch-run' : ''}${noteQueued ? ' note-queued' : ''}${progressBorder(running, 'blue')}`} type="button" aria-busy={running || undefined} disabled={noteMenuBusy || menuRenameDraft !== undefined || !noteHasContent(note) || (!launchAndRunMode && agentId === undefined)} aria-label={`${actionTitle}: ${label}`} title={actionTitle} onClick={() => void runNote(note)}><ProgressRing busy={running} />{actionIcon}</button><button className="log-control note-menu-rename" type="button" disabled={noteMenuBusy || menuRenameDraft !== undefined} aria-label={`Rename note: ${label}`} title="Rename note" onClick={() => setMenuRenameDraft({ id: note.id, title: Array.from(note.title ?? label).slice(0, 120).join('') })}><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.pencil} /></svg></button>{deletionControl}</span></>}</div>;
       })}
       <button className="log-control new-note" disabled={noteMenuBusy || menuRenameDraft !== undefined} onClick={() => void create()}>+ New note</button>
+      </>}
     </div></FlyoutPortal>}
   </div>;
   const actionStatus = copyState === 'error' ? 'Copy failed' : sendState === 'error' ? 'Queue failed' : '';
@@ -6058,7 +6229,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
   // Esc closes the note, unless it is expanded: then the Workspace restores its siblings first
   const pane = activeNote === undefined ? null : <><section className={`note-pane${paneExpanded ? ' expanded' : ''}${editing ? ' editing' : ' selecting'}`} role="dialog" aria-label="Note" onAuxClickCapture={event => closeOnMiddleClick(event, () => { /* preserve pending note mutations */ if (!noteFilesDisabled) close(); })} onPointerDownCapture={phone && editing ? undefined : preserveContextMenuPress} onMouseDownCapture={phone && editing ? undefined : preserveContextMenuPress} onContextMenu={openNoteContextMenu} onDragEnter={dragNoteFiles} onDragOver={dragNoteFiles} onDragLeave={leaveNoteFiles} onDrop={dropNoteFiles} onPaste={pasteNoteFiles} onKeyDown={event => { if (event.key === 'Escape' && !paneExpanded && !deleting && sendState !== 'sending') { event.preventDefault(); close(); } }}><PanelHeader panelKey="note" label="note" title={noteTitlePill} actions={noteSendAction} secondary={noteSecondary} menuContent={noteOptionsMenu} expandDisabled={noteFilesDisabled} close={{ key: 'close', label: 'Close note', className: 'note-close', disabled: noteFilesDisabled, icon: <PanelIcon path={panelIcons.close} />, onSelect: close }} /><div className="note-pane-head">{noteMetadataError && <p className="note-lock-error" role="alert">{noteMetadataError}</p>}{scheduleArea}{noteAttachmentPicker}{noteAttachmentControls}</div>{draggingNoteFiles && <div className="prompt-drop-overlay" role="status">Drop files to attach to this note</div>}{editing ? <textarea ref={editorRef} aria-label="Note content" value={draft} maxLength={30_000} disabled={deleting || menuDeletingId === activeNote.id || noteVisibilityPending || sendState === 'sending' || menuRunningId === activeNote.id} onChange={event => changeDraft(event.target.value)} onBlur={event => { flush(); /* native mobile popups must retain the editor */ if (phone && event.relatedTarget === null) return; /* menu focus must not unmount the source editor */ if (!contextMenuOwnsFocus(event.currentTarget)) setEditing(false); }} /> : <div className="note-preview-interaction" onPointerDown={() => { selectionAtPointerDown.current = Boolean(window.getSelection()?.toString()); }} onClick={event => inferEditing(event.target)}><NoteMarkdown text={draft} containerRef={previewRef} /></div>}</section>{selectionActions}{notePicker}</>;
   // distinguish successful hydration from failed reads that merely settled
-  return { active: activeNote !== undefined, appendToActive, canAppendToActive, canCreate: !loading && !noteMetadataPending, canClose: activeNote !== undefined && !noteFilesDisabled, close, initialNotesLoaded, initialNotesSettled: initialNotesSettled || initialNotesLoaded, control, createWithText: create, pane, toggleMenu: toggle };
+  return { active: activeNote !== undefined, appendToActive, canAppendToActive, canCreate: !loading && !noteMetadataPending, canClose: activeNote !== undefined && !noteFilesDisabled, close, initialNotesLoaded, initialNotesSettled: initialNotesSettled || initialNotesLoaded, control, createWithText: create, pane, toggleMenu: toggle, openPresets };
 }
 type WorktreeNotes = ReturnType<typeof useWorktreeNotes>;
 
@@ -9044,14 +9215,59 @@ function AgentPlaceCard({ agent, agents, onSelectAgent, active, tabBar, renderNo
   // selected output and Terminal text append to the current Agent's draft without queueing it
   const addToPrompt = workspace.addToPrompt;
   // the panel is keyed by Agent, so a switch swaps its output, draft, queue and pending actions
-  const output = <AgentPanel key={agent.id} agent={agent} agents={agents} onSelectAgent={onSelectAgent} active={active} displayLabel={displayLabel} workspace={workspace} promptHistory={promptHistory} historyOpen={historyOpen} onHistoryOpenChange={changeHistoryOpen} latestAssistantMessage={latestAssistantMessage} onMetadata={reportMetadata} onAddToPrompt={addToPrompt} onOpenFile={openFileInPreview} onOpenUrl={openOutputUrl} onDeleted={onDeleted} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} />;
+  const output = <AgentPanel key={agent.id} agent={agent} agents={agents} onSelectAgent={onSelectAgent} active={active} displayLabel={displayLabel} workspace={workspace} promptHistory={promptHistory} historyOpen={historyOpen} onHistoryOpenChange={changeHistoryOpen} latestAssistantMessage={latestAssistantMessage} onMetadata={reportMetadata} onAddToPrompt={addToPrompt} onOpenFile={openFileInPreview} onOpenUrl={openOutputUrl} onReview={onReview} onDeleted={onDeleted} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} />;
   return <article className="agent-view"><Workspace workspace={workspace} output={output} git={gitActions} reviewPanel={review?.panel} onAddToPrompt={addToPrompt} onOpenWorktreeStack={onOpenWorktreeStack} onOpenGithub={onOpenGithub} />{tabBar}{renderNotifications(upstreamRebase)}<WorkspaceToolbar workspace={workspace} agentCount={agents.length} launch={launch} onOpenWorktreeStack={onOpenWorktreeStack} git={gitActions} onGitToggle={() => setHistoryOpen(false)} cleanupControl={cleanupControl} menu={{ agentId: agent.id, worktreeId: agent.worktreeId, git: agent.worktreeId !== undefined || agent.placeId === undefined, pinned, onTogglePin, onRemoveWorktree, removeDisabledReason }} /></article>;
 }
 
 // One Agent's panel inside its Place's Workspace: the live output under the floating header (the
 // switcher, state, conversations and power menu) and the composer at its foot.
 // Keyed by Agent, so its pending lifecycle actions and parsed question never leak across a switch.
-function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, workspace, promptHistory, historyOpen, onHistoryOpenChange, latestAssistantMessage, onMetadata, onAddToPrompt, onOpenFile, onOpenUrl, onDeleted, onPromptFocus, onOperationFeedback }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; displayLabel: string; workspace: WorkspaceState; promptHistory: ReturnType<typeof usePromptHistory>; historyOpen: boolean; onHistoryOpenChange: (open: boolean) => void; latestAssistantMessage?: string; onMetadata: (agentId: string, message: string | undefined, overflows: boolean) => void; onAddToPrompt?: (text: string) => void; onOpenFile: (path: string) => void; onOpenUrl: (url: string) => boolean; onDeleted: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: OperationFeedbackPublisher }) {
+type NativeTranscriptStatusVisibility = { context: boolean; cost: boolean; extension: boolean };
+const nativeTranscriptStatusKey = 'rac:native-transcript-status';
+const defaultNativeTranscriptStatus: NativeTranscriptStatusVisibility = { context: true, cost: true, extension: true };
+type BrowserTitleVisibility = { conversation: boolean; workspace: boolean; state: boolean };
+const browserTitleKey = 'rac:browser-title';
+const defaultBrowserTitle: BrowserTitleVisibility = { conversation: false, workspace: false, state: false };
+type BrowserPetKind = 'off' | 'cat' | 'orb';
+const browserPetKey = 'rac:browser-pet';
+
+// read browser-only title fields without changing the static application default
+function browserTitlePreference(): BrowserTitleVisibility {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(browserTitleKey) ?? 'null');
+    // unknown saved values cannot add unreviewed title content
+    if (typeof value !== 'object' || value === null) return defaultBrowserTitle;
+    const record = value as Partial<BrowserTitleVisibility>;
+    return { conversation: record.conversation === true, workspace: record.workspace === true, state: record.state === true };
+  } catch { return defaultBrowserTitle; }
+}
+
+// compose the selected dashboard workspace title from explicit local preferences
+function selectedWorkspaceDocumentTitle(preference: BrowserTitleVisibility, conversation: string, workspace: string, state: string): string {
+  const fields = [preference.conversation ? conversation : undefined, preference.workspace ? workspace : undefined, preference.state ? state : undefined].filter((field): field is string => field !== undefined && field.length > 0);
+  return fields.length === 0 ? 'Remote Agent Console' : `${fields.join(' · ')} — Remote Agent Console`;
+}
+
+// read one bounded browser-only companion preference
+function browserPetPreference(): BrowserPetKind {
+  try {
+    const value = localStorage.getItem(browserPetKey);
+    // unknown saved values cannot create an unreviewed visual mode
+    return value === 'cat' || value === 'orb' ? value : 'off';
+  } catch { return 'off'; }
+}
+
+// read only bounded browser display preferences, never a process or security setting
+function nativeTranscriptStatusPreference(): NativeTranscriptStatusVisibility {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(nativeTranscriptStatusKey) ?? 'null');
+    if (typeof value !== 'object' || value === null) return defaultNativeTranscriptStatus;
+    const record = value as Partial<NativeTranscriptStatusVisibility>;
+    return { context: record.context !== false, cost: record.cost !== false, extension: record.extension !== false };
+  } catch { return defaultNativeTranscriptStatus; }
+}
+
+function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, workspace, promptHistory, historyOpen, onHistoryOpenChange, latestAssistantMessage, onMetadata, onAddToPrompt, onOpenFile, onOpenUrl, onReview, onDeleted, onPromptFocus, onOperationFeedback }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; displayLabel: string; workspace: WorkspaceState; promptHistory: ReturnType<typeof usePromptHistory>; historyOpen: boolean; onHistoryOpenChange: (open: boolean) => void; latestAssistantMessage?: string; onMetadata: (agentId: string, message: string | undefined, overflows: boolean) => void; onAddToPrompt?: (text: string) => void; onOpenFile: (path: string) => void; onOpenUrl: (url: string) => boolean; onReview: (target: ReviewTarget) => void; onDeleted: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: OperationFeedbackPublisher }) {
   const mounted = useRef(true);
   const operationFeedback = useContext(OperationFeedbackContext);
   const [cancelling, setCancelling] = useState(false);
@@ -9063,6 +9279,36 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const [goalResumeAvailable, setGoalResumeAvailable] = useState(false);
   const [showThinking, setShowThinking] = useState(false);
   const [debugView, setDebugView] = useState<AgentDebugView>();
+  const [nativeChildrenOpen, setNativeChildrenOpen] = useState(false);
+  const [nativeHookReviewOpen, setNativeHookReviewOpen] = useState(false);
+  const [nativeTerminalDialog, setNativeTerminalDialog] = useState<'list' | 'stop'>();
+  const [mentionOpen, setMentionOpen] = useState(false);
+  const [switcherRequest, setSwitcherRequest] = useState(0);
+  const [statusSettingsOpen, setStatusSettingsOpen] = useState(false);
+  const [statusVisibility, setStatusVisibility] = useState(nativeTranscriptStatusPreference);
+  const [titleSettingsOpen, setTitleSettingsOpen] = useState(false);
+  const [titleVisibility, setTitleVisibility] = useState(browserTitlePreference);
+  const [syntaxSettingsOpen, setSyntaxSettingsOpen] = useState(false);
+  const syntaxTheme = useSyntaxThemePreference();
+  const [petSettingsOpen, setPetSettingsOpen] = useState(false);
+  const [petKind, setPetKind] = useState<BrowserPetKind>(browserPetPreference);
+  // persist only the operator's local presentation choice
+  const changeStatusVisibility = (key: keyof NativeTranscriptStatusVisibility, enabled: boolean) => {
+    const next = { ...statusVisibility, [key]: enabled };
+    setStatusVisibility(next);
+    try { localStorage.setItem(nativeTranscriptStatusKey, JSON.stringify(next)); } catch { /* current view remains usable */ }
+  };
+  // persist only the selected browser title fields
+  const changeTitleVisibility = (key: keyof BrowserTitleVisibility, enabled: boolean) => {
+    const next = { ...titleVisibility, [key]: enabled };
+    setTitleVisibility(next);
+    try { localStorage.setItem(browserTitleKey, JSON.stringify(next)); } catch { /* current view remains usable */ }
+  };
+  // persist only an original browser decoration, never agent or workspace state
+  const changePetKind = (next: BrowserPetKind) => {
+    setPetKind(next);
+    try { localStorage.setItem(browserPetKey, next); } catch { /* current view remains usable */ }
+  };
   const startingNewTask = usePendingOperation(newTaskOperationKey(agent.worktreeId ?? agent.id));
   const reportMetadata = useCallback((message: string | undefined, overflows: boolean) => onMetadata(agent.id, message, overflows), [onMetadata, agent.id]);
   useEffect(() => {
@@ -9253,11 +9499,18 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const dashboardQuestion = shownQuestion === undefined ? undefined : { ...choiceQuestionFromInline(shownQuestion), ...(agent.panel === 'transcript' ? { dismissable: true as const } : {}), ...(openQuestions.length > 1 ? { page: { index: pageIndex, count: openQuestions.length, next: () => setQuestionPage(pageIndex + 1) } } : {}) };
   // Steer is offered while the Agent works, where its kind and Transport can steer
   const adapters = useContext(AdaptersContext);
-  const steers = agentCapability(adapters, agent)?.steer === true;
+  const steers = (agent.structured?.nativeCapabilities === undefined ? agentCapability(adapters, agent)?.steer : agent.structured.nativeCapabilities.turnSteer) === true;
   const manualInputOnly = agent.manualInputOnly === true;
   const steering = !manualInputOnly && steers && agent.attention === 'working' ? { pending: agent.structured?.steers ?? [] } : undefined;
   const conversationName = useCurrentConversationName(agent.id, [agent.conversationId, agent.structured?.conversationName, workspace.conversations.currentName]);
   const panelState = agentPanelState(agent, startingNewTask);
+  const browserDocumentTitle = selectedWorkspaceDocumentTitle(titleVisibility, conversationName ?? displayLabel, displayLabel, panelState.label);
+  // this keyed panel represents the selected dashboard workspace regardless of its working state
+  useEffect(() => {
+    document.title = browserDocumentTitle;
+    // restore the static title only when this selected panel still owns it
+    return () => { if (document.title === browserDocumentTitle) document.title = 'Remote Agent Console'; };
+  }, [browserDocumentTitle]);
   // Stop interrupts work in progress beside the hidden, disabled power control
   const cancelButton = active && <button type="button" className={`panel-header-action agent-cancel progress-icon-button${progressBorder(cancelling, 'red')}`} disabled={cancelling} aria-busy={cancelling || undefined} aria-label="Cancel agent" title="Cancel agent" onClick={() => void cancel()}><ProgressRing busy={cancelling} /><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" /></svg></button>;
   // the Conductor restarts in place and is never turned off here: removing its configuration does that
@@ -9270,8 +9523,8 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     } catch { onOperationFeedback({ tone: 'error', message: 'The Conductor could not restart', detail: 'The console could not be reached.' }); }
     finally { if (mounted.current) setRestarting(false); }
   };
-  const onCompact = agent.structured === undefined ? undefined : (instructions?: string) => void compact(instructions);
-  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restartPending || restarting || clearing || compacting || deactivating || deleting} progressColor={restartPending || restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active} {...(active ? { disabledReason: 'Cancel the agent’s work before restarting, clearing or turning it off' } : {})} {...(manualInputOnly ? {} : { onClear: () => void clear() })} onCompact={onCompact} onTurnOff={() => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={agent.worktreeId !== undefined || agent.placeId === undefined ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} onRestart={manualInputOnly || restartPlaceId === undefined ? undefined : () => { /* restart in the same place */ void restart(); }} {...(agent.worktreeId === undefined ? {} : { restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
+  const onCompact = agent.structured === undefined || (agent.kind === 'codex' || agent.kind === 'omx') && agent.structured.nativeCapabilities?.threadCompactStart !== true ? undefined : (instructions?: string) => void compact(instructions);
+  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restartPending || restarting || clearing || compacting || deactivating || deleting} progressColor={restartPending || restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active} {...(active ? { disabledReason: 'Cancel the agent’s work before restarting, clearing or turning it off' } : {})} {...(manualInputOnly ? {} : { onClear: () => void clear() })} onCompact={onCompact} compactInstructionsSupported={agent.kind !== 'codex' && agent.kind !== 'omx'} onTurnOff={() => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={agent.worktreeId !== undefined || agent.placeId === undefined ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} onRestart={manualInputOnly || restartPlaceId === undefined ? undefined : () => { /* restart in the same place */ void restart(); }} {...(agent.worktreeId === undefined ? {} : { restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
   // reuse power actions for the requested agent without switching selection
   const turnOff = (target: Agent = agent) => {
     // keep the configured primary Conductor running
@@ -9288,30 +9541,157 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     void (target.worktreeId === undefined ? remove(target) : deactivate(target));
   };
   const title = conversationName ?? displayLabel;
-  const switcher = <AgentSwitcher agent={agent} agents={agents} title={title} placeLabel={displayLabel} onSelect={onSelectAgent} onClose={turnOff} />;
+  const switcher = <AgentSwitcher openRequest={switcherRequest} agent={agent} agents={agents} title={title} placeLabel={displayLabel} onSelect={onSelectAgent} onClose={turnOff} {...(agent.structured?.nativeCapabilities?.nativeChildrenRead === true ? { onInspectChildren: () => setNativeChildrenOpen(true) } : {})} />;
   const model = agent.structured?.model;
-  const modelChip = model === undefined ? undefined : <ModelChip agentId={agent.id} model={model} switchable={agent.structured?.switchable === true} working={active} request={request} onError={detail => onOperationFeedback({ tone: 'error', message: 'Model not switched', detail, worktreeId: agent.worktreeId })} />;
+  const modelChip = model === undefined ? undefined : <ModelChip agentId={agent.id} model={model} pendingModel={agent.structured?.pendingModel} switchable={agent.structured?.switchable === true} working={active} request={request} onError={detail => onOperationFeedback({ tone: 'error', message: 'Model not switched', detail, worktreeId: agent.worktreeId })} />;
   const watchesButton = conductor ? <WatchesButton agentId={agent.id} watches={agent.watches ?? []} request={request} onError={detail => onOperationFeedback({ tone: 'error', message: 'Watch not removed', detail })} /> : undefined;
-  const header = (connection: string, menuContent?: (closeMenu: () => void) => ReactNode) => <PanelHeader panelKey="agent" label="agent output" menuContent={menuContent} title={<AgentPanelTitle kind={agent.kind} sandboxed={agent.sandboxed} title={title} switcher={switcher} state={panelState} connection={connection} chip={<>{modelChip}{watchesButton}{agent.spawnedBy !== undefined && <PromptSenderChips sender={{ from: agent.spawnedBy }} />}</>} />} actions={<>{workspace.conversations.control}</>} close={<>{cancelButton}{power}<button type="button" className="panel-header-action pane-minimize" aria-label="Minimize agent output" title="Minimize agent (it keeps running)" onClick={() => { /* reject minimizing the last visible split */ workspace.minimizePanel('agent', () => setAgentSplitHidden(workspace.viewKey, true)); }}><PanelIcon path="M5 12h14" /></button></>} />;
+  const collaborationMode = agent.structured?.collaborationMode;
+  // distinguish observed settings from a mode proven on an active or settled turn
+  const collaborationModePresentation = collaborationMode?.source === 'active-turn'
+    ? { label: 'Active mode', title: 'Mode on the active native turn' }
+    : collaborationMode?.source === 'settings-event'
+      ? { label: 'Observed mode', title: 'Observed from a native settings event; this does not prove a settled or resumed turn mode' }
+      : collaborationMode?.source === 'selected-settings' || collaborationMode?.source === 'resumed-settings'
+        ? { label: 'Effective mode', title: collaborationMode.source === 'resumed-settings' ? 'Effective subsequent-turn mode reported by native resume' : 'Effective subsequent-turn mode reported by the selected native settings update' }
+      : { label: 'Mode', title: 'Mode on the last settled native turn' };
+  // publish only an exact available native read-back, never an unavailable target as current state
+  const collaborationModeChip = collaborationMode?.status === 'available' && collaborationMode.mode !== undefined && collaborationMode.source !== undefined
+    ? <span className="model-chip" title={collaborationModePresentation.title}>{collaborationModePresentation.label} · {collaborationMode.mode}</span>
+    : undefined;
+  const header = (connection: string, menuContent?: (closeMenu: () => void) => ReactNode) => <PanelHeader panelKey="agent" label="agent output" menuContent={menuContent} title={<AgentPanelTitle kind={agent.kind} sandboxed={agent.sandboxed} title={title} switcher={switcher} state={panelState} connection={connection} chip={<>{modelChip}{agent.structured?.serviceTier !== undefined && <span className="model-chip">Tier · {agent.structured.serviceTier}</span>}{agent.structured?.pendingServiceTier !== undefined && <span className="model-chip">Next tier · {agent.structured.pendingServiceTier}</span>}{agent.structured?.pendingReasoningSummary !== undefined && <span className="model-chip" title="Staged for the next native turn">Next summary · {agent.structured.pendingReasoningSummary}</span>}{agent.structured?.observedReasoningSummary !== undefined && <span className="model-chip" title="Observed from native settings, not a settled or resumed readback">Observed summary · {agent.structured.observedReasoningSummary}</span>}{collaborationModeChip}{agent.structured?.pendingCollaborationMode !== undefined && <span className="model-chip">Next mode · {agent.structured.pendingCollaborationMode}</span>}{agent.structured?.goal !== undefined && <span className="model-chip" title={agent.structured.goal.objective}>Goal · {agent.structured.goal.status}</span>}{watchesButton}{agent.spawnedBy !== undefined && <PromptSenderChips sender={{ from: agent.spawnedBy }} />}</>} />} actions={<>{workspace.conversations.control}</>} close={<>{cancelButton}{power}<button type="button" className="panel-header-action pane-minimize" aria-label="Minimize agent output" title="Minimize agent (it keeps running)" onClick={() => { /* reject minimizing the last visible split */ workspace.minimizePanel('agent', () => setAgentSplitHidden(workspace.viewKey, true)); }}><PanelIcon path="M5 12h14" /></button></>} />;
   // wait for retained split restoration before admitting the visible prose composer
   const replySuggestionEligible = !manualInputOnly && workspace.notes.initialNotesSettled && !active && agent.attention === 'finished' && agent.hasMessageQuestion === true && dashboardQuestion === undefined && question === undefined && !startingNewTask;
   // leave questions inside manual-only terminals instead of exposing managed answer controls
   const managedQuestion = manualInputOnly ? undefined : dashboardQuestion ?? question;
-  const prompt = <Prompt id={agent.id} submissionDisabled={manualInputOnly} goalResumeAvailable={!manualInputOnly && agent.kind === 'omx' && goalResumeAvailable && !startingNewTask} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  // copy completed native prose or download the bounded loaded conversation without a model request
+  const nativeTranscriptAction = agent.panel === 'transcript' && (agent.kind === 'codex' || agent.kind === 'omx') ? async (command: string): Promise<boolean> => {
+    try {
+      // reuse the actual browser controls rather than sending presentation commands to the model
+      if (command === '/keymap') { window.dispatchEvent(new CustomEvent(shortcutSettingsNavigationEvent)); return true; }
+      // config opens only future RAC launch preferences, never a live native profile editor
+      if (command === '/config') {
+        window.dispatchEvent(new CustomEvent(nativeSettingsNavigationEvent, { detail: 'agents' }));
+        onOperationFeedback({ tone: 'success', message: 'Agent launch settings opened', detail: 'These choices apply to future RAC launches. The selected stock agent’s live native profile is not edited.', worktreeId: agent.worktreeId });
+        return true;
+      }
+      // trust review is explicit and reuses the existing scoped operator dialog without a restart
+      if (command === '/hooks trust') { setNativeHookReviewOpen(true); return true; }
+      if (command === '/theme') { setSyntaxSettingsOpen(true); return true; }
+      if (command === '/resume') { workspace.conversations.openMenu(); return true; }
+      if (command === '/title') { setTitleSettingsOpen(true); return true; }
+      if (command === '/mention') {
+        // require one selected workspace and an editable prompt destination
+        if (workspace.place.id === undefined || onAddToPrompt === undefined) return false;
+        setMentionOpen(true);
+        return true;
+      }
+      if (command === '/agent') {
+        if (agent.structured?.nativeCapabilities?.nativeChildrenRead !== true) return false;
+        setNativeChildrenOpen(true);
+        return true;
+      }
+      if (command === '/agents') { setSwitcherRequest(value => value + 1); return true; }
+      if (command === '/raw') { setDebugView('transcript'); return true; }
+      if (command === '/presets') { return await workspace.notes.openPresets?.() ?? false; }
+      if (command === '/statusline') { setStatusSettingsOpen(true); return true; }
+      if (command === '/pets') { setPetSettingsOpen(true); return true; }
+      if (command === '/worktree') { window.dispatchEvent(new Event(nativeWorkspaceNavigationEvent)); return true; }
+      if (command === '/review') {
+        if (agent.worktreeId === undefined) return false;
+        onReview({ worktreeId: agent.worktreeId, scope: 'working' });
+        return true;
+      }
+      if (command === '/ps') {
+        // prefer the exact native inventory when the selected transport proves it
+        if (agent.structured?.nativeCapabilities?.backgroundTerminalList === true) { setNativeTerminalDialog('list'); return true; }
+        // workspace stack processes remain a clearly separate fallback
+        if ((agent.stack?.processes?.length ?? 0) === 0) return false;
+        workspace.openStackPanel();
+        return true;
+      }
+      // native background processes require their own preview and confirmation surface
+      if (command === '/stop') { setNativeTerminalDialog('stop'); return true; }
+      // exit reuses the same exact shutdown guards as the power menu
+      if (command === '/quit' || command === '/exit') {
+        if (conductor || agentState(agent) === 'working' || agent.structured?.compacting === true || agentPendingOperation(agent) !== undefined) return false;
+        turnOff(agent);
+        return true;
+      }
+      // open the exact selected Worktree's owned comparison panel
+      if (command === '/diff') {
+        // unscoped Agents keep the draft and report local unavailability
+        if (agent.worktreeId === undefined) return false;
+        onHistoryOpenChange(false);
+        workspace.code.openChanges('working');
+        return true;
+      }
+      if (command !== '/copy' && command !== '/export') return false;
+      const response = await request(command === '/export' ? `/api/agents/${encodeURIComponent(agent.id)}/native-history-export` : `/api/agents/${encodeURIComponent(agent.id)}/transcript?limit=1`);
+      if (!response.ok) return false;
+      const payload: unknown = await response.json();
+      // do not copy stale intermediate text or silently truncate a long answer
+      if (command === '/copy') {
+        const transcript = payload as Omit<TranscriptPage, 'agentId' | 'limit'>;
+        if (transcript.latestAnswer?.text === undefined || transcript.latestAnswer.overflows) return false;
+        await copyText(transcript.latestAnswer.text);
+        return true;
+      }
+      const history = payload as { scope?: unknown; complete?: unknown; markdown?: unknown };
+      // native export must prove complete message scope instead of falling back to loaded rows
+      if (history.scope !== 'messages' || history.complete !== true || typeof history.markdown !== 'string' || history.markdown === '' || new TextEncoder().encode(history.markdown).length > 9 * 1024 * 1024) return false;
+      const url = URL.createObjectURL(new Blob([history.markdown], { type: 'text/markdown;charset=utf-8' }));
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = 'conversation.md';
+      anchor.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      return true;
+    } catch { return false; }
+  } : undefined;
+  const commandRevision = JSON.stringify([agent.recoveryProcessKey, agent.conversationId, agent.structured?.nativeActionCatalogRevision, agent.structured?.model, agent.structured?.pendingModel, agent.structured?.serviceTier, agent.structured?.pendingServiceTier, agent.structured?.collaborationMode, agent.structured?.pendingCollaborationMode, agent.structured?.nativeCapabilities]);
+  const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
+  const prompt = <Prompt id={agent.id} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
   // a transcript Agent has no pane to stream: its Panel shows its transcript
   if (agent.panel === 'transcript') {
     const menu = () => <>
+      {nativeTranscriptAction !== undefined && <><button type="button" className="panel-header-action panel-header-row" onClick={() => void nativeTranscriptAction('/copy').then(ok => { if (!ok) onOperationFeedback({ tone: 'error', message: 'No complete response could be copied', detail: 'Wait for a completed native answer or select transcript text.', worktreeId: agent.worktreeId }); })}>Copy latest response</button><button type="button" className="panel-header-action panel-header-row" onClick={() => void nativeTranscriptAction('/export').then(ok => { if (!ok) onOperationFeedback({ tone: 'error', message: 'Complete conversation messages could not be exported', detail: 'The native history is unavailable, incomplete or exceeds the export limit.', worktreeId: agent.worktreeId }); })}>Export complete conversation messages</button></>}
       <button type="button" className="panel-header-action panel-header-row" aria-pressed={showThinking} onClick={() => setShowThinking(value => !value)}><span>Show thinking</span></button>
       <button type="button" className="panel-header-action panel-header-row" onClick={() => setDebugView('raw')}><span>Raw events</span></button>
       <button type="button" className="panel-header-action panel-header-row" onClick={() => setDebugView('holder')}><span>Open holder window</span></button>
     </>;
     const openDiff = agent.worktreeId === undefined ? undefined : (path: string) => workspace.code.openChanges('working', path.startsWith(`${agent.home}/`) ? path.slice(agent.home.length + 1) : path);
-    // an Exited Agent's stderr and its recovery replace the composer
-    const exited = agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={() => setDebugView('holder')} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
-    return <AgentPanelFrame header={header('Live', menu)} composer={exited ?? composer} onTurnOff={turnOff}><Transcript agent={agent} showThinking={showThinking} onOpenDiff={openDiff} />{debugView !== undefined && <AgentDebugDialog agentId={agent.id} view={debugView} onClose={() => setDebugView(undefined)} />}</AgentPanelFrame>;
+    // a disconnected native holder reconnects in place and must never expose process-replacing Resume
+    const disconnected = agent.structured?.nativeHolderReconnect === true ? <DisconnectedNativeHolder agent={agent} onOpenHolder={() => setDebugView('holder')} onOperationFeedback={onOperationFeedback} /> : undefined;
+    // only a proved Exited Agent offers process replacement in place of the composer
+    const exited = disconnected === undefined && agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={() => setDebugView('holder')} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
+    // keep background tasks and native question controls outside optional status preferences
+    const statusSettings = statusSettingsOpen && <section className="native-transcript-status-settings" aria-label="Status line settings">
+      <strong>Status line</strong>
+      {([['context', 'Context usage'], ['cost', 'Cost'], ['extension', 'Extension status']] as const).map(([key, label]) => <label key={key}><input type="checkbox" checked={statusVisibility[key]} onChange={event => changeStatusVisibility(key, event.target.checked)} />{label}</label>)}
+      <button type="button" onClick={() => setStatusSettingsOpen(false)}>Done</button>
+    </section>;
+    const titleSettings = titleSettingsOpen && <section className="browser-title-settings" aria-label="Browser title settings">
+      <strong>Browser title</strong>
+      {/* expose only the maintained title fields */}
+      {([['conversation', 'Conversation'], ['workspace', 'Workspace'], ['state', 'Agent state']] as const).map(([key, label]) => <label key={key}><input type="checkbox" checked={titleVisibility[key]} onChange={event => changeTitleVisibility(key, event.target.checked)} />{label}</label>)}
+      <button type="button" onClick={() => setTitleSettingsOpen(false)}>Done</button>
+    </section>;
+    const syntaxSettings = syntaxSettingsOpen && <section className="syntax-theme-settings" aria-label="Syntax theme settings">
+      <strong>Syntax highlighting</strong>
+      {/* expose only themes already loaded by the code renderer */}
+      {([['interface', 'Follow interface'], ['dark', 'Mocha (dark)'], ['light', 'Latte (light)']] as const).map(([value, label]) => <label key={value}><input type="radio" name={`syntax-theme-${agent.id}`} checked={syntaxTheme === value} onChange={() => setSyntaxThemePreference(value)} />{label}</label>)}
+      <button type="button" onClick={() => setSyntaxSettingsOpen(false)}>Done</button>
+    </section>;
+    const petSettings = petSettingsOpen && <section className="browser-pet-settings" aria-label="Browser pet settings">
+      <strong>Browser pet</strong>
+      {([['off', 'Off'], ['cat', 'Cat'], ['orb', 'Orb']] as const).map(([value, label]) => <label key={value}><input type="radio" name={`browser-pet-${agent.id}`} checked={petKind === value} onChange={() => changePetKind(value)} />{label}</label>)}
+      <button type="button" onClick={() => setPetSettingsOpen(false)}>Done</button>
+    </section>;
+    const pet = petKind === 'off' ? null : <div className={`browser-pet ${petKind}`} role="img" aria-label={petKind === 'cat' ? 'Browser cat pet' : 'Browser orb pet'}><span className="browser-pet-body" aria-hidden="true" /></div>;
+    return <AgentPanelFrame header={header('Live', menu)} composer={disconnected ?? exited ?? composer} onTurnOff={turnOff}><Transcript agent={agent} statusVisibility={nativeTranscriptAction === undefined ? undefined : statusVisibility} statusSettings={<>{statusSettings}{titleSettings}{syntaxSettings}{petSettings}</>} showThinking={showThinking} onOpenDiff={openDiff} onOpenFile={onOpenFile} onOpenUrl={onOpenUrl} onMetadata={onMetadata} />{pet}{debugView !== undefined && <AgentDebugDialog agentId={agent.id} view={debugView} onClose={() => setDebugView(undefined)} />}{mentionOpen && <WorkspaceMentionDialog controller={workspace.files} rootPath={agent.home} onMention={relativePath => { /* append only the explicit relative selection */ onAddToPrompt?.(`@${relativePath}`); setMentionOpen(false); }} onClose={() => setMentionOpen(false)} />}{nativeHookReviewOpen && (agent.kind === 'codex' || agent.kind === 'omx') && <HookTrustDialog kind={agent.kind} target={{ type: 'agent', id: agent.id }} request={request} onClose={() => setNativeHookReviewOpen(false)} />}{nativeChildrenOpen && <NativeChildrenDialog key={nativeChildSelectionRevision} agentId={agent.id} onClose={() => setNativeChildrenOpen(false)} />}{nativeTerminalDialog !== undefined && <NativeBackgroundTerminalDialog agentId={agent.id} mode={nativeTerminalDialog} onClose={() => setNativeTerminalDialog(undefined)} />}</AgentPanelFrame>;
   }
   // keep codex transcript shortcuts limited to codex and omx agent panels
   return <Log id={agent.id} agentKind={agent.kind} workspaceKey={workspace.viewKey} onTurnOff={turnOff} codexScrollControls={agent.kind === undefined || agent.kind === 'codex' || agent.kind === 'omx'} onQuestion={setQuestion} onMetadata={reportMetadata} onGoalResumeAvailable={setGoalResumeAvailable} onAddToPrompt={onAddToPrompt} header={header} composer={composer} notes={workspace.notes} onOpenUrl={onOpenUrl} onOpenFile={onOpenFile} processingLabel={startingNewTask ? 'Starting new task…' : undefined} processingDetail={startingNewTask ? 'Closing this session and preparing a fresh agent. This can take a few seconds.' : undefined} />;
@@ -9324,14 +9704,21 @@ const agentNeedsOperator = (agent: Agent): boolean => agentState(agent) === 'act
 // Agents at the Place (when more than one), and a pulsing dot while another Agent here needs an
 // answer or has unread output. Its menu lists every Agent at the Place with its kind, name and
 // state; launching another Agent stays a toolbar action.
-function AgentSwitcher({ agent, agents, title, placeLabel, onSelect, onClose }: { agent: Agent; agents: readonly Agent[]; title: string; placeLabel: string; onSelect: (agentId: string) => void; onClose: (target: Agent) => void }) {
+function AgentSwitcher({ openRequest, agent, agents, title, placeLabel, onSelect, onClose, onInspectChildren }: { openRequest: number; agent: Agent; agents: readonly Agent[]; title: string; placeLabel: string; onSelect: (agentId: string) => void; onClose: (target: Agent) => void; onInspectChildren?: () => void }) {
   const [open, setOpen] = useState(false);
+  // an explicit composer command opens this same workspace-scoped selector
+  useEffect(() => { if (openRequest > 0) setOpen(true); }, [openRequest]);
   const { anchorRef, flyoutRef, style } = useViewportFlyout(open);
   const othersNeedYou = agents.some(candidate => candidate.id !== agent.id && agentNeedsOperator(candidate));
   const label = `Switch Agent at ${placeLabel}${othersNeedYou ? ' — another Agent needs you' : ''}`;
   const choose = (agentId: string) => {
     setOpen(false);
     if (agentId !== agent.id) onSelect(agentId);
+  };
+  // keep native children inspectable without changing the writable RAC agent
+  const inspectChildren = () => {
+    setOpen(false);
+    onInspectChildren?.();
   };
   return <><span className="agent-switcher-wrap" ref={anchorRef}><button type="button" className="agent-switcher" aria-label={label} aria-haspopup="menu" data-context-flyout aria-expanded={open} title={label} onClick={() => setOpen(value => !value)}>
     <span className="agent-panel-title" title={title}>{title}</span>
@@ -9340,6 +9727,8 @@ function AgentSwitcher({ agent, agents, title, placeLabel, onSelect, onClose }: 
     <svg className="agent-switcher-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
   </button></span>{open && <FlyoutPortal onDismiss={() => setOpen(false)}><div className="more-menu flyout-menu agent-switcher-menu" ref={flyoutRef} style={style} role="menu" aria-label={`Agents at ${placeLabel}`}>
     {agents.map(candidate => <AgentSwitcherRow key={candidate.id} agent={candidate} current={candidate.id === agent.id} onChoose={() => choose(candidate.id)} onClose={() => { /* close only this row’s target */ onClose(candidate); }} />)}
+    {/* native inspection stays distinct from the writable session radios */}
+    {onInspectChildren !== undefined && <button type="button" role="menuitem" className="agent-switcher-row" onClick={inspectChildren}><span className="agent-switcher-row-text"><strong>Inspect native child agents</strong><small>Read only · keeps this RAC agent writable</small></span></button>}
     <p className="agent-switcher-note">Launch another agent here from the toolbar. Each agent keeps its own draft, queue and history.</p>
   </div></FlyoutPortal>}</>;
 }
@@ -9413,10 +9802,10 @@ function AgentPanelTitle({ kind, sandboxed, title, switcher, state, connection =
 // A structured Agent's process state (`revision` changes with its transcript). `questions` are
 // every open question (the first is the Agent's `question`), `steers` the steers its process holds
 // not yet taken, and `draft` text it offers for an empty composer
-type StructuredAgentState = { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
+type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; observedReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; nativeActionCatalogRevision?: string; nativeCapabilities?: { modelList: boolean; skillsList: boolean; skillsTypedInput: boolean; threadSetName: boolean; threadFork?: boolean; threadCompactStart: boolean; threadGoalGet: boolean; threadGoalSet: boolean; threadGoalClear: boolean; turnStartModel: boolean; turnStartServiceTier?: boolean; turnStartCollaborationMode?: boolean; threadRecap?: boolean; threadMemoryStateRead?: boolean; threadMemoryModeSet?: boolean; turnSteer: boolean; nativeChildrenRead?: boolean; backgroundTerminalList?: boolean; backgroundTerminalStopPreview?: boolean; backgroundTerminalStopCommit?: boolean }; pendingModel?: { model: string; effort?: string }; goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete' }; lifecycle: 'starting' | 'live' | 'exited' | 'failed'; nativeHolderReconnect?: true; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
 // A tool call as the transcript lists it: one result (a short line, an edit's diff, or a command's
 // last lines with their count). Its full output and a script's source are read when it is opened.
-type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
+type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string; format?: 'native-add-content' | 'native-delete-content'; truncated?: true }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
 type TranscriptItem =
   | { id: string; kind: 'message'; role: 'user' | 'assistant'; text: string; steer?: true; queued?: true; label?: PromptSender['label'] }
   | { id: string; kind: 'thinking'; text: string; live?: true }
@@ -9424,7 +9813,7 @@ type TranscriptItem =
   | { id: string; kind: 'settled'; outcome: 'done' | 'cancelled' | 'failed'; cost?: number; toolCalls?: number }
   | TranscriptTool;
 // the latest `limit` lines of an Agent's transcript, how many come before them, and its status line
-type TranscriptPage = { agentId: string; limit: number; items: TranscriptItem[]; earlier: number; status?: { extension: string[]; cost?: number; contextPercent?: number; contextTokens?: number }; stderr?: string };
+type TranscriptPage = { agentId: string; limit: number; latestAnswer?: { text: string; overflows: boolean }; items: TranscriptItem[]; earlier: number; status?: { extension: string[]; cost?: number; contextPercent?: number; contextTokens?: number }; stderr?: string };
 const transcriptPageSize = 200;
 const transcriptDuration = (ms: number | undefined): string => ms === undefined ? '' : ms < 1000 ? `${Math.round(ms)}ms` : `${(ms / 1000).toFixed(1)}s`;
 const transcriptCost = (cost: number): string => `$${cost.toFixed(3)}`;
@@ -9476,7 +9865,7 @@ function TranscriptLine({ className, glyph, children }: { className: string; gly
 // A structured Agent's transcript as a grouped log with a status line beneath. It reads the latest
 // lines again whenever the revision moves, follows new lines while scrolled to the bottom, and
 // keeps its place while earlier lines load above.
-function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThinking: boolean; onOpenDiff?: (path: string) => void }) {
+function Transcript({ agent, statusVisibility = defaultNativeTranscriptStatus, statusSettings, showThinking, onOpenDiff, onOpenFile, onOpenUrl, onMetadata }: { agent: Agent; statusVisibility?: NativeTranscriptStatusVisibility; statusSettings?: ReactNode; showThinking: boolean; onOpenDiff?: (path: string) => void; onOpenFile?: (path: string) => void; onOpenUrl?: (url: string) => boolean; onMetadata?: (agentId: string, message: string | undefined, overflows: boolean) => void }) {
   const agentId = agent.id;
   const state = agent.structured;
   const [limit, setLimit] = useState(transcriptPageSize);
@@ -9492,7 +9881,7 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
     let cancelled = false;
     void request(`/api/agents/${encodeURIComponent(agentId)}/transcript?limit=${limit}`).then(response => response.ok ? response.json() : undefined).then((payload: Omit<TranscriptPage, 'agentId' | 'limit'> | undefined) => {
       if (cancelled || !Array.isArray(payload?.items)) return;
-      setTranscript({ agentId, limit, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
+      setTranscript({ agentId, limit, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
     }).catch(() => { /* keep the last transcript; the next revision reads it again */ });
     return () => { cancelled = true; };
   }, [agentId, state?.revision, limit]);
@@ -9514,6 +9903,38 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
     return () => observer.disconnect();
   }, []);
   const current = transcript?.agentId === agentId ? transcript : undefined;
+  const selectionActions = useSelectionActions();
+  // share the completed transcript response with the existing Notes action
+  useEffect(() => {
+    if (onMetadata === undefined) return;
+    // native evidence distinguishes final answers from intermediate messages
+    if (agent.kind === 'codex' || agent.kind === 'omx') {
+      const answer = agent.attention === 'finished' && state?.lifecycle === 'live' ? current?.latestAnswer : undefined;
+      onMetadata(agentId, answer?.text, answer?.overflows === true);
+      return;
+    }
+    const latest = agent.attention === 'finished' && state?.lifecycle === 'live' ? current?.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text : undefined;
+    onMetadata(agentId, latest, (latest?.length ?? 0) > 30_000);
+  }, [agentId, agent.kind, agent.attention, state?.lifecycle, current?.items, current?.latestAnswer, onMetadata]);
+  // use the same copy and note/prompt context actions as terminal output
+  const openTranscriptSelection = (event: React.MouseEvent<HTMLDivElement>) => {
+    const element = log.current;
+    const selected = window.getSelection();
+    const selectedText = element !== null && selected?.anchorNode !== null && selected?.focusNode !== null && selected?.anchorNode !== undefined && selected.focusNode !== undefined && element.contains(selected.anchorNode) && element.contains(selected.focusNode) ? selected.toString() : '';
+    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, selectAll: () => {
+      // select only this transcript, not the entire browser document
+      if (element === null || selected === null) return;
+      const range = document.createRange(); range.selectNodeContents(element); selected.removeAllRanges(); selected.addRange(range);
+    }, copy: () => copyText(selectedText), selectionActions });
+  };
+  // route configured project URLs through the existing workspace browser
+  const openTranscriptUrl = (event: React.MouseEvent<HTMLDivElement>) => {
+    const anchor = event.target instanceof Element ? event.target.closest('a[href]') : null;
+    // preserve normal external links and modifier gestures
+    if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || !(anchor instanceof HTMLAnchorElement) || !/^https?:/iu.test(anchor.href)) return;
+    if (onOpenUrl?.(anchor.href)) event.preventDefault();
+  };
+
   const children = useMemo(() => {
     const byParent = new Map<string, TranscriptTool[]>();
     for (const item of current?.items ?? []) if (item.kind === 'tool' && item.parentId !== undefined) byParent.set(item.parentId, [...byParent.get(item.parentId) ?? [], item]);
@@ -9527,9 +9948,9 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
   };
   const status = current?.status;
   const background = agent.structured?.background;
-  const showStatus = background !== undefined || status !== undefined && (status.extension.length > 0 || status.cost !== undefined || status.contextPercent !== undefined || status.contextTokens !== undefined);
+  const showStatus = background !== undefined || status !== undefined && (statusVisibility.extension && status.extension.length > 0 || statusVisibility.cost && status.cost !== undefined || statusVisibility.context && (status.contextPercent !== undefined || status.contextTokens !== undefined));
   return <div className="structured-transcript">
-    <div ref={log} className="transcript-log" role="log" aria-label="Transcript" style={{ fontSize }} onScroll={event => {
+    <div ref={log} className="transcript-log" role="log" aria-label="Transcript" style={{ fontSize }} onContextMenu={openTranscriptSelection} onClick={openTranscriptUrl} onScroll={event => {
       // only scrolling up stops following: the scroll event from re-pinning to the bottom can arrive
       // after the log shrank again (a phone keyboard opening), which would otherwise read as the reader leaving
       const list = event.currentTarget;
@@ -9547,7 +9968,7 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
             // the response uses the turn rail instead of a glyph column
             if (line.kind === 'message') return line.role === 'user'
               ? <TranscriptLine key={line.id} className="transcript-steer" glyph="⤷">{line.text}<span className="transcript-dim"> (steer)</span></TranscriptLine>
-              : <div key={line.id} className="transcript-line transcript-answer"><div className="note-markdown transcript-markdown"><MarkdownBlocks text={line.text} /></div></div>;
+              : <div key={line.id} className="transcript-line transcript-answer"><div className="note-markdown transcript-markdown"><MarkdownBlocks text={line.text} onOpenFile={onOpenFile} /></div></div>;
             // a compaction's notice opens on the summary it left
             if (line.kind === 'notice') return line.detail === undefined
               ? <TranscriptLine key={line.id} className={`transcript-notice ${line.tone}`} glyph="※">{line.text}</TranscriptLine>
@@ -9562,12 +9983,40 @@ function Transcript({ agent, showThinking, onOpenDiff }: { agent: Agent; showThi
       {state?.lifecycle === 'starting' && <p className="transcript-status">Starting…</p>}
       {state?.lifecycle === 'failed' && <div className="transcript-failure" role="alert"><p>{state.reason ?? 'The agent failed to start.'}</p>{current?.stderr !== undefined && current.stderr !== '' && <pre>{current.stderr}</pre>}</div>}
     </div>
+    {statusSettings}
     {showStatus && <div className="transcript-statusline" role="status" aria-label="Status line">
-      {status?.extension.map((text, index) => <span key={index} className="transcript-extension-status">{text}</span>)}
+      {statusVisibility.extension && status?.extension.map((text, index) => <span key={index} className="transcript-extension-status">{text}</span>)}
       {background !== undefined && <BackgroundTasksButton tasks={background} />}
-      {status !== undefined && (status.contextPercent !== undefined || status.contextTokens !== undefined) && <span>ctx {[status.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ')}</span>}
-      {status?.cost !== undefined && <span>{transcriptCost(status.cost)}</span>}
+      {statusVisibility.context && status !== undefined && (status.contextPercent !== undefined || status.contextTokens !== undefined) && <span>ctx {[status.contextTokens === undefined ? undefined : contextTokens.format(status.contextTokens), status.contextPercent === undefined ? undefined : `${Math.round(status.contextPercent)}%`].filter(part => part !== undefined).join(' · ')}</span>}
+      {statusVisibility.cost && status?.cost !== undefined && <span>{transcriptCost(status.cost)}</span>}
     </div>}
+  </div>;
+}
+
+// What a disconnected native holder shows: an exact in-place reconnect, never a restart
+function DisconnectedNativeHolder({ agent, onOpenHolder, onOperationFeedback }: { agent: Agent; onOpenHolder: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {
+  const [reconnecting, setReconnecting] = useState(false);
+  const reconnect = async () => {
+    // one operator action owns the exact process-generation key at a time
+    if (reconnecting) return;
+    setReconnecting(true);
+    try {
+      const recoveryProcessKey = agent.recoveryProcessKey;
+      // a missing server key cannot identify the holder this row represents
+      if (recoveryProcessKey === undefined) throw new Error('The holder identity is unavailable.');
+      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/reconnect-holder`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ recoveryProcessKey }) });
+      // preserve the server's bounded refusal when the holder changed or cannot be reconciled
+      if (!response.ok) onOperationFeedback({ tone: 'error', message: 'The existing holder could not reconnect', detail: await launchError(response), worktreeId: agent.worktreeId });
+    } catch (error) {
+      onOperationFeedback({ tone: 'error', message: 'The existing holder could not reconnect', detail: error instanceof Error ? error.message : 'The console could not be reached.', worktreeId: agent.worktreeId });
+    } finally { setReconnecting(false); }
+  };
+  return <div className="transcript-exited transcript-disconnected" role="alert">
+    <p>The native process is still running, but its console connection was lost. Reconnect keeps this exact holder and does not restart it.</p>
+    <div className="transcript-exited-actions">
+      <button type="button" className={progressBorder(reconnecting, 'blue')} aria-busy={reconnecting || undefined} disabled={reconnecting || agent.recoveryProcessKey === undefined} onClick={() => void reconnect()}><ProgressRing busy={reconnecting} />{reconnecting ? 'Reconnecting…' : 'Reconnect existing holder'}</button>
+      <button type="button" onClick={onOpenHolder}>Open holder window</button>
+    </div>
   </div>;
 }
 
@@ -9604,40 +10053,298 @@ function ExitedAgent({ agent, onOpenHolder, onClose, onOperationFeedback }: { ag
   </div>;
 }
 
-// a structured Agent's debugging views: its Raw events, or what its holder window shows
-type AgentDebugView = 'raw' | 'holder';
-function AgentDebugDialog({ agentId, view, onClose }: { agentId: string; view: AgentDebugView; onClose: () => void }) {
-  const [content, setContent] = useState<{ title: string; text: string }>();
+type NativeBackgroundTerminal = Readonly<{ itemId: string; processId: string; generation?: string }>;
+type NativeBackgroundTerminalInventory = Readonly<{ conversationId: string; terminals: readonly NativeBackgroundTerminal[]; canPreviewStop: boolean; nativeAction?: NativeActionRef }>;
+type NativeBackgroundTerminalPreview = Readonly<{ conversationId: string; all: boolean; terminals: readonly NativeBackgroundTerminal[]; operationId: string; expiresInMs: number; canCommit: true; nativeAction: NativeActionRef; expiresAt: number }>;
+type NativeBackgroundTerminalReceipt = Readonly<{ conversationId: string; operationId: string; terminal: true; complete: true; outcomes: readonly Readonly<{ terminal: NativeBackgroundTerminal; status: 'exit-observed' }>[] }>;
+const canonicalUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
+
+// retain only a complete server-issued action reference
+function nativeActionRef(value: unknown): NativeActionRef | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const action = value as Partial<NativeActionRef>;
+  return typeof action.actionId === 'string' && action.actionId.length > 0 && action.actionId.length <= 240
+    && typeof action.actionRevision === 'string' && /^[A-Za-z0-9_-]{43}$/u.test(action.actionRevision) ? { actionId: action.actionId, actionRevision: action.actionRevision } : undefined;
+}
+
+// parse one exact managed process incarnation without treating it as a host pid selector
+function nativeBackgroundTerminal(value: unknown, requireGeneration = true): NativeBackgroundTerminal | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const terminal = value as Partial<NativeBackgroundTerminal>;
+  const numericProcessId = typeof terminal.processId === 'string' ? Number(terminal.processId) : Number.NaN;
+  if (typeof terminal.itemId !== 'string' || terminal.itemId.length === 0 || terminal.itemId.length > 1024 || /[\u0000-\u001f\u007f]/u.test(terminal.itemId)
+    || typeof terminal.processId !== 'string' || !Number.isInteger(numericProcessId) || String(numericProcessId) !== terminal.processId
+    || numericProcessId < -2_147_483_648 || numericProcessId > 2_147_483_647
+    || terminal.generation !== undefined && (typeof terminal.generation !== 'string' || !canonicalUuid.test(terminal.generation))
+    || requireGeneration && terminal.generation === undefined) return undefined;
+  return { itemId: terminal.itemId, processId: terminal.processId, ...(terminal.generation === undefined ? {} : { generation: terminal.generation }) };
+}
+
+// parse one complete bounded inventory and reject process-id reuse
+function nativeBackgroundTerminals(value: unknown, requireGeneration = true): NativeBackgroundTerminal[] | undefined {
+  if (!Array.isArray(value) || value.length > 64) return undefined;
+  const terminals: NativeBackgroundTerminal[] = [];
+  const processIds = new Set<string>();
+  // one invalid or reused identity invalidates the whole affected set
+  for (const valueTerminal of value) {
+    const terminal = nativeBackgroundTerminal(valueTerminal, requireGeneration);
+    if (terminal === undefined || processIds.has(terminal.processId)) return undefined;
+    processIds.add(terminal.processId);
+    terminals.push(terminal);
+  }
+  return terminals;
+}
+
+// use the full native identity as the browser selection key
+function nativeBackgroundTerminalKey(terminal: NativeBackgroundTerminal): string {
+  return JSON.stringify([terminal.itemId, terminal.processId, terminal.generation]);
+}
+
+// require two terminal sets to contain exactly the same incarnations
+function sameNativeBackgroundTerminals(left: readonly NativeBackgroundTerminal[], right: readonly NativeBackgroundTerminal[]): boolean {
+  if (left.length !== right.length) return false;
+  const keys = new Set(left.map(nativeBackgroundTerminalKey));
+  return keys.size === left.length && right.every(terminal => keys.has(nativeBackgroundTerminalKey(terminal)));
+}
+
+// validate the initial read without manufacturing stop authority
+function nativeBackgroundTerminalInventory(value: unknown): NativeBackgroundTerminalInventory | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const candidate = value as Partial<NativeBackgroundTerminalInventory>;
+  // require stop-grade generations only when the inventory claims stop authority
+  if (typeof candidate.canPreviewStop !== 'boolean') return undefined;
+  const terminals = nativeBackgroundTerminals(candidate.terminals, candidate.canPreviewStop);
+  const action = candidate.nativeAction === undefined ? undefined : nativeActionRef(candidate.nativeAction);
+  if (typeof candidate.conversationId !== 'string' || candidate.conversationId.length === 0 || candidate.conversationId.length > 1024
+    || terminals === undefined || candidate.nativeAction !== undefined && action === undefined) return undefined;
+  return { conversationId: candidate.conversationId, terminals, canPreviewStop: candidate.canPreviewStop, ...(action === undefined ? {} : { nativeAction: action }) };
+}
+
+// validate a short-lived preview against the exact operator-selected set
+function nativeBackgroundTerminalPreview(value: unknown, inventory: NativeBackgroundTerminalInventory, requested: readonly NativeBackgroundTerminal[], all: boolean): NativeBackgroundTerminalPreview | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const response = value as { preview?: unknown; nativeAction?: unknown };
+  if (response.preview === null || typeof response.preview !== 'object') return undefined;
+  const preview = response.preview as Partial<Omit<NativeBackgroundTerminalPreview, 'nativeAction' | 'expiresAt'>>;
+  const terminals = nativeBackgroundTerminals(preview.terminals);
+  const action = nativeActionRef(response.nativeAction);
+  if (preview.conversationId !== inventory.conversationId || preview.all !== all || terminals === undefined || !sameNativeBackgroundTerminals(terminals, requested)
+    || typeof preview.operationId !== 'string' || !canonicalUuid.test(preview.operationId)
+    || !Number.isSafeInteger(preview.expiresInMs) || Number(preview.expiresInMs) <= 0 || Number(preview.expiresInMs) > 120_000
+    || preview.canCommit !== true || action === undefined) return undefined;
+  const expiresInMs = Number(preview.expiresInMs);
+  return { conversationId: inventory.conversationId, all, terminals, operationId: preview.operationId, expiresInMs, canCommit: true, nativeAction: action, expiresAt: Date.now() + expiresInMs };
+}
+
+// accept only a complete terminal receipt for the exact consumed preview
+function nativeBackgroundTerminalReceipt(value: unknown, preview: NativeBackgroundTerminalPreview): NativeBackgroundTerminalReceipt | undefined {
+  if (value === null || typeof value !== 'object') return undefined;
+  const response = value as { conversationId?: unknown; operationId?: unknown; terminal?: unknown; complete?: unknown; outcomes?: unknown };
+  if (!Array.isArray(response.outcomes) || response.outcomes.length > 64) return undefined;
+  const outcomes: NativeBackgroundTerminalReceipt['outcomes'][number][] = [];
+  // every previewed incarnation must have one confirmed exit observation
+  for (const rawOutcome of response.outcomes) {
+    if (rawOutcome === null || typeof rawOutcome !== 'object') return undefined;
+    const outcome = rawOutcome as { terminal?: unknown; status?: unknown };
+    const terminal = nativeBackgroundTerminal(outcome.terminal);
+    if (terminal === undefined || outcome.status !== 'exit-observed') return undefined;
+    outcomes.push({ terminal, status: 'exit-observed' });
+  }
+  if (response.conversationId !== preview.conversationId || response.operationId !== preview.operationId || response.terminal !== true || response.complete !== true
+    || !sameNativeBackgroundTerminals(outcomes.map(outcome => outcome.terminal), preview.terminals)) return undefined;
+  return { conversationId: preview.conversationId, operationId: preview.operationId, terminal: true, complete: true, outcomes };
+}
+
+// list exact native terminals or stop explicitly selected incarnations through confirmation
+function NativeBackgroundTerminalDialog({ agentId, mode, onClose }: { agentId: string; mode: 'list' | 'stop'; onClose: () => void }) {
+  const [inventory, setInventory] = useState<NativeBackgroundTerminalInventory>();
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [all, setAll] = useState(false);
+  const [preview, setPreview] = useState<NativeBackgroundTerminalPreview>();
+  const [receipt, setReceipt] = useState<NativeBackgroundTerminalReceipt>();
+  const [loading, setLoading] = useState(true);
+  const [working, setWorking] = useState(false);
+  const [commitAttempted, setCommitAttempted] = useState(false);
+  const [expired, setExpired] = useState(false);
+  const [error, setError] = useState<string>();
+  useEffect(() => {
+    let cancelled = false;
+    void request(`/api/agents/${encodeURIComponent(agentId)}/native-background-terminals`).then(async response => {
+      if (!response.ok) throw new Error(await launchError(response));
+      const parsed = nativeBackgroundTerminalInventory(await response.json());
+      if (parsed === undefined) throw new Error('The native background terminal inventory was invalid.');
+      // the dialog always starts with an empty operator selection
+      if (!cancelled) setInventory(parsed);
+    }).catch((reason: unknown) => { if (!cancelled) setError(reason instanceof Error ? reason.message : 'Native background terminals are unavailable.'); }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; };
+  }, [agentId]);
+  useEffect(() => {
+    if (preview === undefined) return;
+    const delay = Math.max(0, preview.expiresAt - Date.now());
+    // expiry disables confirmation and never automatically requests another preview
+    const timer = window.setTimeout(() => setExpired(true), delay);
+    return () => window.clearTimeout(timer);
+  }, [preview]);
+  const chosen = inventory?.terminals.filter(terminal => selected.has(nativeBackgroundTerminalKey(terminal))) ?? [];
+  const changeTerminal = (terminal: NativeBackgroundTerminal, checked: boolean) => {
+    setAll(false);
+    setSelected(current => {
+      const next = new Set(current);
+      // retain only this explicit checkbox decision
+      if (checked) next.add(nativeBackgroundTerminalKey(terminal));
+      else next.delete(nativeBackgroundTerminalKey(terminal));
+      return next;
+    });
+  };
+  const changeAll = (checked: boolean) => {
+    setAll(checked);
+    // selecting all is an explicit operator action; the initial state remains empty
+    setSelected(new Set(checked ? inventory?.terminals.map(nativeBackgroundTerminalKey) ?? [] : []));
+  };
+  const prepare = async () => {
+    const current = inventory;
+    if (working || current?.nativeAction === undefined || !current.canPreviewStop || chosen.length === 0) return;
+    setWorking(true);
+    setError(undefined);
+    try {
+      const response = await request(`/api/agents/${encodeURIComponent(agentId)}/native-background-terminals/stop-preview`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ all, terminals: chosen, nativeAction: current.nativeAction }) });
+      if (!response.ok) throw new Error(await launchError(response));
+      const parsed = nativeBackgroundTerminalPreview(await response.json(), current, chosen, all);
+      if (parsed === undefined) throw new Error('The native stop preview did not match the selected terminals.');
+      setPreview(parsed);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'The native stop preview was refused.'); }
+    finally { setWorking(false); }
+  };
+  const commit = async () => {
+    const current = preview;
+    if (working || commitAttempted || current === undefined || expired || Date.now() >= current.expiresAt) { if (current !== undefined && Date.now() >= current.expiresAt) setExpired(true); return; }
+    setCommitAttempted(true);
+    setWorking(true);
+    setError(undefined);
+    try {
+      const response = await request(`/api/agents/${encodeURIComponent(agentId)}/native-background-terminals/stop-commit`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ operationId: current.operationId, confirmed: true, nativeAction: current.nativeAction }) });
+      if (!response.ok) throw new Error(await launchError(response));
+      const parsed = nativeBackgroundTerminalReceipt(await response.json(), current);
+      if (parsed === undefined) throw new Error('The native stop receipt was incomplete or did not match the preview.');
+      setReceipt(parsed);
+    } catch (reason) { setError(reason instanceof Error ? reason.message : 'The confirmed native stop was refused.'); }
+    finally { setWorking(false); }
+  };
+  const unavailable = inventory !== undefined && (!inventory.canPreviewStop || inventory.nativeAction === undefined);
+  const inventoryList = inventory !== undefined && <section aria-label="Native background terminal inventory"><p><strong>{inventory.terminals.length} native background {inventory.terminals.length === 1 ? 'terminal' : 'terminals'}</strong></p>{inventory.terminals.length === 0 ? <p>No managed background terminals are running on this native conversation.</p> : <ul>{/* render only parsed native identities */}{inventory.terminals.map(terminal => <li key={nativeBackgroundTerminalKey(terminal)}><code>{terminal.itemId}</code> · process {terminal.processId}{terminal.generation === undefined ? ' · stock read-only identity' : <> · generation <code>{terminal.generation}</code></>}</li>)}</ul>}</section>;
+  // read-only inventory never exposes preview or commit controls
+  if (mode === 'list') return createPortal(<div className="dialog cleanup-dialog" role="dialog" aria-modal="true" aria-labelledby="native-terminal-list-title" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); onClose(); } }}><div>
+    <header className="cleanup-header"><div><h2 id="native-terminal-list-title">Native background terminals</h2><p>This is the selected native conversation inventory, not workspace stack processes.</p></div><button className="cleanup-close" type="button" aria-label="Close native background terminals" onClick={onClose}><PanelIcon path={panelIcons.close} /></button></header>
+    {loading ? <p role="status">Loading background terminals…</p> : inventoryList}
+    {error !== undefined && <p className="cleanup-error" role="alert">{error}</p>}
+  </div></div>, document.body);
+  return createPortal(<div className="dialog cleanup-dialog" role="dialog" aria-modal="true" aria-labelledby="native-terminal-stop-title" onKeyDown={event => { if (event.key === 'Escape' && !working) { event.preventDefault(); onClose(); } }}><div>
+    <header className="cleanup-header"><div><h2 id="native-terminal-stop-title">Stop background terminals</h2><p>Select exact managed process incarnations. Nothing is selected or stopped automatically.</p></div><button className="cleanup-close" type="button" aria-label="Close background terminal stop" disabled={working} onClick={onClose}><PanelIcon path={panelIcons.close} /></button></header>
+    {loading ? <p role="status">Loading background terminals…</p> : receipt !== undefined ? <section aria-label="Background terminal stop receipt"><p><strong>Stopped {receipt.outcomes.length} background {receipt.outcomes.length === 1 ? 'terminal' : 'terminals'}.</strong></p><ul>{receipt.outcomes.map(outcome => <li key={nativeBackgroundTerminalKey(outcome.terminal)}><code>{outcome.terminal.itemId}</code> · process {outcome.terminal.processId} · exit observed</li>)}</ul></section> : inventory === undefined ? null : inventory.terminals.length === 0 || unavailable ? inventoryList : preview === undefined ? <><fieldset className="cleanup-targets" disabled={working}><legend className="sr-only">Background terminals to stop</legend><label className="cleanup-target"><input type="checkbox" checked={all} onChange={event => changeAll(event.target.checked)} /><span><strong>Select all {inventory.terminals.length}</strong><span>Use one exact all-terminal preview.</span></span></label>{inventory.terminals.map(terminal => <label key={nativeBackgroundTerminalKey(terminal)} className="cleanup-target"><input type="checkbox" checked={selected.has(nativeBackgroundTerminalKey(terminal))} onChange={event => changeTerminal(terminal, event.target.checked)} /><span><strong><code>{terminal.itemId}</code></strong><span>Managed process {terminal.processId} · generation <code>{terminal.generation}</code></span></span></label>)}</fieldset><footer className="cleanup-actions"><span>{selected.size} of {inventory.terminals.length} selected</span><button type="button" className={working ? 'progress-border progress-red' : undefined} aria-busy={working || undefined} disabled={working || selected.size === 0} onClick={() => void prepare()}><ProgressRing busy={working} />Preview stop</button></footer></> : <section aria-label="Background terminal stop preview"><h3>Confirm exact stop</h3><p>This preview expires in {Math.max(1, Math.ceil(preview.expiresInMs / 1000))} seconds. Confirmation cannot be retried after it is submitted.</p><ul>{preview.terminals.map(terminal => <li key={nativeBackgroundTerminalKey(terminal)}><code>{terminal.itemId}</code> · process {terminal.processId} · generation <code>{terminal.generation}</code></li>)}</ul>{expired && <p className="cleanup-error" role="alert">This preview expired. Close the dialog and load a new terminal inventory.</p>}<footer className="cleanup-actions"><span>{preview.terminals.length} selected</span><button type="button" className={working ? 'progress-border progress-red' : undefined} aria-busy={working || undefined} disabled={working || expired || commitAttempted} onClick={() => void commit()}><ProgressRing busy={working} />Confirm stop of {preview.terminals.length} {preview.terminals.length === 1 ? 'terminal' : 'terminals'}</button></footer></section>}
+    {unavailable && <p className="cleanup-error" role="alert">Native background terminal stop is not available for this exact selection.</p>}
+    {error !== undefined && <p className="cleanup-error" role="alert">{error}</p>}
+  </div></div>, document.body);
+}
+
+type NativeChildSummary = { key: string; label: string; role?: string; status: string; canInspect: true; canSelectForDisplay: true; canBecomeWritable: false; canAcceptDirectInput: false };
+type NativeChildDetail = { child: NativeChildSummary; items: Array<{ id: string; kind: 'message'; role: 'user' | 'assistant'; text: string }>; complete: true; activePrompt: boolean };
+
+// validate one read-only child row without accepting writable affordances
+function isNativeChildSummary(value: unknown): value is NativeChildSummary {
+  // every authority flag is fail-closed
+  if (value === null || typeof value !== 'object') return false;
+  const child = value as Partial<NativeChildSummary>;
+  return typeof child.key === 'string' && typeof child.label === 'string' && typeof child.status === 'string' && (child.role === undefined || typeof child.role === 'string') && child.canInspect === true && child.canSelectForDisplay === true && child.canBecomeWritable === false && child.canAcceptDirectInput === false;
+}
+
+// show native child transcripts without changing selection or exposing a composer
+function NativeChildrenDialog({ agentId, onClose }: { agentId: string; onClose: () => void }) {
+  const [children, setChildren] = useState<NativeChildSummary[]>();
+  const [selected, setSelected] = useState<string>();
+  const [detail, setDetail] = useState<NativeChildDetail>();
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let cancelled = false;
-    const url = `/api/agents/${encodeURIComponent(agentId)}/${view === 'raw' ? 'raw-events' : 'holder-window'}`;
-    void request(url).then(response => response.ok ? response.json() : undefined).then((payload: { lines?: Array<{ from: string; line: string }>; pane?: string; text?: string } | undefined) => {
+    void request(`/api/agents/${encodeURIComponent(agentId)}/native-children`).then(response => response.ok ? response.json() : undefined).then((payload: { children?: unknown } | undefined) => {
+      // require one fully validated read-only list
+      if (cancelled) return;
+      if (!Array.isArray(payload?.children) || !payload.children.every(isNativeChildSummary)) { setFailed(true); return; }
+      setChildren(payload.children);
+      setSelected(payload.children[0]?.key);
+    }).catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [agentId]);
+  useEffect(() => {
+    setDetail(undefined);
+    // an empty child list has no detail request
+    if (selected === undefined) return;
+    let cancelled = false;
+    void request(`/api/agents/${encodeURIComponent(agentId)}/native-children/${encodeURIComponent(selected)}`).then(response => response.ok ? response.json() : undefined).then((payload: unknown) => {
+      // accept only the requested read-only child and complete message rows
+      if (cancelled) return;
+      if (payload === null || typeof payload !== 'object') { setFailed(true); return; }
+      const candidate = payload as Partial<NativeChildDetail>;
+      const validItems = Array.isArray(candidate.items) && candidate.items.every(item => item !== null && typeof item === 'object' && typeof item.id === 'string' && item.kind === 'message' && (item.role === 'user' || item.role === 'assistant') && typeof item.text === 'string');
+      if (candidate.complete !== true || !isNativeChildSummary(candidate.child) || candidate.child.key !== selected || !validItems || typeof candidate.activePrompt !== 'boolean') { setFailed(true); return; }
+      setDetail(candidate as NativeChildDetail);
+    }).catch(() => { if (!cancelled) setFailed(true); });
+    return () => { cancelled = true; };
+  }, [agentId, selected]);
+  return createPortal(<div className="dialog native-children-dialog" role="dialog" aria-modal="true" aria-labelledby="native-children-title" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); onClose(); } }}><div>
+    <header><div><small>READ ONLY</small><h2 id="native-children-title">Native child agents</h2></div><button type="button" autoFocus aria-label="Close native child agents" onClick={onClose}><PanelIcon path={panelIcons.close} /></button></header>
+    {failed ? <p role="alert">Native child transcripts are unavailable.</p> : children === undefined ? <p role="status">Loading child agents…</p> : children.length === 0 ? <p>No native child agents are attached.</p> : <div className="native-children-body"><nav aria-label="Native child agents">{children.map(child => <button key={child.key} type="button" aria-current={selected === child.key ? 'true' : undefined} onClick={() => { /* display only this child snapshot */ setFailed(false); setSelected(child.key); }}><strong>{child.label}</strong><small>{[child.role, child.status].filter(Boolean).join(' · ')}</small></button>)}</nav><section aria-label="Child transcript">{detail === undefined ? <p role="status">Loading transcript…</p> : <><p className="native-child-state">{detail.activePrompt ? 'Active prompt · read only' : 'Read only'}</p>{detail.items.map(item => <article key={item.id} className={`native-child-message ${item.role}`}><strong>{item.role === 'user' ? 'Prompt' : 'Response'}</strong><pre>{item.text}</pre></article>)}</>}</section></div>}
+  </div></div>, document.body);
+}
+
+// a structured Agent's debugging views: its Raw events, or what its holder window shows
+type AgentDebugView = 'transcript' | 'raw' | 'holder';
+function AgentDebugDialog({ agentId, view, onClose }: { agentId: string; view: AgentDebugView; onClose: () => void }) {
+  const [content, setContent] = useState<{ title: string; text: string }>();
+  const [failed, setFailed] = useState(false);
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    let cancelled = false;
+    const url = view === 'transcript' ? `/api/agents/${encodeURIComponent(agentId)}/native-history-export?format=text` : `/api/agents/${encodeURIComponent(agentId)}/${view === 'raw' ? 'raw-events' : 'holder-window'}`;
+    void request(url).then(response => response.ok ? response.json() : undefined).then((payload: { scope?: unknown; complete?: unknown; lines?: Array<{ from: string; line: string }>; pane?: string; text?: unknown } | undefined) => {
       if (cancelled) return;
       if (payload === undefined) { setFailed(true); return; }
+      // plain transcript requires a proved complete authored-message export
+      if (view === 'transcript') {
+        const text = payload.text;
+        // refuse partial, differently scoped or oversized data instead of showing a misleading raw view
+        if (payload.scope !== 'messages' || payload.complete !== true || typeof text !== 'string' || new TextEncoder().encode(text).length > 9 * 1024 * 1024) { setFailed(true); return; }
+        setContent({ title: 'Plain transcript', text });
+        return;
+      }
       setContent(view === 'raw'
         ? { title: 'Raw events', text: (payload.lines ?? []).map(line => `${line.from === 'agent' ? '←' : '→'} ${line.line}`).join('\n') || 'No events since the console connected.' }
-        : { title: `Holder window · tmux pane ${payload.pane ?? ''}`, text: payload.text || 'The holder window shows nothing.' });
+        : { title: `Holder window · tmux pane ${payload.pane ?? ''}`, text: typeof payload.text === 'string' && payload.text.length > 0 ? payload.text : 'The holder window shows nothing.' });
     }).catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [agentId, view]);
-  const title = content?.title ?? (view === 'raw' ? 'Raw events' : 'Holder window');
+  const title = content?.title ?? (view === 'transcript' ? 'Plain transcript' : view === 'raw' ? 'Raw events' : 'Holder window');
   return createPortal(<div className="dialog response-file-dialog agent-debug-dialog" role="dialog" aria-modal="true" aria-label={title} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); onClose(); } }}><div>
-    <header><strong title={title}>{title}</strong><button type="button" autoFocus aria-label={`Close ${title}`} title="Close" onClick={onClose}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></header>
+    <header><strong title={title}>{title}</strong><span>{view === 'transcript' && content !== undefined && <button type="button" aria-label="Copy plain transcript" onClick={() => { /* copy only the rendered prose snapshot */ void copyText(content.text).then(() => setCopied(true), () => setCopied(false)); }}>{copied ? 'Copied' : 'Copy'}</button>}<button type="button" autoFocus aria-label={`Close ${title}`} title="Close" onClick={onClose}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></span></header>
     {failed ? <div className="response-file-message error" role="alert">Unavailable</div> : content === undefined ? <div className="response-file-message progress-border progress-loading progress-blue" role="status" aria-busy="true"><ProgressRing busy />Loading…</div> : <pre>{content.text}</pre>}
   </div></div>, document.body);
 }
 
-// An edit's compact diff: its file, the lines added and removed, a link to the Code panel, and its
-// hunks (the file header ends at the first `@@`)
-function TranscriptDiff({ diff, onOpen }: { diff: { path: string; patch: string }; onOpen?: (path: string) => void }) {
+// show native whole-file content or unified hunks without inventing patch headers
+function TranscriptDiff({ diff, onOpen }: { diff: NonNullable<TranscriptTool['diff']>; onOpen?: (path: string) => void }) {
   const all = diff.patch.split('\n');
+  const contentClass = diff.format === 'native-add-content' ? 'added' : diff.format === 'native-delete-content' ? 'removed' : undefined;
   const start = all.findIndex(line => line.startsWith('@@'));
-  const lines = (start === -1 ? [] : all.slice(start)).filter(line => line !== '');
+  // whole-file content retains blank lines but its final line terminator is not an extra line
+  const lines = contentClass === undefined
+    ? (start === -1 ? [] : all.slice(start)).filter(line => line !== '')
+    : all.at(-1) === '' ? all.slice(0, -1) : all;
   const counted = lines.filter(line => !line.startsWith('@@'));
+  const added = contentClass === 'added' ? lines.length : contentClass === 'removed' ? 0 : counted.filter(line => line.startsWith('+')).length;
+  const removed = contentClass === 'removed' ? lines.length : contentClass === 'added' ? 0 : counted.filter(line => line.startsWith('-')).length;
   return <div className="transcript-diff">
-    <div className="transcript-diff-file"><span className="transcript-diff-path">{diff.path}</span><span className="transcript-added">+{counted.filter(line => line.startsWith('+')).length}</span><span className="transcript-removed">−{counted.filter(line => line.startsWith('-')).length}</span>{onOpen !== undefined && <button type="button" className="transcript-link" onClick={() => onOpen(diff.path)}>Code panel ↗</button>}</div>
-    <pre>{lines.map((line, index) => <span key={index} className={`transcript-diff-line ${hunkClass(line) ?? ''}`}>{line}</span>)}</pre>
+    <div className="transcript-diff-file"><span className="transcript-diff-path">{diff.path}</span>{contentClass !== undefined && <span>{contentClass === 'added' ? 'Add file' : 'Delete file'}</span>}<span className="transcript-added">+{added}</span><span className="transcript-removed">−{removed}</span>{onOpen !== undefined && <button type="button" className="transcript-link" onClick={() => onOpen(diff.path)}>Code panel ↗</button>}</div>
+    {diff.truncated === true && <p role="note">Preview truncated</p>}
+    <pre>{lines.map((line, index) => <span key={index} className={`transcript-diff-line ${contentClass ?? hunkClass(line) ?? ''}`}>{contentClass !== undefined && line === '' ? '\u00a0' : line}</span>)}</pre>
   </div>;
 }
 
@@ -9814,8 +10521,20 @@ function PaneModeNotice({ agentId, mode, worktreeId, onOperationFeedback }: { ag
   return <div className="pane-mode-notice" role="alert"><p><strong>The agent’s pane is stuck in {label}.</strong> Prompts and keystrokes can’t reach the agent until it closes; queued prompts send once it does.</p><button type="button" className={leaving ? 'progress-border progress-red' : undefined} aria-busy={leaving || undefined} disabled={leaving} onClick={() => void leave()}><ProgressRing busy={leaving} />Close it</button></div>;
 }
 
+// surface actionable native admission failures without exposing internal paths or proof contents
+const nativeLaunchErrorCopy: Readonly<Record<string, string>> = {
+  host_bridge_build_mismatch: 'The host server build does not match the deployed container. Rebuild the host server and the console from the same checkout.',
+  omx_hook_trust_required: 'The required OMX hooks are not trusted. Choose Review OMX hooks in the launch menu to inspect and explicitly trust the current handlers for this profile.',
+  omx_workflow_launch_unproved: 'The current direct app-server does not prove a genuine OMX-owned workflow launch. Plain Codex remains available; existing OMX holders have not been replaced.',
+  omx_stock_resume_unowned: 'This conversation has no verified stock OMX ownership. Choose New to create a genuine OMX conversation, or use plain Codex to resume the existing history.',
+  omx_stock_launch_config_required: 'The contained stock OMX launch needs an explicit absolute CODEX_HOME and no legacy adapter setup command. Review the OMX adapter configuration before retrying.',
+  native_admission_changed: 'The installed native context changed during launch. Retry only after the installation is stable.',
+  native_admission_store_unavailable: 'The native proof store is unavailable. Existing holder authority has not been replaced.',
+  native_admission_probe_unavailable: 'The native host compatibility probe could not be completed.',
+  native_holder_cleanup_failed: 'The new holder could not be safely cleaned up. Inspect the exact failed launch before retrying.'
+};
 function launchError(response: Response): Promise<string> {
-  return response.json().then((body: { error?: unknown }) => typeof body.error === 'string' ? body.error : `Launch failed (${response.status}).`).catch(() => `Launch failed (${response.status}).`);
+  return response.json().then((body: { error?: unknown }) => typeof body.error === 'string' ? Object.hasOwn(nativeLaunchErrorCopy, body.error) ? nativeLaunchErrorCopy[body.error]! : body.error : `Launch failed (${response.status}).`).catch(() => `Launch failed (${response.status}).`);
 }
 
 // what a starting agent panel says about the draft in its composer: it waits there, to queue once the Agent is ready
@@ -11913,6 +12632,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   useWorkspaceCycleKeys(visibleActive, items.length, select);
   // the keyboard's Workspace and panel actions act on the Workspace in view
   const [keyPicker, setKeyPicker] = useState<'tree' | 'workspace'>();
+  // let transcript commands reuse the same global workspace picker as keyboard navigation
+  useEffect(() => {
+    // open only while a dashboard workspace exists
+    const openWorkspacePicker = () => { if (items.length > 0) setKeyPicker('workspace'); };
+    window.addEventListener(nativeWorkspaceNavigationEvent, openWorkspacePicker);
+    return () => window.removeEventListener(nativeWorkspaceNavigationEvent, openWorkspacePicker);
+  }, [items.length]);
   const workspaceHistory = useRef<{ current?: string; previous?: string }>({});
   useEffect(() => {
     if (activeItemKey !== workspaceHistory.current.current) workspaceHistory.current = { current: activeItemKey, previous: workspaceHistory.current.current };
@@ -13796,6 +14522,7 @@ if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js'
 // registered so `--base` resolves for the browser-chrome colour. A future ticket
 // moves this ahead of first paint with an inline head script.
 applyColorTheme();
+applyStoredSyntaxTheme();
 // attach before React mounts any progress surfaces
 installProgressAnimationSync();
 applyReducedMotion();

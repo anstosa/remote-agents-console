@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { NativeQuestionAdmissionError, NativeQuestionCompatibilityService } from '../src/agent-compatibility/service.js';
+import { NativeQuestionProofStore } from '../src/agent-compatibility/store.js';
+import { directNativeWorkflowDiscovery } from '../src/adapters/native-omx-hooks.js';
 import { canonicalCompatibilityJson, compatibilityIdentity, createNativeQuestionInstalledContext, parseNativeQuestionLaunchContext } from '../src/agent-compatibility/manifest.js';
 import {
   nativeQuestionContextDimensions,
@@ -100,6 +102,8 @@ describe('native question compatibility manifest', () => {
     expect(Object.isFrozen(parsed.security)).toBe(true);
     expect(() => parseNativeQuestionLaunchContext({ ...launchContext, security: { filesystem: 'read-write-everywhere' } })).toThrow('invalid native question launch context');
     expect(() => parseNativeQuestionLaunchContext({ ...launchContext, security: { arbitraryPermission: 'allow' } })).toThrow('invalid native question launch context');
+    expect(parseNativeQuestionLaunchContext({ ...launchContext, responseOrigin: 'https://workspace.example.test' })).toMatchObject({ responseOrigin: 'https://workspace.example.test' });
+    expect(() => parseNativeQuestionLaunchContext({ ...launchContext, responseOrigin: 'https://user:secret@workspace.example.test' })).toThrow('invalid native question launch context');
   });
 
   it('uses deterministic exact equivalence and ignores diagnostic version labels', () => {
@@ -165,6 +169,31 @@ describe('native question compatibility proof service', () => {
     expect(publicJson).not.toContain('/private/project');
     source.values.set('codex', discovery('codex', '999.0.0'));
     expect(await service.readiness('codex', launchContext)).toEqual(ready);
+  });
+
+  // a stale host build is an actionable refusal, never permission to admit changed bytes
+  it.each(['codex','omx'] as const)('preserves the host bridge build-mismatch reason for %s', async kind => {
+    const location = await privateStore();
+    const service = new NativeQuestionCompatibilityService({ storeDirectory: location.store, discovery: { discover: async () => { throw new NativeQuestionDiscoveryProblem('host_bridge_build_mismatch'); } } });
+    expect(await service.readiness(kind, launchContext)).toEqual({ state: 'unavailable', reason: 'host_bridge_build_mismatch' });
+    expect(await service.prepareLaunch(kind, launchContext)).toEqual({ state: 'refused', readiness: { state: 'unavailable', reason: 'host_bridge_build_mismatch' } });
+    expect(await new NativeQuestionProofStore(location.store).all()).toEqual([]);
+  });
+
+  // trusted hook metadata does not prove an OMX-owned app-server launch
+  it('admits direct Codex but blocks falsely labelled OMX without retiring existing proofs', async () => {
+    const location = await privateStore();
+    const source = new MutableDiscovery(discovery('codex'), discovery('omx'));
+    const existing = new NativeQuestionCompatibilityService({ storeDirectory: location.store, discovery: source });
+    const prepared = await existing.prepareLaunch('omx', launchContext);
+    expect(prepared.state).toBe('admitted');
+    if (prepared.state !== 'admitted') throw new Error('Expected a persisted native holder fixture');
+    const proof = await existing.consumeLaunchAdmission(prepared.admission);
+    const service = new NativeQuestionCompatibilityService({ storeDirectory: location.store, discovery: directNativeWorkflowDiscovery(source) });
+    expect(await service.readiness('omx', launchContext)).toEqual({ state: 'unavailable', reason: 'omx_workflow_launch_unproved' });
+    expect(await service.prepareLaunch('omx', launchContext)).toEqual({ state: 'refused', readiness: { state: 'unavailable', reason: 'omx_workflow_launch_unproved' } });
+    expect(await service.verifyLiveProof(proof)).toBe(true);
+    expect((await service.prepareLaunch('codex', launchContext)).state).toBe('admitted');
   });
 
   it('fails closed when trusted host discovery is unavailable', async () => {

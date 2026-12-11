@@ -104,6 +104,17 @@ describe('native launch option compilation', () => {
   });
 
   // advertise only controls proven by installed native help
+  it('offers only explicit unsandboxed OMX v1 without changing Codex defaults', () => {
+    const manifest = nativeSecurityManifest('omx');
+    expect(manifest.status).toBe('partial');
+    expect(manifest.defaults).toEqual({ filesystem: 'danger-full-access' });
+    expect(manifest.controls).toEqual([expect.objectContaining({
+      id: 'filesystem', options: [expect.objectContaining({ id: 'danger-full-access', risk: 'danger' })]
+    })]);
+    expect(nativeSecurityManifest('codex').defaults).toEqual({});
+  });
+
+  // advertise only controls proven by installed native help
   it('fails closed for unproven native security and keeps Pi sandbox-only', () => {
     expect(nativeSecurityManifest('codex')).toMatchObject({ status: 'unsupported', controls: [] });
     expect(nativeSecurityManifest('codex', { filesystem: true, approvals: true, bypass: true })).toMatchObject({

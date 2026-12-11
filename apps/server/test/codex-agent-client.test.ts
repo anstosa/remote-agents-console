@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { codexHistory, codexQuestionId, createCodexAgentClient, type CodexAgentClientOptions } from '../src/transports/codex-agent.js';
+import { codexHistory, codexQuestionId, codexTranscriptItem, createCodexAgentClient, type CodexAgentClientOptions } from '../src/transports/codex-agent.js';
+import type { StockOmxActivationHook } from '../src/transports/stock-omx-activation.js';
 import type { ClientContext, LineChannel, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 
 type Envelope = { id?: string | number; method?: string; params?: unknown; result?: unknown; error?: unknown };
@@ -17,6 +18,26 @@ const nativeParams = {
 };
 const commandApprovalParams = { itemId: 'command-a', startedAtMs: 1, threadId: 'thread-a', turnId: 'turn-a', command: 'printf ok', kind: 'command' };
 const fileApprovalParams = { itemId: 'file-a', startedAtMs: 2, threadId: 'thread-a', turnId: 'turn-a', grantRoot: null, reason: 'Apply the reviewed patch' };
+const recapGuarantees = ['toolsDisabled', 'mcpDisabled', 'shellDisabled', 'fileWritesDisabled', 'memoryWritesDisabled', 'approvalCallbacksDisabled', 'externalEffectsDisabled', 'inheritedGoalsDisabled', 'inheritedToolConfigurationDisabled', 'widerAuthorityDisabled', 'exactSourceAccountModelRevision', 'sourceRevisionFence', 'selectedThreadUnchanged', 'transcriptTreatedAsUntrustedData', 'typedOutputValidated', 'exactTemporaryThreadCleanupReceipt'];
+
+// provide one complete stable collaboration catalog and optional exact read-back
+function stableCollaborationResponse(effectiveTurn: unknown = null) {
+  return {
+    data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'medium', reasoningEffortOverride: 'replace', developerInstructions: 'replace' }],
+    capabilities: {
+      collaborationMode: { support: 'stable', unavailableReason: null },
+      collaborationModeSemantics: { modeOverridesModel: true, modeOverridesReasoningEffort: true, modeOverridesDeveloperInstructions: true, modePreservesApprovalPolicy: true, effectiveReadbackRequiresActiveTurn: false, effectiveReadbackSupportsSettledTurn: true },
+      recap: { support: 'stable', unavailableReason: null },
+      recapRequiredGuarantees: recapGuarantees,
+      namedPersonalityStyles: { support: 'unsupported', unavailableReason: 'namedPersonalitySelectionUnavailable' },
+      personalityNoneDisablesBakedPersonality: 'stable',
+      daybreakOperation: { support: 'unsupported', unavailableReason: 'stableDaybreakOperationUnavailable' },
+      daybreakPreferenceMetadata: 'experimentalMetadataOnly',
+      daybreakPreferenceGrantsAccess: false
+    },
+    effectiveTurn
+  };
+}
 
 // create one deterministic holder channel without a child or model call
 function fixture(options: CodexAgentClientOptions = {}, context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'codex', nonce: 'launch-nonce', runtimeVersion: 'newer' } } as ClientContext, replay: Envelope[] = []) {
@@ -62,8 +83,31 @@ function threadResult(id = 'thread-a', status: unknown = { type: 'idle' }, turns
   return { thread: { id, name: 'Native thread', model: 'gpt-test', reasoningEffort: 'high', status, turns }, model: 'gpt-test', reasoningEffort: 'high' };
 }
 
+// provide one direct native child row with complete ownership metadata
+function childThread(id: string, parentThreadId = 'thread-a', overrides: Record<string, unknown> = {}) {
+  return {
+    id,
+    cwd: '/repo',
+    createdAt: 1,
+    parentThreadId,
+    agentRole: 'explore',
+    agentNickname: 'Atlas',
+    status: { type: 'idle' },
+    source: { subAgent: { thread_spawn: { parent_thread_id: parentThreadId, depth: 1, agent_role: 'explore', agent_nickname: 'Atlas' } } },
+    ...overrides
+  };
+}
+
+// finish both required archived scopes for one child inventory request
+async function respondChildInventory(f: ReturnType<typeof fixture>, current: unknown[], archived: unknown[] = []): Promise<void> {
+  f.respond('thread/list', { data: current, nextCursor: null });
+  await settle();
+  f.respond('thread/list', { data: archived, nextCursor: null });
+  await settle();
+}
+
 // complete the one fresh-process handshake and thread selection
-async function startFresh(f: ReturnType<typeof fixture>, result: unknown = threadResult()): Promise<void> {
+async function startFresh(f: ReturnType<typeof fixture>, result: unknown = threadResult(), stockReads = false): Promise<void> {
   expect(f.request('initialize').params).toMatchObject({ capabilities: { experimentalApi: true } });
   f.respond('initialize', { userAgent: 'remote-agent-console/newer', codexHome: '/state', platformFamily: 'unix', platformOs: 'linux' });
   await settle();
@@ -72,9 +116,56 @@ async function startFresh(f: ReturnType<typeof fixture>, result: unknown = threa
   await settle();
   f.respond('thread/start', result);
   await settle();
+  // most legacy contract fixtures exercise the stronger optional future read fallback
+  if (!stockReads) {
+    for (const method of ['thread/memory/read', 'thread/backgroundTerminals/list']) {
+      const request = f.request(method);
+      f.incoming({ id: request.id, error: { code: -32601, message: 'method unavailable in fixture' } });
+      await settle();
+    }
+  }
+}
+
+// answer one successful stock history export with a stable newest-turn recheck
+async function respondHistoryExport(f: ReturnType<typeof fixture>, turns: Record<string, unknown>[]): Promise<void> {
+  const exact = turns.map(turn => ({ ...turn, itemsView: 'full' }));
+  f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+  await settle();
+  f.respond('thread/turns/list', { data: exact, nextCursor: null, backwardsCursor: exact.length === 0 ? null : 'history-backwards' });
+  await settle();
+  f.respond('thread/turns/list', { data: exact.length === 0 ? [] : [exact.at(-1)], nextCursor: exact.length > 1 ? 'history-older' : null, backwardsCursor: exact.length === 0 ? null : 'history-latest' });
+  await settle();
+  f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
 }
 
 describe('structured Codex agent client', () => {
+  // stock native add and delete carry whole-file content rather than unified hunks
+  it.each([
+    { type: 'add', format: 'native-add-content', patch: 'marker\n\n@@ literal\n' },
+    { type: 'delete', format: 'native-delete-content', patch: 'old content' },
+    { type: 'add', format: 'native-add-content', patch: '' }
+  ])('preserves exact $type content and its explicit format', ({ type, format, patch }) => {
+    const path = '/repo/marker.txt';
+    const item = { id: 'edit-a', type: 'fileChange', status: 'inProgress', changes: [{ path, kind: { type }, diff: patch }] };
+    expect(codexTranscriptItem(item)).toEqual({ id: 'edit-a', kind: 'tool', name: 'Edit', summary: path, state: 'running', diff: { path, patch, format } });
+  });
+
+  // do not label partial, ambiguous or ordinary unified previews as exact whole-file content
+  it('marks truncated native content and preserves ordinary unified diff projections', () => {
+    const path = '/repo/marker.txt';
+    const patch = '@@ -1 +1 @@\n-old\n+new\n';
+    const envelope = { id: 'edit-a', type: 'fileChange', status: 'completed' };
+    expect(codexTranscriptItem({ ...envelope, changes: [{ path, kind: { type: 'update', movePath: null }, diff: patch }] })).toMatchObject({ diff: { path, patch } });
+    expect(codexTranscriptItem({ ...envelope, changes: [{ path, diff: patch }] })).toMatchObject({ diff: { path, patch } });
+    const content = 'x'.repeat(64 * 1024 + 1);
+    expect(codexTranscriptItem({ ...envelope, changes: [{ path, kind: { type: 'add' }, diff: content }] })).toMatchObject({ diff: { path, patch: content.slice(1), format: 'native-add-content', truncated: true } });
+    const multiple = codexTranscriptItem({ ...envelope, changes: [{ path, kind: { type: 'add' }, diff: 'first' }, { path: '/repo/second.txt', kind: { type: 'delete' }, diff: 'second' }] });
+    expect(multiple).toMatchObject({ diff: { path: '', patch: 'first\nsecond' } });
+    expect(multiple).not.toHaveProperty('diff.format');
+    expect(codexTranscriptItem({ ...envelope, changes: [{ path, kind: { type: 'add' }, diff: 'first' }, null] })).not.toHaveProperty('diff.format');
+    expect(codexTranscriptItem({ ...envelope, changes: [{ path, kind: { type: 'unknown' }, diff: patch }] })).not.toHaveProperty('diff.format');
+  });
+
   it('starts one thread and maps live transcript, turn, and usage events', async () => {
     const f = fixture();
     await startFresh(f);
@@ -103,6 +194,1028 @@ describe('structured Codex agent client', () => {
     expect(f.events).toContainEqual({ type: 'transcript', item: expect.objectContaining({ id: 'run-a', kind: 'tool', output: 'ok' }) });
   });
 
+  it('correlates managed native lifecycle only after response and notification agree', async () => {
+    const f = fixture();
+    await startFresh(f);
+    const delivered = f.connection.deliver('managed', { clientUserMessageId: 'calendar-delivery-a' });
+    await settle();
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-managed', status: 'inProgress', items: [] } } });
+    expect(f.events).not.toContainEqual({ type: 'native-lifecycle', lifecycle: expect.objectContaining({ type: 'started', turnId: 'turn-managed' }) });
+    f.incoming({ id: 71, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'turn-managed' } });
+    const opened = f.events.find(event => event.type === 'question' && event.question.id.startsWith('codex-question-'));
+    f.incoming({ method: 'serverRequest/resolved', params: { requestId: 71, threadId: 'thread-a' } });
+    await settle();
+    expect(opened).toBeDefined();
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-managed', status: 'completed', items: [] } } });
+    expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.turnId === 'turn-managed')).toEqual([]);
+
+    f.respond('turn/start', { turn: { id: 'turn-managed', status: 'inProgress', items: [] } });
+    await expect(delivered).resolves.toBe('started');
+    expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.turnId === 'turn-managed')).toEqual([
+      { type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: 'thread-a', turnId: 'turn-managed', clientUserMessageId: 'calendar-delivery-a', at: expect.any(Number) } },
+      { type: 'native-lifecycle', lifecycle: { type: 'question-opened', conversationId: 'thread-a', turnId: 'turn-managed', requestId: 71, itemId: 'item-a', at: expect.any(Number) } },
+      { type: 'native-lifecycle', lifecycle: { type: 'question-resolved', conversationId: 'thread-a', turnId: 'turn-managed', requestId: 71, itemId: 'item-a', at: expect.any(Number) } },
+      { type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: 'thread-a', turnId: 'turn-managed', outcome: 'done', at: expect.any(Number) } }
+    ]);
+
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-autonomous', status: 'inProgress', items: [] } } });
+    expect(f.events).not.toContainEqual({ type: 'native-lifecycle', lifecycle: expect.objectContaining({ type: 'started', turnId: 'turn-autonomous' }) });
+  });
+
+  it('negotiates optional capability overlays without changing mandatory admission', async () => {
+    const verifyNativeRuntime = vi.fn(async () => ({ admitted: true as const, capabilities: { threadGoalGet: true, threadSetName: true } }));
+    const f = fixture({ verifyNativeRuntime });
+    await startFresh(f);
+
+    expect(f.connection.capabilities?.()).toMatchObject({ threadGoalGet: true, threadSetName: true, modelList: false, threadGoalSet: false });
+    expect(f.events).toContainEqual({ type: 'capabilities', capabilities: expect.objectContaining({ threadGoalGet: true, threadSetName: true, turnStartModel: false }) });
+  });
+
+  it('discovers and confirms one exact next-turn collaboration mode', async () => {
+    const f = fixture();
+    await startFresh(f);
+    expect(f.request('collaborationMode/list').params).toEqual({});
+    f.respond('collaborationMode/list', stableCollaborationResponse());
+    await settle();
+
+    expect(f.connection.capabilities?.()).toMatchObject({ collaborationModeList: true, turnStartCollaborationMode: true, threadRecap: true });
+    await expect(f.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'collaboration-mode-pending', pending: 'Plan' });
+
+    const delivered = f.connection.deliver('plan this');
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({
+      threadId: 'thread-a',
+      collaborationMode: { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'medium', developer_instructions: null } }
+    });
+    f.respond('turn/start', { turn: { id: 'turn-plan', status: 'inProgress', items: [] } });
+    await settle();
+    expect(f.request('collaborationMode/list').params).toEqual({ threadId: 'thread-a', turnId: 'turn-plan' });
+    f.respond('collaborationMode/list', stableCollaborationResponse({
+      threadId: 'thread-a',
+      turnId: 'turn-plan',
+      status: 'available',
+      source: 'activeTurn',
+      observationRevision: 'observation-plan',
+      settings: { collaborationMode: 'plan', developerInstructionsPresent: true, developerInstructionsKnown: true, model: 'gpt-test', reasoningEffort: 'medium', approvalPolicy: 'never', approvalsReviewer: 'user', personality: null, personalityKnown: true, personalityEffect: 'notRequested' }
+    }));
+
+    await expect(delivered).resolves.toBe('started');
+    expect(f.events).toContainEqual({ type: 'collaboration-mode-pending' });
+    expect(f.events).toContainEqual({ type: 'collaboration-mode', current: { conversationId: 'thread-a', turnId: 'turn-plan', status: 'available', source: 'active-turn', observationRevision: 'observation-plan', mode: 'plan' } });
+  });
+
+  it('stages stock experimental Plan and waits for the exact settings event', async () => {
+    const f = fixture();
+    await startFresh(f, threadResult(), true);
+    f.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }, { name: 'Default', mode: 'default', model: null, reasoning_effort: null }] });
+    await settle();
+
+    expect(f.connection.capabilities?.()).toMatchObject({ collaborationModeList: true, turnStartCollaborationMode: true, threadRecap: false });
+    await expect(f.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    const delivered = f.connection.deliver('plan this');
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({
+      threadId: 'thread-a',
+      collaborationMode: { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'high', developer_instructions: null } }
+    });
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-test', effort: 'high', serviceTier: null, collaborationMode: { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'high', developer_instructions: null } } } } });
+    f.respond('turn/start', { turn: { id: 'turn-plan', status: 'inProgress', items: [] } });
+
+    await expect(delivered).resolves.toBe('started');
+    expect(f.events).toContainEqual({ type: 'collaboration-mode', current: { conversationId: 'thread-a', turnId: 'turn-plan', status: 'available', source: 'settings-event', mode: 'plan' } });
+    expect(f.sent.filter(message => message.method === 'collaborationMode/list' && typeof message.params === 'object' && message.params !== null && 'threadId' in message.params)).toHaveLength(0);
+  });
+
+  it('does not attribute delayed Plan settings after settlement or supersession', async () => {
+    const settings = { threadId: 'thread-a', threadSettings: { model: 'gpt-test', effort: 'high', serviceTier: null, collaborationMode: { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'high', developer_instructions: 'built-in plan mode' } } } };
+    const settled = fixture();
+    await startFresh(settled, threadResult(), true);
+    settled.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    await expect(settled.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    const settledDelivery = settled.connection.deliver('plan this');
+    await settle();
+    settled.respond('turn/start', { turn: { id: 'turn-settled', status: 'inProgress', items: [] } });
+    await expect(settledDelivery).resolves.toBe('started');
+    settled.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-settled', status: 'completed', items: [] } } });
+    settled.incoming({ method: 'thread/settings/updated', params: settings });
+    expect(settled.events.filter(event => event.type === 'collaboration-mode')).toHaveLength(0);
+
+    const superseded = fixture();
+    await startFresh(superseded, threadResult(), true);
+    superseded.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    await expect(superseded.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    const supersededDelivery = superseded.connection.deliver('plan this');
+    await settle();
+    superseded.respond('turn/start', { turn: { id: 'turn-original', status: 'inProgress', items: [] } });
+    await expect(supersededDelivery).resolves.toBe('started');
+    superseded.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-newer', status: 'inProgress', items: [] } } });
+    superseded.incoming({ method: 'thread/settings/updated', params: settings });
+    expect(superseded.events.filter(event => event.type === 'collaboration-mode')).toHaveLength(0);
+
+    const terminalBeforeResponse = fixture();
+    await startFresh(terminalBeforeResponse, threadResult(), true);
+    terminalBeforeResponse.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    await expect(terminalBeforeResponse.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    const terminalDelivery = terminalBeforeResponse.connection.deliver('plan this');
+    await settle();
+    terminalBeforeResponse.incoming({ method: 'thread/settings/updated', params: settings });
+    terminalBeforeResponse.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-race', status: 'completed', items: [] } } });
+    terminalBeforeResponse.respond('turn/start', { turn: { id: 'turn-race', status: 'inProgress', items: [] } });
+    await expect(terminalDelivery).resolves.toBe('started');
+    expect(terminalBeforeResponse.events.filter(event => event.type === 'collaboration-mode')).toHaveLength(0);
+
+    const supersededBeforeResponse = fixture();
+    await startFresh(supersededBeforeResponse, threadResult(), true);
+    supersededBeforeResponse.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    await expect(supersededBeforeResponse.connection.setCollaborationMode?.('Plan')).resolves.toBe(true);
+    const supersededBeforeDelivery = supersededBeforeResponse.connection.deliver('plan this');
+    await settle();
+    supersededBeforeResponse.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-newer', status: 'inProgress', items: [] } } });
+    supersededBeforeResponse.respond('turn/start', { turn: { id: 'turn-original', status: 'inProgress', items: [] } });
+    await expect(supersededBeforeDelivery).resolves.toBe('started');
+    supersededBeforeResponse.incoming({ method: 'thread/settings/updated', params: settings });
+    expect(supersededBeforeResponse.events.filter(event => event.type === 'collaboration-mode')).toHaveLength(0);
+  });
+
+  // actual stock settings/update is a model-free selected-thread action, not a shared config edit
+  it('updates stock Plan and reasoning summary with exact native settings events', async () => {
+    const f = fixture({ schema: { stockThreadSettingsUpdate: true, stockConfigSummaryStage: true } });
+    await startFresh(f, threadResult(), true);
+    f.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    const selected = f.connection.setCollaborationMode?.('Plan');
+    await settle();
+    const collaborationMode = { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'high', developer_instructions: null } };
+    expect(f.request('thread/settings/update').params).toEqual({ threadId: 'thread-a', collaborationMode });
+    // unrelated events must neither prematurely refuse nor overwrite the exact matching receipt
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-test', summary: 'auto' } } });
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-test', effort: 'high', collaborationMode: { ...collaborationMode, settings: { ...collaborationMode.settings, developer_instructions: 'built-in Plan' } } } } });
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-test', summary: 'auto' } } });
+    f.respond('thread/settings/update', {});
+    await expect(selected).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'collaboration-mode', current: { conversationId: 'thread-a', status: 'available', source: 'selected-settings', mode: 'plan' } });
+    const summary = f.connection.setReasoningSummary?.('concise');
+    await settle();
+    expect(f.request('thread/settings/update').params).toEqual({ threadId: 'thread-a', summary: 'concise' });
+    f.respond('thread/settings/update', {});
+    await settle();
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-test', effort: 'high', summary: 'concise' } } });
+    await expect(summary).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'reasoning-summary-observed', value: 'concise' });
+    expect(f.sent.some(message => message.method === 'turn/start' || message.method === 'config/batchWrite')).toBe(false);
+  });
+
+  // a refused or mismatched stock update is not retried as a future turn setting
+  it('refuses denied stock settings writes and accepts only exact resume mode metadata', async () => {
+    const f = fixture({ schema: { stockThreadSettingsUpdate: true, stockConfigSummaryStage: true } });
+    await startFresh(f, threadResult(), true);
+    f.respond('collaborationMode/list', { data: [{ name: 'Plan', mode: 'plan', model: null, reasoning_effort: 'high' }] });
+    await settle();
+    const selected = f.connection.setCollaborationMode?.('Plan');
+    await settle();
+    f.incoming({ id: f.request('thread/settings/update').id, error: { code: -32603, message: 'denied' } });
+    await expect(selected).resolves.toBe(false);
+    expect(f.events.some(event => event.type === 'collaboration-mode-pending' && event.pending === 'Plan')).toBe(false);
+    const resumed = f.connection.switchConversation?.('thread-b');
+    await settle();
+    f.respond('thread/resume', { ...threadResult('thread-b'), collaborationMode: { mode: 'plan', settings: { model: 'gpt-test', reasoning_effort: 'high', developer_instructions: 'built-in Plan' } } });
+    await expect(resumed).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'collaboration-mode', current: { conversationId: 'thread-b', status: 'available', source: 'resumed-settings', mode: 'plan' } });
+    // a definitive denial after valid resume readback must preserve that observation
+    f.respond('collaborationMode/list', { data: [{ name: 'Default', mode: 'default', model: null, reasoning_effort: null }] });
+    await settle();
+    const priorEvents = f.events.length;
+    const denied = f.connection.setCollaborationMode?.('Default');
+    await settle();
+    f.incoming({ id: f.request('thread/settings/update').id, error: { code: -32603, message: 'denied' } });
+    await expect(denied).resolves.toBe(false);
+    expect(f.events.slice(priorEvents).some(event => event.type === 'collaboration-mode-cleared')).toBe(false);
+  });
+
+  it('reads stock memory and paginated terminal inventory without enabling mutations', async () => {
+    const f = fixture();
+    await startFresh(f, threadResult(), true);
+    f.respond('thread/memory/read', { threadId: 'thread-a', scope: 'selectedLocalProfilePipeline', pipeline: 'v2', summaryStatus: 'available', summary: 'remembered', futureGenerationMode: 'enabled', capabilities: { scopedSummaryRead: 'stable', futureGenerationModeSet: 'stable', globalReset: 'unsupported' } });
+    await settle();
+    f.respond('memory/status', { v2Ready: true, v2ConsolidatedThreads: 24 });
+    f.respond('thread/backgroundTerminals/list', { data: [], nextCursor: null });
+    await settle();
+    expect(f.connection.capabilities?.()).toMatchObject({ threadMemoryStateRead: true, threadMemoryModeSet: false, backgroundTerminalList: true, backgroundTerminalStopPreview: false, backgroundTerminalStopCommit: false });
+
+    const memory = f.connection.memoryState?.();
+    await settle();
+    f.respond('thread/memory/read', { summary: null });
+    await settle();
+    f.respond('memory/status', { v2Ready: false, v2ConsolidatedThreads: 4 });
+    await expect(memory).resolves.toEqual({ conversationId: 'thread-a', scope: 'selected-local-profile-pipeline', summaryStatus: 'unavailable-or-disabled', v2Ready: false, v2ConsolidatedThreads: 4, futureGenerationModeSet: 'unsupported' });
+
+    const terminals = f.connection.backgroundTerminals?.();
+    await settle();
+    expect(f.request('thread/backgroundTerminals/list').params).toEqual({ threadId: 'thread-a', limit: 100 });
+    f.respond('thread/backgroundTerminals/list', { data: [{ itemId: 'item-a', processId: 'process-a', command: 'sleep 1', cwd: '/repo' }], nextCursor: 'terminals-next' });
+    await settle();
+    expect(f.request('thread/backgroundTerminals/list').params).toEqual({ threadId: 'thread-a', limit: 100, cursor: 'terminals-next' });
+    f.respond('thread/backgroundTerminals/list', { data: [{ itemId: 'item-b', processId: 'process-b', command: 'sleep 2', cwd: '/repo' }], nextCursor: null });
+    await expect(terminals).resolves.toEqual({ conversationId: 'thread-a', terminals: [{ itemId: 'item-a', processId: 'process-a' }, { itemId: 'item-b', processId: 'process-b' }], canPreviewStop: false });
+    await expect(f.connection.setMemoryMode?.('enabled', 'disabled')).resolves.toBeUndefined();
+    await expect(f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [{ itemId: 'item-a', processId: 'process-a' }] })).resolves.toBeUndefined();
+  });
+
+  it('does not fall through after denied or malformed stock reads', async () => {
+    const f = fixture();
+    await startFresh(f, threadResult(), true);
+    const initialMemory = f.request('thread/memory/read');
+    f.incoming({ id: initialMemory.id, error: { code: -32000, message: 'denied' } });
+    f.respond('thread/backgroundTerminals/list', { data: [{ itemId: 'broken' }], nextCursor: null });
+    await settle();
+    expect(f.sent.some(message => message.method === 'thread/memory/state/read' || message.method === 'thread/backgroundTerminals/control/list')).toBe(false);
+
+    const memory = f.connection.memoryState?.();
+    await settle();
+    f.respond('thread/memory/read', { summary: 7 });
+    await settle();
+    f.respond('memory/status', { v2Ready: true, v2ConsolidatedThreads: 1 });
+    await expect(memory).resolves.toBeUndefined();
+    const terminals = f.connection.backgroundTerminals?.();
+    await settle();
+    const deniedTerminals = f.request('thread/backgroundTerminals/list');
+    f.incoming({ id: deniedTerminals.id, error: { code: -32000, message: 'denied' } });
+    await expect(terminals).resolves.toBeUndefined();
+    const pagedTerminals = f.connection.backgroundTerminals?.();
+    await settle();
+    f.respond('thread/backgroundTerminals/list', { data: [{ itemId: 'item-a', processId: 'process-a', command: 'sleep 1', cwd: '/repo' }], nextCursor: 'terminals-next' });
+    await settle();
+    const laterPage = f.request('thread/backgroundTerminals/list');
+    f.incoming({ id: laterPage.id, error: { code: -32601, message: 'late method error' } });
+    await expect(pagedTerminals).resolves.toBeUndefined();
+    expect(f.sent.some(message => message.method === 'thread/memory/state/read' || message.method === 'thread/backgroundTerminals/control/list')).toBe(false);
+  });
+
+  it('returns an immediate terminal receipt for one previewed background terminal incarnation set', async () => {
+    const first = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const second = { itemId: 'item-b', processId: '42', generation: '00000000-0000-0000-0000-000000000002' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    expect(f.request('thread/backgroundTerminals/control/list').params).toEqual({ threadId: 'thread-a' });
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [first, second], canPreviewStop: true });
+    await settle();
+    expect(f.connection.capabilities?.()).toMatchObject({ backgroundTerminalList: true, backgroundTerminalStopPreview: true, backgroundTerminalStopCommit: false });
+
+    const inventory = f.connection.backgroundTerminals?.();
+    await settle();
+    const stockInventory = f.request('thread/backgroundTerminals/list');
+    f.incoming({ id: stockInventory.id, error: { code: -32601, message: 'method unavailable in fixture' } });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [first, second], canPreviewStop: true });
+    await expect(inventory).resolves.toEqual({ conversationId: 'thread-a', terminals: [first, second], canPreviewStop: true });
+
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [first, second] });
+    await settle();
+    expect(f.request('thread/backgroundTerminals/control/preview').params).toEqual({ threadId: 'thread-a', all: true, terminals: [first, second] });
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [second, first], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toEqual({ conversationId: 'thread-a', all: true, terminals: [second, first], operationId, expiresInMs: 120_000, canCommit: true });
+    expect(f.connection.capabilities?.()).toMatchObject({ backgroundTerminalStopCommit: true });
+
+    const requestsBeforeRefusal = f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit').length;
+    await expect(f.connection.commitBackgroundTerminalStop?.(operationId, false as true)).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(requestsBeforeRefusal);
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    expect(f.request('thread/backgroundTerminals/control/commit').params).toEqual({ threadId: 'thread-a', operationId, confirmed: true });
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: true, complete: true, outcomes: [{ terminal: first, status: 'exitObserved' }, { terminal: second, status: 'exitObserved' }] });
+    await expect(committed).resolves.toEqual({ conversationId: 'thread-a', operationId, terminal: true, complete: true, outcomes: [{ terminal: first, status: 'exit-observed' }, { terminal: second, status: 'exit-observed' }] });
+    // a consumed preview never dispatches a second commit
+    await expect(f.connection.commitBackgroundTerminalStop?.(operationId, true)).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(requestsBeforeRefusal + 1);
+  });
+
+  it('settles one acknowledged dispatch through an exact idempotent receipt re-read', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [terminal], canPreviewStop: true });
+    await settle();
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [terminal] });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [terminal], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toBeDefined();
+
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: false, complete: false, outcomes: [{ terminal, status: 'terminationDispatching' }] });
+    await settle();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(2);
+    expect(f.request('thread/backgroundTerminals/control/commit').params).toEqual({ threadId: 'thread-a', operationId, confirmed: true });
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: true, complete: true, outcomes: [{ terminal, status: 'exitObserved' }] });
+
+    await expect(committed).resolves.toEqual({ conversationId: 'thread-a', operationId, terminal: true, complete: true, outcomes: [{ terminal, status: 'exit-observed' }] });
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(2);
+  });
+
+  it('does not re-read after a malformed initial terminal stop receipt', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [terminal], canPreviewStop: true });
+    await settle();
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [terminal] });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [terminal], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toBeDefined();
+
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: false, complete: false, outcomes: [] });
+
+    await expect(committed).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(1);
+  });
+
+  it('does not retry an ambiguous initial terminal stop transport failure', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [terminal], canPreviewStop: true });
+    await settle();
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [terminal] });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [terminal], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toBeDefined();
+
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    const initial = f.request('thread/backgroundTerminals/control/commit');
+    f.incoming({ id: initial.id, error: { code: -32000, message: 'transport unavailable' } });
+
+    await expect(committed).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(1);
+  });
+
+  it('returns the last proved incomplete receipt after one duplicate transport failure', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [terminal], canPreviewStop: true });
+    await settle();
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [terminal] });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [terminal], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toBeDefined();
+
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: false, complete: false, outcomes: [{ terminal, status: 'terminationDispatching' }] });
+    await settle();
+    const duplicate = f.request('thread/backgroundTerminals/control/commit');
+    f.incoming({ id: duplicate.id, error: { code: -32000, message: 'transport unavailable' } });
+
+    await expect(committed).resolves.toEqual({ conversationId: 'thread-a', operationId, terminal: false, complete: false, outcomes: [{ terminal, status: 'termination-dispatching' }] });
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(2);
+  });
+
+  it('fails closed when terminal stop scope changes before a duplicate receipt read', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    const f = fixture();
+    await startFresh(f);
+    f.respond('thread/backgroundTerminals/control/list', { threadId: 'thread-a', terminals: [terminal], canPreviewStop: true });
+    await settle();
+    const previewed = f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [terminal] });
+    await settle();
+    f.respond('thread/backgroundTerminals/control/preview', { threadId: 'thread-a', all: true, terminals: [terminal], operationId, expiresInMs: 120_000, canCommit: true });
+    await expect(previewed).resolves.toBeDefined();
+
+    const committed = f.connection.commitBackgroundTerminalStop?.(operationId, true);
+    await settle();
+    f.respond('thread/backgroundTerminals/control/commit', { threadId: 'thread-a', operationId, terminal: false, complete: false, outcomes: [{ terminal, status: 'terminationDispatching' }] });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-race', status: 'inProgress', items: [] } } });
+
+    await expect(committed).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/backgroundTerminals/control/commit')).toHaveLength(1);
+  });
+
+  it('returns only bounded redacted native metadata from proved read surfaces', async () => {
+    const schema = { nativeWarningsRead: true, nativeDebugConfigRead: true, nativeMcpRead: true, nativePluginsRead: true, nativeUsageRead: true, nativeHooksRead: true, stockImportPreview: true, stockAccountRead: true, stockFeedbackPreview: true, stockRuntimeRead: true };
+    const f = fixture({ schema });
+    await startFresh(f);
+
+    expect(f.request('app/installed').params).toEqual({ threadId: 'thread-a', forceRefresh: false });
+    f.respond('app/installed', { apps: [{ id: 'app-a', runtimeName: 'Calendar', enabled: true, callable: true }] });
+    await settle();
+    expect(f.connection.capabilities?.()).toMatchObject({ nativeAppsRead: true });
+
+    f.incoming({ method: 'warning', params: { threadId: 'thread-a', message: 'General warning shown to operator' } });
+    f.incoming({ method: 'configWarning', params: { summary: 'secret config warning', path: '/outside/config.toml', details: 'token=secret' } });
+    await expect(f.connection.readNative?.('warnings')).resolves.toEqual({ kind: 'warnings', lines: ['Warnings observed for this selected thread on this connection: 2.', 'General warnings: 1; configuration warnings: 1.', 'Recent displayed general warnings:', 'General warning shown to operator', 'Configuration warning text, paths, and details are redacted.'] });
+
+    const debugRead = f.connection.readNative?.('debug-config');
+    await settle();
+    expect(f.request('config/read').params).toEqual({ cwd: '/repo', includeLayers: true });
+    f.respond('config/read', {
+      config: { secret: 'token', model: 'gpt-test', model_provider: 'openai', model_reasoning_effort: 'high', approval_policy: 'never', sandbox_mode: 'workspace-write', mcp_servers: { internal: { command: '/outside/private-server', enabled: true } } },
+      origins: { secret: { name: { type: 'user', file: '/outside/config.toml' }, version: '1' }, model: { name: { type: 'user', file: '/private/model-config.toml' }, version: 'private-version' } },
+      layers: [{ config: { secret: 'token' }, name: { type: 'user', file: '/outside/config.toml' }, version: '1' }, { config: {}, name: { type: 'project', dotCodexFolder: '/repo/.codex' }, version: '2' }]
+    });
+    await settle();
+    expect(f.request('configRequirements/read').params).toBeUndefined();
+    f.respond('configRequirements/read', { requirements: { allowedSandboxModes: ['workspace-write'], featureRequirements: { private_feature: true } }, supportsIndependentSpeedModes: true });
+    await expect(debugRead).resolves.toEqual({ kind: 'debug-config', lines: ['Configuration layers: 2.', 'Layer types: project: 1, user: 1.', 'Native layer order: user → project.', 'Managed requirement fields: 2.', 'Model: gpt-test.', 'Model provider: openai.', 'Reasoning effort: high.', 'Approval policy: never.', 'Sandbox mode: workspace-write.', 'Effective setting sources: model: user.'] });
+
+    f.incoming({ method: 'mcpServer/startupStatus/updated', params: { threadId: 'thread-a', name: 'internal', status: 'ready', environmentId: null, error: null } });
+    f.incoming({ method: 'mcpServer/startupStatus/updated', params: { threadId: 'other-thread', name: 'foreign', status: 'failed', environmentId: null, error: 'private error' } });
+    const mcpRead = f.connection.readNative?.('mcp');
+    await settle();
+    expect(f.request('config/read').params).toEqual({ cwd: '/repo', includeLayers: false });
+    f.respond('config/read', { config: { mcp_servers: { internal: { command: '/outside/private-server', env: { TOKEN: 'secret' } }, disabled: { url: 'https://secret.example/path', enabled: false } } }, origins: {} });
+    await expect(mcpRead).resolves.toEqual({ kind: 'mcp', lines: ['Configured MCP servers: 2.', 'Enabled: 1; disabled: 1.', 'Observed runtime status: starting: 0, ready: 1, failed: 0, cancelled: 0.', 'Server names, commands, endpoints, errors, and authentication are redacted.'] });
+
+    const pluginsRead = f.connection.readNative?.('plugins');
+    await settle();
+    expect(f.request('plugin/installed').params).toEqual({ cwds: ['/repo'], installSuggestionPluginNames: [] });
+    f.incoming({ id: f.request('plugin/installed').id, error: { code: -32601, message: 'method unavailable in fixture' } });
+    await settle();
+    expect(f.request('plugin/list').params).toEqual({ cwds: ['/repo'], forceRefetch: false, marketplaceKinds: ['local'] });
+    f.respond('plugin/list', { marketplaces: [{ name: 'private-marketplace', path: '/outside/marketplace.json', plugins: [{ id: 'plugin-a', name: 'Plugin A', installed: true, enabled: true, localVersion: '1.2.3', remotePluginId: 'private-id', interface: { websiteUrl: 'https://secret.example' } }, { id: 'plugin-b', name: 'Plugin B', installed: false, enabled: false, localVersion: null }] }], marketplaceLoadErrors: [{ marketplacePath: '/outside/broken', message: 'secret error' }] });
+    await expect(pluginsRead).resolves.toEqual({ kind: 'plugins', lines: ['Local plugins: 2.', 'Plugin A — installed, enabled, version 1.2.3.', 'Plugin B — available, disabled.'] });
+
+    const usageRead = f.connection.readNative?.('usage');
+    await settle();
+    expect(f.request('account/rateLimits/read').params).toBeUndefined();
+    f.respond('account/rateLimits/read', { accountId: 'private-account', rateLimits: { planType: 'pro', primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1_900_000_000 }, secondary: null, credits: { balance: 'secret' } }, rateLimitResetCredits: { availableCount: 1, credits: [{ id: 'secret-credit' }] } });
+    await expect(usageRead).resolves.toEqual({ kind: 'usage', lines: ['Primary usage: 12% used; 300 minute window; resets at Unix 1900000000.', 'Secondary usage: unavailable.', 'Account identifiers, credits, authentication, and upsell metadata are redacted.'] });
+
+    const hooksRead = f.connection.readNative?.('hooks');
+    await settle();
+    expect(f.request('hooks/list').params).toEqual({ cwds: ['/repo'] });
+    f.respond('hooks/list', { data: [{ cwd: '/repo', warnings: ['private warning'], errors: [{ path: '/outside/hook', message: 'secret error' }], hooks: [{ eventName: 'sessionStart', source: 'plugin', trustStatus: 'trusted', enabled: true, command: 'print secret', sourcePath: '/outside/hook', pluginId: 'private-plugin' }, { eventName: 'stop', source: 'user', trustStatus: 'modified', enabled: false, key: 'secret' }] }] });
+    await expect(hooksRead).resolves.toEqual({ kind: 'hooks', lines: ['Hooks: 2 total; 1 enabled; 1 disabled.', 'Events: sessionStart: 1, stop: 1.', 'Sources: plugin: 1, user: 1.', 'Trust: modified: 1, trusted: 1.', 'Load diagnostics: 1 warnings; 1 errors.'] });
+
+    const appsRead = f.connection.readNative?.('apps');
+    await settle();
+    expect(f.request('app/installed').params).toEqual({ threadId: 'thread-a', forceRefresh: false });
+    f.respond('app/installed', { apps: [{ id: 'app-a', runtimeName: 'Calendar', enabled: true, callable: true, privateMetadata: 'secret' }] });
+    await expect(appsRead).resolves.toEqual({ kind: 'apps', lines: ['Installed apps: 1; enabled: 1; callable: 1.', 'Calendar: enabled yes; callable yes.'] });
+
+    const importRead = f.connection.readNative?.('import');
+    await settle();
+    expect(f.request('externalAgentConfig/detect').params).toEqual({ cwds: ['/repo'], includeHome: false, maxSessions: 0 });
+    f.respond('externalAgentConfig/detect', { items: [{ itemType: 'CONFIG', cwd: '/repo', description: 'Project configuration', details: null }], connectors: [{ name: 'private-connector', sessionCount: 2 }] });
+    await expect(importRead).resolves.toEqual({ kind: 'import', lines: ['Project-scoped import candidates: 1.', 'Candidate types: CONFIG: 1.', 'Detected connector candidates: 1; names and session evidence are redacted.', 'Home-scoped and session-content imports are excluded.'] });
+
+    const logoutRead = f.connection.readNative?.('logout');
+    await settle();
+    expect(f.request('account/read').params).toEqual({ refreshToken: false });
+    f.respond('account/read', { account: { type: 'chatgpt', email: 'private-account@example.test', workspaceName: 'secret workspace' }, requiresOpenaiAuth: true, userId: 'private-user' });
+    await expect(logoutRead).resolves.toEqual({ kind: 'logout', lines: ['Authentication type: ChatGPT.', 'OpenAI authentication required: yes.', 'Email, user, workspace, routing, credential and token metadata are redacted.', 'Logout remains unavailable until the runtime can prove every affected account session.'] });
+
+    await expect(f.connection.readNative?.('feedback')).resolves.toEqual({ kind: 'feedback', lines: ['No diagnostic bundle has been created or submitted.', 'Stock feedback/save writes an archive and feedback/upload sends externally; neither effect runs without an exact reviewed destination and explicit send-or-save consent.'] });
+    await expect(f.connection.readNative?.('daemon')).resolves.toEqual({ kind: 'daemon', lines: ['Selected native app-server: connected.', 'Runtime version: newer.', 'Stock daemon mutations affect a shared host runtime and expose no selected-holder reservation or affected-set receipt.'] });
+    const rendered = JSON.stringify([await debugRead, await mcpRead, await pluginsRead, await usageRead, await hooksRead, await appsRead, await importRead, await logoutRead, await f.connection.readNative?.('feedback'), await f.connection.readNative?.('daemon'), await f.connection.readNative?.('warnings')]);
+    expect(rendered).not.toMatch(/secret|outside|private-account|private-plugin|private-marketplace|internal/u);
+  });
+
+  it('refuses malformed native read payloads without exposing their fields', async () => {
+    const f = fixture({ schema: { nativePluginsRead: true, nativeUsageRead: true, stockImportPreview: true, stockAccountRead: true } });
+    await startFresh(f);
+    f.respond('app/installed', { apps: [{ id: 'duplicate', enabled: true, callable: true }, { id: 'duplicate', enabled: true, callable: true }] });
+    await settle();
+    expect(f.connection.capabilities?.()).toMatchObject({ nativeAppsRead: false });
+    await expect(f.connection.readNative?.('apps')).resolves.toBeUndefined();
+    const pluginRead = f.connection.readNative?.('plugins');
+    await settle();
+    f.respond('plugin/installed', { marketplaces: [{ name: 'local', plugins: [{ id: 'plugin-a', name: '\u001b[31msecret', installed: true, enabled: true }] }] });
+    await expect(pluginRead).resolves.toBeUndefined();
+    const usageRead = f.connection.readNative?.('usage');
+    await settle();
+    f.respond('account/rateLimits/read', { rateLimits: { primary: { usedPercent: 101 }, secondary: null } });
+    await expect(usageRead).resolves.toBeUndefined();
+    const importRead = f.connection.readNative?.('import');
+    await settle();
+    f.respond('externalAgentConfig/detect', { items: [{ itemType: 'CONFIG', cwd: '/other-repo', description: 'secret home config' }], connectors: [] });
+    await expect(importRead).resolves.toBeUndefined();
+    const logoutRead = f.connection.readNative?.('logout');
+    await settle();
+    f.respond('account/read', { account: { type: 'future-private-auth', email: 'secret@example.test' }, requiresOpenaiAuth: true });
+    await expect(logoutRead).resolves.toBeUndefined();
+  });
+
+  it('does not broaden plugin reads after a non-method error', async () => {
+    const f = fixture({ schema: { nativePluginsRead: true } });
+    await startFresh(f);
+    const pluginRead = f.connection.readNative?.('plugins');
+    await settle();
+    f.incoming({ id: f.request('plugin/installed').id, error: { code: -32000, message: 'profile denied' } });
+    await expect(pluginRead).resolves.toBeUndefined();
+    expect(f.sent.some(message => message.method === 'plugin/list')).toBe(false);
+  });
+
+  // every page retains the exact selected parent and existing scope restrictions
+  it('lists only exact direct subagents after complete parent, account and cwd scoped pagination', async () => {
+    const f = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(f);
+    const read = f.connection.readNative?.('subagents');
+    await settle();
+    expect(f.request('thread/list').params).toEqual({ archived: false, currentAccountOnly: true, cwd: '/repo', parentThreadId: 'thread-a', limit: 100, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc' });
+    f.respond('thread/list', {
+      data: [{ id: 'child-b', cwd: '/repo', createdAt: 2, parentThreadId: 'thread-a', agentRole: null, agentNickname: 'Birch', status: { type: 'idle' }, source: { subAgent: { thread_spawn: { parent_thread_id: 'thread-a', depth: 1, agent_role: null, agent_nickname: 'Birch', agent_path: '/outside/child' } } }, preview: 'private child prompt' }],
+      nextCursor: 'next-page'
+    });
+    await settle();
+    expect(f.request('thread/list').params).toEqual({ archived: false, currentAccountOnly: true, cwd: '/repo', parentThreadId: 'thread-a', limit: 100, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc', cursor: 'next-page' });
+    f.respond('thread/list', {
+      data: [
+        { id: 'unrelated-child', cwd: '/repo', createdAt: 0, parentThreadId: 'another-parent', status: { type: 'active', activeFlags: [] }, source: { subAgent: { thread_spawn: { parent_thread_id: 'another-parent', depth: 1 } } } },
+        { id: 'child-a', cwd: '/repo', createdAt: 1, parentThreadId: 'thread-a', agentRole: 'explore', agentNickname: 'Atlas', status: { type: 'active', activeFlags: ['waitingOnUserInput'] }, source: { subAgent: { thread_spawn: { parent_thread_id: 'thread-a', depth: 1, agent_role: 'explore', agent_nickname: 'Atlas' } } }, path: '/outside/private-thread.jsonl' }
+      ],
+      nextCursor: null
+    });
+    await settle();
+    expect(f.request('thread/list').params).toEqual({ archived: true, currentAccountOnly: true, cwd: '/repo', parentThreadId: 'thread-a', limit: 100, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc' });
+    f.respond('thread/list', { data: [], nextCursor: null });
+
+    await expect(read).resolves.toEqual({ kind: 'subagents', lines: ['Direct subagents: 2.', '1. Atlas — role explore; status active.', '2. Birch — role default; status idle.'] });
+    const rendered = JSON.stringify(await read);
+    expect(rendered).not.toMatch(/child-a|child-b|outside|private|another-parent|thread-a/u);
+    expect(f.sent.some(message => message.method === 'thread/read' || message.method === 'thread/resume' || message.method === 'thread/fork')).toBe(false);
+  });
+
+  // the ordinary stock catalog omits unarchived children without a preview
+  it('discovers empty-preview children through the parent catalog and keeps archived pagination scoped', async () => {
+    const f = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(f);
+    const current = childThread('child-current', 'thread-a', { preview: '' });
+    const archived = childThread('child-archived', 'thread-a', { preview: '', createdAt: 2 });
+    const list = f.connection.listNativeChildren?.();
+    await settle();
+    const currentParams = f.request('thread/list').params as { parentThreadId?: string };
+    f.respond('thread/list', { data: currentParams.parentThreadId === 'thread-a' ? [current] : [], nextCursor: null });
+    await settle();
+    f.respond('thread/list', { data: [], nextCursor: 'archived-page' });
+    await settle();
+    expect(f.request('thread/list').params).toEqual({ archived: true, currentAccountOnly: true, cwd: '/repo', parentThreadId: 'thread-a', limit: 100, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc', cursor: 'archived-page' });
+    f.respond('thread/list', { data: [archived], nextCursor: null });
+    await expect(list).resolves.toEqual([
+      { id: 'child-current', createdAt: 1, status: 'idle', role: 'explore', nickname: 'Atlas' },
+      { id: 'child-archived', createdAt: 2, status: 'idle', role: 'explore', nickname: 'Atlas' }
+    ]);
+  });
+
+  // an unsupported parent-scoped read must not fall back to the global catalog
+  it('refuses a failed direct-parent catalog request without broadening its scope', async () => {
+    const f = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(f);
+    const list = f.connection.listNativeChildren?.();
+    await settle();
+    const request = f.request('thread/list');
+    expect(request.params).toMatchObject({ parentThreadId: 'thread-a', currentAccountOnly: true, cwd: '/repo' });
+    f.incoming({ id: request.id, error: { code: -32602, message: 'parent scope unavailable' } });
+    await expect(list).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method === 'thread/list')).toEqual([request]);
+  });
+
+  it('refuses subagent ownership disagreement and incomplete cursor pagination', async () => {
+    const mismatched = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(mismatched);
+    const mismatchedRead = mismatched.connection.readNative?.('subagents');
+    await settle();
+    mismatched.respond('thread/list', { data: [{ id: 'child-a', cwd: '/repo', createdAt: 1, parentThreadId: 'thread-a', status: { type: 'idle' }, source: { subAgent: { thread_spawn: { parent_thread_id: 'another-parent', depth: 1 } } } }], nextCursor: null });
+    await expect(mismatchedRead).resolves.toBeUndefined();
+
+    const cyclic = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(cyclic);
+    const cyclicRead = cyclic.connection.readNative?.('subagents');
+    await settle();
+    cyclic.respond('thread/list', { data: [], nextCursor: 'same-page' });
+    await settle();
+    cyclic.respond('thread/list', { data: [], nextCursor: 'same-page' });
+    await expect(cyclicRead).resolves.toBeUndefined();
+  });
+
+  it('lists private exact child candidates and inspects only a freshly proved direct member', async () => {
+    const f = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(f);
+    const direct = childThread('child-a');
+    const sibling = childThread('sibling-a', 'another-parent');
+
+    const list = f.connection.listNativeChildren?.();
+    await settle();
+    await respondChildInventory(f, [sibling, direct]);
+    await expect(list).resolves.toEqual([{ id: 'child-a', createdAt: 1, status: 'idle', role: 'explore', nickname: 'Atlas' }]);
+
+    const sentBeforeInspect = f.sent.length;
+    const inspected = f.connection.inspectNativeChild?.('child-a');
+    await settle();
+    await respondChildInventory(f, [sibling, direct]);
+    expect(f.request('thread/read').params).toEqual({ threadId: 'child-a', includeTurns: true });
+    f.respond('thread/read', {
+      thread: {
+        ...direct,
+        name: 'Private child name',
+        model: 'gpt-test',
+        reasoningEffort: 'high',
+        turns: [{ id: 'child-turn', status: 'completed', items: [{ id: 'child-user', type: 'userMessage', content: [{ type: 'text', text: 'inspect me' }] }, { id: 'child-answer', type: 'agentMessage', text: 'read only', phase: 'final_answer' }] }]
+      }
+    });
+    await expect(inspected).resolves.toEqual({
+      child: { id: 'child-a', createdAt: 1, status: 'idle', role: 'explore', nickname: 'Atlas' },
+      items: [
+        { id: 'child-user', kind: 'message', role: 'user', text: 'inspect me' },
+        { id: 'child-answer', kind: 'message', role: 'assistant', text: 'read only' },
+        { id: 'child-turn:settled', kind: 'settled', outcome: 'done' }
+      ],
+      activePrompt: false,
+      complete: true
+    });
+    const inspectMethods = f.sent.slice(sentBeforeInspect).map(message => message.method).filter((method): method is string => method !== undefined);
+    expect(inspectMethods).toEqual(['thread/list', 'thread/list', 'thread/read']);
+  });
+
+  it('refuses foreign, wrong, stale, and mismatched child identities without selecting them', async () => {
+    const f = fixture({ schema: { nativeChildrenRead: true } });
+    await startFresh(f);
+    const direct = childThread('child-a');
+    const foreign = childThread('foreign-a', 'another-parent');
+
+    const wrong = f.connection.inspectNativeChild?.('missing-child');
+    await settle();
+    await respondChildInventory(f, [foreign, direct]);
+    await expect(wrong).resolves.toBeUndefined();
+    expect(f.sent.some(message => message.method === 'thread/read')).toBe(false);
+
+    const mismatched = f.connection.inspectNativeChild?.('child-a');
+    await settle();
+    await respondChildInventory(f, [direct]);
+    f.respond('thread/read', { thread: { ...direct, id: 'different-child', turns: [] } });
+    await expect(mismatched).resolves.toBeUndefined();
+
+    const stale = f.connection.inspectNativeChild?.('child-a');
+    await settle();
+    f.respond('thread/list', { data: [direct], nextCursor: null });
+    await settle();
+    const switching = f.connection.switchConversation?.('thread-b');
+    await settle();
+    f.respond('thread/list', { data: [], nextCursor: null });
+    f.respond('thread/resume', threadResult('thread-b'));
+    await expect(stale).resolves.toBeUndefined();
+    await expect(switching).resolves.toBe(true);
+    const childReads = f.sent.filter(message => message.method === 'thread/read' && typeof message.params === 'object' && message.params !== null && 'threadId' in message.params && message.params.threadId === 'child-a');
+    expect(childReads).toHaveLength(1);
+    expect(f.sent.some(message => message.method === 'turn/start' || message.method === 'turn/steer' || message.method === 'thread/fork')).toBe(false);
+  });
+
+  it('exports fresh complete selected history beyond the loaded snapshot and fails closed at bounds', async () => {
+    const f = fixture();
+    await startFresh(f, threadResult('thread-a', { type: 'idle' }, [{ id: 'loaded-turn', status: 'completed', items: [] }]));
+    const exported = f.connection.exportNativeHistory?.();
+    await settle();
+    expect(f.request('thread/read').params).toEqual({ threadId: 'thread-a', includeTurns: false });
+    await respondHistoryExport(f, [
+      { id: 'loaded-turn', status: 'completed', items: [] },
+      { id: 'older-unloaded-turn', status: 'completed', items: [{ id: 'older-user', type: 'userMessage', content: [{ type: 'text', text: 'older prompt' }] }] },
+      { id: 'newest-unloaded-turn', status: 'completed', items: [{ id: 'latest-answer', type: 'agentMessage', text: 'latest answer', phase: 'final_answer' }] }
+    ]);
+    const result = await exported;
+    expect(result).toMatchObject({ conversationId: 'thread-a', activePrompt: false, complete: true });
+    expect(result?.items).toContainEqual({ id: 'older-user', kind: 'message', role: 'user', text: 'older prompt' });
+    expect(result?.items).toContainEqual({ id: 'latest-answer', kind: 'message', role: 'assistant', text: 'latest answer' });
+
+    const oversized = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    f.respond('thread/turns/list', { data: Array.from({ length: 65 }, (_, index) => ({ id: `turn-${index}`, status: 'completed', itemsView: 'full', items: [] })), nextCursor: null });
+    await expect(oversized).resolves.toBeUndefined();
+
+    const wrongWorkspace = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/other-repo', status: { type: 'idle' }, turns: [] } });
+    await expect(wrongWorkspace).resolves.toBeUndefined();
+
+    const truncatedItem = f.connection.exportNativeHistory?.();
+    await settle();
+    await respondHistoryExport(f, [{ id: 'turn-large', status: 'completed', items: [{ id: 'answer-large', type: 'agentMessage', text: 'x'.repeat(64 * 1024 + 1) }] }]);
+    await expect(truncatedItem).resolves.toBeUndefined();
+  });
+
+  it('rejects malformed authored messages while omitting valid non-text placeholders explicitly', async () => {
+    const f = fixture();
+    await startFresh(f);
+    const malformed = [
+      [{ id: 'turn-agent-missing', status: 'completed', items: [{ id: 'agent-missing', type: 'agentMessage' }] }],
+      [{ id: 'turn-agent-wrong', status: 'completed', items: [{ id: 'agent-wrong', type: 'agentMessage', text: 7 }] }],
+      [{ id: 'turn-user-content', status: 'completed', items: [{ id: 'user-content', type: 'userMessage', content: 'not-an-array' }] }],
+      [{ id: 'turn-user-text', status: 'completed', items: [{ id: 'user-text', type: 'userMessage', content: [{ type: 'text', text: 7 }] }] }],
+      [{ id: 'turn-user-unknown', status: 'completed', items: [{ id: 'user-unknown', type: 'userMessage', content: [{ type: 'futureAttachment', value: 'private' }] }] }]
+    ];
+    // each malformed recognized authored item must invalidate the complete export
+    for (const turns of malformed) {
+      const exported = f.connection.exportNativeHistory?.();
+      await settle();
+      await respondHistoryExport(f, turns);
+      await expect(exported).resolves.toBeUndefined();
+    }
+
+    const attachmentOnly = f.connection.exportNativeHistory?.();
+    await settle();
+    await respondHistoryExport(f, [{ id: 'turn-image', status: 'completed', items: [{ id: 'user-image', type: 'userMessage', content: [{ type: 'image', imageUrl: 'data:image/png;base64,private' }] }] }]);
+    const result = await attachmentOnly;
+    expect(result).toMatchObject({ conversationId: 'thread-a', complete: true });
+    expect(result?.items.some(item => item.kind === 'message')).toBe(false);
+  });
+
+  it('paginates stock history and refuses repeated cursors or changed newest turns', async () => {
+    const f = fixture();
+    await startFresh(f);
+    const exported = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    f.respond('thread/turns/list', { data: [{ id: 'turn-a', status: 'completed', itemsView: 'full', items: [] }], nextCursor: 'turns-next', backwardsCursor: 'turns-back-a' });
+    await settle();
+    expect(f.request('thread/turns/list').params).toEqual({ threadId: 'thread-a', limit: 64, sortDirection: 'asc', itemsView: 'full', cursor: 'turns-next' });
+    f.respond('thread/turns/list', { data: [{ id: 'turn-b', status: 'completed', itemsView: 'full', items: [] }], nextCursor: null, backwardsCursor: 'turns-back-b' });
+    await settle();
+    f.respond('thread/turns/list', { data: [{ id: 'turn-b', status: 'completed', itemsView: 'full', items: [] }], nextCursor: 'older', backwardsCursor: 'latest' });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await expect(exported).resolves.toMatchObject({ conversationId: 'thread-a', complete: true });
+
+    const repeated = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    f.respond('thread/turns/list', { data: [{ id: 'turn-a', status: 'completed', itemsView: 'full', items: [] }], nextCursor: 'repeat' });
+    await settle();
+    f.respond('thread/turns/list', { data: [{ id: 'turn-b', status: 'completed', itemsView: 'full', items: [] }], nextCursor: 'repeat' });
+    await expect(repeated).resolves.toBeUndefined();
+  });
+
+  it('falls back only for method absence or an exact empty no-rollout thread', async () => {
+    const f = fixture();
+    await startFresh(f);
+    const unsupported = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    const unsupportedRequest = f.request('thread/turns/list');
+    f.incoming({ id: unsupportedRequest.id, error: { code: -32601, message: 'private unsupported detail' } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [{ id: 'turn-a', status: 'completed', items: [] }] } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await expect(unsupported).resolves.toMatchObject({ conversationId: 'thread-a', complete: true });
+
+    const empty = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    const emptyRequest = f.request('thread/turns/list');
+    f.incoming({ id: emptyRequest.id, error: { code: -32600, message: 'private no rollout detail' } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await expect(empty).resolves.toMatchObject({ conversationId: 'thread-a', items: [], complete: true });
+
+    const ambiguous = f.connection.exportNativeHistory?.();
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    const ambiguousRequest = f.request('thread/turns/list');
+    f.incoming({ id: ambiguousRequest.id, error: { code: -32600, message: 'private invalid request detail' } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [{ id: 'turn-a', status: 'completed', items: [] }] } });
+    await expect(ambiguous).resolves.toBeUndefined();
+  });
+
+  it('lists only safe stable feature fields for the selected native thread', async () => {
+    const f = fixture({ schema: { nativeFeatureRead: true } });
+    await startFresh(f);
+    const read = f.connection.readNative?.('experimental');
+    await settle();
+    expect(f.request('experimentalFeature/list').params).toEqual({ threadId: 'thread-a', limit: 100 });
+    f.respond('experimentalFeature/list', { data: [{ name: 'zeta_feature', stage: 'beta', enabled: true, defaultEnabled: false, announcement: 'private announcement' }], nextCursor: 'features-next' });
+    await settle();
+    expect(f.request('experimentalFeature/list').params).toEqual({ threadId: 'thread-a', limit: 100, cursor: 'features-next' });
+    f.respond('experimentalFeature/list', { data: [{ name: 'alpha_feature', stage: 'stable', enabled: false, defaultEnabled: true, description: 'private description' }], nextCursor: null });
+
+    await expect(read).resolves.toEqual({ kind: 'experimental', lines: ['Native features: 2.', 'alpha_feature — stable; disabled; default enabled.', 'zeta_feature — beta; enabled; default disabled.'] });
+    expect(JSON.stringify(await read)).not.toMatch(/announcement|description|private/u);
+  });
+
+  it('retains an allowed pending model when the next turn is refused', async () => {
+    const f = fixture({ schema: { turnStartModel: true } });
+    await startFresh(f);
+    await expect(f.connection.setModel({ model: 'gpt-allowed', effort: 'high' })).resolves.toBe(true);
+    const delivered = f.connection.deliver('retry me');
+    await settle();
+    const first = f.request('turn/start');
+    f.incoming({ id: first.id, error: { code: -32000, message: 'temporarily refused' } });
+    await expect(delivered).resolves.toBe('refused');
+
+    expect(f.events.filter(event => event.type === 'model-pending').at(-1)).toEqual({ type: 'model-pending', pending: { model: 'gpt-allowed', effort: 'high' } });
+    const retried = f.connection.deliver('retry me');
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ model: 'gpt-allowed', effort: 'high' });
+    f.respond('turn/start', { turn: { id: 'turn-retry', status: 'inProgress', items: [] } });
+    await expect(retried).resolves.toBe('started');
+  });
+
+  it('keeps reattached holders live when optional capability refresh is unavailable', async () => {
+    const verifyReattachedCapabilities = vi.fn(async () => { throw new Error('optional unavailable'); });
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a', runtimeVersion: '0.174.0' } };
+    const f = fixture({ verifyReattachedCapabilities }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a'));
+    await settle();
+
+    expect(verifyReattachedCapabilities).toHaveBeenCalledWith('0.174.0', expect.any(Function));
+    expect(f.events).toContainEqual({ type: 'capabilities', capabilities: expect.objectContaining({ modelList: false, threadSetName: false, threadGoalGet: false }) });
+    expect(f.events).not.toContainEqual({ type: 'exited' });
+  });
+
+  it('adopts only the optional capabilities re-proved on the exact reattached holder', async () => {
+    const verifyReattachedCapabilities = vi.fn(async () => ({ modelList: true, threadSetName: true, threadGoalGet: true }));
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a', runtimeVersion: '0.174.0' } };
+    const f = fixture({ schema: { threadCompactStart: true }, verifyReattachedCapabilities }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a'));
+    await settle();
+
+    expect(f.connection.capabilities?.()).toMatchObject({ modelList: true, threadSetName: true, threadGoalGet: true, threadCompactStart: false });
+    expect(f.sent.some(message => message.method === 'initialize')).toBe(false);
+  });
+
+  // a private cancellation callback is not ordinary readiness or a generic execution endpoint
+  it.each(['success', 'native-refusal', 'postproof-refusal'] as const)('fences retained workflow qualification until independent success (%s)', async outcome => {
+    let releaseBefore!: () => void;
+    let releaseAfter!: () => void;
+    const before = new Promise<void>(resolve => { releaseBefore = resolve; });
+    const after = new Promise<void>(resolve => { releaseAfter = resolve; });
+    let nativeResult: unknown;
+    const qualify: NonNullable<CodexAgentClientOptions['qualifyStockOmxWorkflowCancel']> = {
+      executable: '/stock/omx', verifyOwner: async () => true,
+      // simulate the actual fixture checkpoint and independent post-command mode proof
+      qualify: async driver => {
+        await before;
+        nativeResult = await driver.cancel('turn-interrupted', async () => true);
+        await after;
+        if (outcome === 'postproof-refusal') throw new Error('fixture postproof rejected');
+      },
+    };
+    const turns = [{ id: 'turn-interrupted', status: 'interrupted', items: [] }];
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'omx', resume: 'thread-a', runtimeVersion: '0.174.0' } };
+    const f = fixture({ qualifyStockOmxWorkflowCancel: qualify, stockOmxActivation: {
+      prepare: async () => { throw new Error('must not initialize'); }, prove: async () => false, reattach: async () => true,
+    } }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'idle' }, turns));
+    await settle();
+    await expect(f.connection.deliver('not before checkpoint')).resolves.toBe('refused');
+    expect(f.sent.some(message => message.method === 'command/exec')).toBe(false);
+    releaseBefore();
+    await settle();
+    f.respond('account/read', { account: { type: 'chatgpt' }, requiresOpenaiAuth: true });
+    await settle();
+    f.respond('config/read', { config: { sandbox_mode: 'danger-full-access' } });
+    await settle();
+    const snapshot = { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns } };
+    f.respond('thread/read', snapshot);
+    await settle();
+    expect(f.request('command/exec').params).toEqual({ command: ['/stock/omx', 'cancel'], cwd: '/repo', outputBytesCap: 4096, timeoutMs: 10000, sandboxPolicy: { type: 'dangerFullAccess' } });
+    f.respond('command/exec', { exitCode: outcome === 'native-refusal' ? 1 : 0, stdout: 'Cancelled: deep-interview\n', stderr: '' });
+    await settle();
+    f.respond('thread/read', snapshot);
+    await settle();
+    expect(nativeResult).toMatchObject({ status: outcome === 'native-refusal' ? 'failed' : 'passed' });
+    await expect(f.connection.deliver('not before independent postproof')).resolves.toBe('refused');
+    expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(0);
+    expect(f.sent.filter(message => message.method === 'command/exec')).toHaveLength(1);
+    expect(f.sent.some(message => message.method === 'initialize' || message.method?.startsWith('account/login'))).toBe(false);
+    releaseAfter();
+    await settle();
+    // only an exact passed native and private state proof can restore ordinary admission
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(outcome === 'success');
+    if (outcome !== 'success') await expect(f.connection.deliver('never after refusal')).resolves.toBe('refused');
+    expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(0);
+    f.connection.close();
+  });
+
+  it('reconciles pending answer authority before optional reattach probes', async () => {
+    const onNativeResume = vi.fn(async () => 'unanswered' as const);
+    const verifyReattachedCapabilities = vi.fn(async (_version: string | undefined, request: (method: string, params?: unknown) => Promise<unknown>) => {
+      await request('skills/list', { cwds: ['/repo'], forceReload: false });
+      return { skillsList: true };
+    });
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 1 }, nativeCodex: { kind: 'omx', resume: 'thread-a', runtimeVersion: '0.174.0' } };
+    const f = fixture({ onNativeResume, verifyReattachedCapabilities }, context, [{ id: 72, method: 'item/tool/requestUserInput', params: nativeParams }]);
+
+    expect(f.sent.map(message => message.method)).toEqual(['thread/resume']);
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await settle();
+    expect(onNativeResume).toHaveBeenCalledWith('thread-a', expect.objectContaining({ requestId: 72, turnId: 'turn-a' }), []);
+    expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+    expect(f.request('skills/list').params).toEqual({ cwds: ['/repo'], forceReload: false });
+
+    f.incoming({ id: f.request('skills/list').id, error: { code: -32601, message: 'unsupported' } });
+    await settle();
+    expect(f.events).not.toContainEqual({ type: 'exited' });
+    expect(f.events).toContainEqual({ type: 'capabilities', capabilities: expect.objectContaining({ skillsList: false }) });
+    // reconnect-only readiness is tied to the exact reconciled thread
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    await expect(f.connection.reconcileNative?.('wrong-thread')).resolves.toBe(false);
+    f.connection.close();
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+  });
+
+  // a rejected thread snapshot never authorizes a reconnect
+  it('refuses reconnect readiness when native resume selects a different thread', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const f = fixture({}, context);
+    f.respond('thread/resume', threadResult('thread-b'));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(f.events).toContainEqual({ type: 'exited' });
+  });
+
+  it('invalidates an exact terminal reattach boundary when no lifecycle timestamp was replayed', async () => {
+    const turns = [{ id: 'turn-terminal', status: 'completed', items: [] }];
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 2 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const f = fixture({}, context);
+    f.respond('thread/resume', threadResult('thread-a', { type: 'idle' }, turns));
+    await settle();
+
+    expect(f.events).toContainEqual({ type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: 'turn-terminal', reason: 'reattach-terminal-without-timestamp' });
+  });
+
+  it('keeps replayed terminal lifecycle authoritative during reattach hydration', async () => {
+    const turns = [{ id: 'turn-terminal', status: 'completed', items: [] }];
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const f = fixture({}, context);
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: turns[0] } });
+    f.respond('thread/resume', threadResult('thread-a', { type: 'idle' }, turns));
+    await settle();
+
+    expect(f.events).toContainEqual({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: 'thread-a', turnId: 'turn-terminal', outcome: 'done', at: expect.any(Number) } });
+    expect(f.events.some(event => event.type === 'native-lifecycle-unavailable')).toBe(false);
+  });
+
+  it('buffers a newly delivered reattach turn until its managed start is correlated', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const f = fixture({}, context);
+    f.respond('thread/resume', threadResult('thread-a'));
+    await settle();
+    const delivered = f.connection.deliver('managed after reattach', { clientUserMessageId: 'reattach-managed-a' });
+    await settle();
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-new', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-new', status: 'completed', items: [] } } });
+    expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.turnId === 'turn-new')).toEqual([]);
+
+    f.respond('turn/start', { turn: { id: 'turn-new', status: 'inProgress', items: [] } });
+    await expect(delivered).resolves.toBe('started');
+    expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.turnId === 'turn-new').map(event => event.type === 'native-lifecycle' ? event.lifecycle.type : '')).toEqual(['started', 'settled']);
+  });
+
+  it('uses authoritative goal accounting and typed contextual skill input', async () => {
+    const f = fixture({ schema: { skillsList: true, skillsTypedInput: true, threadGoalGet: true, threadGoalSet: true, threadGoalClear: true } });
+    await startFresh(f);
+    const goal = { threadId: 'thread-a', objective: 'Finish parity', status: 'active', tokenBudget: 1000, tokensUsed: 25, timeUsedSeconds: 4, createdAt: 10, updatedAt: 20 };
+
+    const read = f.connection.goal?.();
+    await settle();
+    f.respond('thread/goal/get', { goal });
+    await expect(read).resolves.toEqual(goal);
+    const updated = f.connection.setGoal?.({ status: 'paused' });
+    await settle();
+    expect(f.request('thread/goal/set').params).toMatchObject({ threadId: 'thread-a', status: 'paused', origin: 'user' });
+    f.respond('thread/goal/set', { goal: { ...goal, status: 'paused', updatedAt: 21 } });
+    await expect(updated).resolves.toMatchObject({ status: 'paused', updatedAt: 21 });
+    const cleared = f.connection.clearGoal?.();
+    await settle();
+    expect(f.request('thread/goal/clear').params).toEqual({ threadId: 'thread-a', origin: 'user' });
+    f.respond('thread/goal/clear', { cleared: true });
+    await expect(cleared).resolves.toBe(true);
+    f.incoming({ method: 'thread/goal/cleared', params: { threadId: 'thread-a' } });
+    expect(f.events).toContainEqual({ type: 'goal' });
+
+    const invoked = f.connection.invokeSkill?.('repo-skill', 'use this');
+    await settle();
+    f.respond('skills/list', { data: [{ cwd: '/repo', errors: [], skills: [{ name: 'repo-skill', description: 'Repo skill', enabled: true, path: '/repo/.codex/skills/repo-skill/SKILL.md', scope: 'repo' }] }] });
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ input: [{ type: 'skill', name: 'repo-skill', path: '/repo/.codex/skills/repo-skill/SKILL.md' }, { type: 'text', text: 'use this' }] });
+    f.respond('turn/start', { turn: { id: 'turn-skill', status: 'inProgress', items: [] } });
+    await expect(invoked).resolves.toBe('started');
+  });
+
   it('blocks a fresh launch when effective native input drifted disabled', async () => {
     const f = fixture();
     f.respond('initialize', { serverInfo: { version: 'newer' } });
@@ -129,6 +1242,110 @@ describe('structured Codex agent client', () => {
     expect(f.closed()).toBe(1);
   });
 
+  // stock startup diagnostics expose only the fixed owning bootstrap stage
+  it('classifies stock runtime verification failure without logging native error content', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const context = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } } as ClientContext;
+      const activation: StockOmxActivationHook[] = [];
+      const f = fixture({ verifyNativeRuntime: async () => false,
+        stockOmxActivation: { prepare: async () => activation, prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: 'newer' } });
+      await settle();
+
+      expect(warning).toHaveBeenCalledWith('[native stock OMX launch] bootstrap_runtime_result_false');
+      expect(f.events).toContainEqual({ type: 'exited' });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  // owner activation diagnostics distinguish preparation from model-free turn execution
+  it('classifies stock owner preparation failure without logging native error content', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const context = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } } as ClientContext;
+      const f = fixture({ stockOmxActivation: { prepare: async () => { throw new Error('private fixture detail'); }, prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: 'newer' } });
+      await settle();
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      f.respond('thread/start', threadResult());
+      await settle();
+
+      expect(warning).toHaveBeenCalledWith('[native stock OMX launch] bootstrap_owner_prepare');
+      expect(warning).not.toHaveBeenCalledWith(expect.stringContaining('private fixture detail'));
+      expect(f.events).toContainEqual({ type: 'exited' });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  // malformed global refreshes retain the same closed pre-owner boundary
+  it('rejects a remote-control refresh with any unreviewed field', async () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      const context = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } } as ClientContext;
+      const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: 'newer' } });
+      await settle();
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      f.incoming({ method: 'remoteControl/status/changed', params: { status: 'disabled', serverName: 'stock-server', installationId: 'stock-installation', environmentId: null, threadId: 'thread-a' } });
+      f.respond('thread/start', threadResult());
+      await settle();
+
+      expect(warning).toHaveBeenCalledWith('[native stock OMX notice] remoteControl/status/changed');
+      expect(warning).toHaveBeenCalledWith('[native stock OMX launch] pre_owner_notice_other');
+      expect(f.events).toContainEqual({ type: 'exited' });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
+  // only a fresh exact resume consumes the source-proved goal absence before owner activation
+  it.each([
+    { resume: 'thread-a', params: { threadId: 'thread-a' }, permitted: true },
+    { resume: 'thread-a', params: { threadId: 'thread-b' }, permitted: false },
+    { resume: 'thread-a', params: { threadId: 'thread-a', unexpected: true }, permitted: false },
+    { resume: 'thread-a', params: { threadId: 'thread-a' }, permitted: false, early: true },
+    { resume: undefined, params: { threadId: 'thread-a' }, permitted: false },
+  ])('fences stock pre-owner goal absence: $permitted', async ({ resume, params, permitted, early }) => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const prepare = vi.fn(async () => { throw new Error('fixture terminal preparation'); });
+    try {
+      const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: '0.174.0', ...(resume === undefined ? {} : { resume }) } };
+      const f = fixture({ stockOmxActivation: { prepare, prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: '0.174.0' } });
+      await settle();
+      // the selected thread alone cannot authorize an earlier unsolicited notice
+      if (early) f.incoming({ method: 'thread/goal/cleared', params });
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      // send only while the actual thread selection request is outstanding
+      if (!early) f.incoming({ method: 'thread/goal/cleared', params });
+      f.respond(resume === undefined ? 'thread/start' : 'thread/resume', threadResult('thread-a'));
+      await settle();
+      expect(prepare).toHaveBeenCalledTimes(permitted ? 1 : 0);
+      // even accepted absence is not an authoritative goal mutation or model request
+      expect(f.events.some(event => event.type === 'goal' || event.type === 'conversation' || event.type === 'report')).toBe(false);
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      expect(warning).toHaveBeenCalledWith(`[native stock OMX launch] ${permitted ? 'bootstrap_owner_prepare' : 'pre_owner_notice_other'}`);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it('revalidates trusted OMX hooks and the maintained skill before reporting live', async () => {
     const context = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } } as ClientContext;
     const f = fixture({ nativeQuestionFeatureNames: ['native_question_stable'] }, context);
@@ -136,7 +1353,7 @@ describe('structured Codex agent client', () => {
     await settle();
     f.respond('experimentalFeature/list', { data: [{ name: 'native_question_stable', enabled: true }] });
     await settle();
-    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted' }] }] });
+    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
     f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
     await settle();
     expect(f.events.some(event => event.type === 'report')).toBe(false);
@@ -145,6 +1362,220 @@ describe('structured Codex agent client', () => {
 
     expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'omx-nonce' } });
     expect(f.sent.some(message => message.method?.includes('trust'))).toBe(false);
+  });
+
+  it.each([false, true])('withholds stock OMX readiness until proof and rejects late activity (late=%s)', async late => {
+    const hooks: StockOmxActivationHook[] = [
+      { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
+      { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 },
+    ];
+    let resolveProof!: (proved: boolean) => void;
+    const prove = vi.fn(async () => await new Promise<boolean>(resolve => { resolveProof = resolve; }));
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => hooks, prove, reattach: async () => false } }, context);
+    f.respond('initialize', { serverInfo: { version: 'newer' } });
+    await settle();
+    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+    await settle();
+    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+    f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+    await settle();
+    // exact source-pinned login refreshes have no thread, turn, callback or owner effect
+    for (const notice of [
+      { method: 'mcpServer/startupStatus/updated', params: { threadId: null, name: 'stock-mcp', status: 'ready' } },
+      { method: 'account/updated', params: { authMode: null, planType: null, reason: null } },
+      { method: 'account/rateLimits/updated', params: { rateLimits: { limitId: null, limitName: null, normalModelSlug: null, primary: null, secondary: null, credits: null, individualLimit: null, spendControlReached: null, planType: null, rateLimitReachedType: null } } },
+      { method: 'app/list/updated', params: { data: [] } },
+      { method: 'remoteControl/status/changed', params: { status: 'disabled', serverName: 'stock-server', installationId: 'stock-installation', environmentId: null } },
+      { method: 'configWarning', params: { summary: 'stock warning', details: null } },
+      { method: 'deprecationNotice', params: { summary: 'stock notice', details: null } },
+      { method: 'warning', params: { threadId: null, message: 'stock warning' } },
+    ]) f.incoming(notice);
+    expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
+    f.respond('thread/start', threadResult());
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ threadId: 'thread-a', input: [{ type: 'text', text: expect.stringContaining('RAC visible no-model initialization') }] });
+    expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
+    const turn = { id: 'bootstrap', status: 'inProgress', items: [] };
+    f.respond('turn/start', { turn });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    // the exact global display-only refresh may race the stopped activation turn
+    f.incoming({ method: 'deprecationNotice', params: { summary: 'stock notice', details: null } });
+    // genuine start and completion share the exact native run identity
+    for (const status of ['running', 'terminal']) for (const hook of hooks) {
+      const stopped = status === 'terminal' && hook.role === 'stopper';
+      f.incoming({ method: status === 'running' ? 'hook/started' : 'hook/completed', params: { threadId: 'thread-a', turnId: 'bootstrap', run: { ...hook, id: `run-${hook.displayOrder}`, handlerType: 'command', executionMode: 'sync', scope: 'thread', status: status === 'running' ? 'running' : stopped ? 'stopped' : 'completed', entries: stopped ? [{ kind: 'stop', text: 'RAC visible no-model initialization complete' }] : [] } } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    expect(prove).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thread-a', turnId: 'bootstrap', terminalTurn: 'completed-empty' }), expect.any(Function));
+    expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
+    expect(f.events.some(event => event.type === 'turn')).toBe(false);
+    // an asynchronous host proof cannot authorize an altered native receipt
+    if (late) f.incoming({ method: 'item/started', params: { threadId: 'thread-a', turnId: 'bootstrap', item: { id: 'unexpected', type: 'agentMessage' } } });
+    resolveProof(true);
+    await settle();
+    if (late) {
+      expect(f.events.some(event => event.type === 'report')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+    } else expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'omx-nonce' } });
+  });
+
+  it.each([true, false])('publishes a proved owner while same-holder login gates ordinary prompts (authenticated=%s)', async authenticated => {
+    const hooks: StockOmxActivationHook[] = [
+      { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
+      { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 },
+    ];
+    let resolveProof!: (proved: boolean) => void;
+    let loginStarted!: () => void;
+    const started = new Promise<void>(resolve => { loginStarted = resolve; });
+    let publishResult!: () => void;
+    const resultPublished = new Promise<void>(resolve => { publishResult = resolve; });
+    const qualifyStockOmxDeviceLogin = vi.fn<NonNullable<CodexAgentClientOptions['qualifyStockOmxDeviceLogin']>>(async driver => {
+      await driver.start();
+      loginStarted();
+      await driver.wait();
+      // simulate private result publication after native account readback
+      await resultPublished;
+    });
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } };
+    const f = fixture({ qualifyStockOmxDeviceLogin, stockOmxActivation: {
+      prepare: async () => hooks,
+      prove: async () => await new Promise<boolean>(resolve => { resolveProof = resolve; }),
+      reattach: async () => false,
+    } }, context);
+    f.respond('initialize', { serverInfo: { version: 'newer' } });
+    await settle();
+    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+    await settle();
+    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+    f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+    await settle();
+    f.respond('thread/start', threadResult());
+    await settle();
+    const turn = { id: 'bootstrap', status: 'inProgress', items: [] };
+    f.respond('turn/start', { turn });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    // retain the same exact stopped initializer and stopper receipt
+    for (const status of ['running', 'terminal']) for (const hook of hooks) {
+      const stopped = status === 'terminal' && hook.role === 'stopper';
+      f.incoming({ method: status === 'running' ? 'hook/started' : 'hook/completed', params: { threadId: 'thread-a', turnId: 'bootstrap', run: { ...hook, id: `run-${hook.displayOrder}`, handlerType: 'command', executionMode: 'sync', scope: 'thread', status: status === 'running' ? 'running' : stopped ? 'stopped' : 'completed', entries: stopped ? [{ kind: 'stop', text: 'RAC visible no-model initialization complete' }] : [] } } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+
+    expect(qualifyStockOmxDeviceLogin).not.toHaveBeenCalled();
+    expect(f.sent.some(message => message.method === 'account/login/start')).toBe(false);
+    resolveProof(true);
+    await settle();
+    expect(qualifyStockOmxDeviceLogin).toHaveBeenCalledTimes(1);
+    expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'omx-nonce' } });
+    expect(f.request('account/login/start').params).toEqual({ type: 'chatgptDeviceCode' });
+    f.respond('account/login/start', { type: 'chatgptDeviceCode', loginId: 'login-a', verificationUrl: 'https://auth.openai.com/codex/device', userCode: 'ABCD-EFGH' });
+    await started;
+
+    const turnStartsBeforeAuth = f.sent.filter(message => message.method === 'turn/start').length;
+    await expect(f.connection.deliver('must remain gated')).resolves.toBe('refused');
+    expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(turnStartsBeforeAuth);
+    // exact passive refresh is accepted while the holder persists its native credentials
+    f.incoming({ method: 'account/updated', params: { authMode: 'chatgpt', planType: 'pro', reason: null } });
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: authenticated ? 'idle' : 'active' } } });
+    f.incoming({ method: 'account/login/completed', params: { loginId: 'login-a', success: authenticated, error: authenticated ? null : 'denied', onboardingEntrypoint: null } });
+    await settle();
+    // only successful completion authorizes non-secret native account readback
+    if (authenticated) {
+      expect(f.request('account/read').params).toEqual({ refreshToken: false });
+      f.respond('account/read', { account: { type: 'chatgpt', email: 'private@example.com' }, userId: 'private-user', requiresOpenaiAuth: true, workspaceRouting: null });
+      await settle();
+      const delivery = f.connection.deliver('now authorized', { clientUserMessageId: 'operator-prompt-a' });
+      await settle();
+      expect(f.request('turn/start').params).toMatchObject({ threadId: 'thread-a', clientUserMessageId: 'operator-prompt-a', input: [{ type: 'text', text: 'now authorized' }] });
+      f.respond('turn/start', { turn: { id: 'turn-authorized', status: 'inProgress', items: [] } });
+      await expect(delivery).resolves.toBe('started');
+      publishResult();
+      await settle();
+    } else {
+      await expect(f.connection.deliver('must stay closed after refusal')).resolves.toBe('refused');
+      expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(turnStartsBeforeAuth);
+      expect(f.sent.some(message => message.method === 'account/read')).toBe(false);
+    }
+  });
+
+  it.each(['pass', 'callback', 'refusal'] as const)('keeps a proved stock sandbox diagnostic no-model (result=%s)', async scenario => {
+    const hooks = [
+      { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
+      { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 },
+    ] as const;
+    let resolveProof!: (proved: boolean) => void;
+    let openCheckpoint!: () => void;
+    const checkpoint = new Promise<void>(resolve => { openCheckpoint = resolve; });
+    let result: unknown;
+    const qualifyStockOmxSandboxProbe = vi.fn<NonNullable<CodexAgentClientOptions['qualifyStockOmxSandboxProbe']>>(async driver => {
+      expect(driver.threadId).toBe('thread-a');
+      await checkpoint;
+      result = await driver.probe();
+    });
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } };
+    const f = fixture({ qualifyStockOmxSandboxProbe, stockOmxActivation: {
+      prepare: async () => hooks,
+      prove: async () => await new Promise<boolean>(resolve => { resolveProof = resolve; }),
+      reattach: async () => false,
+    } }, context);
+    f.respond('initialize', { serverInfo: { version: 'newer' } });
+    await settle();
+    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+    await settle();
+    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+    f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+    await settle();
+    f.respond('thread/start', threadResult());
+    await settle();
+    const turn = { id: 'bootstrap', status: 'inProgress', items: [] };
+    f.respond('turn/start', { turn });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    // reproduce the exact no-model initialization receipts used by ordinary owner admission
+    for (const status of ['running', 'terminal']) for (const hook of hooks) {
+      const stopped = status === 'terminal' && hook.role === 'stopper';
+      f.incoming({ method: status === 'running' ? 'hook/started' : 'hook/completed', params: { threadId: 'thread-a', turnId: 'bootstrap', run: { ...hook, id: `run-${hook.displayOrder}`, handlerType: 'command', executionMode: 'sync', scope: 'thread', status: status === 'running' ? 'running' : stopped ? 'stopped' : 'completed', entries: stopped ? [{ kind: 'stop', text: 'RAC visible no-model initialization complete' }] : [] } } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    await settle();
+    f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
+    await settle();
+    expect(qualifyStockOmxSandboxProbe).not.toHaveBeenCalled();
+    resolveProof(true);
+    await settle();
+    expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'omx-nonce' } });
+    expect(qualifyStockOmxSandboxProbe).toHaveBeenCalledTimes(1);
+    expect(f.sent.some(message => message.method === 'command/exec')).toBe(false);
+    await expect(f.connection.deliver('must remain refused')).resolves.toBe('refused');
+    openCheckpoint();
+    await settle();
+    expect(f.request('command/exec').params).toEqual({ command: ['/usr/bin/pwd'], cwd: '/repo', outputBytesCap: 4096, timeoutMs: 10000 });
+    // genuine native input must not become an approval, refusal or generic tool invocation
+    if (scenario === 'callback') f.incoming({ id: 'probe-callback', method: 'item/tool/requestUserInput', params: {} });
+    // retain only the redacted projection from a real transport refusal envelope
+    if (scenario === 'refusal') f.incoming({ id: f.request('command/exec').id!, error: { code: -32603, message: 'failed to spawn command: /private: permission denied', data: 'private data' } });
+    else f.respond('command/exec', { exitCode: 0, stdout: '/repo\n', stderr: '' });
+    await settle();
+    expect(result).toMatchObject(scenario === 'callback' ? { status: 'failed', category: 'unexpected-request' }
+      : scenario === 'refusal' ? { status: 'failed', category: 'request-refused', rpcRefusal: {
+        boundary: 'exec-start-failed', code: -32603, classification: {
+          permissionDenied: true, sandboxSetup: false, namespaceFailure: false, bubblewrapFailure: false, missingFile: false,
+        },
+      } } : { status: 'passed', category: 'exact-pwd' });
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(f.sent.some(message => message.id === 'probe-callback')).toBe(false);
+    await expect(f.connection.deliver('still refused')).resolves.toBe('refused');
+    await expect(f.connection.steer?.('still refused')).resolves.toBe(false);
+    expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(1);
+    expect(f.sent.filter(message => message.method === 'command/exec')).toHaveLength(1);
+    expect(f.sent.some(message => message.method?.startsWith('account/login'))).toBe(false);
+    f.connection.close();
   });
 
   it('emits a stable opaque aggregate and writes only through durable authority', async () => {
@@ -420,6 +1851,26 @@ describe('structured Codex agent client', () => {
     expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'fresh-resume' } });
   });
 
+  // a long saved conversation must report in after bounded transcript hydration
+  it('restarts on a native history larger than the ordinary protocol budget', async () => {
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'codex', nonce: 'large-resume', runtimeVersion: 'newer', resume: 'thread-a' } };
+    const f = fixture({}, context);
+    f.respond('initialize', { userAgent: 'remote-agent-console/newer' });
+    await settle();
+    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+    await settle();
+    const output = 'x'.repeat(9 * 1024 * 1024);
+    f.respond('thread/resume', threadResult('thread-a', { type: 'idle' }, [{ id: 'turn-a', status: 'completed', items: [{ id: 'tool-a', type: 'commandExecution', command: 'fixture', status: 'completed', aggregatedOutput: output }] }]));
+    await settle();
+    expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'large-resume' } });
+    const hydrated = f.events.find(event => event.type === 'history');
+    expect(hydrated).toMatchObject({ type: 'history', conversationId: 'thread-a', items: expect.arrayContaining([expect.objectContaining({ id: 'tool-a', kind: 'tool', output: expect.any(String) })]) });
+    // the protocol envelope does not bypass the transcript's retained-output bound
+    const tool = hydrated?.type === 'history' ? hydrated.items.find(item => item.id === 'tool-a') : undefined;
+    expect(tool?.kind === 'tool' && tool.output?.length).toBeLessThan(output.length);
+    expect(f.events).not.toContainEqual({ type: 'exited' });
+  });
+
   it('fails closed when reattach status has no exact pending request replay', async () => {
     const context: ClientContext = { cwd: '/repo', attached: { dropped: 999 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
     const f = fixture({}, context);
@@ -529,26 +1980,72 @@ describe('structured Codex agent client', () => {
   });
 
   it('uses proved native methods for model, naming, and compaction operations', async () => {
-    const f = fixture({ schema: { modelList: true, threadSetName: true, threadSettingsUpdate: true, threadCompactStart: true } });
+    const f = fixture({ schema: { modelList: true, threadSetName: true, turnStartModel: true, turnStartServiceTier: true, threadCompactStart: true } });
     await startFresh(f);
 
     const listed = f.connection.models();
     await settle();
-    f.respond('model/list', { data: [{ id: 'gpt-test', displayName: 'GPT Test', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }], nextCursor: null });
-    await expect(listed).resolves.toEqual([{ id: 'gpt-test', name: 'GPT Test', provider: 'openai', efforts: ['high'] }]);
+    const modelPage = { data: [{ id: 'gpt-test', displayName: 'GPT Test', supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }, { id: 'gpt-next', displayName: 'GPT Next', supportedReasoningEfforts: [{ reasoningEffort: 'xhigh' }], serviceTiers: [{ id: 'priority', name: 'Fast', description: 'Faster responses' }] }], nextCursor: null };
+    f.respond('model/list', modelPage);
+    await expect(listed).resolves.toEqual([{ id: 'gpt-test', name: 'GPT Test', provider: 'openai', efforts: ['high'] }, { id: 'gpt-next', name: 'GPT Next', provider: 'openai', efforts: ['xhigh'], serviceTiers: [{ id: 'priority', name: 'Fast', description: 'Faster responses' }] }]);
 
     const renamed = f.connection.renameConversation('Renamed');
     await settle();
     f.respond('thread/name/set', {});
+    f.incoming({ method: 'thread/name/updated', params: { threadId: 'thread-a', threadName: 'Renamed' } });
     await expect(renamed).resolves.toBe(true);
-    const changed = f.connection.setModel({ model: 'gpt-next', effort: 'xhigh' });
+    await expect(f.connection.setModel({ model: 'gpt-next', effort: 'xhigh' })).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'model-pending', pending: { model: 'gpt-next', effort: 'xhigh' } });
+    const tierChanged = f.connection.setServiceTier?.('priority');
     await settle();
-    f.respond('thread/settings/update', {});
-    await expect(changed).resolves.toBe(true);
+    f.respond('model/list', modelPage);
+    await expect(tierChanged).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'service-tier-pending', pending: 'priority' });
+    const delivered = f.connection.deliver('next', { clientUserMessageId: 'managed-prompt-a' });
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ model: 'gpt-next', effort: 'xhigh', serviceTier: 'priority', clientUserMessageId: 'managed-prompt-a' });
+    f.respond('turn/start', { turn: { id: 'turn-model', status: 'inProgress', items: [] } });
+    await expect(delivered).resolves.toBe('started');
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-model', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'thread/settings/updated', params: { threadId: 'thread-a', threadSettings: { model: 'gpt-next', effort: 'xhigh', serviceTier: 'priority' } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-model', status: 'completed', items: [] } } });
+    expect(f.events).toContainEqual({ type: 'model', current: { model: 'gpt-next', effort: 'xhigh' } });
+    expect(f.events).toContainEqual({ type: 'model-pending' });
+    expect(f.events).toContainEqual({ type: 'service-tier', current: 'priority' });
+    expect(f.events).toContainEqual({ type: 'service-tier-pending' });
     const compacted = f.connection.compact({});
     await settle();
     f.respond('thread/compact/start', {});
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-unrelated', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-unrelated', status: 'completed', items: [] } } });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-compact', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'item/completed', params: { threadId: 'thread-a', turnId: 'turn-compact', item: { id: 'compact-a', type: 'contextCompaction' } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-compact', status: 'completed', items: [] } } });
     await expect(compacted).resolves.toBeUndefined();
+  });
+
+  it('forks only through the latest settled boundary and selects the exact new thread', async () => {
+    const turns = [{ id: 'turn-boundary', status: 'completed', items: [{ id: 'answer-boundary', type: 'agentMessage', text: 'done', phase: 'final_answer' }] }];
+    const f = fixture({ schema: { threadFork: true } });
+    await startFresh(f, threadResult('thread-a', { type: 'idle' }, turns));
+
+    const forked = f.connection.forkConversation?.();
+    await settle();
+    expect(f.request('thread/fork').params).toEqual({ threadId: 'thread-a', lastTurnId: 'turn-boundary' });
+    f.respond('thread/fork', threadResult('thread-b', { type: 'idle' }, turns));
+    await settle();
+    expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-b' });
+    f.respond('thread/resume', threadResult('thread-b', { type: 'idle' }, turns));
+    await expect(forked).resolves.toBe(true);
+    expect(f.events).toContainEqual({ type: 'conversation', id: 'thread-b', name: 'Native thread' });
+  });
+
+  it('refuses native fork without a settled boundary', async () => {
+    const f = fixture({ schema: { threadFork: true } });
+    await startFresh(f);
+
+    await expect(f.connection.forkConversation?.()).resolves.toBe(false);
+    expect(f.sent.some(message => message.method === 'thread/fork')).toBe(false);
   });
 
   it('maps bounded history without claiming unknown items or duplicate active turns', () => {

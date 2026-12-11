@@ -132,8 +132,8 @@ describe('OMX launch catalog projection', () => {
     expect(JSON.stringify(manifest)).not.toContain('codex-secret');
   });
 
-  // treat model grammar proof independently from unproven native security controls
-  it('prepares a model and effort from OMX capabilities while security remains unsupported', async () => {
+  // keep model discovery independent from the explicit unsandboxed v1 default
+  it('prepares a model and effort with the explicit unsandboxed OMX v1 default', async () => {
     const probe = vi.fn(async () => validProbe({
       pages: [{ data: [
         nativeModel('openai/default', ['high'], 'high', true),
@@ -151,14 +151,21 @@ describe('OMX launch catalog projection', () => {
       optionsRevision: manifest.optionsRevision
     }, context);
 
-    expect(manifest.security).toMatchObject({ status: 'unsupported', controls: [], defaults: {} });
+    expect(manifest.security).toMatchObject({ status: 'partial', defaults: { filesystem: 'danger-full-access' } });
     expect(prepared).toEqual({
       kind: 'omx',
       model: { model: 'openai/next', effort: 'xhigh' },
-      security: {},
+      security: { filesystem: 'danger-full-access' },
       optionsRevision: manifest.optionsRevision
     });
     expect(probe).toHaveBeenCalledOnce();
+  });
+
+  // unsupported sandbox choices fail before a native launch can be prepared
+  it.each([{ filesystem: 'read-only' }, { filesystem: 'workspace-write' }, { sandbox: 'on' }])('refuses unsupported OMX v1 restrictions: %j', async security => {
+    const service = new LaunchOptionsService({ omx: omxConfig() }, { omxProbe: async () => validProbe() });
+    await expect(service.prepare('omx', { kind: 'omx', security }, { cwd: '/repo' }))
+      .rejects.toMatchObject({ code: 'launch_option_unsupported' });
   });
 
   // preserve the configured model and saved effort for an untouched launch choice
@@ -182,7 +189,7 @@ describe('OMX launch catalog projection', () => {
 
     expect(manifest.modelPolicy.catalogStatus).toBe('ready');
     expect(prepared.model).toEqual({ model: 'openai/default', effort: 'xhigh' });
-    expect(prepared.security).toEqual({});
+    expect(prepared.security).toEqual({ filesystem: 'danger-full-access' });
     const repeatedPreparation = vi.spyOn(service, 'prepare');
     await expect(service.revalidate(prepared, context)).resolves.toBeUndefined();
     expect(repeatedPreparation).not.toHaveBeenCalled();

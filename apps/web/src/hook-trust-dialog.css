@@ -1,0 +1,27 @@
+/* keep native hook review above every launch flyout */
+body > .split-confirmation-overlay:has(.hook-trust-dialog) { position: fixed; z-index: calc(var(--layer-dialog) + 4); }
+.split-confirmation-card:has(.hook-trust-dialog) { width: min(46rem, 100%); }
+.hook-trust-dialog { display: grid; min-width: 0; gap: .65rem; }
+.hook-trust-status, .hook-trust-summary { margin: 0; color: var(--subtext-0); font: 650 .7rem/1.5 var(--font-mono); }
+.hook-trust-error { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem; color: var(--red); }
+.hook-trust-error p { margin: 0; }
+.hook-trust-error button { min-height: 2.2rem; }
+.hook-trust-list { display: grid; max-height: min(24rem, 48dvh); gap: .45rem; overflow: auto; }
+.hook-trust-row { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: .6rem; padding: .65rem; border: 1px solid var(--surface-2); border-radius: var(--control-radius); background: color-mix(in srgb, var(--surface-0) 45%, transparent); cursor: pointer; }
+.hook-trust-row:hover { border-color: var(--lavender); }
+.hook-trust-row:has(input:disabled) { opacity: .7; cursor: wait; }
+.hook-trust-row-disabled { opacity: .7; cursor: default; }
+.hook-trust-row-disabled:hover { border-color: var(--surface-2); }
+.hook-trust-row > input { margin-top: .15rem; }
+.hook-trust-row-spacer { width: .85rem; }
+.hook-trust-row-copy { display: grid; min-width: 0; gap: .25rem; }
+.hook-trust-row-heading { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .45rem; color: var(--text); font: 750 .72rem var(--font-mono); }
+.hook-trust-row-heading > span { color: var(--yellow); text-transform: capitalize; }
+.hook-trust-row-copy small { color: var(--subtext-0); font: 650 .63rem/1.4 var(--font-mono); overflow-wrap: anywhere; }
+.hook-trust-row-copy code, .hook-trust-row-copy pre { margin: 0; color: var(--lavender); font: 600 .63rem/1.4 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.hook-trust-row-copy pre { max-height: 7rem; overflow: auto; padding: .45rem; border-radius: calc(var(--control-radius) - .1rem); background: var(--crust); color: var(--subtext-1); }
+
+@media (max-width: 480px) {
+  .split-confirmation-card:has(.hook-trust-dialog) { align-self: stretch; }
+  .hook-trust-list { max-height: none; }
+}

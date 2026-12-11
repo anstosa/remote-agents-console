@@ -1,16 +1,18 @@
 // croner reads the process zone dynamically; pin it so the due-instant math is deterministic anywhere.
 process.env.TZ = 'America/Los_Angeles';
 
-import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
+import { MaintenanceGate, type MaintenanceCloseProof, type MaintenanceQueueEntry } from '../src/maintenance/gate.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
-import { QueuedPromptService } from '../src/prompts/queue.js';
+import { QueuedPromptService, promptScope } from '../src/prompts/queue.js';
 import type { PushMessage } from '../src/notifications.js';
 import type { Schedule, ScheduleLastRun, ScheduleTarget } from '../src/schedule/types.js';
 import type { Agent } from '../src/domain/models.js';
+import { StructuredAgents, type StructuredRecord } from '../src/transports/structured-agents.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { testSocket } from './helpers/discovery-stubs.js';
 import { appearingDiscovery, launchFake, recordingTmux, zeroPollDelay } from './helpers/run.js';
@@ -78,6 +80,22 @@ async function seedRunning(lastRun: Partial<ScheduleLastRun> = {}): Promise<{ no
 
 const mutate = { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: '__Host-rac=x', 'x-csrf-token': 'csrf' };
 const runNow = (noteId: string) => ({ method: 'POST' as const, url: `/api/worktrees/wt-main/notes/${noteId}/schedule/run`, headers: mutate });
+
+// create one isolated drain with a frozen queue for reconciliation tests
+async function drainingMaintenance(entries: readonly MaintenanceQueueEntry[] = []) {
+  const root = await mkdtemp(join(tmpdir(), 'rac-schedule-drain-'));
+  dirs.push(root);
+  const gate = await MaintenanceGate.load(join(root, 'gate.json'));
+  const controller = 'schedule-drain-controller';
+  const drain = await gate.beginDrain(controller);
+  // fail the fixture before attempting any schedule effect
+  if (!drain.ok) throw new Error(drain.reason);
+  const frozen = await gate.freezeQueue(drain.epoch, controller, () => entries);
+  // fixture-only evidence permits observing the maintenance close boundary
+  if (!frozen.ok) throw new Error(frozen.reason);
+  const proof = (): MaintenanceCloseProof => ({ settledProofDigest: 'a'.repeat(64), holderProofDigest: 'b'.repeat(64) });
+  return { root, gate, closeGate: () => gate.close(drain.epoch, controller, proof) };
+}
 
 describe('scheduler tick fires Schedules unattended', () => {
   it('launches fresh at the due instant, records running, pushes nothing, and does not re-fire', async () => {
@@ -183,17 +201,142 @@ describe('scheduler tick fires Schedules unattended', () => {
     } finally { await server.close(); }
   });
 
-  it('closes the pane, records needs-input and notifies when a managed Run ends on a question', async () => {
+  // refusal and failure retain ownership until one exact close and terminal write succeed
+  it('settles a finished pane during drain only after Close succeeds and the note is durable', async () => {
+    const { root, gate, closeGate } = await drainingMaintenance();
+    const { notes, queued, noteId } = await seedRunning({ sawWorking: true });
+    const structuredAgents = new StructuredAgents({} as never, { file: join(root, 'agents.json'), maintenance: gate });
+    const tmux = recordingTmux();
+    const close = vi.spyOn(tmux, 'close').mockResolvedValueOnce(false).mockRejectedValueOnce(new Error('pane close failed'));
+    const record = notes.recordLastRun.bind(notes);
+    let releaseWrite!: () => void;
+    let markWriteEntered!: () => void;
+    const writePending = new Promise<void>(resolve => { releaseWrite = resolve; });
+    const writeEntered = new Promise<'writing'>(resolve => { markWriteEntered = () => resolve('writing'); });
+    // let the real note service publish only after checking the live gate
+    const write = vi.spyOn(notes, 'recordLastRun').mockImplementation(async (...args) => {
+      markWriteEntered();
+      await writePending;
+      return await record(...args);
+    });
+    const discovery = staticDiscovery({ ...codexPane, attention: 'finished' });
+    const { messages, push } = pushRecorder();
+    const server = await tickApp({ notes, queuedPrompts: queued, tmux, discovery, push, structuredAgents, maintenance: gate });
+    let finishing: Promise<'finished'> | undefined;
+    try {
+      // detect unexpected terminalization without waiting on the intentionally blocked write
+      for (const attempt of [1, 2]) {
+        finishing = server.scheduler.tick(tickNow).then(() => 'finished' as const);
+        expect(await Promise.race([writeEntered, finishing])).toBe('finished');
+        expect(close).toHaveBeenCalledTimes(attempt);
+        expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: 'agent-1' });
+        expect(write).not.toHaveBeenCalled();
+        expect(messages).toEqual([]);
+      }
+
+      finishing = server.scheduler.tick(tickNow).then(() => 'finished' as const);
+      expect(await Promise.race([writeEntered, finishing])).toBe('writing');
+      expect(tmux.closed).toEqual(['%1']);
+      expect(gate.snapshot()).toMatchObject({ activeAdmissions: 0, activeSettlements: 1 });
+      await expect(closeGate()).resolves.toEqual({ ok: false, reason: 'maintenance_leases_active' });
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: 'agent-1' });
+      releaseWrite();
+      await finishing;
+
+      expect(gate.snapshot().activeSettlements).toBe(0);
+      await expect(closeGate()).resolves.toMatchObject({ ok: true });
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toEqual({ at: dueInstant, status: 'completed' });
+      expect(write).toHaveBeenCalledOnce();
+      expect(close).toHaveBeenCalledTimes(3);
+    } finally {
+      releaseWrite();
+      await finishing;
+      await server.close();
+    }
+  });
+
+  // the structured owner must accept only its scheduler's settlement exception
+  it('reconciles an exited structured run during drain without admitting an ordinary Close', async () => {
+    const { notes, queued, noteId } = await seedRunning();
+    const scope = promptScope('agent-1');
+    const pending = await queued.enqueue(scope, 'unsent managed-run follow-up', [], { home: worktree.path });
+    const { root, gate } = await drainingMaintenance([{ scope, promptId: pending!.id }]);
+    const file = join(root, 'agents.json');
+    const record: StructuredRecord = {
+      id: 'agent-1', kind: 'codex', home: worktree.path, placeId: worktree.id, sandboxed: false,
+      lifecycle: 'exited', origin: 'operator', launchedAt: Date.now()
+    };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const structuredAgents = new StructuredAgents({} as never, { file, maintenance: gate });
+    const { messages, push } = pushRecorder();
+    const discovery = staticDiscovery({ ...codexPane, id: 'other-agent', attention: 'finished' });
+    const tmux = recordingTmux();
+    const server = await tickApp({ notes, queuedPrompts: queued, tmux, discovery, push, structuredAgents, maintenance: gate });
+    try {
+      expect(await structuredAgents.close(record.id)).toBe(false);
+      expect(await structuredAgents.turns.closeScheduledRun(record.id)).toBe(false);
+      expect(await structuredAgents.has(record.id)).toBe(true);
+      await server.scheduler.tick(tickNow);
+      expect(await structuredAgents.has(record.id)).toBe(false);
+      expect(await lastRunOf(notes, noteId)).toEqual({ at: dueInstant, status: 'failed', detail: 'the agent exited before the run finished' });
+      expect(await queued.list(scope)).toEqual([]);
+      expect(await notes.list('proj')).toContainEqual(expect.objectContaining({ text: expect.stringContaining('unsent managed-run follow-up') }));
+      expect(tmux.closed).toEqual([]);
+      expect(messages).toHaveLength(1);
+      await server.scheduler.tick(tickNow);
+      expect(messages).toHaveLength(1);
+    } finally { await server.close(); }
+  });
+
+  // a closed epoch freezes both progress writes and holder mutations
+  it('leaves an active schedule untouched while maintenance is closed', async () => {
+    const { root, gate, closeGate } = await drainingMaintenance();
+    const { notes, queued, noteId } = await seedRunning();
+    const structuredAgents = new StructuredAgents({} as never, { file: join(root, 'agents.json'), maintenance: gate });
+    const discovery = staticDiscovery({ ...codexPane, attention: 'working', title: '⠋ Working' });
+    const tmux = recordingTmux();
+    const server = await tickApp({ notes, queuedPrompts: queued, tmux, discovery, structuredAgents, maintenance: gate });
+    try {
+      await expect(closeGate()).resolves.toMatchObject({ ok: true });
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: 'agent-1', sawWorking: false });
+      expect(tmux.closed).toEqual([]);
+    } finally { await server.close(); }
+  });
+
+  it('keeps the exact pane through a question, notifies once, and closes only after an explicit answer resumes and finishes', async () => {
     const { messages, push } = pushRecorder();
     const { notes, queued, noteId } = await seedRunning({ sawWorking: true });
     const tmux = recordingTmux();
-    const server = await tickApp({ notes, queued, tmux, launch: launchFake(), discovery: staticDiscovery({ ...codexPane, attention: 'question' }), push });
+    let observed: Agent = { ...codexPane, attention: 'question' };
+    const base = staticDiscovery(observed);
+    const discovery = { ...base, target: async (id: string) => (id === observed.id ? { agent: observed, socket: testSocket } : undefined) };
+    const server = await tickApp({ notes, queued, tmux, launch: launchFake(), discovery, push });
     try {
       await server.scheduler.tick(tickNow);
-      expect(await lastRunOf(notes, noteId)).toMatchObject({ at: dueInstant, status: 'needs-input', detail: 'the run ended asking a question' });
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ at: dueInstant, status: 'needs-input', detail: 'the run is waiting for an answer', agentId: 'agent-1' });
+      expect(tmux.closed).toEqual([]);
+      expect(messages).toEqual([{ kind: 'schedule', title: 'Scheduled run needs input in Proj', body: 'Weekly report · the run is waiting for an answer', tag: `schedule-${noteId}`, url: '/#agent=agent-1' }]);
+
+      // repeated ticks preserve the unanswered question without duplicate notifications
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'needs-input', agentId: 'agent-1' });
+      expect(messages).toHaveLength(1);
+      expect(tmux.closed).toEqual([]);
+      expect((await server.inject(runNow(noteId))).statusCode).toBe(409);
+
+      // an explicit operator answer makes the exact holder work again
+      observed = { ...observed, attention: 'working', title: '⠋ Working' };
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: 'agent-1', sawWorking: true });
+      expect(tmux.closed).toEqual([]);
+
+      observed = { ...observed, attention: 'finished', title: 'Ready' };
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'completed' });
       expect(tmux.closed).toEqual(['%1']);
-      // the pane is closed, so the notification falls back to the Worktree deep-link
-      expect(messages).toEqual([{ kind: 'schedule', title: 'Scheduled run needs input in Proj', body: 'Weekly report · the run ended asking a question', tag: `schedule-${noteId}`, url: '/#worktree=wt-main', worktreeId: 'wt-main' }]);
+      expect(messages).toHaveLength(1);
     } finally { await server.close(); }
   });
 

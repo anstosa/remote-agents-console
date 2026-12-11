@@ -468,4 +468,207 @@ describe('Google Calendar managed lifecycle', () => {
     await expect(lifecycle.pending()).resolves.toEqual([]);
     await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
+
+  // preserve first-question aggregation across sequential dialogs and collector restart
+  it.each(['codex', 'omx'] as const)('captures one exact %s native lifecycle across sequential questions', async kind => {
+    const directory = await tempDir(`rac-calendar-${kind}-structured-`);
+    const file = join(directory, 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const options = {
+      file,
+      sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); } },
+      labels: async () => ({ worktree: 'Cora', project: 'RAC', agent: kind.toUpperCase() })
+    };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    const identity = {
+      activityId: `${kind}-activity`, agentId: `${kind}-agent`, kind, processProofId: 'proof_0123456789abcdef01234567',
+      holderPid: 42, holderStartTime: '123456', processGeneration: 7, conversationId: `${kind}-thread`, turnId: `${kind}-turn`
+    };
+    await lifecycle.admit({ id: identity.activityId, agentId: identity.agentId, kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    const started = { ...identity, type: 'started' as const, at: '2026-10-23T17:00:01.000Z' };
+    const opened = { ...identity, type: 'question-opened' as const, requestId: 17, itemId: `${kind}-item`, at: '2026-10-23T17:00:02.000Z' };
+    await lifecycle.observeStructured(started);
+    await lifecycle.observeStructured(started);
+    await lifecycle.observeStructured(opened);
+    await lifecycle.observeStructured(opened);
+    const stored = JSON.parse(await readFile(file, 'utf8'));
+    expect(stored).toMatchObject({ version: 2, records: [{ transport: 'structured', id: identity.activityId, agentId: identity.agentId, kind, processProofId: identity.processProofId, holderPid: identity.holderPid, holderStartTime: identity.holderStartTime, processGeneration: identity.processGeneration, conversationId: identity.conversationId, turnId: identity.turnId, requestId: 17, itemId: `${kind}-item` }] });
+    expect(JSON.stringify(stored)).not.toMatch(/prompt|answer|socket|pane|path|credential|account/iu);
+
+    const restarted = new GoogleCalendarLifecycle(options);
+    const resolved = { ...identity, type: 'question-resolved' as const, requestId: 17, itemId: `${kind}-item`, at: '2026-10-23T17:00:03.000Z' };
+    const settled = { ...identity, type: 'settled' as const, outcome: 'done' as const, at: '2026-10-23T17:00:04.000Z' };
+    await restarted.observeStructured(started);
+    await restarted.observeStructured(resolved);
+    await restarted.observeStructured(resolved);
+    const laterOpened = { ...opened, requestId: 18, itemId: `${kind}-later-item`, at: '2026-10-23T17:00:03.250Z' };
+    const laterResolved = { ...laterOpened, type: 'question-resolved' as const, at: '2026-10-23T17:00:03.500Z' };
+    await restarted.observeStructured(laterOpened);
+    await restarted.observeStructured(laterOpened);
+    await restarted.observeStructured(laterResolved);
+    await restarted.observeStructured(laterResolved);
+    await restarted.observeStructured(settled);
+    await restarted.observeStructured(settled);
+    expect(signals).toEqual([
+      { id: identity.activityId, type: 'sent', at: started.at },
+      { id: identity.activityId, type: 'started', at: started.at, labels: { worktree: 'Cora', project: 'RAC', agent: kind === 'codex' ? 'Codex' : 'OMX' } },
+      { id: identity.activityId, type: 'question', at: opened.at },
+      { id: identity.activityId, type: 'finished', at: settled.at }
+    ]);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 2, records: [] });
+  });
+
+  // later-question aggregation never relaxes unresolved-question or turn identity checks
+  it.each(['unopened-resolution', 'overlapping-question', 'foreign-resolution', 'changed-turn'] as const)('rejects %s while aggregating native questions', async invalid => {
+    const file = join(await tempDir('rac-calendar-question-invalid-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const lifecycle = new GoogleCalendarLifecycle({
+      file,
+      sink: { admit: async () => true, signal: async signal => { signals.push(signal); } },
+      labels: async () => ({ worktree: 'Cora', agent: 'Codex' })
+    });
+    const identity = { activityId: 'activity', agentId: 'agent', kind: 'codex' as const,
+      processProofId: 'proof_0123456789abcdef01234567', holderPid: 42, holderStartTime: '123456',
+      processGeneration: 7, conversationId: 'thread', turnId: 'turn' };
+    const opened = { ...identity, type: 'question-opened' as const, requestId: 17, itemId: 'item', at: '2026-10-23T17:00:02.000Z' };
+    const resolved = { ...opened, type: 'question-resolved' as const, at: '2026-10-23T17:00:03.000Z' };
+    await lifecycle.admit({ id: identity.activityId, agentId: identity.agentId, kind: identity.kind,
+      submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await lifecycle.observeStructured({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' });
+    // an unopened resolution must not create a question phase
+    if (invalid === 'unopened-resolution') await lifecycle.observeStructured(resolved);
+    else {
+      await lifecycle.observeStructured(opened);
+      // the original question must resolve before any distinct question can open
+      if (invalid === 'overlapping-question') await lifecycle.observeStructured({ ...opened, requestId: 18, itemId: 'foreign' });
+      // a foreign resolution cannot complete the unresolved first question
+      else if (invalid === 'foreign-resolution') await lifecycle.observeStructured({ ...resolved, requestId: 18, itemId: 'foreign' });
+      else {
+        await lifecycle.observeStructured(resolved);
+        await lifecycle.observeStructured({ ...resolved, turnId: 'foreign-turn', requestId: 18, itemId: 'later' });
+      }
+    }
+    // invalid evidence emits only rejection rather than a synthetic completion
+    expect(signals.filter(signal => signal.type === 'invalid')).toEqual([
+      { id: identity.activityId, type: 'invalid', reason: 'missing_lifecycle_evidence' }
+    ]);
+    expect(signals.some(signal => signal.type === 'finished')).toBe(false);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 2, records: [] });
+  });
+
+  // reject missing or changed native authority without inventing a start or completion
+  it('invalidates reordered and identity-changing structured events', async () => {
+    const file = join(await tempDir('rac-calendar-structured-invalid-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const lifecycle = new GoogleCalendarLifecycle({
+      file,
+      sink: { admit: async () => true, signal: async signal => { signals.push(signal); } },
+      labels: async () => ({ worktree: 'Cora', project: 'RAC', agent: 'Codex' })
+    });
+    const base = { agentId: 'agent', kind: 'codex' as const, processProofId: 'proof_0123456789abcdef01234567', holderPid: 42, holderStartTime: '123456', processGeneration: 7, conversationId: 'thread', turnId: 'turn' };
+    await lifecycle.admit({ id: 'terminal-first', agentId: base.agentId, kind: base.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await lifecycle.observeStructured({ ...base, activityId: 'terminal-first', type: 'settled', outcome: 'failed', at: '2026-10-23T17:00:01.000Z' });
+    await lifecycle.admit({ id: 'changed-turn', agentId: base.agentId, kind: base.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await lifecycle.observeStructured({ ...base, activityId: 'changed-turn', type: 'started', at: '2026-10-23T17:00:01.000Z' });
+    await lifecycle.observeStructured({ ...base, activityId: 'changed-turn', turnId: 'replacement', type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' });
+    expect(signals).toEqual([
+      { id: 'terminal-first', type: 'invalid', reason: 'missing_lifecycle_evidence' },
+      { id: 'changed-turn', type: 'sent', at: '2026-10-23T17:00:01.000Z' },
+      { id: 'changed-turn', type: 'started', at: '2026-10-23T17:00:01.000Z', labels: { worktree: 'Cora', project: 'RAC', agent: 'Codex' } },
+      { id: 'changed-turn', type: 'invalid', reason: 'missing_lifecycle_evidence' }
+    ]);
+  });
+
+  // fail only the unresolved native activity when delivery loses its exact holder correlation
+  it('invalidates an unresolved structured latch without synthesizing lifecycle phases', async () => {
+    const file = join(await tempDir('rac-calendar-structured-missing-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink: { admit: async () => true, signal: async signal => { signals.push(signal); } }, labels: async () => ({ worktree: 'Cora', agent: 'Codex' }) });
+    await lifecycle.admit({ id: 'unresolved', agentId: 'agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await lifecycle.invalid('unresolved', 'missing_lifecycle_evidence');
+    expect(signals).toEqual([{ id: 'unresolved', type: 'invalid', reason: 'missing_lifecycle_evidence' }]);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 2, records: [] });
+  });
+
+  // retain one structured activity when an undispatched queue changes native kind and owner
+  it('hands an undispatched structured capture from Codex to OMX', async () => {
+    const file = join(await tempDir('rac-calendar-structured-handover-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const lifecycle = new GoogleCalendarLifecycle({
+      file,
+      sink: { admit: async () => true, signal: async signal => { signals.push(signal); } },
+      labels: async agentId => ({ worktree: agentId === 'new-agent' ? 'New' : 'Old', project: 'RAC', agent: 'native' })
+    });
+    await lifecycle.admit({ id: 'handover', agentId: 'old-agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await lifecycle.handOver('old-agent', 'new-agent');
+    const identity = { activityId: 'handover', agentId: 'new-agent', kind: 'omx' as const, processProofId: 'proof_0123456789abcdef01234567', holderPid: 42, holderStartTime: '123456', processGeneration: 7, conversationId: 'thread', turnId: 'turn' };
+    await lifecycle.observeStructured({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' });
+    await lifecycle.observeStructured({ ...identity, type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' });
+    expect(signals).toEqual([
+      { id: 'handover', type: 'sent', at: '2026-10-23T17:00:01.000Z' },
+      { id: 'handover', type: 'started', at: '2026-10-23T17:00:01.000Z', labels: { worktree: 'New', project: 'RAC', agent: 'OMX' } },
+      { id: 'handover', type: 'finished', at: '2026-10-23T17:00:02.000Z' }
+    ]);
+  });
+
+  // migrate strict legacy records only through the atomic v2 writer
+  it('migrates golden v1 pending and terminal rows without phase or idempotency loss', async () => {
+    const directory = await tempDir('rac-calendar-v1-golden-');
+    const file = join(directory, 'lifecycle.json');
+    const common = { kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true };
+    const dispatched = {
+      ...common, agentId: 'agent', promptFingerprint: 'a'.repeat(64), transportFingerprint: 'b'.repeat(64), processGeneration: 'c'.repeat(64),
+      baseline: { rollout: '/private/rollout.jsonl', ordinal: 1 }, source: 'codex-rollout', parserVersion: 1, socketPath: '/tmp/socket', paneId: '%1', sentAt: '2026-10-23T17:00:01.000Z',
+      receiptObserved: true, receiptSignalled: true, startSignalled: true, receiptOrdinal: 2, startOrdinal: 3, turnId: 'turn', startedAt: '2026-10-23T17:00:02.000Z'
+    };
+    const pending = { ...dispatched, id: 'pending' };
+    const terminal = { ...dispatched, id: 'terminal', terminal: true, terminalOrdinal: 4, finishedAt: '2026-10-23T17:00:03.000Z' };
+    const queued = { ...common, id: 'queued', agentId: 'old-agent' };
+    await writeFile(file, `${JSON.stringify({ version: 1, records: [pending, terminal, queued] })}\n`, { mode: 0o600 });
+    const signals: CalendarSignal[] = [];
+    const options = { file, sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); } }, labels: async () => common.labels };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    await expect(lifecycle.pending()).resolves.toEqual([{ id: 'pending', agentId: 'agent', kind: 'codex' }]);
+    expect(JSON.parse(await readFile(file, 'utf8')).version).toBe(1);
+    await lifecycle.handOver('old-agent', 'new-agent');
+    const migrated = JSON.parse(await readFile(file, 'utf8'));
+    expect(migrated).toEqual({ version: 2, records: [{ transport: 'tmux', ...pending }, { transport: 'tmux', ...terminal }, { transport: 'tmux', ...queued, agentId: 'new-agent' }] });
+
+    const restarted = new GoogleCalendarLifecycle(options);
+    await restarted.observe('pending', { version: 1, compatible: () => true, inspect: async () => ({ state: 'pending', source: 'codex-rollout', parserVersion: 1, receiptOrdinal: 2, startOrdinal: 3, turnId: 'turn', startedAt: '2026-10-23T17:00:02.000Z' }) });
+    expect(signals).toEqual([]);
+    await expect(restarted.pending()).resolves.toEqual([{ id: 'pending', agentId: 'agent', kind: 'codex' }]);
+  });
+
+  // retain the original v1 bytes when the first conversion write fails
+  it('leaves v1 authoritative after an injected migration write failure', async () => {
+    const directory = await tempDir('rac-calendar-v1-failure-');
+    const file = join(directory, 'lifecycle.json');
+    const original = `${JSON.stringify({ version: 1, records: [{ id: 'queued', agentId: 'old-agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true }] })}\n`;
+    await writeFile(file, original, { mode: 0o600 });
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink: { admit: async () => true, signal: async () => undefined }, labels: async () => ({ worktree: 'Cora', agent: 'Codex' }) });
+    await lifecycle.pending();
+    await chmod(directory, 0o500);
+    try { await lifecycle.handOver('old-agent', 'new-agent'); }
+    finally { await chmod(directory, 0o700); }
+    expect(await readFile(file, 'utf8')).toBe(original);
+    await lifecycle.handOver('old-agent', 'new-agent');
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual({ version: 2, records: [{ transport: 'tmux', id: 'queued', agentId: 'new-agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true }] });
+  });
+
+  // reject malformed v2 discriminants before any provider or evidence work
+  it.each([
+    { version: 2, records: [{ transport: 'structured', id: 'hybrid', agentId: 'agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true, paneId: '%1' }] },
+    { version: 2, records: [{ transport: 'structured', id: 'partial', agentId: 'agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true, sentAt: '2026-10-23T17:00:01.000Z', startedAt: '2026-10-23T17:00:01.000Z', receiptObserved: true, conversationId: 'thread', turnId: 'turn' }] },
+    { version: 2, records: [{ transport: 'tmux', id: 'hybrid', agentId: 'agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', labels: { worktree: 'Cora', agent: 'Codex' }, admitted: true, processProofId: 'proof_0123456789abcdef01234567' }] },
+    { version: 3, records: [] }
+  ])('rejects malformed v2 lifecycle document %#', async document => {
+    const file = join(await tempDir('rac-calendar-v2-invalid-'), 'lifecycle.json');
+    await writeFile(file, JSON.stringify(document), { mode: 0o600 });
+    const sink = { admit: vi.fn(async () => true), signal: vi.fn(async () => undefined) };
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink, labels: async () => ({ worktree: 'Cora', agent: 'Codex' }) });
+    await expect(lifecycle.pending()).resolves.toEqual([]);
+    expect(sink.admit).not.toHaveBeenCalled();
+    expect(sink.signal).not.toHaveBeenCalled();
+  });
 });

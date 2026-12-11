@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ResetBoundaryStore } from './reset-boundaries.js';
@@ -211,6 +211,22 @@ export class QueuedPromptService {
   async scopes(): Promise<string[]> {
     await this.mutation;
     return Object.keys(await this.read());
+  }
+
+  // read the serialized queue identity set and a content-free exact byte digest
+  async maintenanceInventory(): Promise<{ entries: { scope: string; promptId: string }[]; digest: string }> {
+    await this.mutation;
+    const stored = await this.read();
+    const hash = createHash('sha256').update('rac-maintenance-queue-content-v1\0');
+    const entries: { scope: string; promptId: string }[] = [];
+    // retain queue order and all original prompt bytes without exporting their contents
+    for (const scope of Object.keys(stored).sort()) {
+      for (const prompt of stored[scope]!) {
+        entries.push({ scope, promptId: prompt.id });
+        hash.update(JSON.stringify([scope, prompt])).update('\0');
+      }
+    }
+    return { entries, digest: hash.digest('hex') };
   }
 
   // the first queued prompt that may go out now: the head, unless `admits` holds some back

@@ -9,7 +9,7 @@ import { readBounded, writePrivate } from '../settings/files.js';
 import { run, tmuxBinary } from '../tmux/command.js';
 import type { CalendarCaptureSink, CalendarLabels } from './contracts.js';
 
-type PromptLifecycleAdmission = { id: string; agentId: string; kind: string; submittedAt: string };
+type PromptLifecycleAdmission = { id: string; agentId: string; kind: string; submittedAt: string; transport?: 'tmux' | 'structured' };
 type PromptLifecycleIntent = PromptLifecycleAdmission & {
   prompt: string;
   baseline?: CompletionBaseline;
@@ -20,10 +20,30 @@ type PromptLifecycleIntent = PromptLifecycleAdmission & {
   sentAt: string;
 };
 
+type StructuredLifecycleIdentity = {
+  activityId: string;
+  agentId: string;
+  kind: 'codex' | 'omx';
+  processProofId: string;
+  holderPid: number;
+  holderStartTime: string;
+  processGeneration: number;
+  conversationId: string;
+  turnId: string;
+  at: string;
+};
+
+export type StructuredCalendarLifecycleEvent = StructuredLifecycleIdentity & (
+  | { type: 'started' }
+  | { type: 'question-opened' | 'question-resolved'; requestId: string | number; itemId: string }
+  | { type: 'settled'; outcome: 'done' | 'cancelled' | 'failed' }
+);
+
 export type PromptCalendarLifecycle = {
   admit(input: PromptLifecycleAdmission): Promise<void>;
   beforeSend(input: PromptLifecycleIntent): Promise<{ arm?: string }>;
   observe(id: string, capability: ManagedPromptLifecycleV1 | undefined): Promise<void>;
+  observeStructured(input: StructuredCalendarLifecycleEvent): Promise<void>;
   pending(): Promise<Array<{ id: string; agentId: string; kind: string }>>;
   handOver(fromAgentId: string, toAgentId: string): Promise<void>;
   missing(id: string): Promise<void>;
@@ -48,25 +68,35 @@ const storedLabel = storedText(160).refine(value => [...value].length <= 80);
 const storedTime = storedText(64).refine(value => Number.isFinite(Date.parse(value)) && Date.parse(value) > 0);
 const storedOrdinal = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER);
 const storedHash = z.string().regex(/^[a-f0-9]{64}$/u);
+const storedProcessProofId = z.string().regex(/^proof_[a-f0-9]{24}$/u);
+const storedProcessStart = z.string().min(1).max(32).regex(/^\d+$/u);
+const storedProtocolId = z.union([storedText(256), storedOrdinal]);
 // accept only the two supported completion checkpoints and closed reset identities
 const storedBaseline = z.union([
   z.object({ rollout: storedText(4096), ordinal: storedOrdinal, resetPane: z.object({ pid: storedOrdinal.positive(), cwd: storedText(4096).optional() }).strict().optional() }).strict(),
   z.object({ cwd: storedText(4096), resetAt: storedOrdinal, ordinal: storedOrdinal }).strict()
 ]);
-// reject content-bearing fields and impossible native/managed evidence combinations on restore
-const storedCorrelation = z.object({
+const storedLabels = z.object({ worktree: storedLabel, project: storedLabel.optional(), agent: storedLabel }).strict();
+const storedCommonCorrelation = {
   id: storedText(256), agentId: storedText(256), kind: storedText(64), submittedAt: storedTime,
-  labels: z.object({ worktree: storedLabel, project: storedLabel.optional(), agent: storedLabel }).strict(),
+  labels: storedLabels,
   admitted: z.boolean(), terminal: z.boolean().optional(),
+  receiptSignalled: z.boolean().optional(), startSignalled: z.boolean().optional(), questionSignalled: z.boolean().optional(), receiptObserved: z.boolean().optional(),
+  sentAt: storedTime.optional(), startedAt: storedTime.optional(), questionAt: storedTime.optional(), finishedAt: storedTime.optional(), missingSince: storedTime.optional(),
+  invalidReason: storedText(256).optional()
+};
+const storedTmuxCorrelationFields = {
+  ...storedCommonCorrelation,
   promptFingerprint: storedHash.optional(), transportFingerprint: storedHash.optional(), processGeneration: storedHash.optional(),
   baseline: storedBaseline.optional(), source: z.enum(['codex-rollout', 'claude-hook']).optional(), parserVersion: z.literal(1).optional(),
-  processId: storedOrdinal.positive().optional(), processStart: z.string().min(1).max(32).regex(/^\d+$/u).optional(),
+  processId: storedOrdinal.positive().optional(), processStart: storedProcessStart.optional(),
   socketPath: storedText(4096).optional(), paneId: z.string().max(32).regex(/^%\d+$/u).optional(),
-  nonce: z.string().regex(/^[A-Za-z0-9_-]{24}$/u).optional(), sentAt: storedTime.optional(),
-  receiptSignalled: z.boolean().optional(), startSignalled: z.boolean().optional(), questionSignalled: z.boolean().optional(), receiptObserved: z.boolean().optional(),
-  startedAt: storedTime.optional(), questionAt: storedTime.optional(), finishedAt: storedTime.optional(), missingSince: storedTime.optional(),
-  invalidReason: storedText(256).optional(), receiptOrdinal: storedOrdinal.optional(), startOrdinal: storedOrdinal.optional(), terminalOrdinal: storedOrdinal.optional(), turnId: storedText(256).optional()
-}).strict().superRefine((row, context) => {
+  nonce: z.string().regex(/^[A-Za-z0-9_-]{24}$/u).optional(),
+  receiptOrdinal: storedOrdinal.optional(), startOrdinal: storedOrdinal.optional(), terminalOrdinal: storedOrdinal.optional(), turnId: storedText(256).optional()
+};
+
+// reject content-bearing fields and impossible pane evidence combinations on restore
+const refineTmuxCorrelation = (row: z.infer<ReturnType<typeof z.object<typeof storedTmuxCorrelationFields>>>, context: z.RefinementCtx): void => {
   // keep rejection diagnostics independent of private persisted values
   const reject = () => context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid_lifecycle_record' });
   const intent = [row.promptFingerprint, row.transportFingerprint, row.processGeneration, row.source, row.parserVersion, row.socketPath, row.paneId];
@@ -90,11 +120,56 @@ const storedCorrelation = z.object({
   }
   // persisted acknowledgements must have the evidence that made them safe to send
   if (row.receiptSignalled && !row.receiptObserved || row.startSignalled && (row.startedAt === undefined || !row.receiptSignalled) || row.questionSignalled && (row.questionAt === undefined || !row.startSignalled) || row.finishedAt !== undefined && row.startedAt === undefined) reject();
+};
+const storedCorrelation = z.object(storedTmuxCorrelationFields).strict().superRefine(refineTmuxCorrelation);
+const storedTmuxCorrelation = z.object({ transport: z.literal('tmux'), ...storedTmuxCorrelationFields }).strict().superRefine(refineTmuxCorrelation);
+const storedStructuredCorrelation = z.object({
+  transport: z.literal('structured'),
+  ...storedCommonCorrelation,
+  kind: z.enum(['codex', 'omx']),
+  processProofId: storedProcessProofId.optional(), holderPid: storedOrdinal.positive().optional(), holderStartTime: storedProcessStart.optional(), processGeneration: storedOrdinal.optional(),
+  conversationId: storedText(256).optional(), turnId: storedText(256).optional(),
+  requestId: storedProtocolId.optional(), itemId: storedText(256).optional(), questionResolvedAt: storedTime.optional(), outcome: z.enum(['done', 'cancelled', 'failed']).optional()
+}).strict().superRefine((row, context) => {
+  // reject partial structured identities without native start evidence
+  const reject = () => context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid_lifecycle_record' });
+  const identity = [row.processProofId, row.holderPid, row.holderStartTime, row.processGeneration, row.conversationId, row.turnId];
+  // admission-only rows contain no invented process or turn identity
+  if (row.sentAt === undefined) {
+    // keep every later phase absent until an exact start arrives
+    if ([...identity, row.startedAt, row.questionAt, row.questionResolvedAt, row.finishedAt, row.requestId, row.itemId, row.outcome].some(value => value !== undefined) || row.receiptObserved || row.receiptSignalled || row.startSignalled || row.questionSignalled) reject();
+    return;
+  }
+  // a started structured record has one complete exact native identity
+  if (identity.some(value => value === undefined) || !row.receiptObserved || row.startedAt === undefined) reject();
+  // question identity and phase must advance together
+  if ((row.requestId === undefined) !== (row.itemId === undefined) || row.questionAt !== undefined && row.requestId === undefined || row.questionResolvedAt !== undefined && (row.questionAt === undefined || row.requestId === undefined)) reject();
+  // terminal evidence always belongs to a started exact turn
+  if ((row.finishedAt === undefined) !== (row.outcome === undefined)) reject();
+  // persisted acknowledgements must retain their exact evidence
+  if (row.receiptSignalled && !row.receiptObserved || row.startSignalled && !row.receiptSignalled || row.questionSignalled && (row.questionAt === undefined || !row.startSignalled) || row.finishedAt !== undefined && row.startedAt === undefined) reject();
 });
-type CorrelationRecord = z.infer<typeof storedCorrelation>;
-// reject duplicate ownership before constructing a map or dropping terminal rows
-const storedLifecycle = z.object({ version: z.literal(1), records: z.array(storedCorrelation).max(10_000) }).strict().refine(document => new Set(document.records.map(record => record.id)).size === document.records.length);
-type LifecycleDocument = z.infer<typeof storedLifecycle>;
+const storedStructuredEventFields = {
+  activityId: storedText(256), agentId: storedText(256), kind: z.enum(['codex', 'omx']), processProofId: storedProcessProofId,
+  holderPid: storedOrdinal.positive(), holderStartTime: storedProcessStart, processGeneration: storedOrdinal,
+  conversationId: storedText(256), turnId: storedText(256), at: storedTime
+};
+const storedStructuredEvent = z.discriminatedUnion('type', [
+  z.object({ ...storedStructuredEventFields, type: z.literal('started') }).strict(),
+  z.object({ ...storedStructuredEventFields, type: z.literal('question-opened'), requestId: storedProtocolId, itemId: storedText(256) }).strict(),
+  z.object({ ...storedStructuredEventFields, type: z.literal('question-resolved'), requestId: storedProtocolId, itemId: storedText(256) }).strict(),
+  z.object({ ...storedStructuredEventFields, type: z.literal('settled'), outcome: z.enum(['done', 'cancelled', 'failed']) }).strict()
+]);
+type LegacyCorrelationRecord = z.infer<typeof storedCorrelation>;
+type TmuxCorrelationRecord = z.infer<typeof storedTmuxCorrelation>;
+type StructuredCorrelationRecord = z.infer<typeof storedStructuredCorrelation>;
+type CorrelationRecord = TmuxCorrelationRecord | StructuredCorrelationRecord;
+// reject duplicate ownership before constructing a map
+const uniqueRecords = (document: { records: Array<{ id: string }> }): boolean => new Set(document.records.map(record => record.id)).size === document.records.length;
+const storedLifecycleV1 = z.object({ version: z.literal(1), records: z.array(storedCorrelation).max(10_000) }).strict().refine(uniqueRecords);
+const storedLifecycleV2 = z.object({ version: z.literal(2), records: z.array(z.union([storedTmuxCorrelation, storedStructuredCorrelation])).max(10_000) }).strict().refine(uniqueRecords);
+const storedLifecycle = z.union([storedLifecycleV1, storedLifecycleV2]);
+type LifecycleDocumentV2 = z.infer<typeof storedLifecycleV2>;
 type ClaudeJournal = {
   activityId?: unknown;
   nonce?: unknown;
@@ -132,30 +207,34 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // snapshot safe labels and provider policy at durable queue admission
   async admit(input: PromptLifecycleAdmission): Promise<void> {
+    const { transport = 'tmux', ...admission } = input;
     let providerAdmitted = false;
     try {
       await this.serialize(async records => {
       // preserve one activity identity while allowing exact pre-start ownership handover
-      const existing = records.get(input.id);
+      const existing = records.get(admission.id);
       if (existing !== undefined) {
         providerAdmitted = existing.admitted;
-        if (existing.promptFingerprint === undefined && !existing.terminal && (existing.agentId !== input.agentId || existing.kind !== input.kind)) {
-          records.set(input.id, { ...existing, agentId: input.agentId, kind: input.kind });
+        // transfer only an undispatched record of the same transport family
+        if (existing.sentAt === undefined && !existing.terminal && existing.transport === transport && (existing.agentId !== admission.agentId || existing.kind !== admission.kind)) {
+          records.set(admission.id, { ...existing, agentId: admission.agentId, kind: admission.kind } as CorrelationRecord);
           await this.persist(records);
         }
         return;
       }
-      const labels = normalizeCalendarLabels(await this.options.labels(input.agentId).catch(() => ({ worktree: 'Scratch', project: 'Scratch', agent: 'Agent' })), input.kind);
-      const admitted = await this.options.sink.admit({ ...input, labels }).catch(() => false);
+      // structured capture is reserved for native Codex-family Agents
+      if (transport === 'structured' && admission.kind !== 'codex' && admission.kind !== 'omx') return;
+      const labels = normalizeCalendarLabels(await this.options.labels(admission.agentId).catch(() => ({ worktree: 'Scratch', project: 'Scratch', agent: 'Agent' })), admission.kind);
+      const admitted = await this.options.sink.admit({ ...admission, labels }).catch(() => false);
       // suppressions never occupy correlation storage
       if (!admitted) return;
       providerAdmitted = true;
-      records.set(input.id, { ...input, labels, admitted: true });
+      records.set(admission.id, { ...admission, transport, labels, admitted: true } as CorrelationRecord);
       await this.persist(records);
       });
     } catch (error) {
       // compensate only a provider capture orphaned by local storage
-      if (providerAdmitted && error instanceof CaptureStoreError) await this.compensate(input.id);
+      if (providerAdmitted && error instanceof CaptureStoreError) await this.compensate(admission.id);
     }
   }
 
@@ -165,7 +244,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       return await this.serialize(async records => {
       const current = records.get(input.id);
       // unsupported adapters and unadmitted activities remain inert
-      if (current === undefined || !current.admitted) return {};
+      if (current === undefined || !current.admitted || current.transport !== 'tmux') return {};
       if (input.kind !== 'claude' && input.baseline === undefined) {
         await this.fail(records, current, 'unsupported_lifecycle_contract');
         return {};
@@ -207,6 +286,8 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       // retry persisted native evidence before touching a possibly truncated source tail
       await this.deliver(records, current);
       if (current.terminal || current.finishedAt !== undefined) return;
+      // structured evidence arrives only through the exact validated callback
+      if (current.transport === 'structured') return;
       if (current.kind === 'claude') {
         await this.observeClaude(records, current);
         return;
@@ -235,7 +316,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       if (evidence.startedAt !== undefined) next.startedAt = evidence.startedAt;
       if (evidence.state === 'finished') { next.terminalOrdinal = evidence.terminalOrdinal; next.finishedAt = evidence.finishedAt; }
       // reject only this activity before malformed evidence can enter the durable document
-      if (!storedCorrelation.safeParse(next).success) {
+      if (!storedTmuxCorrelation.safeParse(next).success) {
         await this.fail(records, current, 'missing_lifecycle_evidence');
         return;
       }
@@ -252,10 +333,106 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
     }).catch(() => undefined);
   }
 
+  // reconcile one exact validated structured lifecycle event
+  async observeStructured(input: StructuredCalendarLifecycleEvent): Promise<void> {
+    const parsed = storedStructuredEvent.safeParse(input);
+    // reject malformed internal callback data without retaining its fields
+    if (!parsed.success) {
+      const candidate = input as unknown;
+      const activityId = typeof candidate === 'object' && candidate !== null && 'activityId' in candidate ? (candidate as { activityId?: unknown }).activityId : undefined;
+      // invalidate only a bounded activity identity recoverable from the malformed callback
+      if (storedText(256).safeParse(activityId).success) await this.invalid(activityId as string, 'missing_lifecycle_evidence');
+      return;
+    }
+    await this.serialize(async records => {
+      const event = parsed.data;
+      const current = records.get(event.activityId);
+      // replay after provider acknowledgement is inert
+      if (current === undefined || !current.admitted || current.terminal) return;
+      // retry a previously persisted failure before accepting new evidence
+      if (current.invalidReason !== undefined) {
+        await this.fail(records, current, current.invalidReason);
+        return;
+      }
+      // never reinterpret transport or agent ownership from lifecycle evidence
+      if (current.transport !== 'structured' || current.agentId !== event.agentId) {
+        await this.fail(records, current, 'missing_lifecycle_evidence');
+        return;
+      }
+      // an eligible pre-dispatch handover may change only the Codex-family kind
+      if (current.kind !== event.kind) {
+        if (event.type === 'started' && current.sentAt === undefined) current.kind = event.kind;
+        else {
+          await this.fail(records, current, 'missing_lifecycle_evidence');
+          return;
+        }
+      }
+      const exactTurn = current.sentAt !== undefined
+        && current.processProofId === event.processProofId
+        && current.holderPid === event.holderPid
+        && current.holderStartTime === event.holderStartTime
+        && current.processGeneration === event.processGeneration
+        && current.conversationId === event.conversationId
+        && current.turnId === event.turnId;
+      // exact replays after terminal evidence only retry provider acknowledgement
+      if (current.finishedAt !== undefined && exactTurn) {
+        const sameTerminal = event.type === 'settled' && current.outcome === event.outcome;
+        const sameQuestion = (event.type === 'question-opened' || event.type === 'question-resolved') && current.requestId === event.requestId && current.itemId === event.itemId;
+        if (event.type === 'started' || sameTerminal || sameQuestion) {
+          await this.deliver(records, current);
+          return;
+        }
+      }
+      // only the exact native start may establish the correlation
+      if (event.type === 'started') {
+        if (current.sentAt === undefined) Object.assign(current, {
+          processProofId: event.processProofId, holderPid: event.holderPid, holderStartTime: event.holderStartTime,
+          processGeneration: event.processGeneration, conversationId: event.conversationId, turnId: event.turnId,
+          sentAt: event.at, receiptObserved: true, startedAt: event.at
+        });
+        else if (!exactTurn) {
+          await this.fail(records, current, 'missing_lifecycle_evidence');
+          return;
+        }
+      } else {
+        // later phases cannot create a synthetic start or replace its identity
+        if (!exactTurn || current.startedAt === undefined || current.finishedAt !== undefined) {
+          await this.fail(records, current, 'missing_lifecycle_evidence');
+          return;
+        }
+        // capture only the first exact question request
+        if (event.type === 'question-opened') {
+          if (current.requestId === undefined) Object.assign(current, { requestId: event.requestId, itemId: event.itemId, questionAt: event.at });
+          else if ((current.requestId !== event.requestId || current.itemId !== event.itemId) && current.questionResolvedAt === undefined) {
+            await this.fail(records, current, 'missing_lifecycle_evidence');
+            return;
+          }
+        }
+        // resolve the first captured request and ignore later pairs after its resolution
+        if (event.type === 'question-resolved' && current.questionResolvedAt === undefined) {
+          if (current.requestId !== event.requestId || current.itemId !== event.itemId || current.questionAt === undefined) {
+            await this.fail(records, current, 'missing_lifecycle_evidence');
+            return;
+          }
+          current.questionResolvedAt ??= event.at;
+        }
+        // settle only the exact started turn
+        if (event.type === 'settled') Object.assign(current, { finishedAt: event.at, outcome: event.outcome });
+      }
+      // validate the complete next record before publication
+      if (!storedStructuredCorrelation.safeParse(current).success) {
+        await this.fail(records, current, 'missing_lifecycle_evidence');
+        return;
+      }
+      await this.persist(records);
+      await this.deliver(records, current);
+    }).catch(() => undefined);
+  }
+
   // list dispatched durable correlations independently of process-local prompt phases
   async pending(): Promise<Array<{ id: string; agentId: string; kind: string }>> {
     return await this.serialize(async records => [...records.values()]
-      .filter(record => record.admitted && (record.baseline !== undefined || record.nonce !== undefined || record.invalidReason !== undefined))
+      .filter(record => record.admitted && !record.terminal && (record.sentAt !== undefined || record.invalidReason !== undefined))
       .map(record => ({ id: record.id, agentId: record.agentId, kind: record.kind }))).catch(() => []);
   }
 
@@ -265,8 +442,8 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       let changed = false;
       // retain active correlations on their old exact process
       for (const [id, record] of records) {
-        if (record.agentId !== fromAgentId || record.promptFingerprint !== undefined || record.terminal) continue;
-        records.set(id, { ...record, agentId: toAgentId });
+        if (record.agentId !== fromAgentId || record.sentAt !== undefined || record.terminal) continue;
+        records.set(id, { ...record, agentId: toAgentId } as CorrelationRecord);
         changed = true;
       }
       if (changed) await this.persist(records);
@@ -308,10 +485,11 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       if (raw === undefined) return this.records = new Map();
       // validate the entire document before allowing any correlation or evidence lookup
       const parsed = storedLifecycle.parse(JSON.parse(raw));
-      const retained = parsed.records.filter(record => record.admitted && !record.terminal);
-      const loaded = new Map(retained.map(record => [record.id, record]));
-      // migrate acknowledged and suppressed legacy rows out of bounded storage
-      if (retained.length !== parsed.records.length) await this.writeRecords(loaded);
+      // keep v1 bytes authoritative until a later successful serialized mutation
+      const records: CorrelationRecord[] = parsed.version === 1
+        ? parsed.records.map((record: LegacyCorrelationRecord) => ({ ...record, transport: 'tmux' as const }))
+        : parsed.records;
+      const loaded = new Map(records.map(record => [record.id, record]));
       return this.records = loaded;
     } catch (error) {
       throw error instanceof CaptureStoreError ? error : new CaptureStoreError('capture_store_unavailable', { cause: error });
@@ -330,7 +508,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // write one bounded private document without publishing an in-memory snapshot
   private async writeRecords(records: Map<string, CorrelationRecord>): Promise<void> {
-    const document = storedLifecycle.parse({ version: 1, records: [...records.values()] } satisfies LifecycleDocument);
+    const document = storedLifecycleV2.parse({ version: 2, records: [...records.values()] } satisfies LifecycleDocumentV2);
     const value = `${JSON.stringify(document)}\n`;
     if (Buffer.byteLength(value) > maximumLifecycleBytes) throw new CaptureStoreError('capture_store_unavailable');
     await writePrivate(this.file, value);
@@ -386,7 +564,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // remove acknowledged exact Claude records without discarding other pending evidence
   private async compactClaudeSpool(current: CorrelationRecord): Promise<void> {
-    if (current.kind !== 'claude' || current.nonce === undefined || current.processGeneration === undefined) return;
+    if (current.transport !== 'tmux' || current.kind !== 'claude' || current.nonce === undefined || current.processGeneration === undefined) return;
     const lock = `${this.claudeSpoolFile}.lock`;
     let lockFile: Awaited<ReturnType<typeof open>> | undefined;
     try {
@@ -431,7 +609,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
   }
 
   // consume the durable spool and pane journal for the exact Claude generation
-  private async observeClaude(records: Map<string, CorrelationRecord>, current: CorrelationRecord): Promise<void> {
+  private async observeClaude(records: Map<string, CorrelationRecord>, current: TmuxCorrelationRecord): Promise<void> {
     if (current.socketPath === undefined || current.paneId === undefined || current.nonce === undefined) return;
     const [spooled, pane] = await Promise.all([this.claudeSpoolJournal(current), this.claudePaneJournal(current)]);
     const candidates = [spooled, pane].filter((journal): journal is ClaudeJournal => journal !== undefined);
@@ -475,7 +653,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
   }
 
   // read the last exact sanitized journal from the private host-visible spool
-  private async claudeSpoolJournal(current: CorrelationRecord): Promise<ClaudeJournal | undefined> {
+  private async claudeSpoolJournal(current: TmuxCorrelationRecord): Promise<ClaudeJournal | undefined> {
     const raw = await readBounded(this.claudeSpoolFile, true, true, maximumClaudeSpoolBytes).catch(() => undefined);
     // reject an unrotated or externally replaced spool rather than reading without bounds
     if (raw === undefined) return undefined;
@@ -490,7 +668,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
   }
 
   // decode one managed option from the exact socket and pane
-  private async claudePaneOption(current: CorrelationRecord, option: '@rac_calendar_journal' | '@rac_calendar_arm'): Promise<ClaudeJournal | undefined> {
+  private async claudePaneOption(current: TmuxCorrelationRecord, option: '@rac_calendar_journal' | '@rac_calendar_arm'): Promise<ClaudeJournal | undefined> {
     // keep absent pane coordinates outside the tmux command boundary
     if (current.socketPath === undefined || current.paneId === undefined) return undefined;
     const shown = await run(tmuxBinary(), ['-S', current.socketPath, 'show-options', '-p', '-v', '-t', current.paneId, option]).catch(() => undefined);
@@ -505,24 +683,24 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
   }
 
   // read one exact pane journal without treating stale bytes as current evidence
-  private async claudePaneJournal(current: CorrelationRecord): Promise<ClaudeJournal | undefined> {
+  private async claudePaneJournal(current: TmuxCorrelationRecord): Promise<ClaudeJournal | undefined> {
     const candidate = await this.claudePaneOption(current, '@rac_calendar_journal');
     return candidate !== undefined && this.exactClaudeEvidence(candidate, current) ? candidate : undefined;
   }
 
   // read the current exact arm used to distinguish a live pre-submit wait from stale evidence
-  private async claudePaneArm(current: CorrelationRecord): Promise<ClaudeJournal | undefined> {
+  private async claudePaneArm(current: TmuxCorrelationRecord): Promise<ClaudeJournal | undefined> {
     const candidate = await this.claudePaneOption(current, '@rac_calendar_arm');
     return candidate !== undefined && this.exactClaudeJournal(candidate, current) && (candidate.state === 'armed' || candidate.state === 'active') ? candidate : undefined;
   }
 
   // require all opaque correlation keys before accepting hook bytes
-  private exactClaudeJournal(journal: ClaudeJournal, current: CorrelationRecord): boolean {
+  private exactClaudeJournal(journal: ClaudeJournal, current: TmuxCorrelationRecord): boolean {
     return journal.activityId === current.id && journal.nonce === current.nonce && journal.processGeneration === current.processGeneration;
   }
 
   // accept only finite timestamped states emitted by the pinned helper protocol
-  private exactClaudeEvidence(journal: ClaudeJournal, current: CorrelationRecord): boolean {
+  private exactClaudeEvidence(journal: ClaudeJournal, current: TmuxCorrelationRecord): boolean {
     if (!this.exactClaudeJournal(journal, current)) return false;
     if (journal.state === 'invalid') return this.validClaudeTime(journal.contaminatedAt) || this.validClaudeTime(journal.recordedAt);
     if (!this.validClaudeTime(journal.startedAt)) return false;
@@ -563,7 +741,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // clear only the exact Claude generation this activity armed
   private async clearClaudeArm(current: CorrelationRecord): Promise<void> {
-    if (current.kind !== 'claude' || current.socketPath === undefined || current.paneId === undefined || current.nonce === undefined) return;
+    if (current.transport !== 'tmux' || current.kind !== 'claude' || current.socketPath === undefined || current.paneId === undefined || current.nonce === undefined) return;
     const binary = tmuxBinary();
     const arm = await this.claudePaneOption(current, '@rac_calendar_arm');
     // retain the arm when current option bytes cannot establish its identity
