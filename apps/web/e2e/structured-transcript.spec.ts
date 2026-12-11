@@ -9,7 +9,7 @@ type Transcript = { items: unknown[]; latestAnswer?: { text: string; overflows: 
 // (`lifecycle` the Agent's process state; `resumed` hears each Resume)
 // (`queued` and `history` are its prompts, `spawnedBy` the Conductor that spawned it)
 // (`watches` makes it the Conductor, keeping those Watches until each is removed; `background` its background tasks)
-async function mockPi(page: Page, transcript: Transcript, { kind = 'pi', attention = 'finished', full = {}, lifecycle = 'live', resumed = () => {}, reconnected, queued = [], history = [], savedNotes = [], nativeTerminals, spawnedBy, watches, background, nativeCapabilities, stack }: { kind?: 'pi' | 'omx'; attention?: 'working' | 'finished'; full?: Record<string, unknown>; lifecycle?: 'live' | 'exited' | 'failed'; resumed?: () => void; reconnected?: (recoveryProcessKey: string) => void; queued?: unknown[]; history?: unknown[]; savedNotes?: unknown[]; nativeTerminals?: unknown; spawnedBy?: string; watches?: Array<{ id: string }>; background?: unknown[]; nativeCapabilities?: Record<string, boolean>; stack?: unknown } = {}) {
+async function mockPi(page: Page, transcript: Transcript, { kind = 'pi', attention = 'finished', full = {}, lifecycle = 'live', resumed = () => {}, reconnected, queued = [], history = [], savedNotes = [], nativeTerminals, spawnedBy, watches, background, nativeCapabilities, stack, hasMessageQuestion, compacting, unread, newTaskConfigured }: { kind?: 'pi' | 'codex' | 'omx'; attention?: 'working' | 'finished' | 'question'; full?: Record<string, unknown>; lifecycle?: 'starting' | 'live' | 'exited' | 'failed'; resumed?: () => void; reconnected?: (recoveryProcessKey: string) => void; queued?: unknown[]; history?: unknown[]; savedNotes?: unknown[]; nativeTerminals?: unknown; spawnedBy?: string; watches?: Array<{ id: string }>; background?: unknown[]; nativeCapabilities?: Record<string, boolean>; stack?: unknown; hasMessageQuestion?: true; compacting?: true; unread?: true; newTaskConfigured?: true } = {}) {
   const requested: string[] = [];
   await page.route('**/api/**', route => {
     const request = route.request();
@@ -17,7 +17,7 @@ async function mockPi(page: Page, transcript: Transcript, { kind = 'pi', attenti
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') {
       const worktree = { id: 'cora', projectId: 'app', label: 'Cora', path: '/worktrees/cora', main: false, detached: false, locked: false, branch: 'cora', available: true, pinned: true, order: 0 };
-      const agent = { id: 'agent-1', transport: 'structured', panel: 'transcript', home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: '', branch: 'cora', kind, attention, ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(reconnected === undefined ? {} : { recoveryProcessKey: 'A'.repeat(43) }), structured: { lifecycle, revision: 4, ...(reconnected === undefined ? {} : { nativeHolderReconnect: true }), ...(watches === undefined ? {} : { role: 'conductor' }), ...(background === undefined ? {} : { background }), ...(nativeCapabilities === undefined ? {} : { nativeCapabilities }) }, queuedPromptCount: queued.length, ...(watches === undefined || watches.length === 0 ? {} : { watches }), ...(stack === undefined ? {} : { stack }) };
+      const agent = { id: 'agent-1', transport: 'structured', panel: 'transcript', home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: '', branch: 'cora', kind, attention, ...(newTaskConfigured === undefined ? {} : { newTaskConfigured }), ...(hasMessageQuestion === undefined ? {} : { hasMessageQuestion }), ...(unread === undefined ? {} : { unread }), ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(reconnected === undefined ? {} : { recoveryProcessKey: 'A'.repeat(43) }), structured: { lifecycle, revision: 4, ...(compacting === undefined ? {} : { compacting }), ...(reconnected === undefined ? {} : { nativeHolderReconnect: true }), ...(watches === undefined ? {} : { role: 'conductor' }), ...(background === undefined ? {} : { background }), ...(nativeCapabilities === undefined ? {} : { nativeCapabilities }) }, queuedPromptCount: queued.length, ...(watches === undefined || watches.length === 0 ? {} : { watches }), ...(stack === undefined ? {} : { stack }) };
       return route.fulfill({ json: { generation: 1, agents: [agent], projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }] } });
     }
     if (url.pathname === '/api/agents/agent-1/transcript') {
@@ -63,10 +63,10 @@ const log = (page: Page) => page.locator('.log-split > .log-output').getByRole('
 const tool = (page: Page, name: string) => log(page).getByRole('button', { name, exact: true });
 
 // keep new conversations useful without implying that a turn completed
-for (const kind of ['pi', 'omx'] as const) {
+for (const kind of ['pi', 'codex', 'omx'] as const) {
   // cover both a pristine transcript and native startup completion events
   for (const settled of [false, true]) {
-    // show context before usage arrives while leaving the empty feed blank
+    // show context and native empty artwork without inventing a completed turn
     test(`${kind} new conversation keeps context visible without done (${settled})`, async ({ page }) => {
       await page.setViewportSize({ width: kind === 'omx' ? 390 : 1280, height: 844 });
       await mockPi(page, { items: settled ? [{ id: 'e1', kind: 'settled', outcome: 'done', toolCalls: 0 }] : [], ...(settled ? { status: { extension: ['Transcript loaded'] } } : {}) }, { kind });
@@ -77,9 +77,113 @@ for (const kind of ['pi', 'omx'] as const) {
       await expect(status).toHaveText(settled ? 'Transcript loadedctx —' : 'ctx —');
       await expect(log(page).locator('.transcript-group')).toHaveCount(0);
       await expect(log(page)).not.toContainText('done');
+      const artwork = page.locator('.structured-transcript > .codex-empty-background');
+      await expect(artwork).toHaveCount(kind === 'pi' ? 0 : 1);
+      // keep decorative terminal art out of selections and the live announcement stream
+      if (kind !== 'pi') {
+        await expect(artwork).toBeVisible();
+        await expect(artwork).toHaveAttribute('aria-hidden', 'true');
+        await expect(artwork).toHaveCSS('pointer-events', 'none');
+        // inspect the actual artwork rather than its separate empty log sibling
+        for (const viewport of [{ width: 1280, height: 844 }, { width: 390, height: 844 }, { width: 320, height: 400 }]) {
+          await page.setViewportSize(viewport);
+          await expect.poll(() => artwork.evaluate(element => {
+            const bounds = element.getBoundingClientRect();
+            const frame = element.querySelector('pre')!.getBoundingClientRect();
+            return frame.width > 0 && frame.height > 0 && frame.left >= bounds.left && frame.right <= bounds.right && frame.top >= bounds.top && frame.bottom <= bounds.bottom;
+          })).toBe(true);
+        }
+        await page.getByRole('textbox', { name: 'Prompt', exact: true }).fill('Hello Codex');
+        await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue('Hello Codex');
+      }
     });
   }
 }
+
+// native artwork never covers real history, pending work or lifecycle failures
+for (const scenario of [
+  { name: 'history', items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Hello' }] },
+  { name: 'notice', items: [{ id: 'n1', kind: 'notice', tone: 'error', text: 'Native warning' }] },
+  { name: 'working', items: [], attention: 'working' as const },
+  { name: 'question', items: [], attention: 'question' as const },
+  { name: 'message question', items: [], hasMessageQuestion: true as const },
+  { name: 'compaction', items: [], compacting: true as const },
+  { name: 'background tasks', items: [], background: [{ id: 'bg1', kind: 'task', label: 'Background task' }] },
+  { name: 'unread completion', items: [], unread: true as const },
+  { name: 'starting', items: [], lifecycle: 'starting' as const },
+  { name: 'failed', items: [], lifecycle: 'failed' as const },
+  { name: 'exited', items: [], lifecycle: 'exited' as const },
+  { name: 'pagination', items: [], earlier: 200 },
+  { name: 'cancelled', items: [{ id: 'e1', kind: 'settled', outcome: 'cancelled', toolCalls: 0 }] }
+]) {
+  // wait for the transcript response before checking absent artwork
+  test(`codex empty background excludes ${scenario.name}`, async ({ page }) => {
+    await mockPi(page, { items: scenario.items, earlier: scenario.earlier ?? 0, status: { extension: ['Loaded fixture'] } }, { kind: 'codex', attention: scenario.attention, lifecycle: scenario.lifecycle, hasMessageQuestion: scenario.hasMessageQuestion, compacting: scenario.compacting, background: scenario.background, unread: scenario.unread });
+    await page.goto('/');
+    await expect(page.getByRole('status', { name: 'Status line', exact: true })).toContainText('Loaded fixture');
+    await expect(page.locator('.structured-transcript > .codex-empty-background')).toHaveCount(0);
+  });
+}
+
+// stale emptiness is not evidence after a turn, even while history is slow or unavailable
+for (const refresh of ['delayed', 'failed'] as const) {
+  // hold the first completed turn's history independently of dashboard delivery
+  test(`codex empty background stays hidden during ${refresh} revision refresh`, async ({ page }) => {
+    await installDashboardSocket(page);
+    await mockPi(page, { items: [] }, { kind: 'codex' });
+    await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+    const initial = page.waitForResponse('**/api/dashboard');
+    await page.goto('/');
+    const dashboard = await (await initial).json();
+    const agent = dashboard.agents[0];
+    const artwork = page.locator('.structured-transcript > .codex-empty-background');
+    await expect(artwork).toBeVisible();
+    await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+    await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...agent, attention: 'working' }] });
+    await expect(artwork).toHaveCount(0);
+    let release!: () => void;
+    let requested!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const requestStarted = new Promise<void>(resolve => { requested = resolve; });
+    await page.route('**/api/agents/agent-1/transcript?**', async route => {
+      requested();
+      await gate;
+      // retain the stale page on refresh failure without showing its decoration
+      if (refresh === 'failed') return route.fulfill({ status: 503, json: { error: 'History unavailable' } });
+      return route.fulfill({ json: { earlier: 0, items: [{ id: 'm1', kind: 'message', role: 'user', text: 'First prompt' }] } });
+    });
+    await emitDashboard(page, { ...dashboard, generation: 3, agents: [{ ...agent, structured: { ...agent.structured, revision: 5 } }] });
+    await requestStarted;
+    await expect(artwork).toHaveCount(0);
+    const response = page.waitForResponse('**/api/agents/agent-1/transcript?**');
+    release();
+    await response;
+    // successful refreshes display history while failed refreshes preserve the prior feed
+    if (refresh === 'delayed') await expect(log(page)).toContainText('First prompt');
+    await expect(artwork).toHaveCount(0);
+  });
+}
+
+// local task startup takes precedence before the server reports a lifecycle transition
+test('codex empty background disappears during local new-task startup', async ({ page }) => {
+  await mockPi(page, { items: [] }, { kind: 'codex', newTaskConfigured: true });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await page.route('**/api/agents/agent-1/new-task', async route => {
+    // availability remains independent of the pending task mutation
+    if (route.request().method() === 'GET') return route.fulfill({ json: { enabled: true } });
+    await gate;
+    return route.fulfill({ status: 503, json: { error: 'Task unavailable' } });
+  });
+  await page.goto('/');
+  const artwork = page.locator('.structured-transcript > .codex-empty-background');
+  await expect(artwork).toBeVisible();
+  await page.getByRole('button', { name: 'Agent power options' }).click();
+  await page.getByRole('menuitem', { name: 'New Task', exact: true }).click();
+  await expect(page.getByRole('status').filter({ hasText: 'Starting a new task' })).toBeVisible();
+  await expect(artwork).toHaveCount(0);
+  release();
+});
 
 // empty failure and cancellation events still carry actionable information
 for (const outcome of ['failed', 'cancelled'] as const) {
