@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { chmod, lstat, mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, readdir, readlink, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import type { NativeCodexComposition } from '../src/transports/native-codex-runtime.js';
@@ -212,6 +212,35 @@ async function workflowFixture() {
 }
 
 describe('private retained stock OMX workflow cancellation proof', () => {
+  // observed inodes stay allocated until qualification settles on either outcome
+  it.each([false, true])('pins state during cancellation and releases descriptors after refusal=%s', async refused => {
+    const f = await workflowFixture();
+    const paths = [f.modePath, f.skillPath, f.hudPath, f.pointerPath, f.requestPath, f.claimPath];
+    // observe actual kernel descriptor lifetimes rather than mocking file identity
+    const pinnedPaths = async (): Promise<string[]> => {
+      const links = await Promise.all((await readdir('/proc/self/fd')).map(async fd => {
+        try { return await readlink(`/proc/self/fd/${fd}`); } catch (error) {
+          // the directory reader may close its own transient descriptor before readlink
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return '';
+          throw error;
+        }
+      }));
+      return links.filter(path => paths.includes(path)).sort();
+    };
+    const cancel = f.cancel.getMockImplementation()!;
+    // the native command can observe every pinned state identity before changing bytes
+    f.cancel.mockImplementation(async (turn, verifyFrozenState) => {
+      expect(await pinnedPaths()).toEqual([...paths].sort());
+      // a native failure still releases the complete bounded descriptor set
+      if (refused) throw new Error('native cancellation failed');
+      return await cancel(turn, verifyFrozenState);
+    });
+    // both success and refusal must finish without retaining fixture descriptors
+    if (refused) await expect(f.qualify()).rejects.toThrow('native cancellation failed');
+    else await f.qualify();
+    expect(await pinnedPaths()).toEqual([]);
+  });
+
   it('preserves the exact state files, records only fingerprints and consumes one durable claim', async () => {
     const f = await workflowFixture();
     const before = await lstat(f.modePath);

@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants, writeSync } from 'node:fs';
-import { access, link, lstat, open, readFile, readdir, readlink, realpath, unlink, writeFile } from 'node:fs/promises';
+import { access, link, lstat, open, readFile, readdir, readlink, realpath, unlink, writeFile, type FileHandle } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { isAbsolute, join, normalize } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -559,8 +559,8 @@ function workflowObject(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-// read one stable canonical state file without modifying any stock metadata
-async function workflowFile(path: string, uid: number): Promise<WorkflowFile> {
+// read stable state and optionally pin its inode through the qualification window
+async function workflowFile(path: string, uid: number, pins?: FileHandle[]): Promise<WorkflowFile> {
   const before = await lstat(path, { bigint: true });
   // stock state may be readable but must not be symlinked or group writable
   if (!before.isFile() || before.uid !== BigInt(uid) || before.nlink !== 1n || (before.mode & 0o022n) !== 0n
@@ -570,6 +570,7 @@ async function workflowFile(path: string, uid: number): Promise<WorkflowFile> {
     && current.uid === before.uid && current.mode === before.mode && current.nlink === before.nlink && current.size === before.size
     && current.ctimeNs === before.ctimeNs && current.mtimeNs === before.mtimeNs;
   const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  let retained = false;
   try {
     // a replaced or enlarged file cannot satisfy the captured observation
     if (!same(await handle.stat({ bigint: true }))) throw new Error('Disposable stock OMX workflow file changed');
@@ -582,9 +583,12 @@ async function workflowFile(path: string, uid: number): Promise<WorkflowFile> {
     const value: unknown = JSON.parse(raw.toString('utf8'));
     // expose only an object and a digest to the cancellation verifier
     if (!workflowObject(value)) throw new Error('Disposable stock OMX workflow file is malformed');
+    // an unlinked observed inode cannot be recycled while this descriptor stays open
+    if (pins !== undefined) { pins.push(handle); retained = true; }
     return { value, sha256: createHash('sha256').update(raw).digest('hex'), device: String(before.dev), inode: String(before.ino) };
   } finally {
-    await handle.close();
+    // failed reads and unpinned observations release their descriptor immediately
+    if (!retained) await handle.close();
   }
 }
 
@@ -609,12 +613,12 @@ async function workflowOwner(scope: DisposableProductScope, uid: number, context
   return record;
 }
 
-// freeze the exact selected session mode list and the unchanged owner pointer
-async function workflowSnapshot(record: StockOmxConversationRecord, uid: number): Promise<WorkflowSnapshot> {
+// freeze the selected modes and optionally pin every observed state file
+async function workflowSnapshot(record: StockOmxConversationRecord, uid: number, pins?: FileHandle[]): Promise<WorkflowSnapshot> {
   const owner = record.owner!;
   const stateRoot = join(record.rootPath, '.omx/state');
   const directory = join(stateRoot, 'sessions', owner.ownerId);
-  const pointer = await workflowFile(join(stateRoot, 'session.json'), uid);
+  const pointer = await workflowFile(join(stateRoot, 'session.json'), uid, pins);
   // implicit stock cancellation must resolve the selected pointer itself
   if (pointer.value.session_id !== owner.ownerId || pointer.value.native_session_id !== owner.threadId
       || pointer.value.launch_lineage_token !== owner.lineageToken) throw new Error('Disposable stock OMX workflow pointer changed');
@@ -626,7 +630,7 @@ async function workflowSnapshot(record: StockOmxConversationRecord, uid: number)
   if (names.length > 32 || !names.includes(workflowMode) || !names.includes(workflowSkill)) throw new Error('Disposable stock OMX workflow modes are invalid');
   const files: Record<string, WorkflowFile> = Object.create(null) as Record<string, WorkflowFile>;
   // read each mode to exclude a second active workflow before the fixed command
-  for (const name of names) files[name] = await workflowFile(join(directory, name), uid);
+  for (const name of names) files[name] = await workflowFile(join(directory, name), uid, pins);
   // reject a changed session mode census during the snapshot
   assert.deepEqual((await readdir(directory)).filter(name => name.endsWith('-state.json') && name !== 'run-state.json').sort(), names);
   return { pointer, files };
@@ -685,6 +689,7 @@ export async function qualifyWorkflowCancel(
   const requestPath = join(scope.evidence, 'product-workflow-cancel-request.json');
   const claimPath = join(scope.evidence, 'product-workflow-cancel-claimed.json');
   const resultPath = join(scope.evidence, 'product-workflow-cancel-result.json');
+  const pins: FileHandle[] = [];
   try {
     // a private recover-only callback cannot be used as a general terminal endpoint
     if (scope.workflowCancel !== true || scope.containedLaunches !== true || scope.bootMode !== 'recover' || scope.proxy === undefined || scope.sandboxProbe === true
@@ -696,11 +701,11 @@ export async function qualifyWorkflowCancel(
         || request.ownerReceiptSha256 !== context.ownerReceiptSha256 || typeof request.expectedTurnId !== 'string'
         || !uuidPattern.test(request.expectedTurnId)) throw new Error('Disposable stock OMX workflow cancellation request binding changed');
     // independently freeze the read-only request bytes and inode before consuming its claim
-    const frozenRequest = await workflowFile(requestPath, uid);
+    const frozenRequest = await workflowFile(requestPath, uid, pins);
     assert.deepEqual(frozenRequest.value, request);
     const turn = request.expectedTurnId;
     const record = await workflowOwner(scope, uid, context, stock);
-    const before = await workflowSnapshot(record, uid);
+    const before = await workflowSnapshot(record, uid, pins);
     verifyWorkflowCancellationBefore(before, record, turn);
     // never overwrite a prior attempt's result or allow a second controller to replay the request
     await lstat(resultPath).then(() => { throw new Error('Disposable stock OMX workflow cancellation result already exists'); }, error => {
@@ -708,7 +713,7 @@ export async function qualifyWorkflowCancel(
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     });
     await privateAuthFrame(claimPath, request, uid);
-    const frozenClaim = await workflowFile(claimPath, uid);
+    const frozenClaim = await workflowFile(claimPath, uid, pins);
     assert.deepEqual(frozenClaim.value, request);
     // read again inside the driver immediately before native execution rather than trusting an earlier snapshot
     const verifyFrozenState = async (): Promise<boolean> => {
@@ -740,6 +745,9 @@ export async function qualifyWorkflowCancel(
     // preserve only a fixed refusal and never publish raw native state or error content
     await privateAuthFrame(resultPath, { schema: workflowCancelSchema, status: 'refused' }, uid).catch(() => undefined);
     throw error;
+  } finally {
+    // success and every partial-failure path release all bounded inode pins
+    await Promise.all(pins.map(handle => handle.close()));
   }
 }
 
