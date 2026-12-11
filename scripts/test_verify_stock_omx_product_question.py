@@ -102,7 +102,8 @@ class ProductQuestionContracts(unittest.TestCase):
             evidence = root / "evidence"
             evidence.mkdir()
             journal_path = root / "rac/.data/native-question-answers/journal.json"
-            journal_path.parent.mkdir(parents=True)
+            # create the owner-private journal boundary explicitly
+            journal_path.parent.mkdir(parents=True, mode=0o700)
             scope = SimpleNamespace(root=root, subpaths={"evidence": evidence})
             wrapper = SimpleNamespace(read_limited_json=lambda path, _limit: json.loads(path.read_text()))
             owner = {"threadId": "thread", "turnId": "startup", "wrapper": {"pid": 42, "startTime": "123"}}
