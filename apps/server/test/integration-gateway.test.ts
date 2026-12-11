@@ -14,6 +14,7 @@ import { PullRequestReviewError } from '../src/review-tour/pr-review.js';
 import { IntegrationAuditService } from '../src/integrations/audit/service.js';
 import type { AuditEvent } from '../src/integrations/audit/service.js';
 import type { IntegrationPrincipal } from '../src/integrations/auth/index.js';
+import { MaintenanceGate } from '../src/maintenance/gate.js';
 import { IntegrationGateway } from '../src/integrations/mcp/gateway.js';
 import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
 import { ConfiguredButtonCatalog } from '../src/button-actions/catalog.js';
@@ -30,7 +31,7 @@ const config: IntegrationConfig = { enabled: true, realtime: { enabled: true, na
 const fixtureCells: McpToolCells = { ...Object.fromEntries(mcpPermissionCapabilities.filter(tool => tool.callers.chatgpt === 'off' && tool.risk !== 'dangerous').map(tool => [tool.name, { chatgpt: true }])), relay_agent_question_answer: { davo: true } };
 
 // create one private policy-backed gateway fixture
-async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, cells: McpToolCells = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, switches: Partial<typeof config> = {}, agentsEnabled = false) {
+async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> }, cells: McpToolCells = {}, tools: DeveloperTool[] = [], forwardProbe?: (context: FederationForwardContext) => boolean, switches: Partial<typeof config> = {}, agentsEnabled = false, maintenanceEnabled = false) {
   const root = await mkdtemp(join(tmpdir(), 'rac-gateway-'));
   let queued = 0;
   const stackActions: unknown[] = [];
@@ -53,7 +54,9 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
   const policy = new IntegrationPolicyService(join(root, 'policy.json'));
   const control = new IntegrationControlService(() => 'browser-session');
   control.startVoice('browser-session', 'voice-session-123456789');
+  const maintenance = maintenanceEnabled ? await MaintenanceGate.load(join(root, 'maintenance.json')) : undefined;
   const gateway = new IntegrationGateway({
+    ...(maintenance === undefined ? {} : { maintenance }),
     config: { ...config, ...switches },
     tools: { ...fixtureCells, ...cells },
     agentsEnabled,
@@ -70,10 +73,28 @@ async function fixture(audit?: { record: (event: AuditEvent) => Promise<void> },
       return { content: [{ type: 'text', text: '{"ok":true}' }], structuredContent: { ok: true, remote: true } };
     }
   });
-  return { root, gateway, control, policy, queued: () => queued, forwarded, stackActions, scopes, actors, githubCalls };
+  return { root, gateway, control, policy, maintenance, queued: () => queued, forwarded, stackActions, scopes, actors, githubCalls };
 }
 
 describe('IntegrationGateway', () => {
+  // read-only tool calls may finish existing turns but new tool mutations cannot enter a drain
+  it('fences typed local and forwarded mutations without suppressing reads', async () => {
+    const { root, gateway, maintenance, queued, forwarded } = await fixture(undefined, {}, [], undefined, {}, false, true);
+    try {
+      const drain = await maintenance!.beginDrain('fixture-controller');
+      if (!drain.ok) throw new Error(drain.reason);
+      const args = { agent_id: 'agent-1', prompt: 'Review', request_id: 'request-maintenance' };
+      await expect(gateway.call(principal, 'queue_prompt', args)).resolves.toMatchObject({ structuredContent: { error: { code: 'maintenance_in_progress' } } });
+      await expect(gateway.call(principal, 'queue_prompt', { ...args, instance_id: 'https://peer.example.com' })).resolves.toMatchObject({ structuredContent: { error: { code: 'maintenance_in_progress' } } });
+      await expect(gateway.call(principal, 'list_instances', {})).resolves.toMatchObject({ structuredContent: { ok: true } });
+      expect(queued()).toBe(0);
+      expect(forwarded).toEqual([]);
+      expect((await maintenance!.abortDrain(drain.epoch, 'fixture-controller')).ok).toBe(true);
+      await expect(gateway.call(principal, 'queue_prompt', args)).resolves.toMatchObject({ structuredContent: { ok: true } });
+      expect(queued()).toBe(1);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+
   // GitHub reads are the Conductor's alone, and only once the operator turns its cells on
   it('offers the GitHub reads only to a Conductor whose cells allow them, scoped to its Places', async () => {
     const github = ['get_github_overview', 'get_github_pull_request'];

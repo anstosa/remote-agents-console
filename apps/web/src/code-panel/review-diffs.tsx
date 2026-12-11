@@ -12,7 +12,7 @@
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CodeViewLineSelection, DiffLineAnnotation, FileDiffLoadedChangedFiles, FileDiffMetadata, SelectedLineRange } from '@pierre/diffs';
 import { CodeView, type CodeViewAnnotationArgs, type CodeViewHandle, type CodeViewItem, type CodeViewReactOptions } from '@pierre/diffs/react';
-import { useColorTheme } from '../color-theme.js';
+import { useSyntaxThemeType } from '../syntax-theme.js';
 import { useTerminalFontSize } from '../terminal-font-size.js';
 import { DiffLayoutSegment, SPLIT_MIN_WIDTH, useDiffSplit, useIgnoreWhitespace, useObservedWidth } from './diff-layout.js';
 import { diffJumpLine, EditorJumpButton, type EditorTarget } from './editor-jump.js';
@@ -244,7 +244,7 @@ export default function ReviewDiffs(props: ReviewDiffsProps) {
 }
 
 function ReviewDiffsView({ changes, comments, openCommentIds, onCommentAdd, onCommentChange, onCommentOpen, onCommentClose, onCommentDelete, suggestions = [], onSuggestionKeep, onSuggestionDismiss, onSuggestionRestore, threadFor, asks = [], notes = [], renderNote, onAskStart, askLabel = 'Ask', onOpenInEditor, loadFile, onExpandError, scrollTop, onScroll, expandedLines }: ReviewDiffsProps) {
-  const theme = useColorTheme();
+  const syntaxTheme = useSyntaxThemeType();
   const codeView = useRef<CodeViewHandle<Annotation, undefined>>(null);
   // the lines the gutter "+" was last clicked on, while they show the choice of a comment or a question
   const [choice, setChoice] = useState<ReviewDiffRange>();
@@ -339,7 +339,7 @@ function ReviewDiffsView({ changes, comments, openCommentIds, onCommentAdd, onCo
   const options = useMemo<ReviewOptions>(() => {
     const rememberExpanded = rememberExpandedLines(expandedLines);
     return {
-      ...codeViewBaseOptions(theme === 'latte' ? 'light' : 'dark', terminalFontSize),
+      ...codeViewBaseOptions(syntaxTheme, terminalFontSize),
       diffStyle: effectiveSplit ? 'split' : 'unified',
       enableGutterUtility: true,
       // the comment "+" is offered only on the step's own lines: an expanded unchanged line may lie
@@ -362,7 +362,7 @@ function ReviewDiffsView({ changes, comments, openCommentIds, onCommentAdd, onCo
         window.setTimeout(() => setSelection(null), 0);
       }
     };
-  }, [baseItems, patchByChangeId, effectiveSplit, onCommentAdd, onAskStart, terminalFontSize, theme, loadFile, loadDiffFiles, expandedLines, styleMovedLines]);
+  }, [baseItems, patchByChangeId, effectiveSplit, onCommentAdd, onAskStart, terminalFontSize, syntaxTheme, loadFile, loadDiffFiles, expandedLines, styleMovedLines]);
 
   const commentsById = useMemo(() => new Map(comments.map(comment => [comment.id, comment])), [comments]);
   const suggestionsById = useMemo(() => new Map(suggestions.map(suggestion => [suggestion.id, suggestion])), [suggestions]);

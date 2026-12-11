@@ -1,4 +1,34 @@
-import { Fragment, useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
+import { createContext, Fragment, useContext, useEffect, useRef, useState, type ReactNode, type Ref } from 'react';
+import { plainOutputFileLinks } from './terminal-link-resolver.js';
+
+// keep ordinary note markdown unchanged unless a transcript provides its preview action
+const OutputFileContext = createContext<((path: string) => void) | undefined>(undefined);
+
+// render the same workspace paths as links in the terminal
+function OutputFileText({ text }: { text: string }) {
+  const open = useContext(OutputFileContext);
+  // plain notes and nested link labels keep their existing rendering
+  if (open === undefined) return <>{text}</>;
+  const spans = plainOutputFileLinks(text);
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  // use bounded normalized paths only when the operator activates the control
+  for (const span of spans) {
+    nodes.push(text.slice(cursor, span.start), <button key={span.start} type="button" className="transcript-file-link" title={span.path} onClick={() => open(span.path)}>{text.slice(span.start, span.end)}</button>);
+    cursor = span.end;
+  }
+  return <>{nodes}{text.slice(cursor)}</>;
+}
+
+// allow explicit markdown workspace destinations without opening arbitrary schemes
+function OutputFileLabel({ path, children }: { path: string; children: ReactNode }) {
+  const open = useContext(OutputFileContext);
+  const spans = plainOutputFileLinks(path);
+  const span = spans[0];
+  // a partial match must not turn an unsafe URL or prose into a file action
+  if (open === undefined || spans.length !== 1 || span?.start !== 0 || span.end !== path.length) return <>{children}</>;
+  return <button type="button" className="transcript-file-link" title={span.path} onClick={() => open(span.path)}>{children}</button>;
+}
 
 // Of Obsidian's URIs only `open` is linked: others (`new`, plugin commands) act on a vault, and the text is untrusted.
 const safeLink = (value: string) => /^(?:https?:|mailto:|#|obsidian:\/\/open\?)/iu.test(value) ? value : undefined;
@@ -28,12 +58,12 @@ const inlineMarkdown = (text: string, key: string, links = true): ReactNode[] =>
   for (const match of text.matchAll(inlinePattern)) {
     const index = match.index ?? 0;
     const at = `${key}-${index}`;
-    if (index > cursor) content.push(text.slice(cursor, index));
-    if (match[2] !== undefined) content.push(<code key={at}>{match[2]}</code>);
+    if (index > cursor) content.push(links ? <OutputFileText key={`${at}-plain`} text={text.slice(cursor, index)} /> : text.slice(cursor, index));
+    if (match[2] !== undefined) content.push(<code key={at}>{links ? <OutputFileText text={match[2]} /> : match[2]}</code>);
     else if (match[3] !== undefined && match[4] !== undefined) {
       const href = links ? safeLink(match[4]) : undefined;
       const label = inlineMarkdown(match[3], at, false);
-      content.push(href === undefined ? <Fragment key={at}>{label}</Fragment> : linkTo(at, href, label));
+      content.push(href === undefined ? (links ? <OutputFileLabel key={at} path={match[4]}>{label}</OutputFileLabel> : <Fragment key={at}>{label}</Fragment>) : linkTo(at, href, label));
     } else if (match[5] !== undefined || match[6] !== undefined) content.push(<strong key={at}>{inlineMarkdown(match[5] ?? match[6]!, at, links)}</strong>);
     else if (match[7] !== undefined) content.push(<del key={at}>{inlineMarkdown(match[7], at, links)}</del>);
     else if (match[8] !== undefined || match[9] !== undefined) content.push(<em key={at}>{inlineMarkdown(match[8] ?? match[9]!, at, links)}</em>);
@@ -45,7 +75,7 @@ const inlineMarkdown = (text: string, key: string, links = true): ReactNode[] =>
     }
     cursor = index + match[0].length;
   }
-  if (cursor < text.length) content.push(text.slice(cursor));
+  if (cursor < text.length) content.push(links ? <OutputFileText key={`${key}-tail`} text={text.slice(cursor)} /> : text.slice(cursor));
   return content;
 };
 
@@ -324,7 +354,7 @@ function MermaidDiagram({ source }: { source: string }) {
 
 // render note markdown blocks
 // render recognized blocks while preserving paragraph boundaries
-export function MarkdownBlocks({ text }: { text: string }) {
+export function MarkdownBlocks({ text, onOpenFile }: { text: string; onOpenFile?: (path: string) => void }) {
   const lines = text.replace(/\r\n?/gu, '\n').split('\n');
   const blocks: ReactNode[] = [];
   // bound generated pipe-table cells across the entire note
@@ -378,7 +408,7 @@ export function MarkdownBlocks({ text }: { text: string }) {
     while (index < lines.length && !startsBlock(lines[index]!) && pipeTableHeader(lines, index) === undefined) paragraph.push(lines[index++]!.trim());
     blocks.push(<p key={`paragraph-${index}`}>{inlineMarkdownLines(paragraph, `paragraph-${index}`)}</p>);
   }
-  return <>{blocks}</>;
+  return onOpenFile === undefined ? <>{blocks}</> : <OutputFileContext.Provider value={onOpenFile}>{blocks}</OutputFileContext.Provider>;
 }
 
 export function NoteMarkdown({ text, containerRef }: { text: string; containerRef?: Ref<HTMLDivElement> }) {

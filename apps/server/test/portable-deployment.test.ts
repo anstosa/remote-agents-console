@@ -69,6 +69,28 @@ describe('portable deployment', () => {
     expect(config.projects?.every(project => typeof project.path === 'string')).toBe(true);
   });
 
+  // retain auditable hook coordinates as digests rather than installation paths
+  it('tracks portable legacy stock OMX review receipts', async () => {
+    const receipts = [
+      'native-omx-bootstrap-hook-review.json',
+      'native-omx-stock-real-provider-review.json',
+      'native-omx-stock-real-provider-gpt-6-2-sol-review.json',
+    ];
+    // every tracked receipt preserves the native hashes without raw command strings
+    for (const file of receipts) {
+      const source = await repositoryFile(`docs/${file}`);
+      const artifact = JSON.parse(source) as { reviewDigest: string; reviewProjection: { hooks: Array<{ commandSha256: string; currentHash: string }> } };
+      expect(source).not.toMatch(/"command"\s*:|\/(?:home|Users|worktrees)\//);
+      expect(artifact.reviewDigest).toMatch(/^sha256:[a-f0-9]{64}$/);
+      expect(artifact.reviewProjection.hooks).toHaveLength(10);
+      // every historical hook retains both native and raw command identities
+      for (const row of artifact.reviewProjection.hooks) {
+        expect(row.commandSha256).toMatch(/^[a-f0-9]{64}$/);
+        expect(row.currentHash).toMatch(/^sha256:[a-f0-9]{64}(?:\/sha256:[a-f0-9]{64})?$/);
+      }
+    }
+  });
+
   // require target-host source builds
   it('documents pull-then-build remote deployments', async () => {
     const guidance = await repositoryFile('AGENTS.md');

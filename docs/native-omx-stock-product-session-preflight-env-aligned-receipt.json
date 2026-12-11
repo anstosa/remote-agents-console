@@ -1,0 +1,58 @@
+{
+  "activeBytes": 63752346,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "build": {
+    "server": "sha256:fe052665eba495adc0d6ba2f6a05f674433ff13b90ef1628dfa564563986eeee",
+    "web": "sha256:848bc9b31601a9825e096fe508c68b01521e630fee7418584eb2639f96eda06f"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 12169216,
+    "allocatedBytesRemoved": 69230592,
+    "evidenceBytesRemoved": 49152,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 105992192
+  },
+  "modelRequests": 0,
+  "provider": "stock-omx",
+  "quarantineCount": 0,
+  "retainedSession": {
+    "closeMutationCount": 1,
+    "inspectMutationCount": 0,
+    "noRepeatedLoginTrustOrLaunch": true,
+    "ordinaryPromptAdmissions": 0,
+    "sameAgentThreadAndProcessGeneration": true,
+    "sameBrowserDevice": true,
+    "sameOwnerReceipt": "sha256:1fec2fdc30899dd8d621a56c5404ffa15c0cf1a3b1e07236327128405664ad7c",
+    "separateBrowserProcesses": 3
+  },
+  "schema": "rac-stock-omx-product-session-preflight-report/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "status": "complete",
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:abc04754d157407b0f85bb0b403f42c153b02a977eddf5fbf1cc2a2cb8d89c09",
+    "writes": 10
+  }
+}

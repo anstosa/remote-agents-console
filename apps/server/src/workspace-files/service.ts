@@ -16,6 +16,9 @@ export const maxInlineImageBytes = 5 * 1024 * 1024;
 const knownBasenames = /^(?:README|LICENSE|Dockerfile|Makefile)(?:\.[A-Za-z0-9_-]+)?$/u;
 const temporaryImagePath = /^\/tmp\/([A-Za-z0-9][A-Za-z0-9._-]{0,254}\.(?:gif|jpe?g|png|webp))$/iu;
 
+// identify only the flat raster temporary path accepted by the host bridge
+export const isTemporaryImagePreviewPath = (path: string): boolean => temporaryImagePath.test(path);
+
 // report one configured host preview bridge failure
 const temporaryImageBridgeError = () => Object.assign(new Error('host temporary image preview unavailable'), { statusCode: 503 });
 

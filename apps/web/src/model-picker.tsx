@@ -21,12 +21,14 @@ const failure = async (response: Response): Promise<string> => ((await response.
  * current model supports beside it. A switch applies from the next prompt; while the Agent works
  * the picker only says to cancel the turn first.
  */
-export function ModelChip({ agentId, model, switchable, working, request, onError }: { agentId: string; model: AgentModel; switchable: boolean; working: boolean; request: Request; onError: (message: string) => void }) {
+export function ModelChip({ agentId, model, pendingModel, switchable, working, request, onError }: { agentId: string; model: AgentModel; pendingModel?: { model: string; effort?: string }; switchable: boolean; working: boolean; request: Request; onError: (message: string) => void }) {
   const [open, setOpen] = useState(false);
   const [models, setModels] = useState<ModelRow[]>();
   const [pending, setPending] = useState(false);
   const { anchorRef, flyoutRef, style } = useViewportFlyout<HTMLDivElement>(open);
   const label = `${model.name ?? model.id}${model.effort === undefined ? '' : ` · ${model.effort}`}`;
+  // distinguish next-turn selection from the observed current model
+  const next = pendingModel === undefined ? undefined : `Next: ${pendingModel.model}${pendingModel.effort === undefined ? '' : ` · ${pendingModel.effort}`}`;
   if (!switchable) return <span className="model-chip" title={model.id}>{label}</span>;
   const base = `/api/agents/${encodeURIComponent(agentId)}`;
   const toggle = async () => {
@@ -51,6 +53,7 @@ export function ModelChip({ agentId, model, switchable, working, request, onErro
   const disabled = working || pending;
   return <div className="model-chip-control" ref={anchorRef}>
     <button type="button" className={`model-chip${open ? ' active' : ''}`} aria-haspopup="dialog" aria-expanded={open} title={working ? 'Cancel the turn to switch' : 'Model and Effort'} onClick={() => void toggle()}>{label}<span className="flyout-caret" aria-hidden="true" /></button>
+    {next !== undefined && <span className="model-chip" title="Applies to the next native turn">{next}</span>}
     {open && <FlyoutPortal onDismiss={() => setOpen(false)}><div ref={flyoutRef} className="model-picker" style={style} role="dialog" aria-label="Model and Effort">
       <p className="model-picker-heading">Model · Allowed models</p>
       {working && <p className="model-picker-warning" role="status">Cancel the turn to switch</p>}

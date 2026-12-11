@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { StructuredAgents, holderProcesses, type HolderRef, type HolderWindows, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { launchTmuxAgent } from '../src/transports/tmux.js';
+import type { StructuredEvent } from '../src/transports/structured.js';
 
 const hostTmuxDirectory = process.env.RAC_HOST_TMUX_DIR;
 const roots: string[] = [];
@@ -23,8 +24,23 @@ describe('a bridged structured holder', () => {
     const windows: HolderWindows = { openHolderWindow, captureHolder: async () => undefined, holderRunning: async () => false, closeHolder: async () => {} };
     const configured = { program: '/host/codex', args: [], env: {}, launchable: true };
     const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
-    expect(await holderProcesses(windows, { codex: configured, omx: configured }).start({ id: 'unproved', kind, place, sandboxed: false, nonce: 'nonce' }, () => {})).toBeUndefined();
+    await expect(holderProcesses(windows, { codex: configured, omx: configured }).start({ id: 'unproved', kind, place, sandboxed: false, nonce: 'nonce' }, () => {})).rejects.toMatchObject({ reason: 'native_runtime_unavailable' });
     expect(openHolderWindow).not.toHaveBeenCalled();
+  });
+
+  // expose exact bounded creation failure after cleaning the provisional record
+  it('reports a native creation-stage refusal without waiting or retaining a provisional Agent', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-stage-launch-'));
+    roots.push(root);
+    const { NativeStructuredLaunchError } = await import('../src/transports/native-launch-error.js');
+    const processes: StructuredProcesses = { start: async () => { throw new NativeStructuredLaunchError('native_holder_open_failed'); }, attach: async () => undefined, stderr: async () => undefined, stop: async () => {} };
+    const agents = new StructuredAgents(processes, { file: join(root, 'agents.json') });
+    const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
+    const wait = vi.fn(async () => undefined);
+    const result = await launchTmuxAgent(wait, new Set(), () => true, async () => await agents.launch(place, 'codex') !== undefined);
+    expect(result).toEqual({ failure: 'refused', error: 'native_holder_open_failed' });
+    expect(wait).not.toHaveBeenCalled();
+    expect(await agents.agents()).toEqual([]);
   });
 
   // the ordinary launch outcome must retain the reviewed trust action without creating a child
@@ -42,6 +58,21 @@ describe('a bridged structured holder', () => {
     expect(openHolderWindow).not.toHaveBeenCalled();
     expect(prepareLaunch).toHaveBeenCalledOnce();
     expect(wait).not.toHaveBeenCalled();
+    expect(await agents.agents()).toEqual([]);
+  });
+
+  // trusted hook metadata must still refuse a new OMX launch without its native workflow contract
+  it('reports unproved OMX workflow ownership before opening a holder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-omx-workflow-launch-'));
+    roots.push(root);
+    const openHolderWindow = vi.fn(async () => undefined);
+    const windows: HolderWindows = { openHolderWindow, captureHolder: async () => undefined, holderRunning: async () => false, closeHolder: async () => {} };
+    const configured = { program: '/host/codex', args: [], env: {}, launchable: true };
+    const place = { id: 'proj:/work', kind: 'directory' as const, projectId: 'proj', label: 'Work', home: '/work' };
+    const prepareLaunch = vi.fn(async () => ({ state: 'refused', readiness: { state: 'unavailable', reason: 'omx_workflow_launch_unproved' } }));
+    const agents = new StructuredAgents(holderProcesses(windows, { codex: configured, omx: configured }, undefined, undefined, undefined, { compatibility: { prepareLaunch } } as never), { file: join(root, 'agents.json') });
+    expect(await launchTmuxAgent(async () => undefined, new Set(), () => true, async () => await agents.launch(place, 'omx') !== undefined)).toEqual({ failure: 'refused', error: 'omx_workflow_launch_unproved' });
+    expect(openHolderWindow).not.toHaveBeenCalled();
     expect(await agents.agents()).toEqual([]);
   });
 
@@ -95,6 +126,304 @@ describe('a bridged structured holder', () => {
     const restarted = new StructuredAgents(processes, { file });
     await restarted.reattach();
     expect((await restarted.agent('native'))?.question?.id).toBe('pending-native');
+  });
+
+  // only a proved absent holder may settle a lost native connection
+  it.each([true, false, undefined])('classifies refused native reattachment with holder liveness %s', async running => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reattach-loss-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'omx', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'live', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnRevision: 3, turnEventRevision: 4, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread', turnState: 'working' };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    // a failed liveness check proves neither exit nor continued running
+    const holderRunning = vi.fn(async () => {
+      if (running === undefined) throw new Error('host unavailable');
+      return running;
+    });
+    const agents = new StructuredAgents({ start, stop, holderRunning, stderr: async () => undefined, attach: async () => undefined }, { file });
+    await agents.reattach();
+    const view = await agents.agent('native');
+    expect(view?.structured?.lifecycle).toBe(running === false ? 'exited' : 'failed');
+    expect(holderRunning).toHaveBeenCalledExactlyOnceWith(holder);
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    const saved = JSON.parse(await readFile(file, 'utf8'))[0];
+    expect(saved).toMatchObject({ holder, conversationId: 'thread', processGeneration: 2, turnRevision: 3, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread', turnEventRevision: 5, turnState: running === false ? 'idle' : 'unknown' });
+    // unresolved work stays held rather than being treated as a completed turn
+    if (running !== false) {
+      expect(saved.turnUncertain).toBe(true);
+      expect(view?.attention).toBe('working');
+      expect(await agents.turns.externalReset?.('native')).toBe(false);
+      expect(await agents.turns.latestAnswer?.('native')).toBeUndefined();
+    }
+  });
+
+  // a pre-adoption protocol loss must fence late events and the returned connection
+  it('cannot adopt a native connection that died during replay', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reattach-race-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'live', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'working' };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const close = vi.fn();
+    const stop = vi.fn(async () => {});
+    const start = vi.fn(async () => undefined);
+    let emit: (event: StructuredEvent) => void = () => {};
+    let verify!: (running: boolean) => void;
+    const running = new Promise<boolean>(resolve => { verify = resolve; });
+    const processes: StructuredProcesses = {
+      start, stop, stderr: async () => undefined, holderRunning: async () => running,
+      attach: async (_holder, _kind, events) => {
+        emit = events;
+        emit({ type: 'exited' });
+        return { holder, connection: { close } as never };
+      }
+    };
+    const agents = new StructuredAgents(processes, { file });
+    await agents.reattach();
+    expect(close).toHaveBeenCalledOnce();
+    // a late notification cannot change the selected thread or settle work
+    emit({ type: 'conversation', id: 'wrong-thread' });
+    emit({ type: 'turn', turn: { type: 'aborted' } });
+    verify(true);
+    await vi.waitFor(async () => {
+      expect((await agents.agent('native'))?.structured?.lifecycle).toBe('failed');
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ holder, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true });
+    });
+    expect(await agents.workspaceIdentity('native')).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  // an already adopted native channel can also disappear while its holder survives
+  it('keeps the exact holder after an established native connection is lost', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-channel-loss-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'live', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'working', turnNativeId: 'turn' }]), { mode: 0o600 });
+    const close = vi.fn();
+    const stop = vi.fn(async () => {});
+    const start = vi.fn(async () => undefined);
+    let emit: (event: StructuredEvent) => void = () => {};
+    const agents = new StructuredAgents({
+      start, stop, stderr: async () => undefined, holderRunning: async () => true,
+      attach: async (_holder, _kind, events) => {
+        emit = events;
+        emit({ type: 'conversation', id: 'thread' });
+        return { holder, connection: { close } as never };
+      },
+    }, { file });
+    await agents.reattach();
+    expect((await agents.agent('native'))?.structured?.lifecycle).toBe('live');
+    emit({ type: 'exited' });
+    await vi.waitFor(async () => {
+      expect((await agents.agent('native'))?.structured?.lifecycle).toBe('failed');
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ holder, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnNativeId: 'turn', turnUncertain: true });
+    });
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect((await agents.transcript('native', 50))?.items.some(item => item.kind === 'settled')).toBe(false);
+  });
+
+  // a surviving legacy holder is offered for recovery without automatic protocol contact
+  it.each([
+    { lifecycle: 'exited', running: true },
+    { lifecycle: 'exited', running: undefined },
+    { lifecycle: 'failed', running: true },
+    { lifecycle: 'failed', running: undefined }
+  ])('projects a disconnected $lifecycle native holder when liveness is $running', async ({ lifecycle, running }) => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-offer-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle, origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async () => undefined);
+    const holderRunning = vi.fn(async () => {
+      // an unavailable check proves neither holder death nor permission to relaunch
+      if (running === undefined) throw new Error('host unavailable');
+      return running;
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning, stderr: async () => undefined }, { file });
+    await agents.reattach();
+
+    expect(await agents.agent('native')).toMatchObject({ attention: 'working', structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+    await expect(agents.resume('native')).resolves.toBe(false);
+    expect(attach).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle, holder, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true });
+  });
+
+  // recovery requires the opaque identity projected for this exact disconnected process
+  it('refuses a stale native holder recovery key without contacting its process', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-stale-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true }]), { mode: 0o600 });
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async () => undefined);
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    await agents.reattach();
+
+    await expect(agents.reconnectHolder('native', 'stale-key')).resolves.toBe(false);
+    expect(attach).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect((await agents.agent('native'))?.structured?.nativeHolderReconnect).toBe(true);
+  });
+
+  // exact replay reconciliation restores the existing holder and its pending native question
+  it('reconnects the exact native holder without replacing its process', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-success-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', reason: 'disconnected', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnRevision: 3, turnEventRevision: 4, turnState: 'working', turnUncertain: true, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' }]), { mode: 0o600 });
+    const close = vi.fn();
+    const reconcileNative = vi.fn(async () => true);
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', activePrompt: true, items: [{ id: 'turn', kind: 'message', role: 'user', text: 'Choose' }] });
+      emit({ type: 'question', question: { id: 'pending-native', text: 'Choose', field: { kind: 'choice', choices: ['Blue', 'Green'] }, nativeFields: [{ id: 'colour', header: 'Colour', question: 'Choose', options: [{ label: 'Blue', description: '' }, { label: 'Green', description: '' }], isOther: false, isSecret: false }] } });
+      return { holder, connection: { close, reconcileNative } as never };
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(true);
+    expect(reconcileNative).toHaveBeenCalledExactlyOnceWith('thread');
+    expect(close).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(await agents.agent('native')).toMatchObject({ attention: 'question', question: { id: 'pending-native' }, structured: { lifecycle: 'live' } });
+    expect((await agents.agent('native'))?.structured?.nativeHolderReconnect).toBeUndefined();
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'live', holder, conversationId: 'thread', processGeneration: 2, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' });
+  });
+
+  // a changed holder identity cannot borrow the persisted process authority
+  it('rejects a replacement holder returned during native reconnect', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-changed-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2 }]), { mode: 0o600 });
+    const close = vi.fn();
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', items: [] });
+      return { holder: { ...holder, pane: '%10' }, connection: { close, reconcileNative: async () => true } as never };
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(false);
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'failed', holder, conversationId: 'thread', processGeneration: 2 });
+  });
+
+  // an attached channel stays provisional until it proves the exact saved thread
+  it('detaches a native holder connection that cannot reconcile its conversation', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-unready-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', reason: 'disconnected', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true }]), { mode: 0o600 });
+    const close = vi.fn();
+    const reconcileNative = vi.fn(async () => false);
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', items: [] });
+      return { holder, connection: { close, reconcileNative } as never };
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(false);
+    expect(reconcileNative).toHaveBeenCalledExactlyOnceWith('thread');
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true, reason: 'disconnected' } });
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'failed', reason: 'disconnected', holder, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true });
+  });
+
+  // an authored model policy must match the model restored by the exact thread replay
+  it('rejects a native reconnect that restores a disallowed model', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-model-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2 }]), { mode: 0o600 });
+    const close = vi.fn();
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', items: [] });
+      emit({ type: 'model', current: { model: 'gpt-disallowed' } });
+      return { holder, connection: { close, reconcileNative: async () => true } as never };
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning: async () => true, stderr: async () => undefined }, { file, allowedModels: () => [{ model: 'gpt-approved' }] });
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(false);
+    expect(close).toHaveBeenCalledOnce();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+  });
+
+  // one recovery reservation excludes a second attempt while liveness is unresolved
+  it('serializes reconnect attempts for one native holder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-busy-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2 }]), { mode: 0o600 });
+    let release!: (running: boolean) => void;
+    const pending = new Promise<boolean>(resolve => { release = resolve; });
+    const holderRunning = vi.fn().mockResolvedValueOnce(true).mockImplementationOnce(async () => await pending);
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async () => undefined);
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning, stderr: async () => undefined }, { file });
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+    const first = agents.reconnectHolder('native', key);
+
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(false);
+    release(false);
+    await expect(first).resolves.toBe(false);
+    // only confirmed holder absence restores ordinary Resume without starting it
+    expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'exited' } });
+    expect((await agents.agent('native'))?.structured?.nativeHolderReconnect).toBeUndefined();
+    expect(attach).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
   });
 
   it('exposes the current holder policy generation through the process boundary', async () => {

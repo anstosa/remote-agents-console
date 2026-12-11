@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
@@ -30,9 +30,12 @@ import { GithubService } from '../src/github/service.js';
 import { graphqlGithub, sha, type PullFixture } from './helpers/github-graphql.js';
 import { scratchProjectId } from '../src/places/places.js';
 import { screensaverRuntimeIdentity } from '../src/screensaver/identity.js';
+import { MaintenanceGate } from '../src/maintenance/gate.js';
+import { fakeReadyNativeOmxHolder } from './helpers/native-omx-owner.js';
 
 const dirs: string[] = [];
-afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
+const omxFixtureCloses: Array<() => void> = [];
+afterEach(async () => { vi.unstubAllEnvs(); vi.restoreAllMocks(); for (const close of omxFixtureCloses.splice(0)) close(); for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
 
 // the pinned Pi's report, so a fake is on the pin unless a test says otherwise
 const report = { loaded: true as const, sandbox: { engaged: false, reason: 'not sandboxed' }, version: piAdapter.pinned()!.version };
@@ -53,7 +56,7 @@ const report = { loaded: true as const, sandbox: { engaged: false, reason: 'not 
 // console restart) resumes from; `attaches` lists the holders it was reattached to. A reattach
 // reports `attached` (as a client reading its state afresh does), or finds the holder `gone`.
 // It takes the console's access unless it `refusesAccess`.
-function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined, refusesAccess = false } = {}) {
+function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined, refusesAccess = false, distinctHolders = false, skillDispatch = {} as Pick<StructuredConnection, 'commands' | 'invokeSkill'>, nativeReadViews = {} as Pick<StructuredConnection, 'listNativeChildren' | 'inspectNativeChild' | 'exportNativeHistory' | 'collaborationModes' | 'setCollaborationMode' | 'memoryState' | 'setMemoryMode' | 'recap' | 'topology' | 'ideContext' | 'sharedScope' | 'backgroundTerminals' | 'previewBackgroundTerminalStop' | 'commitBackgroundTerminalStop' | 'readNative' | 'setReasoningSummary'> } = {}) {
   const delivered: string[] = [];
   const launches: StructuredLaunch[] = [];
   const operations: string[] = [];
@@ -96,6 +99,11 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       return undefined;
     },
     models: async () => models,
+    // return only bounded redacted diagnostic rows from the selected fake connection
+    readNative: async kind => kind === 'usage' ? { kind, lines: ['Primary usage: 12%'] } : undefined,
+    ...nativeReadViews,
+    // expose the scripted native skill catalog and invocation
+    ...skillDispatch,
     setModel: async setting => { operations.push(`model ${setting.model} ${setting.effort}`); if (refuses || unavailable.includes(setting.model)) return false; emit({ type: 'model', current: setting }); return true; },
     steer: async prompt => { pending = [...pending, prompt]; emit({ type: 'steers', pending }); return true; },
     cancel: async () => {
@@ -122,6 +130,17 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       const engaged = launch.sandboxed && !sandboxFails;
       lastReport = { ...report, sandbox: { engaged, ...(engaged ? {} : { reason: launch.sandboxed ? 'bwrap: not found' : 'not sandboxed' }) }, version, nonce: nonce ?? launch.nonce };
       const sent = lastReport;
+      let nativeHolder: Awaited<ReturnType<typeof fakeReadyNativeOmxHolder>>['holder'] | undefined;
+      // real admission requires an owner status; the fake process supplies one in its isolated fixture
+      if (launch.kind === 'omx') {
+        const root = await mkdtemp(join(tmpdir(), 'rac-test-omx-'));
+        dirs.push(root);
+        const conversation = launch.resume ?? 'fixture-thread';
+        const owner = await fakeReadyNativeOmxHolder(root, launch.id, conversation);
+        nativeHolder = owner.holder;
+        omxFixtureCloses.push(owner.close);
+        queueMicrotask(() => events({ type: 'conversation', id: conversation }));
+      }
       if (reporting) queueMicrotask(() => emit({ type: 'report', report: sent }));
       // a client that cannot switch in place says which Conversation its process resumed
       if (!switchesInPlace && launch.resume !== undefined) queueMicrotask(() => events({ type: 'conversation', id: launch.resume! }));
@@ -131,7 +150,7 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
         else setTimeout(() => events({ type: 'model', current: initialModel }), 0);
       }
       if (exits) setTimeout(() => emit({ type: 'exited' }), 10);
-      return { holder: { agentId: launch.id, socket: '/tmp/holder.sock', pane: '%9', ...(bridged ? { host: true as const, tmuxSocket: '/host-tmux/default' } : {}), ...(sandboxGeneration === undefined ? {} : { sandboxGeneration }) }, connection: connection(), cursor: () => lines, raw: () => raw?.(grants.at(-1)?.token ?? '') ?? [{ from: 'agent' as const, line: '{"type":"agent_start"}' }], ...(notice === undefined ? {} : { notice }) };
+      return { holder: { agentId: launch.id, socket: '/tmp/holder.sock', pane: distinctHolders ? `%${launches.length + 8}` : '%9', ...(bridged ? { host: true as const, tmuxSocket: '/host-tmux/default' } : {}), ...(sandboxGeneration === undefined ? {} : { sandboxGeneration }), ...nativeHolder }, connection: connection(), cursor: () => lines, raw: () => raw?.(grants.at(-1)?.token ?? '') ?? [{ from: 'agent' as const, line: '{"type":"agent_start"}' }], ...(notice === undefined ? {} : { notice }) };
     },
     attach: async (holder, _kind, events, at) => {
       attaches.push(holder);
@@ -214,6 +233,81 @@ async function consoleWith(fake: ReturnType<typeof fakeAgent>, options: { report
   };
   return { ...started, restart, conductor };
 }
+
+describe('structured Agent maintenance admission', () => {
+  it('holds launch admission through the async effect and refuses new mutations while reads stay available', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-structured-maintenance-'));
+    dirs.push(root);
+    const gate = await MaintenanceGate.load(join(root, 'maintenance.json'));
+    const fake = fakeAgent({ nativeReadViews: {
+      exportNativeHistory: async () => ({ conversationId: 'native-conversation', items: [{ id: 'answer', kind: 'message', role: 'assistant', text: 'complete answer' }], activePrompt: false, complete: true })
+    } });
+    let continueStart = (): void => {};
+    const held = new Promise<void>(resolve => { continueStart = resolve; });
+    const processes: StructuredProcesses = {
+      ...fake.processes,
+      // keep the first process effect pending across the drain transition
+      start: async (launch, emit) => { await held; return await fake.processes.start(launch, emit); }
+    };
+    const agents = new StructuredAgents(processes, { file: join(root, 'agents.json'), maintenance: gate });
+    const place = { id: 'checkout', kind: 'directory' as const, projectId: 'project', label: 'Checkout', home: root };
+    const launching = gate.withAdmission(async () => await agents.launch(place, 'codex'));
+    await vi.waitFor(() => expect(gate.snapshot().activeAdmissions).toBe(2));
+    const draining = await gate.beginDrain('controller-a');
+    expect(draining.ok).toBe(true);
+    await expect(agents.launch(place, 'codex')).resolves.toBeUndefined();
+    expect(fake.launches).toHaveLength(0);
+
+    continueStart();
+    const launched = await launching;
+    // the outer owner admission must carry the nested structured launch through the drain
+    if (!launched.ok) throw new Error(launched.reason);
+    const id = launched.value;
+    expect(id).toBeDefined();
+    expect(gate.snapshot()).toMatchObject({ phase: 'draining', activeAdmissions: 0 });
+    fake.emit({ type: 'conversation', id: 'native-conversation' });
+
+    await expect(agents.newConversation(id!)).resolves.toBe('busy');
+    await expect(agents.setGoal(id!, { objective: 'blocked by drain' })).resolves.toBe('busy');
+    await expect(agents.close(id!)).resolves.toBe(false);
+    expect(fake.operations).toEqual([]);
+    expect(fake.closed()).toBe(false);
+
+    await expect(agents.readNativeCommand(id!, 'usage')).resolves.toBe(true);
+    await expect(agents.nativeHistoryExport(id!)).resolves.toEqual({ scope: 'messages', complete: true, markdown: '# Conversation messages\n\n## Assistant\n\ncomplete answer' });
+    const proof = await agents.holderProofSnapshot();
+    expect(proof).toMatchObject({ revision: expect.any(String), holders: [{ id, kind: 'codex', lifecycle: 'live', observed: { loaded: true, connected: true, working: false, openQuestions: 0 } }] });
+    expect(fake.attaches).toEqual([]);
+  });
+
+  it('settles only already-open exact questions during drain and refuses them after close', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-structured-settlement-'));
+    dirs.push(root);
+    const gate = await MaintenanceGate.load(join(root, 'maintenance.json'));
+    const fake = fakeAgent();
+    const agents = new StructuredAgents(fake.processes, { file: join(root, 'agents.json'), maintenance: gate });
+    const place = { id: 'checkout', kind: 'directory' as const, projectId: 'project', label: 'Checkout', home: root };
+    const id = (await agents.launch(place, 'pi'))!;
+    const fields = [{ id: 'colour', header: 'Colour', question: 'Choose', options: [{ label: 'Blue', description: '' }], isOther: false, isSecret: false }];
+    fake.emit({ type: 'question', question: { id: 'native-set', text: 'Agent question', field: { kind: 'text', multiline: false }, nativeFields: fields } });
+    const draining = await gate.beginDrain('controller-b');
+    if (!draining.ok) throw new Error(draining.reason);
+
+    await expect(agents.answerNative(id, 'native-set', { colour: 'Blue' }, true)).resolves.toBe(true);
+    expect(fake.nativeAnswers).toEqual([['native-set', { colour: 'Blue' }]]);
+    expect(gate.snapshot().activeSettlements).toBe(0);
+    fake.emit({ type: 'question-closed', id: 'native-set' });
+    fake.emit({ type: 'question', question: { id: 'legacy-set', text: 'Continue?', field: { kind: 'choice', choices: ['Yes', 'No'] } } });
+    await expect(agents.answer(id, 'legacy-set', 0, true)).resolves.toBe(true);
+    expect(fake.answers).toEqual([['legacy-set', 0]]);
+
+    expect(await gate.freezeQueue(draining.epoch, 'controller-b', () => [])).toMatchObject({ ok: true });
+    expect(await gate.close(draining.epoch, 'controller-b', () => ({ settledProofDigest: 'a'.repeat(64), holderProofDigest: 'b'.repeat(64) }))).toMatchObject({ ok: true });
+    fake.emit({ type: 'question', question: { id: 'closed-set', text: 'Too late?', field: { kind: 'choice', choices: ['Yes', 'No'] } } });
+    await expect(agents.answer(id, 'closed-set', 0, true)).resolves.toBe(false);
+    expect(fake.answers).toEqual([['legacy-set', 0]]);
+  });
+});
 
 describe('a structured Agent over HTTP', () => {
   // refresh response origins only when a structured process launches
@@ -439,6 +533,505 @@ describe('a structured Agent over HTTP', () => {
     expect(refused.json()).toEqual({ error: 'This agent does not take attachments yet.' });
     expect(piFake.delivered).toEqual([]);
     await other.app.close();
+  });
+
+  // native Codex and OMX must accept attachments through the same prompt endpoint
+  it.each(['codex', 'omx'] as const)('stages %s prompt attachments in its workspace', async kind => {
+    const fake = fakeAgent();
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind);
+    expect(id).toBeDefined();
+    const prompt = kind === 'omx' ? '' : 'Read this';
+    const attachments = [{ name: 'note.txt', data: Buffer.from('a note').toString('base64') }, { name: 'image.png', data: 'iVBORw==' }];
+    try {
+      const response = await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments } });
+      expect(response.statusCode, response.body).toBe(204);
+      const delivered = fake.delivered[0] ?? '';
+      expect(delivered.startsWith(`${prompt ? `${prompt}\n\n` : ''}Attached files:\n`)).toBe(true);
+      const paths = delivered.split('Attached files:\n')[1]!.split('\n');
+      expect(paths).toHaveLength(attachments.length);
+      // verify every reference points to the original bytes
+      for (const [index, reference] of paths.entries()) {
+        expect(reference).toMatch(/^@node_modules\/\.remote-agent-console\/attachments\/[^/]+\//u);
+        expect(await readFile(join(home, reference.slice(1)))).toEqual(Buffer.from(attachments[index]!.data, 'base64'));
+      }
+    } finally { await app.close(); }
+  });
+
+  // resolve only unambiguous stock omx aliases and preserve hook text
+  it.each([
+    ['omx', '  $deep-interview  --quick\nA synthetic question  \n', ['$deep-interview'], ['deep-interview', '  $deep-interview  --quick\nA synthetic question  \n']],
+    ['codex', '  $deep-interview  --quick\nA synthetic question  \n', ['$deep-interview'], ['deep-interview', '--quick\nA synthetic question']],
+    ['omx', '$deep-interview', ['$deep-interview'], ['deep-interview', '$deep-interview']],
+    ['codex', '$deep-interview', ['$deep-interview'], ['deep-interview', undefined]],
+    ['omx', '$deep-interview-unknown --quick', ['$deep-interview'], null],
+    ['omx', '$deep-interview --quick', [], null],
+    ['omx', '$deep-interview --quick', undefined, null],
+    ['omx', '  $deep-interview  --quick\nA synthetic question  \n', ['$oh-my-codex:deep-interview'], ['oh-my-codex:deep-interview', '  $deep-interview  --quick\nA synthetic question  \n']],
+    ['omx', '$ralplan --advisory', ['$oh-my-codex:ralplan', '$oh-my-codex:deep-interview'], ['oh-my-codex:ralplan', '$ralplan --advisory']],
+    ['omx', '$oh-my-codex:deep-interview --quick', ['$oh-my-codex:deep-interview', '$other:deep-interview'], ['oh-my-codex:deep-interview', '$oh-my-codex:deep-interview --quick']],
+    ['omx', '$deep-interview --quick', ['$oh-my-codex:deep-interview', '$deep-interview'], ['deep-interview', '$deep-interview --quick']],
+    ['omx', '$deep-interview --quick', ['$oh-my-codex:deep-interview', '$other:deep-interview'], null],
+    ['omx', '$deep-interview --quick', ['$oh-my-codex:deep-interview', '$other:inner:deep-interview'], null],
+    ['omx', '$deep-interview --quick', ['$oh-my-codex:deep-interview', '$oh-my-codex:deep-interview'], null],
+    ['omx', '$deep-interview --quick', ['$other:deep-interview'], null],
+    ['omx', '$other:deep-interview --quick', ['$oh-my-codex:deep-interview'], null],
+    ['codex', '$deep-interview --quick', ['$oh-my-codex:deep-interview'], null],
+    ['codex', '$oh-my-codex:deep-interview --quick', ['$oh-my-codex:deep-interview'], ['oh-my-codex:deep-interview', '--quick']],
+    ['omx', '$deep-interview --quick', ['$oh-my-codex:deep-interview'], null, false]
+  ] as const)('dispatches %s skill prompt %j with catalog %j', async (kind, prompt, catalog, expected, typedInput = true) => {
+    // disabled skills are omitted by the native catalog
+    const invokeSkill = vi.fn<NonNullable<StructuredConnection['invokeSkill']>>(async () => 'started');
+    const fake = fakeAgent({ skillDispatch: { invokeSkill, ...(catalog === undefined ? {} : { commands: async () => catalog.map(name => ({ name })) }) } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: true, skillsTypedInput: typedInput, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false } });
+    try {
+      const response = await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [] } });
+      expect(response.statusCode, response.body).toBe(204);
+      // typed invocation uses the exact enabled selection or unique stock alias
+      if (expected === null) {
+        expect(invokeSkill).not.toHaveBeenCalled();
+        expect(fake.delivered).toEqual([prompt]);
+      } else {
+        expect(invokeSkill).toHaveBeenCalledExactlyOnceWith(...expected, undefined);
+        expect(fake.delivered).toEqual([]);
+      }
+    } finally { await app.close(); }
+  });
+
+  // native operator actions stay outside prompt history, queues and model delivery
+  it.each(['codex', 'omx'] as const)('routes %s operator controls without model prompt fallback', async kind => {
+    const fake = fakeAgent({ models: [{ id: 'gpt-test', name: 'Test model', provider: 'openai', efforts: ['low', 'high'] }] });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: true, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: true, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: true, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: true, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false } });
+    const send = (prompt: string, nativeAction?: unknown) => app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [], ...(nativeAction === undefined ? {} : { nativeAction }) } });
+    try {
+      const catalog = await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers });
+      expect(catalog.statusCode).toBe(200);
+      expect(catalog.json().commands).toHaveLength(63);
+      expect(catalog.json().commands.find((row: { value: string }) => row.value === '/ide')).toMatchObject({ unavailable: 'Not proved for this native connection.' });
+      expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/native-topology`, headers })).statusCode).toBe(409);
+      expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/native-shared-scope`, headers })).statusCode).toBe(409);
+      // only the exact advertised selection can carry an operator action token
+      const compact = catalog.json().commands.find((row: { value: string }) => row.value === '/compact');
+      const selection = { actionId: compact.descriptor.actionId, actionRevision: compact.actionRevision };
+      expect((await send('/new', selection)).statusCode).toBe(409);
+      expect((await send('ordinary prompt', selection)).statusCode).toBe(409);
+      expect(fake.operations).toEqual([]);
+      expect(fake.delivered).toEqual([]);
+      expect((await send('/approve')).statusCode).toBe(409);
+      expect((await send('/vim')).statusCode).toBe(409);
+      expect((await send('/usage reset')).statusCode).toBe(400);
+      expect((await send('/usage')).statusCode).toBe(204);
+      const transcript = await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers });
+      expect(transcript.json().items).toContainEqual(expect.objectContaining({ kind: 'notice', text: 'Primary usage: 12%' }));
+      expect((await send('!echo hello')).statusCode).toBe(409);
+      expect((await send('/pwd')).statusCode).toBe(204);
+      expect((await send('/model gpt-test low')).statusCode).toBe(204);
+      expect(fake.operations).toContain('model gpt-test low');
+      expect((await send('/compact', selection)).statusCode).toBe(409);
+      const refreshed = (await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers })).json().commands.find((row: { value: string }) => row.value === '/compact');
+      expect((await send('/compact', { actionId: refreshed.descriptor.actionId, actionRevision: refreshed.actionRevision })).statusCode).toBe(204);
+      expect(fake.compactions).toEqual([{}]);
+      expect((await send('/new')).statusCode).toBe(204);
+      expect(fake.operations).toContain('new');
+      // restoring a previous selection is still a new selection epoch
+      fake.emit({ type: 'conversation', id: 'original' });
+      expect((await send('/compact', selection)).statusCode).toBe(409);
+      expect(fake.delivered).toEqual([]);
+      expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/prompt-history`, headers })).json().prompts).toEqual([]);
+      // Init is an explicit fixed scaffold request, never the literal slash control
+      expect((await send('/init')).statusCode).toBe(204);
+      expect(fake.delivered).toEqual([expect.stringContaining('Do not overwrite or modify an existing AGENTS.md')]);
+    } finally { await app.close(); }
+  });
+
+  // every stock metadata command is a bounded, read-only operator action
+  it.each(['codex', 'omx'] as const)('routes all %s stock metadata reads without prompt fallback or stale selection', async kind => {
+    let malformed = false;
+    const readNative = vi.fn<NonNullable<StructuredConnection['readNative']>>(async name => ({ kind: name, lines: malformed ? ['untrusted\nframe'] : [`Observed ${name}`] }));
+    const fake = fakeAgent({ nativeReadViews: { readNative } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: true, nativeDebugConfigRead: true, nativeMcpRead: true, nativePluginsRead: true, nativeUsageRead: true, nativeHooksRead: true, nativeAppsRead: true, nativeChildrenRead: true, nativeFeatureRead: true, stockPermissionsRead: true, stockImportPreview: true, stockAccountRead: true, stockSandboxReadiness: true, stockRuntimeRead: true, stockFeedbackPreview: true } });
+    const path = `/api/agents/${id}`;
+    const get = (suffix: string) => app.inject({ method: 'GET', url: path + suffix, headers });
+    const send = (prompt: string, nativeAction?: unknown) => app.inject({ method: 'POST', url: path + '/prompt', headers, payload: { prompt, attachments: [], ...(nativeAction === undefined ? {} : { nativeAction }) } });
+    const names = ['warnings', 'usage', 'debug-config', 'mcp', 'plugins', 'hooks', 'subagents', 'experimental', 'apps', 'permissions', 'setup-default-sandbox', 'import', 'logout', 'feedback', 'daemon'] as const;
+    try {
+      // select each advertised read with its own current action revision
+      for (const name of names) {
+        const row = (await get('/commands')).json().commands.find((entry: { value: string }) => entry.value === '/' + name);
+        expect(row).toMatchObject({ descriptor: { actionKind: 'read' }, actionRevision: expect.any(String) });
+        expect((await send('/' + name, { actionId: row.descriptor.actionId, actionRevision: row.actionRevision })).statusCode).toBe(204);
+      }
+      expect(readNative.mock.calls.map(([name]) => name)).toEqual(names);
+      // stock config status is explicit and never changes the profile
+      expect((await send('/config status')).statusCode).toBe(204);
+      expect(readNative).toHaveBeenLastCalledWith('config');
+      expect((await send('/logout confirm')).statusCode).toBe(400);
+      expect((await send('/import apply')).statusCode).toBe(400);
+      expect((await get('/transcript')).json().items).toEqual(expect.arrayContaining(names.map(name => expect.objectContaining({ kind: 'notice', text: `Observed ${name}` }))));
+      const row = (await get('/commands')).json().commands.find((entry: { value: string }) => entry.value === '/hooks');
+      expect((await send('/hooks trust')).statusCode).toBe(400);
+      expect((await send('/plugins install')).statusCode).toBe(400);
+      // reject malformed metadata and retain the selected conversation after a failed read
+      malformed = true;
+      expect((await send('/warnings')).statusCode).toBe(409);
+      fake.emit({ type: 'conversation', id: 'replacement' });
+      expect((await send('/hooks', { actionId: row.descriptor.actionId, actionRevision: row.actionRevision })).statusCode).toBe(409);
+      expect(fake.delivered).toEqual([]);
+      expect(fake.operations).toEqual([]);
+      expect((await get('/prompt-history')).json().prompts).toEqual([]);
+      expect((await get('/queued-prompts')).json().prompts).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  // a stock presentation preference stages only the selected idle native turn
+  it('stages a stock reasoning summary without profile writes or prompt fallback', async () => {
+    const setReasoningSummary = vi.fn<NonNullable<StructuredConnection['setReasoningSummary']>>(async value => {
+      fake.emit({ type: 'reasoning-summary-pending', pending: value });
+      return true;
+    });
+    const fake = fakeAgent({ nativeReadViews: { setReasoningSummary } });
+    const { app, headers, root, structuredAgents, dashboardAgent } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, 'codex'))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: true, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, stockConfigSummaryStage: true } });
+    const path = `/api/agents/${id}`;
+    const send = (prompt: string) => app.inject({ method: 'POST', url: path + '/prompt', headers, payload: { prompt, attachments: [] } });
+    try {
+      expect((await send('/config summary none')).statusCode).toBe(204);
+      expect(setReasoningSummary).toHaveBeenCalledExactlyOnceWith('none');
+      expect((await dashboardAgent(id)).structured).toMatchObject({ pendingReasoningSummary: 'none' });
+      expect((await dashboardAgent(id)).structured.observedReasoningSummary).toBeUndefined();
+      expect((await send('/config summary arbitrary')).statusCode).toBe(400);
+      expect((await send('/config security unrestricted')).statusCode).toBe(400);
+      expect(fake.delivered).toEqual([]);
+      fake.emit({ type: 'conversation', id: 'replacement' });
+      expect((await dashboardAgent(id)).structured.pendingReasoningSummary).toBeUndefined();
+    } finally { await app.close(); }
+  });
+
+  // typed native contracts retain exact revision and CAS fences without prompt fallback
+  it('routes proved Plan recap and memory controls through their typed Codex contracts', async () => {
+    let memoryMode: 'enabled' | 'disabled' = 'enabled';
+    const setCollaborationMode = vi.fn(async () => true);
+    const setMemoryMode = vi.fn(async (expected: 'enabled' | 'disabled', mode: 'enabled' | 'disabled') => {
+      // model the provider's compare-and-set contract
+      if (expected !== memoryMode) return undefined;
+      const previousMode = memoryMode;
+      memoryMode = mode;
+      return { conversationId: 'original', previousMode, resultingMode: mode, changed: previousMode !== mode, receiptRevision: 'memory-receipt', changesActiveMemoryUse: false as const };
+    });
+    const recap = vi.fn(async () => ({ conversationId: 'original', turnId: 'turn-1', summary: 'The implementation is ready for review.', nextAction: 'Run the focused checks.', sourceRevision: 'source-1', accountRevision: 'account-1', model: 'gpt-test', modelProvider: 'openai', cleanedUp: true as const }));
+    const fake = fakeAgent({ nativeReadViews: {
+      collaborationModes: async () => ({ presets: [{ name: 'default', mode: 'default' as const, reasoningEffortOverride: 'preserve' as const, developerInstructions: 'preserve' as const }, { name: 'plan', mode: 'plan' as const, reasoningEffort: 'medium', reasoningEffortOverride: 'replace' as const, developerInstructions: 'replace' as const }], collaborationMode: 'stable' as const, recap: 'stable' as const }),
+      setCollaborationMode,
+      memoryState: async () => ({ conversationId: 'original', scope: 'selected-local-profile-pipeline' as const, pipeline: 'v2' as const, summaryStatus: 'available' as const, summary: 'Remember the verified boundary.', futureGenerationMode: memoryMode, futureGenerationModeSet: 'stable' as const }),
+      setMemoryMode,
+      recap,
+      topology: async () => ({ conversationId: 'original', generation: 'generation-secret', creatorUserId: 'private-user', creatorAccountId: 'private-account', canInspect: true, canSelectForDisplay: true, canBecomeWritable: false as const, canAcceptDirectInput: false as const, canCloseSideChat: false as const }),
+      ideContext: async () => ({ conversationId: 'original', status: 'available' as const, workspaceRoot: '/repo', observationDigest: 'private-observation', editorInstanceId: 'private-editor', selectionRevision: 'private-selection-revision', activeFile: { relativePath: 'src/private.ts', selections: [{ start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }], selectionText: 'secret selection text' }, openTabs: ['src/private.ts'], untrustedUserContext: true as const }),
+      sharedScope: async () => ({ conversationId: 'original', localLoadedThreadCount: 3, localActiveThreadCount: 1, localInventoryDigest: 'private-inventory', appServerInstanceId: 'private-server', profileIdentityDigest: 'private-profile', accountOwnerDigest: 'private-owner', accountRevision: 7, complete: true, canMutateSharedProfile: false as const, canMutateSharedAccount: false as const, canMutateSharedRuntime: false as const })
+    } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, 'codex'))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, collaborationModeList: true, turnStartCollaborationMode: true, threadRecap: true, threadMemoryStateRead: true, threadMemoryModeSet: true, threadTopologyRead: true, threadIdeContextRead: true, threadSharedScopeRead: true } });
+    const send = (prompt: string, nativeAction?: unknown) => app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [], ...(nativeAction === undefined ? {} : { nativeAction }) } });
+    try {
+      const catalog = (await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers })).json().commands as Array<{ value: string; unavailable?: string; actionRevision?: string; descriptor: { actionId: string; actionKind: string; precondition: string } }>;
+      // only proved rows become executable catalog actions
+      expect(catalog.find(row => row.value === '/plan')).toMatchObject({ actionRevision: expect.any(String), descriptor: { actionKind: 'mutation', precondition: 'idle' } });
+      expect(catalog.find(row => row.value === '/recap')).toMatchObject({ actionRevision: expect.any(String), descriptor: { actionKind: 'mutation', precondition: 'idle' } });
+      expect(catalog.find(row => row.value === '/memories')).toMatchObject({ actionRevision: expect.any(String), descriptor: { actionKind: 'mutation', authority: 'operator-confirmation', confirmation: 'explicit', precondition: 'idle-or-read' } });
+      const plan = catalog.find(row => row.value === '/plan')!;
+      expect((await send('/plan extra')).statusCode).toBe(400);
+      expect((await send('/plan', { actionId: plan.descriptor.actionId, actionRevision: plan.actionRevision })).statusCode).toBe(204);
+      expect(setCollaborationMode).toHaveBeenCalledWith('plan');
+      expect((await send('/plan off')).statusCode).toBe(204);
+      expect(setCollaborationMode).toHaveBeenLastCalledWith('default');
+      expect((await send('/plan status')).statusCode).toBe(204);
+      expect((await send('/memories status')).statusCode).toBe(204);
+      expect((await send('/memories disabled')).statusCode).toBe(204);
+      expect(setMemoryMode).toHaveBeenCalledWith('enabled', 'disabled');
+      expect((await send('/recap')).statusCode).toBe(204);
+      expect(recap).toHaveBeenCalledOnce();
+      expect((await send('/ide status')).statusCode).toBe(204);
+      const topology = await app.inject({ method: 'GET', url: `/api/agents/${id}/native-topology`, headers });
+      expect(topology.statusCode).toBe(200);
+      expect(topology.json()).toEqual({ conversationId: 'original', generation: 'generation-secret', canInspect: true, canSelectForDisplay: true, canBecomeWritable: false, canAcceptDirectInput: false, canCloseSideChat: false });
+      expect(topology.body).not.toContain('private-user');
+      expect(topology.body).not.toContain('private-account');
+      const scope = await app.inject({ method: 'GET', url: `/api/agents/${id}/native-shared-scope`, headers });
+      expect(scope.statusCode).toBe(200);
+      expect(scope.json()).toEqual({ conversationId: 'original', localLoadedThreadCount: 3, localActiveThreadCount: 1, complete: true, canMutateSharedProfile: false, canMutateSharedAccount: false, canMutateSharedRuntime: false });
+      expect(scope.body).not.toContain('private-');
+      const transcript = await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers });
+      expect(transcript.json().items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'notice', text: expect.stringContaining('Memory pipeline: v2') }),
+        expect.objectContaining({ kind: 'notice', text: 'Future memory generation: disabled (changed)' }),
+        expect.objectContaining({ kind: 'notice', text: expect.stringContaining('Recap: The implementation is ready for review.') }),
+        expect.objectContaining({ kind: 'notice', text: 'IDE status: available\nActive file observed: yes\nOpen tabs observed: 1' })
+      ]));
+      expect(transcript.body).not.toContain('secret selection text');
+      expect(transcript.body).not.toContain('private-editor');
+      expect(fake.delivered).toEqual([]);
+      expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/prompt-history`, headers })).json().prompts).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  // stock experimental contracts expose only the observations and actions they actually prove
+  it('stages stock Plan mode and reads memory and process state without claiming stable or stop authority', async () => {
+    let publishPending = (_name: string): void => {};
+    const setCollaborationMode = vi.fn(async (name: string) => { publishPending(name); return true; });
+    const fake = fakeAgent({ nativeReadViews: {
+      collaborationModes: async () => ({ presets: [{ name: 'Default', mode: 'default' as const, reasoningEffortOverride: 'preserve' as const, developerInstructions: 'unspecified' as const }, { name: 'Plan', mode: 'plan' as const, reasoningEffortOverride: 'preserve' as const, developerInstructions: 'unspecified' as const }], collaborationMode: 'experimental' as const, recap: 'unsupported' as const }),
+      setCollaborationMode,
+      memoryState: async () => ({ conversationId: 'original', scope: 'selected-local-profile-pipeline' as const, summaryStatus: 'unavailable-or-disabled' as const, v2Ready: false, v2ConsolidatedThreads: 2, futureGenerationModeSet: 'unsupported' as const }),
+      backgroundTerminals: async () => ({ conversationId: 'original', terminals: [{ itemId: 'item-a', processId: '41' }], canPreviewStop: false }),
+    } });
+    const { app, headers, root, structuredAgents, dashboardAgent } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, 'codex'))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    publishPending = name => { fake.emit({ type: 'collaboration-mode-pending', pending: name }); };
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, collaborationModeList: true, turnStartCollaborationMode: true, threadRecap: false, threadMemoryStateRead: true, threadMemoryModeSet: false, backgroundTerminalList: true, backgroundTerminalStopPreview: false, backgroundTerminalStopCommit: false } });
+    const path = `/api/agents/${id}`;
+    const get = (suffix: string) => app.inject({ method: 'GET', url: path + suffix, headers });
+    const send = (prompt: string) => app.inject({ method: 'POST', url: path + '/prompt', headers, payload: { prompt, attachments: [] } });
+    try {
+      expect((await send('/plan on')).statusCode).toBe(204);
+      expect(setCollaborationMode).toHaveBeenCalledWith('Plan');
+      expect((await dashboardAgent(id)).structured).toMatchObject({ pendingCollaborationMode: 'Plan' });
+      expect((await dashboardAgent(id)).structured.collaborationMode).toBeUndefined();
+      expect((await send('/plan status')).statusCode).toBe(204);
+      // a stock settings event is evidence of observation, not settled/resume readback
+      fake.emit({ type: 'collaboration-mode', current: { conversationId: 'original', turnId: 'observed-turn', status: 'available', source: 'settings-event', mode: 'plan' } });
+      expect((await send('/plan status')).statusCode).toBe(204);
+      expect((await send('/memories status')).statusCode).toBe(204);
+      expect((await send('/memories disabled')).statusCode).toBe(409);
+      expect((await send('/ps')).statusCode).toBe(204);
+      expect((await send('/stop')).statusCode).toBe(409);
+      expect((await send('/recap')).statusCode).toBe(409);
+      expect((await get('/native-background-terminals')).json()).toEqual({ conversationId: 'original', terminals: [{ itemId: 'item-a', processId: '41' }], canPreviewStop: false });
+      expect((await get('/transcript')).json().items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ kind: 'notice', text: expect.stringContaining('Native collaboration contract: experimental') }),
+        expect.objectContaining({ kind: 'notice', text: expect.stringContaining('Observed collaboration mode (native settings event): plan') }),
+        expect.objectContaining({ kind: 'notice', text: expect.stringContaining('Local profile v2 consolidated threads: 2') }),
+        expect.objectContaining({ kind: 'notice', text: 'Managed background terminals: 1\nStop preview available: no' }),
+      ]));
+      expect(fake.delivered).toEqual([]);
+      expect(fake.operations).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  // background terminal effects require an exact preview, refreshed action token, and explicit confirmation
+  it('previews and commits one exact native background terminal set without prose fallback', async () => {
+    const terminal = { itemId: 'item-a', processId: '41', generation: '00000000-0000-0000-0000-000000000001' };
+    const operationId = '00000000-0000-7000-8000-000000000003';
+    let publishCommit = (): void => {};
+    const previewBackgroundTerminalStop = vi.fn(async (request: { all: boolean; terminals: readonly typeof terminal[] }) => {
+      publishCommit();
+      return { conversationId: 'original', all: request.all, terminals: request.terminals, operationId, expiresInMs: 120_000, canCommit: true as const };
+    });
+    const commitBackgroundTerminalStop = vi.fn(async (_operationId: string, _confirmed: true) => ({ conversationId: 'original', operationId, terminal: true, complete: true, outcomes: [{ terminal, status: 'exit-observed' as const }] }));
+    const fake = fakeAgent({ nativeReadViews: {
+      backgroundTerminals: async () => ({ conversationId: 'original', terminals: [terminal], canPreviewStop: true }),
+      previewBackgroundTerminalStop,
+      commitBackgroundTerminalStop
+    } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, 'codex'))!;
+    const capabilities = (commit: boolean) => ({ modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, backgroundTerminalList: true, backgroundTerminalStopPreview: true, backgroundTerminalStopCommit: commit });
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: capabilities(false) });
+    publishCommit = () => fake.emit({ type: 'capabilities', capabilities: capabilities(true) });
+    try {
+      const commands = (await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers })).json().commands as Array<{ value: string; descriptor: { actionKind: string; authority: string; confirmation: string; precondition: string } }>;
+      expect(commands.find(row => row.value === '/ps')).toMatchObject({ descriptor: { actionKind: 'read', authority: 'operator', confirmation: 'none', precondition: 'connected' } });
+      expect(commands.find(row => row.value === '/stop')).toMatchObject({ descriptor: { actionKind: 'mutation', authority: 'operator-confirmation', confirmation: 'explicit', precondition: 'idle' } });
+      const inventory = await app.inject({ method: 'GET', url: `/api/agents/${id}/native-background-terminals`, headers });
+      expect(inventory.statusCode).toBe(200);
+      expect(inventory.json()).toMatchObject({ conversationId: 'original', terminals: [terminal], canPreviewStop: true, nativeAction: { actionId: 'native:literal:stop', actionRevision: expect.any(String) } });
+      expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt: '/ps', attachments: [] } })).statusCode).toBe(204);
+      expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt: '/stop', attachments: [] } })).statusCode).toBe(409);
+      expect(commitBackgroundTerminalStop).not.toHaveBeenCalled();
+
+      const previewUrl = `/api/agents/${id}/native-background-terminals/stop-preview`;
+      expect((await app.inject({ method: 'POST', url: previewUrl, headers, payload: { all: true, terminals: [terminal] } })).statusCode).toBe(409);
+      const preview = await app.inject({ method: 'POST', url: previewUrl, headers, payload: { all: true, terminals: [terminal], nativeAction: inventory.json().nativeAction } });
+      expect(preview.statusCode, preview.body).toBe(200);
+      expect(preview.json()).toMatchObject({ preview: { conversationId: 'original', all: true, terminals: [terminal], operationId, canCommit: true }, nativeAction: { actionId: 'native:literal:stop', actionRevision: expect.any(String) } });
+      expect(previewBackgroundTerminalStop).toHaveBeenCalledWith({ all: true, terminals: [terminal] });
+
+      const commitUrl = `/api/agents/${id}/native-background-terminals/stop-commit`;
+      expect((await app.inject({ method: 'POST', url: commitUrl, headers, payload: { operationId, confirmed: false, nativeAction: preview.json().nativeAction } })).statusCode).toBe(400);
+      expect((await app.inject({ method: 'POST', url: commitUrl, headers, payload: { operationId, confirmed: true, nativeAction: inventory.json().nativeAction } })).statusCode).toBe(409);
+      const committed = await app.inject({ method: 'POST', url: commitUrl, headers, payload: { operationId, confirmed: true, nativeAction: preview.json().nativeAction } });
+      expect(committed.statusCode, committed.body).toBe(200);
+      expect(committed.json()).toEqual({ conversationId: 'original', operationId, terminal: true, complete: true, outcomes: [{ terminal, status: 'exit-observed' }] });
+      expect(commitBackgroundTerminalStop).toHaveBeenCalledWith(operationId, true);
+      expect((await app.inject({ method: 'POST', url: commitUrl, headers, payload: { operationId, confirmed: true, nativeAction: preview.json().nativeAction } })).statusCode).toBe(409);
+      expect(commitBackgroundTerminalStop).toHaveBeenCalledOnce();
+      expect(fake.delivered).toEqual([]);
+    } finally { await app.close(); }
+  });
+
+  // an opaque child selector is display-only and a complete export is read from the exact native thread
+  it.each(['codex', 'omx'] as const)('isolates %s child views and complete message exports from the writable root', async kind => {
+    const child = { id: 'private-native-child-id', createdAt: 12, status: 'idle' as const, nickname: 'Researcher', role: 'researcher' };
+    const items = [
+      { id: 'private-message-id', kind: 'message' as const, role: 'assistant' as const, text: 'Child response' },
+      { id: 'private-tool-id', kind: 'tool' as const, name: 'internal', summary: 'tool payload', state: 'done' as const, output: 'not exported' }
+    ];
+    let listed = [child];
+    let exportThread = 'parent';
+    let activePrompt = false;
+    let inspectionGate: Promise<void> | undefined;
+    let releaseInspection = (): void => {};
+    // let the test move ownership while a read-only child inspection is in flight
+    const inspectNativeChild = vi.fn(async (id: string) => {
+      // only the explicit race exercise pauses inspection
+      if (inspectionGate !== undefined) await inspectionGate;
+      return id === child.id ? { child, items, activePrompt, complete: true as const } : undefined;
+    });
+    const fake = fakeAgent({ distinctHolders: true, nativeReadViews: {
+      listNativeChildren: async () => listed,
+      inspectNativeChild,
+      exportNativeHistory: async () => ({ conversationId: exportThread, items, activePrompt, complete: true as const })
+    } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    const path = `/api/agents/${id}`;
+    const get = (suffix: string) => app.inject({ method: 'GET', url: path + suffix, headers });
+    fake.emit({ type: 'conversation', id: 'parent' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: true, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: true, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: true, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: true, nativeFeatureRead: false } });
+    try {
+      const inventory = await get('/native-children');
+      expect(inventory.statusCode).toBe(200);
+      const display = inventory.json().children[0];
+      expect(display).toMatchObject({ key: expect.stringMatching(/^[A-Za-z0-9_-]{43}$/), label: 'Researcher', canInspect: true, canSelectForDisplay: true, canBecomeWritable: false, canAcceptDirectInput: false });
+      expect(inventory.body).not.toContain(child.id);
+      expect((await get('/native-children/' + child.id)).statusCode).toBe(400);
+      expect((await get('/native-children/' + 'A'.repeat(43))).statusCode).toBe(409);
+      expect(inspectNativeChild).not.toHaveBeenCalled();
+      const view = await get('/native-children/' + display.key);
+      expect(view.statusCode).toBe(200);
+      expect(inspectNativeChild).toHaveBeenCalledWith(child.id);
+      expect(view.json()).toMatchObject({ child: display, complete: true, items: [{ id: '1', kind: 'message', role: 'assistant', text: 'Child response' }] });
+      expect(view.body).not.toContain('private-');
+      expect(view.body).not.toContain('not exported');
+      expect((await structuredAgents.agent(id))?.conversationId).toBe('parent');
+      expect(fake.operations).toEqual([]);
+      expect(fake.delivered).toEqual([]);
+      const exported = await get('/native-history-export');
+      expect(exported.statusCode).toBe(200);
+      expect(exported.json()).toEqual({ scope: 'messages', complete: true, markdown: '# Conversation messages\n\n## Assistant\n\nChild response' });
+      // the plain view shares the exact complete authored-message boundary
+      const plain = await get('/native-history-export?format=text');
+      expect(plain.statusCode).toBe(200);
+      expect(plain.json()).toEqual({ scope: 'messages', complete: true, text: 'Assistant\nChild response' });
+      expect(plain.body).not.toContain('private-');
+      expect(plain.body).not.toContain('not exported');
+      expect((await get('/native-history-export?format=raw')).statusCode).toBe(400);
+      const siblingHome = join(root, 'sibling');
+      await mkdir(siblingHome);
+      const siblingId = (await structuredAgents.launch({ id: `proj:${siblingHome}`, kind: 'worktree', projectId: 'proj', label: 'Sibling', home: siblingHome }, kind))!;
+      fake.emitTo(siblingId, { type: 'conversation', id: child.id });
+      expect((await get('/native-children')).json().children).toEqual([]);
+      expect((await get('/native-children/' + display.key)).statusCode).toBe(409);
+      expect(inspectNativeChild).toHaveBeenCalledTimes(1);
+
+      fake.emitTo(siblingId, { type: 'conversation', id: 'sibling-thread' });
+      inspectionGate = new Promise<void>(resolve => { releaseInspection = resolve; });
+      const racingView = get('/native-children/' + display.key);
+      await vi.waitFor(() => expect(inspectNativeChild).toHaveBeenCalledTimes(2));
+      fake.emitTo(siblingId, { type: 'conversation', id: child.id });
+      releaseInspection();
+      expect((await racingView).statusCode).toBe(409);
+      inspectionGate = undefined;
+      const proof = await structuredAgents.holderProofSnapshot();
+      expect(proof.holders).toHaveLength(2);
+      expect(new Set(proof.holders.map(holder => holder.holder.pane)).size).toBe(2);
+      expect(fake.operations).toEqual([]);
+
+      fake.emitTo(siblingId, { type: 'conversation', id: 'sibling-thread' });
+      activePrompt = true;
+      expect((await get('/native-history-export')).statusCode).toBe(409);
+      activePrompt = false;
+      exportThread = 'another-thread';
+      expect((await get('/native-history-export')).statusCode).toBe(409);
+      expect((await get('/native-history-export?format=text')).statusCode).toBe(409);
+      // a disappeared child and previous parent epoch both invalidate the opaque key
+      listed = [];
+      expect((await get('/native-children/' + display.key)).statusCode).toBe(409);
+      listed = [child];
+      fake.emitTo(id, { type: 'conversation', id: 'another-parent' });
+      expect((await get('/native-children/' + display.key)).statusCode).toBe(409);
+      expect((await structuredAgents.agent(id))?.conversationId).toBe('another-parent');
+    } finally { await app.close(); }
+  });
+
+  // a bridged Scratch agent cannot read files from the container's separate temporary directory
+  it('stages bridged native Scratch attachments under the shared host checkout', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-scratch-attachments-'));
+    dirs.push(root);
+    const fake = fakeAgent({ bridged: true });
+    const workspace = join(root, 'shared');
+    const hostWorkspace = join(root, 'host-shared');
+    const home = join(root, 'host-scratch');
+    await mkdir(workspace);
+    const agents = new StructuredAgents(fake.processes, { file: join(root, 'agents.json'), attachmentStaging: { workspace, hostWorkspace } });
+    const id = (await agents.launch({ id: `scratch:${home}`, kind: 'scratch', projectId: 'scratch', label: 'Scratch', home }, 'omx'))!;
+    expect(id).toBeDefined();
+    const attachments = [{ name: 'note.txt', data: 'eA==' }];
+    // clean up a refused delivery using the container-visible directory
+    fake.dispositions.push('refused');
+    const render = () => { /* structured delivery has no draft rendering */ };
+    expect(await agents.turns.deliver(id, '', attachments, {}, render)).toEqual({ status: 'held' });
+    const stagedRoot = join(workspace, 'node_modules/.remote-agent-console/attachments');
+    expect(await readdir(stagedRoot)).toEqual([]);
+    // the next accepted batch must name the host-visible path
+    const delivery = await agents.turns.deliver(id, '', attachments, {}, render);
+    expect(delivery.status).toBe('submitted');
+    const reference = fake.delivered[1]!.split('\n')[1]!;
+    expect(reference.startsWith(`@${hostWorkspace}/node_modules/.remote-agent-console/attachments/`)).toBe(true);
+    expect(await readFile(join(workspace, reference.slice(hostWorkspace.length + 2)), 'utf8')).toBe('x');
+  });
+
+  // refuse instead of silently staging in an inaccessible bridge namespace
+  it('retains native Scratch attachments when no shared host staging path is known', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-scratch-no-mapping-'));
+    dirs.push(root);
+    const fake = fakeAgent({ bridged: true });
+    const agents = new StructuredAgents(fake.processes, { file: join(root, 'agents.json'), attachmentStaging: { workspace: root, hostWorkspace: undefined } });
+    const id = (await agents.launch({ id: `scratch:${root}`, kind: 'scratch', projectId: 'scratch', label: 'Scratch', home: root }, 'codex'))!;
+    expect(id).toBeDefined();
+    expect(await agents.turns.deliver(id, 'Read this', [{ name: 'note.txt', data: 'eA==' }], {}, () => { /* no draft */ })).toEqual({ status: 'refused' });
+    expect(fake.delivered).toEqual([]);
   });
 
   it('shows its latest answer and recent lines to the console\'s MCP readers', async () => {
@@ -1711,8 +2304,12 @@ describe('a Schedule\'s unattended Run on a structured Agent', () => {
     expect((await app.inject({ method: 'PUT', url: `/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${note.id}/schedule`, headers, payload: { cron: '* * * * *', kind: 'pi', target: { worktreeId: worktree.id }, enabled: true } })).statusCode).toBe(200);
     const tick = () => app.scheduler.tick(new Date(Date.now() + 61_000));
     const lastRun = async () => (await app.inject({ method: 'GET', url: `/api/worktrees/${encodeURIComponent(worktree.id)}/notes`, headers })).json().notes.find((candidate: { id: string }) => candidate.id === note.id).schedule.lastRun;
+    // reuse the exact note's operator run-now endpoint
+    const runNow = () => app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${note.id}/schedule/run`, headers });
+    const scheduleUrl = `/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${note.id}/schedule`;
+    const noteUrl = `/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${note.id}`;
     await tick();
-    return { ...console, tick, lastRun };
+    return { ...console, tick, lastRun, runNow, scheduleUrl, noteUrl, worktreeId: worktree.id as string };
   }
 
   it('launches a Pi Agent, names its Conversation, delivers the Note, and closes it once the Run completes', async () => {
@@ -1745,13 +2342,38 @@ describe('a Schedule\'s unattended Run on a structured Agent', () => {
     await app.close();
   });
 
-  it('does not wait on a question it asks: the Run records needs-input and closes its Agent', async () => {
+  it('retains its exact native question until an explicit operator answer, then completes the same Run', async () => {
     const fake = fakeAgent();
-    const { app, tick, lastRun } = await scheduled(fake);
+    const { app, headers, tick, lastRun, runNow, dashboardAgent, scheduleUrl, noteUrl, worktreeId } = await scheduled(fake);
+    const { agentId, at } = await lastRun();
     fake.emit({ type: 'turn', turn: { type: 'started' } });
-    fake.emit({ type: 'question', question: { id: 'q1', text: 'Which colour?', field: { kind: 'choice', choices: ['red', 'blue'] } } });
+    // native callbacks remain pending until authoritative resolution
+    const fields = [{ id: 'colour', header: 'Colour', question: 'Which colour?', options: [{ label: 'Blue', description: '' }], isOther: false, isSecret: false }];
+    fake.emit({ type: 'question', question: { id: 'q1', text: 'Which colour?', field: { kind: 'text', multiline: false }, nativeFields: fields } });
     await tick();
-    expect(await lastRun()).toMatchObject({ status: 'needs-input' });
+    expect(await lastRun()).toMatchObject({ at, status: 'needs-input', agentId });
+    expect(fake.closed()).toBe(false);
+    expect(await dashboardAgent(agentId)).toMatchObject({ question: { id: 'q1', nativeFields: fields } });
+    // a new tick or a manual run cannot replace unanswered work
+    await tick();
+    expect((await runNow()).statusCode).toBe(409);
+    // replacing or removing a note's active schedule must not orphan the pending question
+    expect((await app.inject({ method: 'PUT', url: scheduleUrl, headers, payload: { cron: '0 0 * * *', kind: 'pi', target: { worktreeId }, enabled: false } })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url: scheduleUrl, headers })).statusCode).toBe(409);
+    expect((await app.inject({ method: 'DELETE', url: noteUrl, headers })).statusCode).toBe(409);
+    expect(fake.nativeAnswers).toEqual([]);
+    expect(fake.launches).toHaveLength(1);
+    const answer = await app.inject({ method: 'POST', url: `/api/agents/${agentId}/question`, headers, payload: { questionId: 'q1', answers: { colour: 'Blue' } } });
+    expect(answer.statusCode).toBe(204);
+    expect(fake.nativeAnswers).toEqual([['q1', { colour: 'Blue' }]]);
+    await tick();
+    expect(await lastRun()).toMatchObject({ at, status: 'needs-input', agentId });
+    fake.emit({ type: 'question-closed', id: 'q1' });
+    await tick();
+    expect(await lastRun()).toMatchObject({ at, status: 'running', agentId });
+    fake.emit({ type: 'turn', turn: { type: 'settled', message: 'done' } });
+    await tick();
+    expect(await lastRun()).toMatchObject({ at, status: 'completed' });
     expect(fake.closed()).toBe(true);
     await app.close();
   });

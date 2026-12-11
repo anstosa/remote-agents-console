@@ -2,8 +2,12 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { AdapterConfigs } from '../adapters/types.js';
 import { NativeCodexHostEvidence } from '../adapters/native-codex-host-evidence.js';
+import { HostBridgeBuildMismatchError } from '../adapters/host-runtime.js';
+import { NativeQuestionDiscoveryProblem } from '../agent-compatibility/contracts.js';
 import { NativeCodexManifestDiscovery } from '../adapters/native-codex-manifest.js';
+import { directNativeWorkflowDiscovery } from '../adapters/native-omx-hooks.js';
 import { NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
+import { NativeHookTrustService } from '../agent-compatibility/hook-trust.js';
 import type { NativeQuestionKind, NativeQuestionLaunchContext } from '../agent-compatibility/contracts.js';
 import { isObject, type HolderHello } from './structured.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
@@ -42,7 +46,11 @@ export function buildNativeCodexRuntime(windows: HolderWindows, configs: Adapter
     void journal.list().catch(() => { console.warn('[native-questions] Answer journal unavailable; native answers remain fail-closed.'); });
     // installed discovery may fail during an update; surviving immutable proofs remain readable
     let evidence: NativeCodexHostEvidence | undefined;
-    try { evidence = new NativeCodexHostEvidence(windows, configs); } catch { /* installed admission remains unavailable */ }
+    let unavailableReason: NativeQuestionDiscoveryProblem | undefined;
+    try { evidence = new NativeCodexHostEvidence(windows, configs); } catch (error) {
+      // preserve admission failure and existing immutable reattachment without exposing private paths
+      if (error instanceof HostBridgeBuildMismatchError) unavailableReason = new NativeQuestionDiscoveryProblem('host_bridge_build_mismatch');
+    }
     const discovery = evidence === undefined ? undefined : new NativeCodexManifestDiscovery({ evidence, identityKey, hostBridgeIdentity: evidence.bridgeIdentity });
     // use the same executable inspection for metadata and ordinary launches
     const executable = async (hello: Parameters<NativeCodexHostEvidence['inspectChild']>[0]) => {
@@ -52,10 +60,34 @@ export function buildNativeCodexRuntime(windows: HolderWindows, configs: Adapter
     // inspect effective metadata on the same initialized app-server connection
     const actualRuntime = async (kind: NativeQuestionKind, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => {
       if (evidence === undefined || discovery === undefined) throw new Error('Native compatibility probe unavailable');
-      return discovery.fromObservation(kind, context, await evidence.collectLive(kind, context, hello, initialized, request));
+      const manifest = discovery.fromObservation(kind, context, await evidence.collectLive(kind, context, hello, initialized, request));
+      const capabilities = await evidence.featureCapabilities(initialized, context.cwd, request);
+      return { manifest, capabilities };
     };
-    const compatibility = new NativeQuestionCompatibilityService({ storeDirectory: join(checkout, '.data', 'native-questions'), discovery: discovery ?? { discover: async () => { throw new Error('Native compatibility probe unavailable'); } }, retainedProofIds: () => retainedHolderProofs(checkout) });
-    return { compatibility, journal, verifyChild: async (proof, hello) => await compatibility.verifySpawnedExecutable(proof, await executable(hello)), verifyRuntime: async (proof, context, hello, initialized, request) => await compatibility.verifySpawnedManifest(proof, await actualRuntime(proof.kind, context, hello, initialized, request)) };
+    // new direct launches cannot prove genuine OMX root authority; old immutable proofs remain readable
+    const compatibility = new NativeQuestionCompatibilityService({ storeDirectory: join(checkout, '.data', 'native-questions'), discovery: discovery === undefined ? { discover: async () => { throw unavailableReason ?? new Error('Native compatibility probe unavailable'); } } : directNativeWorkflowDiscovery(discovery), retainedProofIds: () => retainedHolderProofs(checkout) });
+    const hookTrust = evidence === undefined ? undefined : new NativeHookTrustService(evidence);
+    return {
+      compatibility,
+      journal,
+      ...(hookTrust === undefined ? {} : { hookTrust }),
+      verifyChild: async (proof, hello) => await compatibility.verifySpawnedExecutable(proof, await executable(hello)),
+      verifyRuntime: async (proof, context, hello, initialized, request) => await compatibility.verifySpawnedManifest(proof, (await actualRuntime(proof.kind, context, hello, initialized, request)).manifest),
+      // optional rows are returned only after the same exact child passes mandatory admission
+      verifyRuntimeCapabilities: async (proof, context, hello, initialized, request) => {
+        const actual = await actualRuntime(proof.kind, context, hello, initialized, request);
+        // optional discovery never weakens mandatory manifest verification
+        if (!await compatibility.verifySpawnedManifest(proof, actual.manifest)) return false;
+        return { admitted: true, capabilities: actual.capabilities };
+      },
+      // old holders keep their immutable proof while optional rows are re-read on that exact child
+      verifyReattachedCapabilities: async (proof, hello, version, cwd, request) => {
+        if (evidence === undefined || !await compatibility.verifyLiveProof(proof)) return undefined;
+        // executable identity prevents capability reuse by a replacement child
+        if (!await compatibility.verifySpawnedExecutable(proof, await executable(hello))) return undefined;
+        return await evidence.featureCapabilities(version === undefined ? {} : { version }, cwd, request);
+      }
+    };
   } catch {
     // a missing verified host source disables native admission, not the rest of the console
     return undefined;

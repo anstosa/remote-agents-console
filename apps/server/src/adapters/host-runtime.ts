@@ -9,6 +9,13 @@ export type HostRuntimeSources = { modules: string };
 
 const holderFile = 'transports/holder.js';
 
+/** The reviewed helper closure dynamically loaded by the contained stock OMX holder branch. */
+export const stockOmxContainedHolderModules = [
+  'transports/stock-omx-containment.js',
+  'transports/stock-omx-launch-attempt.js',
+  'transports/stock-omx-holder-control.js',
+] as const;
+
 // verify one configured node through the host tmux namespace
 async function verifyNode(node: string, env: NodeJS.ProcessEnv, command: typeof run, writeRoots: readonly string[], label: string): Promise<string> {
   // quote trusted configuration before passing it through the host shell
@@ -49,6 +56,11 @@ export async function verifyHostPiNode(node: string, env: NodeJS.ProcessEnv = pr
   return await verifyNode(node, env, command, writeRoots, 'Pi host bridge');
 }
 
+/** Distinguish a stale compiled host helper from a missing or untrusted bridge. */
+export class HostBridgeBuildMismatchError extends Error {
+  constructor(moduleName: string) { super(`Host bridge build mismatch: ${moduleName}; build @rac/server on the host from the deployed revision`); }
+}
+
 // prove the generic holder and requested helper closure match the deployed host build
 export function hostHolderRuntime(env: NodeJS.ProcessEnv = process.env, sources?: HostRuntimeSources, additionalFiles: readonly string[] = []): HostHolderRuntime | undefined {
   // native launches continue using the server's own runtime
@@ -73,7 +85,7 @@ export function hostHolderRuntime(env: NodeJS.ProcessEnv = process.env, sources?
       host = readFileSync(join(hostModules, normalized));
     } catch { /* an absent build is not runnable */ }
     // every helper must match before a host process gets console access
-    if (local === undefined || host === undefined || !local.equals(host)) throw new Error(`Host bridge build mismatch: ${normalized}; build @rac/server on the host from the deployed revision`);
+    if (local === undefined || host === undefined || !local.equals(host)) throw new HostBridgeBuildMismatchError(normalized);
     fingerprint.update(normalized).update(host);
   }
   return { node, holder: join(hostModules, holderFile), modules: hostModules, fingerprint: fingerprint.digest('hex') };

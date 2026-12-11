@@ -268,7 +268,8 @@ test('selects the submitted Pi update agent when the same worktree reports it la
   });
   await openSettings(page, { pi: piAdapter }, { open: false, agentUpdates: piAvailable, onDashboard: dashboard, onPiUpdatePrompt: () => ({ json: { agentId: 'agent-pi-delayed' } }) });
   await page.evaluate(() => { (window as typeof window & { piUpdatePageMarker?: string }).piUpdatePageMarker = 'same-document'; });
-  await expect(page.locator('[data-prompt-id="agent-cora"]')).toHaveCount(0);
+  // a legacy all-minimized workspace restores its only existing live split
+  await expect(page.locator('[data-prompt-id="agent-cora"]')).toBeVisible();
   await (await openAgentMenu(page)).getByRole('group', { name: 'Pi agent' }).getByRole('menuitem', { name: 'Update Pi to 1.5.0' }).click();
   await page.getByRole('dialog', { name: 'Update bundled Pi' }).getByRole('button', { name: 'Submit prompt' }).click();
   await expect(page).toHaveURL(/#agent=agent-pi-delayed$/u);

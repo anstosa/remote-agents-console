@@ -256,6 +256,16 @@ describe('agent notifications', () => {
     });
   });
 
+  it('targets the exact holder for a scheduled Run awaiting an answer', () => {
+    expect(scheduleNotification({ status: 'needs-input', targetLabel: 'Atlas', noteId: 'note-question', noteTitle: 'Morning triage', detail: 'the run is waiting for an answer', agentId: 'agent-9', worktreeId: 'wt-main' })).toEqual({
+      kind: 'schedule',
+      title: 'Scheduled run needs input in Atlas',
+      body: 'Morning triage · the run is waiting for an answer',
+      tag: 'schedule-note-question',
+      url: '/#agent=agent-9'
+    });
+  });
+
   it('deep-links a pane-less failed Worktree run to its Worktree, and falls back to Untitled note and the root', () => {
     expect(scheduleNotification({ status: 'failed', targetLabel: 'Atlas', noteId: 'note-2', detail: 'launch refused', worktreeId: 'wt-main' })).toEqual({
       kind: 'schedule',

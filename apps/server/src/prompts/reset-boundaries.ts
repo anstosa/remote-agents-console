@@ -86,6 +86,12 @@ export class ResetBoundaryStore {
     return boundary === undefined ? undefined : cloneBoundary(boundary);
   }
 
+  // pending durable reset ownership must be settled before a maintenance close
+  async maintenanceScopes(): Promise<string[]> {
+    await this.mutation;
+    return Object.keys(await this.read()).sort();
+  }
+
   // persist one reset boundary
   async set(scope: string, boundary: ResetBoundary): Promise<void> {
     const parsed = parseBoundary(boundary);

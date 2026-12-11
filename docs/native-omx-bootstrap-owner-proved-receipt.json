@@ -1,0 +1,149 @@
+{
+  "schema": "rac-stock-omx-bootstrap-actual-receipt/v1",
+  "approvedReviewDigest": "sha256:2fe79c338aad3177e33e389bdcde1aff74467d9f13686e7bf51a0561d5b88646",
+  "receipt": {
+    "activationNotice": "supervisor-stdout-flushed",
+    "cleanup": {
+      "remainingOwnedPids": [],
+      "remainingPrivatePostBaselineProcesses": 0,
+      "sessionEnd": true,
+      "socket": "not-applicable"
+    },
+    "configuredModelHasCatalogPrefix": false,
+    "configuredModelInNativeCatalog": false,
+    "diagnostics": {
+      "stderrBytes": 140,
+      "stderrCategory": "other-redacted",
+      "stderrSha256": "a973a6a58a2d51fcb6078a9469e4eff93f0e817bab4354eaa1961d1c82c4cd1c",
+      "stdoutDiagnosticBytes": 0,
+      "stdoutDiagnosticCategory": "empty",
+      "stdoutDiagnosticSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "gate": "bootstrap-native-owner",
+    "modelRequests": 0,
+    "nativeConnection": "same-inherited-stdio",
+    "nativeNotifications": [
+      {
+        "method": "thread/started"
+      },
+      {
+        "messageSha256": "8bdebf83c8d653834de4a191cf8a0c19eeb7a5707269ee7bdda6ff64fa6fb759",
+        "method": "warning",
+        "warningClass": "fixture-model-metadata-fallback"
+      },
+      {
+        "method": "thread/status/changed"
+      },
+      {
+        "itemCount": 0,
+        "method": "turn/started",
+        "turnStatus": "inProgress"
+      },
+      {
+        "displayOrder": 4,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/started",
+        "status": "running"
+      },
+      {
+        "displayOrder": 5,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/started",
+        "status": "running"
+      },
+      {
+        "displayOrder": 4,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/completed",
+        "status": "completed"
+      },
+      {
+        "displayOrder": 5,
+        "eventName": "sessionStart",
+        "executionMode": "sync",
+        "method": "hook/completed",
+        "status": "stopped"
+      },
+      {
+        "method": "thread/status/changed"
+      },
+      {
+        "itemCount": 0,
+        "method": "turn/completed",
+        "turnStatus": "completed"
+      }
+    ],
+    "nativeReconciliationObservation": {
+      "pointerChildPidMatched": true,
+      "pointerLineagePreserved": true,
+      "pointerNativeIdMatched": true,
+      "reconciledEventCount": 1,
+      "sidecarChildPidMatched": true,
+      "sidecarThreadMatched": true
+    },
+    "nativeReconciliationObserved": true,
+    "nativeSidecar": "exact-selected-child-and-thread",
+    "nativeStoppedTurnObserved": true,
+    "normalTurnsStarted": 0,
+    "operatorAnswers": 0,
+    "ownerProved": true,
+    "promptAdmissions": 0,
+    "quarantineCount": 0,
+    "removedBytes": 1393210,
+    "reviewDigest": "sha256:2fe79c338aad3177e33e389bdcde1aff74467d9f13686e7bf51a0561d5b88646",
+    "reviewedHookCount": 10,
+    "schema": "rac-stock-omx-bootstrap-review-report/v1",
+    "shutdown": {
+      "mechanism": "stdin-eof",
+      "returnCode": 0
+    },
+    "status": "probe-viable",
+    "terminalTurn": "completed-empty-after-exact-stopped-hook",
+    "threadIdSha256": "9f7a4607f810bffb191a3b51272f374cadfdcc0968812f511751aebcd90ae05e",
+    "threadStartRequests": 1,
+    "transport": "initialized",
+    "trustWrites": 1,
+    "trustedReadbackCount": 10,
+    "turnIdSha256": "75326b15198c8ec6e70b519df47459341cc38741031336423dbd8b5dc92f4faf",
+    "turnStartRequests": 1
+  },
+  "environment": [
+    {
+      "harness": "ready",
+      "browserAuthenticated": true,
+      "visibleAgents": 0,
+      "privateNamespaces": [
+        "pid",
+        "net",
+        "mnt",
+        "ipc"
+      ],
+      "freeBytes": {
+        "guest": 281157775360,
+        "backing": 60443770880
+      },
+      "activeBytesAtReady": 11567104
+    },
+    {
+      "fixtureRemoved": true,
+      "allocatedBytesAtReady": 11567104,
+      "allocatedBytesRemoved": 11571200,
+      "retainedRawBytes": 0,
+      "quarantineBytes": 0,
+      "gracefulRacClose": true,
+      "sampledTmpfsPeakBytes": 35303424,
+      "evidenceBytesRemoved": 20480,
+      "kernelActiveCeilingBytes": 79691776
+    },
+    {
+      "sharedRootIdentityCount": 12,
+      "sharedRootIdentitiesUnchanged": true
+    }
+  ],
+  "ownerAdmission": false,
+  "scopeDisposed": true,
+  "classification": "Actual stock New activation: exact owner, stopped turn, zero model requests. Candidate probe-viable; full provider admission not established."
+}

@@ -80,13 +80,9 @@ export function davoNotification(eventId: string, outcome: 'done' | 'choice'): D
   };
 }
 
-// build one skipped/failed scheduled-Run push payload. The url deep-links to the agent when the Run has a
-// pane, else to the Worktree for a Worktree target, else the console root. `worktreeId` is carried for
-// Worktree targets, and the service worker prefers it over the url — so a Worktree Run always opens the
-// Worktree (as agent notifications do), while a Scratch/Project Run with a pane uses the /#agent url. A
-// launched Run sends nothing, so only skipped and failed reach here.
-// a closed managed Run drops its agentId (there is no pane to open), so `needs-input`/`timed-out`
-// fall back to the Worktree or console root exactly as a pane-less skip does
+// build one scheduled-Run push payload. A needs-input `agentId` is the exact operator target, so omit
+// the Worktree override the service worker would otherwise prefer. Other outcomes retain existing
+// Worktree routing when available and fall back to the console root. A launched Run sends nothing.
 const scheduleStatusLabel: Record<'skipped' | 'failed' | 'needs-input' | 'timed-out', string> = {
   skipped: 'skipped',
   failed: 'failed',
@@ -103,6 +99,8 @@ export function scheduleNotification(params: {
   worktreeId?: string;
 }): ScheduleNotification {
   const { status, targetLabel, noteId, noteTitle, detail, agentId, worktreeId } = params;
+  // question notifications must open the holder that owns the unanswered question
+  const targetsQuestion = status === 'needs-input' && agentId !== undefined;
   const url = agentId !== undefined
     ? `/#agent=${encodeURIComponent(agentId)}`
     : worktreeId !== undefined ? `/#worktree=${encodeURIComponent(worktreeId)}` : '/';
@@ -112,7 +110,7 @@ export function scheduleNotification(params: {
     body: `${noteTitle ?? 'Untitled note'}${detail === undefined ? '' : ` · ${detail}`}`,
     tag: `schedule-${noteId}`,
     url,
-    ...(worktreeId === undefined ? {} : { worktreeId })
+    ...(targetsQuestion || worktreeId === undefined ? {} : { worktreeId })
   };
 }
 

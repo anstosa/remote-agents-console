@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -11,6 +11,7 @@ import type { Agent, Dashboard } from '../src/domain/models.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { testSocket } from './helpers/discovery-stubs.js';
 import { appearingDiscovery, launchFake, recordingTmux, reuseWorld, zeroPollDelay } from './helpers/run.js';
+import { StructuredAgents } from '../src/transports/structured-agents.js';
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -90,6 +91,38 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
       expect(tmux.pasted.some(text => text.includes('Draft the weekly report'))).toBe(true);
     } finally { await server.close(); }
   }, 15_000);
+
+  // reset only the remembered exact structured Agent and confirm its new Conversation before delivery
+  it('reuses the remembered structured Codex agent without consulting a pane composer', async () => {
+    const before = { ...codexPane, pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false } } as Agent;
+    const after = { ...before, conversationId: 'conversation-new', structured: { ...before.structured!, revision: 2 } } as Agent;
+    let current = before;
+    const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-scheduled-structured.json' });
+    vi.spyOn(structuredAgents, 'agent').mockImplementation(async id => id === before.id ? current : undefined);
+    const reset = vi.spyOn(structuredAgents, 'newConversation').mockImplementation(async id => {
+      // switch only the selected Agent fixture
+      if (id !== before.id) return 'unavailable';
+      current = after;
+      return 'ok';
+    });
+    const discovery = {
+      invalidateWorktrees: () => {}, projectsNow: () => defaultProjects, worktreesNow: () => [worktree], worktrees: async () => [worktree],
+      dashboard: async (): Promise<Dashboard> => ({ generation: 1, places: [], adapters: {}, agents: [current], projects: [] }),
+      target: async () => undefined
+    };
+    const { notes, queued, noteId } = await scheduledNote({ target: { worktreeId: 'wt-main' } }, before.id);
+    const prompts = new PromptService(discovery as never, recordingTmux() as never, undefined, queued);
+    const submitted = vi.spyOn(prompts, 'submit').mockResolvedValue(true);
+    const server = await runApp({ notes, queued, discovery, prompts, structuredAgents, launch: launchFake() });
+    try {
+      const response = await server.inject(runNow(noteId));
+      expect(response.statusCode).toBe(200);
+      expect(response.json().schedule.lastRun).toMatchObject({ status: 'launched', agentId: before.id });
+      expect(reset).toHaveBeenCalledOnce();
+      expect(reset).toHaveBeenCalledWith(before.id);
+      expect(submitted).toHaveBeenCalledWith(before.id, 'Draft the weekly report', [], expect.any(Number));
+    } finally { await server.close(); }
+  });
 
   it('skips a remembered pane that is still working, recording the reason and advancing lastRun.at', async () => {
     const working: Agent = { ...codexPane, attention: 'working', title: '⠋ Working' };

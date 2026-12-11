@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { hostHolderRuntime } from '../src/adapters/host-runtime.js';
+import { HostBridgeBuildMismatchError, hostHolderRuntime } from '../src/adapters/host-runtime.js';
 
 const roots: string[] = [];
 
@@ -40,7 +40,7 @@ describe('the generic host holder runtime', () => {
     const fixture = await runtime(['reply-suggestions/native-worker.js']);
     await writeFile(join(fixture.host, 'reply-suggestions/native-worker.js'), '// stale\n');
 
-    expect(() => hostHolderRuntime(fixture.env, { modules: fixture.modules }, ['reply-suggestions/native-worker.js'])).toThrow(/build mismatch/u);
+    expect(() => hostHolderRuntime(fixture.env, { modules: fixture.modules }, ['reply-suggestions/native-worker.js'])).toThrow(HostBridgeBuildMismatchError);
     expect(() => hostHolderRuntime(fixture.env, { modules: fixture.modules }, ['../secret'])).toThrow(/module-relative/u);
   });
 });

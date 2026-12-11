@@ -1,0 +1,63 @@
+{
+  "schema": "rac-stock-omx-product-activation-report/v1",
+  "status": "complete",
+  "provider": "stock-omx",
+  "compiledProduct": true,
+  "contained": true,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "hookInventory": {
+    "count": 10,
+    "digest": "sha256:a427fd2a3c937985f8767b0077cc40935da387ce9d4b6d72a45f9d129d1115b3"
+  },
+  "trust": {
+    "writes": 10,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:359d429b2e8e3e58e0e1be3495728a1a072e15cefd50fa3e356a64527fdd0780",
+    "extraTrustedRows": 0
+  },
+  "new": {
+    "genuine": true,
+    "transport": "structured",
+    "ownerReceipt": "sha256:dfcbe8962c655d27d5aa9d6cc71b56b9b58e975626978346d3f0f92cafa4b8a4"
+  },
+  "liveOwnerVerified": true,
+  "bootstrap": {
+    "visibleStoppedLifecycle": true,
+    "sourceBoundActivationInput": true,
+    "activationInputPersisted": false,
+    "stoppedByCommittedOwnerProof": true,
+    "ordinaryPromptAdmissions": 0,
+    "operatorPromptWrites": 0,
+    "assistantMessages": 0
+  },
+  "modelRequests": 0,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:eaa5e5a6805633dabca1b13c69cfc19617fed4d3aa0aa7bcc98832d4286c6094"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "activeBytes": 63131918,
+  "quarantineCount": 0,
+  "fixtureRemoved": true,
+  "allocatedBytesAtReady": 11931648,
+  "allocatedBytesRemoved": 68571136,
+  "retainedRawBytes": 0,
+  "quarantineBytes": 0,
+  "gracefulRacClose": true,
+  "sampledTmpfsPeakBytes": 97853440,
+  "evidenceBytesRemoved": 49152,
+  "kernelActiveCeilingBytes": 184549376,
+  "sharedRootIdentityCount": 12,
+  "sharedRootIdentitiesUnchanged": true
+}

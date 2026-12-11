@@ -4,7 +4,7 @@ import type { DiscoveryService } from '../discovery/service.js';
 import { TmuxAdapter } from '../tmux/adapter.js';
 import { adapterFor } from '../adapters/registry.js';
 import type { AgentKind } from '../adapters/types.js';
-import type { PromptCalendarLifecycle } from '../google-calendar/lifecycle.js';
+import type { PromptCalendarLifecycle, StructuredCalendarLifecycleEvent } from '../google-calendar/lifecycle.js';
 import type { Agent } from '../domain/models.js';
 import type { PromptHistoryService } from '../prompt-history/service.js';
 import { agentAttentionState, type AgentAttentionState } from '../notifications.js';
@@ -13,13 +13,15 @@ import { PromptOperationLedger, type AgentActivitySnapshot, type PromptOperation
 import { validPrompt, type PromptAttachment } from './validation.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
 import { isFullGitSha } from '../git/revision.js';
-import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type AttachmentStagingWorkspace, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type RestartPaneTarget, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
+import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type RestartPaneTarget, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
 import { structuredTurnMarkPrefix } from '../transports/structured-agents.js';
 import type { PromptHistoryEntry } from '../prompt-history/service.js';
 import type { AgentTransport, Gate, InterruptOutcome, QuestionAnswer } from '../transports/transport.js';
 export { maxPromptAttachmentBytes, promptAttachmentBytes, validPromptAttachments, type PromptAttachment } from './validation.js';
 export { promptScope } from './queue.js';
-export type { AttachmentStagingWorkspace } from '../transports/tmux.js';
+import type { AttachmentStagingWorkspace } from './attachments.js';
+import type { MaintenanceGate } from '../maintenance/gate.js';
+export type { AttachmentStagingWorkspace } from './attachments.js';
 export type { AgentActivitySnapshot, PromptOperationIdentity, PromptOperationRecord } from './operations.js';
 
 // where a halted queue's prompts are drained: each queued prompt is handed to this sink, in order,
@@ -63,7 +65,11 @@ type TurnDelivery = Delivery | { status: 'busy' };
 // how a prompt is delivered (`waited`: it waited in the queue behind earlier work)
 type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: { agent: Agent }; waited?: true; sender?: PromptSender; identity?: StablePromptIdentity };
 /** The structured Agents' Transport, which says which Agents are its own. */
-export type StructuredTurnTransport = TurnTransport & { owns(agentId: string): Promise<boolean> };
+export type StructuredTurnTransport = TurnTransport & {
+  owns(agentId: string): Promise<boolean>;
+  closeScheduledRun(agentId: string): Promise<boolean>;
+};
+type PromptSettlement = boolean | 'scheduled-run';
 type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string };
 type SubmitRequestResult = { accepted: boolean; requestId?: string; promptId?: string; failure?: 'target-missing' | 'queue-rejected' | 'queue-conflict' | 'invalid' };
 /**
@@ -162,6 +168,7 @@ export class PromptService {
   private readonly notifiedTerminalOperations = new Set<string>();
   private readonly pendingTerminalOperations = new Map<string, PendingTerminalOperation>();
   private readonly externalActivityEffects = new AsyncLocalStorage<ReadonlySet<string>>();
+  private readonly maintenanceTransportScope = new AsyncLocalStorage<{ agentId: string; active: boolean }>();
   private readonly davoOwnedTurns = new Map<string, { operationKey: string; promptId: string }>();
   // who sent the latest prompt each Agent's Turn started from, when not the operator
   private readonly senders = new Map<string, PromptSender>();
@@ -169,9 +176,57 @@ export class PromptService {
   // bind queue delivery and optional shared host staging
   // the Transport is built from the delivery arguments unless one is given, whose input
   // reservations must then be this service's
-  constructor(discovery: DiscoveryService, tmux: TmuxAdapter, private readonly history?: PromptHistoryService, private readonly queued?: QueuedPromptService, private readonly drainUndelivered?: UndeliveredDrain, private readonly resolveAdapter: (kind: AgentKind) => AdapterView | undefined = adapterFor, teardownFor: (kind: AgentKind) => string | undefined = () => undefined, attachmentStaging?: AttachmentStagingWorkspace, private readonly calendar?: PromptCalendarLifecycle, transport?: TmuxTransport, private readonly structured?: StructuredTurnTransport) {
+  constructor(discovery: DiscoveryService, tmux: TmuxAdapter, private readonly history?: PromptHistoryService, private readonly queued?: QueuedPromptService, private readonly drainUndelivered?: UndeliveredDrain, private readonly resolveAdapter: (kind: AgentKind) => AdapterView | undefined = adapterFor, teardownFor: (kind: AgentKind) => string | undefined = () => undefined, attachmentStaging?: AttachmentStagingWorkspace, private readonly calendar?: PromptCalendarLifecycle, transport?: TmuxTransport, private readonly structured?: StructuredTurnTransport, private readonly maintenance?: MaintenanceGate) {
     const hooks = { begin: (agentId: string) => this.beginAgentMutation(agentId), version: (agentId: string) => this.mutationVersion(agentId), busy: (agentId: string) => this.mutating(agentId), restored: (scope: string, deliveredPromptId?: string) => this.resetRestored(scope, deliveredPromptId) };
     this.transport = transport ?? new TmuxTransport(discovery, tmux, hooks, queued?.resets, resolveAdapter, teardownFor, attachmentStaging);
+  }
+
+  // keep receipt-bearing owner work fenced until the actual async effect completes
+  private async withMaintenanceLease<T>(refused: () => T, effect: () => Promise<T>, settlement: PromptSettlement = false): Promise<T> {
+    // the scheduler already owns the one lease covering Close and note persistence
+    if (settlement === 'scheduled-run') return this.maintenance?.hasSettlement() === true ? await effect() : refused();
+    // legacy construction stays unchanged until the complete installation fence is wired
+    if (this.maintenance === undefined) return await effect();
+    // nested owner calls share only their active pre-admitted operation
+    if (!settlement) {
+      const result = await this.maintenance.withAdmission(effect);
+      return result.ok ? result.value : refused();
+    }
+    const lease = this.maintenance.enterSettlement();
+    // a refusal cannot enqueue, mutate or fall back to another transport
+    if (!lease.ok) return refused();
+    try { return await effect(); } finally { lease.release(); }
+  }
+
+  // only an already leased send or exact question can enter its own transport during drain
+  private async withLeasedTransport<T>(agentId: string, effect: () => Promise<T>): Promise<T> {
+    if (this.maintenance === undefined) return await effect();
+    const scope = { agentId, active: true };
+    // detached async work cannot inherit a released transport reservation
+    try { return await this.maintenanceTransportScope.run(scope, effect); }
+    finally { scope.active = false; }
+  }
+
+  // report content-free prompt ownership for a future closed-epoch verification
+  async maintenanceSnapshot(liveAgentIds: readonly string[]) {
+    // missing durable queue storage is not proof of an empty queue
+    if (this.queued === undefined) return undefined;
+    const [inventory, resets] = await Promise.all([
+      this.queued.maintenanceInventory(),
+      this.queued.resets.maintenanceScopes()
+    ]).catch(() => [undefined, undefined] as const);
+    // corrupt queue or reset evidence cannot be treated as settled
+    if (inventory === undefined || resets === undefined) return undefined;
+    const { entries, digest } = inventory;
+    const liveScopes = new Set(liveAgentIds.map(promptScope));
+    const active = [...new Set([...resets, ...this.phases.keys(), ...this.dispatching, ...this.restartLocks, ...this.cancelling, ...[...this.activeMutations.keys()].map(promptScope), ...[...this.ownedTurnMutations].map(promptScope), ...[...this.activitySerializers.keys()].map(promptScope)])].sort();
+    return {
+      liveQueue: entries.filter(entry => liveScopes.has(entry.scope)),
+      nonLiveQueue: entries.filter(entry => !liveScopes.has(entry.scope)),
+      activeScopes: active,
+      queueDigest: digest,
+      mutationGeneration: this.lifecycleMutationVersion
+    };
   }
 
   /** Report queued prompts' dispatches and ends to `hooks`, which may also hold some back. */
@@ -218,26 +273,28 @@ export class PromptService {
   }
 
   // persist an external mutation before running its byte-preserving effect
-  async withExternalActivity<T>(agentId: string, effect: () => T | Promise<T>, accepted?: (result: T) => boolean): Promise<T> {
-    // recover durable tracking before any external effect
-    if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
-    // nested effects reuse only their actual asynchronous caller's stamp
-    if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
-    return await this.serializeActivity(agentId, async () => {
-      await this.operations?.beginExternalActivity(agentId);
-      return await this.externalActivityEffects.run(new Set([...(this.externalActivityEffects.getStore() ?? []), agentId]), async () => {
-        const result = await effect();
-        // clear only a caller-proven successful non-turn mutation
-        if (accepted?.(result) === true) {
-          this.clearDavoOwnership(agentId);
-          await this.operations?.confirmExternalActivity(agentId);
-        } else if (result === true) {
-          // exact pane delivery is an intervening manual input
-          this.clearDavoOwnership(agentId);
-        }
-        return result;
+  async withExternalActivity<T>(agentId: string, effect: () => T | Promise<T>, accepted?: (result: T) => boolean, settlement = false): Promise<T> {
+    return await this.withMaintenanceLease(() => { throw new Error('maintenance_in_progress'); }, async () => {
+      // recover durable tracking before any external effect
+      if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
+      // nested effects reuse only their actual asynchronous caller's stamp
+      if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
+      return await this.serializeActivity(agentId, async () => {
+        await this.operations?.beginExternalActivity(agentId);
+        return await this.externalActivityEffects.run(new Set([...(this.externalActivityEffects.getStore() ?? []), agentId]), async () => {
+          const result = await effect();
+          // clear only a caller-proven successful non-turn mutation
+          if (accepted?.(result) === true) {
+            this.clearDavoOwnership(agentId);
+            await this.operations?.confirmExternalActivity(agentId);
+          } else if (result === true) {
+            // exact pane delivery is an intervening manual input
+            this.clearDavoOwnership(agentId);
+          }
+          return result;
+        });
       });
-    });
+    }, settlement);
   }
 
   // advance only an uncorrelated observed turn
@@ -278,71 +335,73 @@ export class PromptService {
 
   // publish one exact idempotent prompt under the target activity serializer
   async publishOperation(input: PromptPublicationInput, leaseGuard: () => boolean | Promise<boolean>): Promise<PromptPublicationResult> {
-    return await this.serializeActivity(input.agentId, async () => {
-      const operations = this.operations;
-      // require every durable publication dependency
-      if (operations === undefined || this.queued === undefined || this.history === undefined) return { kind: 'unavailable' };
-      const prepared = await operations.prepare(input);
-      // return immutable identity failures without side effects
-      if (prepared.kind === 'conflict' || prepared.kind === 'capacity' || prepared.kind === 'expired' || prepared.kind === 'invalid') return { kind: prepared.kind };
-      let operation = prepared.operation;
-      // reconcile every replay before considering another enqueue
-      if (operation.state !== 'prepared') {
-        operation = await this.reconcileOperation(operation);
-        if (operation.state === 'published') return { kind: 'published', operation, replayed: true };
-        return { kind: 'unknown', operation };
-      }
-      const activity = await operations.activitySnapshot(input.agentId);
-      // require the exact nonpending target frontier
-      if (activity?.pending) return { kind: 'rejected', reason: 'activity_pending' };
-      if (activity === undefined || activity.epoch !== input.expectedActivityEpoch) return { kind: 'rejected', reason: 'activity_changed' };
-      const publishing = await operations.transition(input.operationKey, ['prepared'], 'publishing');
-      // fail closed on concurrent ledger mutation
-      if (publishing === undefined) return { kind: 'unknown', operation: (await operations.lookup(input.operationKey)) ?? operation };
-      const claimed = await operations.beginPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
-      // restore prepared when no enqueue could begin
-      if (claimed === undefined) {
-        await operations.transition(input.operationKey, ['publishing'], 'prepared');
-        const current = await operations.activitySnapshot(input.agentId);
-        return { kind: 'rejected', reason: current?.pending ? 'activity_pending' : 'activity_changed' };
-      }
-      let guardAccepted: boolean;
-      try { guardAccepted = await leaseGuard(); }
-      catch { guardAccepted = false; }
-      // re-open a proven no-effect attempt after authority rejection
-      if (!guardAccepted) {
-        await operations.transition(input.operationKey, ['publishing'], 'prepared');
-        await operations.abandonPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
-        return { kind: 'rejected', reason: 'lease_rejected' };
-      }
-      const identity: StablePromptIdentity = { id: input.promptId, operationKey: input.operationKey, davoRequestId: input.davoRequestId };
-      let submitted: Awaited<ReturnType<PromptService['submitRequest']>>;
-      try {
-        submitted = await this.submitRequest(input.agentId, input.text, input.attachments ?? [], undefined, true, { label: 'davo' }, identity, input);
-      } catch {
-        const unknown = await operations.transition(input.operationKey, ['publishing'], 'unknown', claimed.epoch) ?? publishing;
-        return { kind: 'unknown', operation: unknown };
-      }
-      // keep conflicting durable evidence non-replayable
-      if (!submitted.accepted) {
-        if (submitted.failure === 'queue-conflict') {
+    return await this.withMaintenanceLease(() => ({ kind: 'unavailable' } as PromptPublicationResult), async () => {
+      return await this.serializeActivity(input.agentId, async () => {
+        const operations = this.operations;
+        // require every durable publication dependency
+        if (operations === undefined || this.queued === undefined || this.history === undefined) return { kind: 'unavailable' };
+        const prepared = await operations.prepare(input);
+        // return immutable identity failures without side effects
+        if (prepared.kind === 'conflict' || prepared.kind === 'capacity' || prepared.kind === 'expired' || prepared.kind === 'invalid') return { kind: prepared.kind };
+        let operation = prepared.operation;
+        // reconcile every replay before considering another enqueue
+        if (operation.state !== 'prepared') {
+          operation = await this.reconcileOperation(operation);
+          if (operation.state === 'published') return { kind: 'published', operation, replayed: true };
+          return { kind: 'unknown', operation };
+        }
+        const activity = await operations.activitySnapshot(input.agentId);
+        // require the exact nonpending target frontier
+        if (activity?.pending) return { kind: 'rejected', reason: 'activity_pending' };
+        if (activity === undefined || activity.epoch !== input.expectedActivityEpoch) return { kind: 'rejected', reason: 'activity_changed' };
+        const publishing = await operations.transition(input.operationKey, ['prepared'], 'publishing');
+        // fail closed on concurrent ledger mutation
+        if (publishing === undefined) return { kind: 'unknown', operation: (await operations.lookup(input.operationKey)) ?? operation };
+        const claimed = await operations.beginPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
+        // restore prepared when no enqueue could begin
+        if (claimed === undefined) {
+          await operations.transition(input.operationKey, ['publishing'], 'prepared');
+          const current = await operations.activitySnapshot(input.agentId);
+          return { kind: 'rejected', reason: current?.pending ? 'activity_pending' : 'activity_changed' };
+        }
+        let guardAccepted: boolean;
+        try { guardAccepted = await leaseGuard(); }
+        catch { guardAccepted = false; }
+        // re-open a proven no-effect attempt after authority rejection
+        if (!guardAccepted) {
+          await operations.transition(input.operationKey, ['publishing'], 'prepared');
+          await operations.abandonPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
+          return { kind: 'rejected', reason: 'lease_rejected' };
+        }
+        const identity: StablePromptIdentity = { id: input.promptId, operationKey: input.operationKey, davoRequestId: input.davoRequestId };
+        let submitted: Awaited<ReturnType<PromptService['submitRequest']>>;
+        try {
+          submitted = await this.submitRequest(input.agentId, input.text, input.attachments ?? [], undefined, true, { label: 'davo' }, identity, input);
+        } catch {
           const unknown = await operations.transition(input.operationKey, ['publishing'], 'unknown', claimed.epoch) ?? publishing;
           return { kind: 'unknown', operation: unknown };
         }
-        // roll back only a proven no-enqueue result
-        await operations.transition(input.operationKey, ['publishing'], 'prepared');
-        await operations.abandonPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
-        return { kind: 'rejected', reason: submitted.failure === 'target-missing' ? 'target_missing' : 'queue_rejected' };
-      }
-      const published = await operations.transition(input.operationKey, ['publishing'], 'published', claimed.epoch);
-      // preserve ambiguity when the final durable commit is unavailable
-      if (published === undefined) {
-        const unknown = await operations.transition(input.operationKey, ['publishing'], 'unknown', claimed.epoch) ?? await operations.lookup(input.operationKey) ?? publishing;
-        return { kind: 'unknown', operation: unknown };
-      }
-      await operations.confirmPublicationActivity(input.agentId, input.operationKey);
-      this.davoOwnedTurns.set(input.agentId, { operationKey: input.operationKey, promptId: input.promptId });
-      return { kind: 'published', operation: published, replayed: prepared.kind === 'existing' };
+        // keep conflicting durable evidence non-replayable
+        if (!submitted.accepted) {
+          if (submitted.failure === 'queue-conflict') {
+            const unknown = await operations.transition(input.operationKey, ['publishing'], 'unknown', claimed.epoch) ?? publishing;
+            return { kind: 'unknown', operation: unknown };
+          }
+          // roll back only a proven no-enqueue result
+          await operations.transition(input.operationKey, ['publishing'], 'prepared');
+          await operations.abandonPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
+          return { kind: 'rejected', reason: submitted.failure === 'target-missing' ? 'target_missing' : 'queue_rejected' };
+        }
+        const published = await operations.transition(input.operationKey, ['publishing'], 'published', claimed.epoch);
+        // preserve ambiguity when the final durable commit is unavailable
+        if (published === undefined) {
+          const unknown = await operations.transition(input.operationKey, ['publishing'], 'unknown', claimed.epoch) ?? await operations.lookup(input.operationKey) ?? publishing;
+          return { kind: 'unknown', operation: unknown };
+        }
+        await operations.confirmPublicationActivity(input.agentId, input.operationKey);
+        this.davoOwnedTurns.set(input.agentId, { operationKey: input.operationKey, promptId: input.promptId });
+        return { kind: 'published', operation: published, replayed: prepared.kind === 'existing' };
+      });
     });
   }
 
@@ -390,20 +449,22 @@ export class PromptService {
   }
 
   // stamp and serialize one ordinary prompt source against Davo continuation
-  private async runPromptSource<T>(agentId: string, effect: () => T | Promise<T>, accepted: (result: T) => boolean, preserveDavo = false): Promise<T> {
-    // an outer lifecycle serializer already owns this exact asynchronous effect
-    if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
-    // leave untracked agents outside durable activity state
-    if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
-    const stamped = await this.serializeActivity(agentId, async () => await this.operations?.beginExternalActivity(agentId));
-    const result = await effect();
-    // retain failed or ambiguous attempts as pending divergence
-    if (stamped !== undefined && accepted(result)) {
-      // clear only an actually accepted unrelated source
-      if (!preserveDavo) this.clearDavoOwnership(agentId);
-      await this.serializeActivity(agentId, async () => { await this.operations?.confirmExternalActivity(agentId); });
-    }
-    return result;
+  private async runPromptSource<T>(agentId: string, effect: () => T | Promise<T>, accepted: (result: T) => boolean, refused: T, preserveDavo = false, settlement: PromptSettlement = false): Promise<T> {
+    return await this.withMaintenanceLease(() => refused, async () => {
+      // an outer lifecycle serializer already owns this exact asynchronous effect
+      if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
+      // leave untracked agents outside durable activity state
+      if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
+      const stamped = await this.serializeActivity(agentId, async () => await this.operations?.beginExternalActivity(agentId));
+      const result = await effect();
+      // retain failed or ambiguous attempts as pending divergence
+      if (stamped !== undefined && accepted(result)) {
+        // clear only an actually accepted unrelated source
+        if (!preserveDavo) this.clearDavoOwnership(agentId);
+        await this.serializeActivity(agentId, async () => { await this.operations?.confirmExternalActivity(agentId); });
+      }
+      return result;
+    }, settlement);
   }
 
   // establish one managed or preexisting native turn baseline without divergence
@@ -482,7 +543,7 @@ export class PromptService {
 
   /** Queue a prompt from `sender` (another Agent, or the console), answering its queued prompt's id. */
   async submitFrom(agentId: string, prompt: string, sender: PromptSender, attachments: PromptAttachment[] = []): Promise<string | undefined> {
-    return await this.runPromptSource(agentId, async () => (await this.submitRequest(agentId, prompt, attachments, undefined, false, sender)).promptId, promptId => promptId !== undefined);
+    return await this.runPromptSource(agentId, async () => (await this.submitRequest(agentId, prompt, attachments, undefined, false, sender)).promptId, promptId => promptId !== undefined, undefined);
   }
 
   /** The Transport an Agent is driven over: structured for the structured Agents, tmux otherwise. */
@@ -507,7 +568,7 @@ export class PromptService {
   // (a Run reusing a pane): it flows into the completion baseline so the answer is
   // read from the fresh thread's rollout, not the reset pane's stale one.
   async submit(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number): Promise<boolean> {
-    return await this.runPromptSource(agentId, async () => (await this.submitRequest(agentId, prompt, attachments, resetAt, false)).accepted, accepted => accepted);
+    return await this.runPromptSource(agentId, async () => (await this.submitRequest(agentId, prompt, attachments, resetAt, false)).accepted, accepted => accepted, false);
   }
 
   // submit one prompt and expose its exact process-local lifecycle identity
@@ -515,7 +576,7 @@ export class PromptService {
     return await this.runPromptSource(agentId, async () => {
       const result = await this.submitRequest(agentId, prompt, attachments, undefined, true);
       return result.accepted && result.requestId !== undefined ? { requestId: result.requestId } : undefined;
-    }, result => result !== undefined);
+    }, result => result !== undefined, undefined);
   }
 
   // return one immutable request lifecycle snapshot
@@ -788,18 +849,30 @@ export class PromptService {
     for (let index = 0; index < terminal.length - maxTrackedTerminalRequests; index += 1) this.trackedRequests.delete(terminal[index]![0]);
   }
 
-  // admit only model prompts; shell and instant conversation controls never become activities
-  // (the Calendar follows a prompt's lifecycle through the pane, so only over tmux)
+  // admit model work over either transport without treating shell or instant controls as activity
   private async admitCalendar(transport: TurnTransport, id: string, agentId: string, kind: AgentKind, submittedAt: string, prompt: string, attachments: PromptAttachment[]): Promise<void> {
-    if (this.calendar === undefined || transport !== this.transport || attachments.length === 0 && prompt.startsWith('!')) return;
+    if (this.calendar === undefined || attachments.length === 0 && prompt.startsWith('!')) return;
+    const calendarTransport = transport === this.transport ? 'tmux' : transport === this.structured ? 'structured' : undefined;
+    // admit only a transport owned by this prompt service
+    if (calendarTransport === undefined) return;
     const adapter = this.resolveAdapter(kind);
     if (adapter?.submission.completesWithoutWork?.(prompt) === true) return;
-    await this.calendar.admit({ id, agentId, kind, submittedAt }).catch(() => undefined);
+    await this.calendar.admit({ id, agentId, kind, submittedAt, transport: calendarTransport }).catch(() => undefined);
+  }
+
+  // forward one validated native event without coupling protocol delivery to Calendar storage
+  async observeStructuredCalendar(event: StructuredCalendarLifecycleEvent): Promise<void> {
+    await this.calendar?.observeStructured(event).catch(() => undefined);
+  }
+
+  // invalidate only the native activity whose exact delivery correlation was lost
+  async invalidateStructuredCalendar(activityId: string, reason = 'missing_lifecycle_evidence'): Promise<void> {
+    await this.calendar?.invalid(activityId, reason).catch(() => undefined);
   }
 
   // start a new Conversation on the Agent with its CLI's own reset command
   async submitReset(agentId: string, command: string): Promise<boolean> {
-    return await this.runPromptSource(agentId, async () => await this.transport.newConversation(agentId, command), accepted => accepted);
+    return await this.runPromptSource(agentId, async () => await this.transport.newConversation(agentId, command), accepted => accepted, false);
   }
 
   // submit one server-owned advisor prompt directly
@@ -810,12 +883,14 @@ export class PromptService {
       const target = await this.transport.target(agentId);
       if (target === undefined || target.agent.displayLabel !== updateAdvisorPendingLabel(targetSha)) return false;
       return await this.send(this.transport, agentId, prompt, [], { discovered: target, submission: 'confirmed-enter' }) === 'submitted';
-    }, accepted => accepted);
+    }, accepted => accepted, false);
   }
 
   // mark one advisor reusable only after its initial prompt is scheduled
   async markUpdateAdvisorReady(agentId: string, targetSha: string): Promise<boolean> {
-    return await this.transport.markUpdateAdvisorReady(agentId, targetSha);
+    return await this.withMaintenanceLease(() => false, async () => {
+      return await this.transport.markUpdateAdvisorReady(agentId, targetSha);
+    });
   }
 
   // reserve one agent for an idle restart
@@ -847,6 +922,10 @@ export class PromptService {
   beginAgentMutation(agentId: string): (() => void) | undefined {
     // reject input after restart reservation
     if (this.lockedAgentIds.has(agentId) || this.ownedTurnMutations.has(agentId)) return undefined;
+    // pane input and direct transport calls cannot bypass closed admission
+    const scope = this.maintenanceTransportScope.getStore();
+    const lease = scope?.active === true && scope.agentId === agentId ? undefined : this.maintenance?.enterAdmission();
+    if (lease !== undefined && !lease.ok) return undefined;
     this.lifecycleMutationVersion += 1;
     this.mutationVersions.set(agentId, this.mutationVersion(agentId) + 1);
     this.activeMutations.set(agentId, (this.activeMutations.get(agentId) ?? 0) + 1);
@@ -855,6 +934,7 @@ export class PromptService {
     return () => {
       if (released) return;
       released = true;
+      if (lease?.ok) lease.release();
       const remaining = (this.activeMutations.get(agentId) ?? 1) - 1;
       // remove empty counters
       if (remaining <= 0) this.activeMutations.delete(agentId);
@@ -883,172 +963,185 @@ export class PromptService {
   }
 
   async updateQueued(agentId: string, promptId: string, text: string): Promise<QueuedPromptSummary | undefined> {
-    const target = await this.target(agentId);
-    if (target === undefined || this.queued === undefined) return undefined;
-    const prompt = await this.queued.update(promptScope(agentId), promptId, text);
-    const tracked = this.trackedRequests.get(promptId);
-    // changed configured bytes no longer represent the tracked action request
-    if (prompt !== undefined && tracked !== undefined && tracked.promptFingerprint !== createHash('sha256').update(text).digest('base64url')) {
-      this.settleTrackedRequest(promptId, 'failed', 'queue_updated');
-      await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
-    }
-    return prompt;
+    return await this.withMaintenanceLease(() => undefined, async () => {
+      const target = await this.target(agentId);
+      if (target === undefined || this.queued === undefined) return undefined;
+      const prompt = await this.queued.update(promptScope(agentId), promptId, text);
+      const tracked = this.trackedRequests.get(promptId);
+      // changed configured bytes no longer represent the tracked action request
+      if (prompt !== undefined && tracked !== undefined && tracked.promptFingerprint !== createHash('sha256').update(text).digest('base64url')) {
+        this.settleTrackedRequest(promptId, 'failed', 'queue_updated');
+        await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
+      }
+      return prompt;
+    });
   }
 
   // consume one queued prompt only after its external save succeeds
   async consumeQueuedOnSuccess(agentId: string, promptId: string, use: (queued: QueuedPrompt) => Promise<boolean>): Promise<'missing' | 'failed' | 'consumed'> {
-    const result = await this.queued?.consumeOnSuccess(promptScope(agentId), promptId, use) ?? 'missing';
-    // a saved Note cannot later complete the original prompt action
-    if (result === 'consumed') {
-      this.settleTrackedRequest(promptId, 'failed', 'queue_saved');
-      await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
-    }
-    return result;
+    return await this.withMaintenanceLease(() => 'failed' as const, async () => {
+      const result = await this.queued?.consumeOnSuccess(promptScope(agentId), promptId, use) ?? 'missing';
+      // a saved Note cannot later complete the original prompt action
+      if (result === 'consumed') {
+        this.settleTrackedRequest(promptId, 'failed', 'queue_saved');
+        await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
+      }
+      return result;
+    });
   }
 
   async moveQueued(agentId: string, promptId: string, direction: 'earlier' | 'later'): Promise<QueuedPromptSummary[] | undefined> {
-    const target = await this.target(agentId);
-    return target === undefined || this.queued === undefined ? undefined : await this.queued.move(promptScope(agentId), promptId, direction);
+    return await this.withMaintenanceLease(() => undefined, async () => {
+      const target = await this.target(agentId);
+      return target === undefined || this.queued === undefined ? undefined : await this.queued.move(promptScope(agentId), promptId, direction);
+    });
   }
 
   // remove a queued prompt; `withdrawn` when its own sender took it back, which it need not hear of
   async removeQueued(agentId: string, promptId: string, withdrawn = false): Promise<boolean> {
-    const target = await this.target(agentId);
-    const removed = target !== undefined && this.queued !== undefined && await this.queued.remove(promptScope(agentId), promptId) !== undefined;
-    // removed tracked work can never be dispatched
-    if (removed) {
-      this.settleTrackedRequest(promptId, 'failed', withdrawn ? 'queue_withdrawn' : 'queue_removed');
-      await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
-    }
-    return removed;
+    return await this.withMaintenanceLease(() => false, async () => {
+      const target = await this.target(agentId);
+      const removed = target !== undefined && this.queued !== undefined && await this.queued.remove(promptScope(agentId), promptId) !== undefined;
+      // removed tracked work can never be dispatched
+      if (removed) {
+        this.settleTrackedRequest(promptId, 'failed', withdrawn ? 'queue_withdrawn' : 'queue_removed');
+        await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
+      }
+      return removed;
+    });
   }
 
   // advance managed prompt completion over the Transport's Turn feed
   async observe(agent: Pick<Agent, 'id' | 'displayLabel' | 'home' | 'attention' | 'kind'>): Promise<void> {
-    const scope = promptScope(agent.id);
-    const transport = await this.transportFor(agent.id);
-    const gate = await transport.gate(agent.id);
-    // pause observation during restart handoffs and in-flight delivery
-    if (this.restartLocks.has(scope) || this.dispatching.has(scope) || this.cancelling.has(scope)) return;
-    // duplicate agents cannot settle, expire, or dispatch another pane's reset
-    if (gate === 'foreign') return;
-    // an Adapter without Turn capture cannot read an answer back: complete on
-    // working -> finished, store the prompt alone, and skip the grace/halt path
-    const adapter = this.resolveAdapter(agent.kind);
-    // reconcile durable correlations even when process-local prompt phases were lost on restart
-    await this.reconcileCalendar(undefined, agent.id);
-    // a reset spinner is not a model turn and must never enter answer recovery
-    if (!this.phases.has(scope) && transport.held(agent.id)) {
-      // use fresh reset readiness rather than a possibly stale dashboard attention snapshot
-      const settled = await transport.gate(agent.id, 'settle');
-      if (settled === 'expired') await this.holdFailedSubmission(scope);
-      if (settled === 'anchored') await this.dispatch(transport, agent.id, scope);
-      return;
-    }
-    // a tmux Adapter without Turn capture; a structured Transport reports its Turns itself
-    if (transport === this.transport && adapter !== undefined && adapter.turns === undefined) return this.observeTurnless(transport, agent, scope, reportsOwnState(adapter));
-    const busy = agentAttentionState(agent) !== 'finished';
-    const phase = this.phases.get(scope);
-    // retry failed queue transfers without dispatching
-    if (phase?.state === 'halted') {
-      // clear abandoned native input before final note recovery
-      if (!busy && await this.clearHaltedDraft(phase) && await this.saveQueued(scope)) this.phases.delete(scope);
-      return;
-    }
-    // wait through active agent work
-    if (busy) {
-      // recover one submitted prompt after a server restart
-      const restartedEntry = phase === undefined && !this.observedWorking.has(scope) ? await this.latestUnanswered(scope) : undefined;
-      // work seen: restart recovery starts over once it finishes
-      this.observedWorking.add(scope);
-      this.reconciled.delete(scope);
-      this.reconciliationPendingSince.delete(scope);
-      // mark the prompt as started
-      if (phase?.state === 'awaiting-start' || phase?.state === 'awaiting-answer') {
-        const started = await transport.observe(agent, phase);
-        const mark = started?.type === 'started' ? started.mark : undefined;
-        this.phases.set(scope, { ...phase, state: 'working', changedAt: Date.now(), ...(mark ?? {}) });
-        await this.baselineTransportObservation(transport, agent, true, mark);
+    // settle existing observed work, but never run observation across a closed epoch
+    return await this.withMaintenanceLease(() => undefined, async () => {
+      const scope = promptScope(agent.id);
+      const transport = await this.transportFor(agent.id);
+      const gate = await transport.gate(agent.id);
+      // pause observation during restart handoffs and in-flight delivery
+      if (this.restartLocks.has(scope) || this.dispatching.has(scope) || this.cancelling.has(scope)) return;
+      // duplicate agents cannot settle, expire, or dispatch another pane's reset
+      if (gate === 'foreign') return;
+      // an Adapter without Turn capture cannot read an answer back: complete on
+      // working -> finished, store the prompt alone, and skip the grace/halt path
+      const adapter = this.resolveAdapter(agent.kind);
+      // reconcile durable correlations even when process-local prompt phases were lost on restart
+      await this.reconcileCalendar(undefined, agent.id);
+      // a reset spinner is not a model turn and must never enter answer recovery
+      if (!this.phases.has(scope) && transport.held(agent.id)) {
+        // use fresh reset readiness rather than a possibly stale dashboard attention snapshot
+        const settled = await transport.gate(agent.id, 'settle');
+        if (settled === 'expired') await this.holdFailedSubmission(scope);
+        if (settled === 'anchored') await this.dispatch(transport, agent.id, scope);
+        return;
       }
-      const waiting = phase === undefined ? await this.queued?.list(scope) : undefined;
-      // inspect queued or restart-orphaned work
-      if (phase === undefined && ((waiting?.length ?? 0) > 0 || restartedEntry !== undefined || await this.operations?.activitySnapshot(agent.id) !== undefined)) {
-        const mark = await transport.mark(agent);
-        const davoRecovered = restartedEntry?.operationKey === undefined ? false : await this.recoverDavoOwnership(agent, restartedEntry, mark);
-        // keep rollout answer recovery separate from sender ownership
-        const recoveringEntry = restartedEntry?.operationKey !== undefined ? davoRecovered ? restartedEntry : undefined : mark.rolloutBaseline === undefined ? undefined : restartedEntry;
-        // retain terminal reconciliation when rollout tracking is unavailable
-        if ((waiting?.length ?? 0) > 0 || recoveringEntry !== undefined) this.phases.set(scope, { state: 'working', changedAt: Date.now(), ...(recoveringEntry === undefined ? {} : { historyEntryId: recoveringEntry.id, historyPrompt: recoveringEntry.text, ...(recoveringEntry.operationKey === undefined || recoveringEntry.davoRequestId === undefined ? {} : { requestId: recoveringEntry.id, sender: senderOf(recoveringEntry), operationKey: recoveringEntry.operationKey, davoRequestId: recoveringEntry.davoRequestId }) }), ...mark });
-        // correlated restart recovery and managed queued work keep their own baseline
-        if (recoveringEntry?.operationKey !== undefined) await this.baselineTransportObservation(transport, agent, true, mark, true);
-        else if (restartedEntry?.operationKey === undefined) await this.observeTransportActivity(transport, agent, true, mark);
+      // a tmux Adapter without Turn capture; a structured Transport reports its Turns itself
+      if (transport === this.transport && adapter !== undefined && adapter.turns === undefined) return this.observeTurnless(transport, agent, scope, reportsOwnState(adapter));
+      const busy = agentAttentionState(agent) !== 'finished';
+      const phase = this.phases.get(scope);
+      // retry failed queue transfers without dispatching
+      if (phase?.state === 'halted') {
+        // retain halted evidence and queued bytes throughout a drain
+        if (this.maintenance !== undefined && this.maintenance.snapshot().phase !== 'open') return;
+        // clear abandoned native input before final note recovery
+        if (!busy && await this.clearHaltedDraft(phase) && await this.saveQueued(scope)) this.phases.delete(scope);
+        return;
       }
-      return;
-    }
-    // finish tracked work before releasing its queue
-    if (phase !== undefined) {
-      const event = await transport.observe(agent, phase);
-      // the Agent's process exited under the Turn: it failed, and the queue waits for a resume
-      if (event?.type === 'exited') {
-        this.settleTrackedRequest(phase.requestId, 'failed', 'agent_exited');
+      // wait through active agent work
+      if (busy) {
+        // recover one submitted prompt after a server restart
+        const restartedEntry = phase === undefined && !this.observedWorking.has(scope) ? await this.latestUnanswered(scope) : undefined;
+        // work seen: restart recovery starts over once it finishes
+        this.observedWorking.add(scope);
+        this.reconciled.delete(scope);
+        this.reconciliationPendingSince.delete(scope);
+        // mark the prompt as started
+        if (phase?.state === 'awaiting-start' || phase?.state === 'awaiting-answer') {
+          const started = await transport.observe(agent, phase);
+          const mark = started?.type === 'started' ? started.mark : undefined;
+          this.phases.set(scope, { ...phase, state: 'working', changedAt: Date.now(), ...(mark ?? {}) });
+          await this.baselineTransportObservation(transport, agent, true, mark);
+        }
+        const waiting = phase === undefined ? await this.queued?.list(scope) : undefined;
+        // inspect queued or restart-orphaned work
+        if (phase === undefined && ((waiting?.length ?? 0) > 0 || restartedEntry !== undefined || await this.operations?.activitySnapshot(agent.id) !== undefined)) {
+          const mark = await transport.mark(agent);
+          const davoRecovered = restartedEntry?.operationKey === undefined ? false : await this.recoverDavoOwnership(agent, restartedEntry, mark);
+          // keep rollout answer recovery separate from sender ownership
+          const recoveringEntry = restartedEntry?.operationKey !== undefined ? davoRecovered ? restartedEntry : undefined : mark.rolloutBaseline === undefined ? undefined : restartedEntry;
+          // retain terminal reconciliation when rollout tracking is unavailable
+          if ((waiting?.length ?? 0) > 0 || recoveringEntry !== undefined) this.phases.set(scope, { state: 'working', changedAt: Date.now(), ...(recoveringEntry === undefined ? {} : { historyEntryId: recoveringEntry.id, historyPrompt: recoveringEntry.text, ...(recoveringEntry.operationKey === undefined || recoveringEntry.davoRequestId === undefined ? {} : { requestId: recoveringEntry.id, sender: senderOf(recoveringEntry), operationKey: recoveringEntry.operationKey, davoRequestId: recoveringEntry.davoRequestId }) }), ...mark });
+          // correlated restart recovery and managed queued work keep their own baseline
+          if (recoveringEntry?.operationKey !== undefined) await this.baselineTransportObservation(transport, agent, true, mark, true);
+          else if (restartedEntry?.operationKey === undefined) await this.observeTransportActivity(transport, agent, true, mark);
+        }
+        return;
+      }
+      // finish tracked work before releasing its queue
+      if (phase !== undefined) {
+        const event = await transport.observe(agent, phase);
+        // the Agent's process exited under the Turn: it failed, and the queue waits for a resume
+        if (event?.type === 'exited') {
+          this.settleTrackedRequest(phase.requestId, 'failed', 'agent_exited');
+          this.phases.delete(scope);
+          await this.baselineTransportObservation(transport, agent, false);
+          return;
+        }
+        const completion: PromptCompletion = event === undefined || event.type === 'started' ? 'pending' : event.type === 'settled' ? await this.persistAnswer(scope, phase.historyEntryId, event.message) : 'failed';
+        const answer = event?.type === 'settled' ? event.message : undefined;
+        // allow terminal output to finish rendering
+        if (completion === 'pending' && phase.state === 'working') {
+          this.phases.set(scope, { ...phase, state: 'awaiting-answer', changedAt: Date.now() });
+          return;
+        }
+        // retry capture and persistence during the grace window
+        if (completion === 'pending' && Date.now() - phase.changedAt < answerCaptureGraceMs) return;
+        // external resets can spin without a turn; never fail work we have not attempted
+        if (completion === 'pending' && phase.historyPrompt === undefined && phase.historyEntryId === undefined) {
+          // reserve the adopted phase while the pane is read and its reset boundary written;
+          // the queue waits until the actual pane is ready
+          if (this.dispatching.has(scope)) return;
+          this.dispatching.add(scope);
+          let anchored = false;
+          try {
+            anchored = await transport.externalReset(agent.id, () => this.phases.get(scope) === phase);
+            if (anchored) {
+              this.phases.delete(scope);
+              this.resetDelivered(scope);
+              await this.baselineTransportObservation(transport, agent, false);
+            }
+          } finally { this.dispatching.delete(scope); }
+          if (anchored) await this.dispatch(transport, agent.id, scope);
+          return;
+        }
+        // save the queue after failed, cancelled, or unrecordable work
+        if (completion !== 'completed') {
+          this.settleTrackedRequest(phase.requestId, 'failed', 'prompt_failed');
+          this.phases.set(scope, { ...phase, state: 'halted', changedAt: Date.now() });
+          await this.baselineTransportObservation(transport, agent, false);
+          // clear the halt after every queued prompt is durable
+          if (await this.saveQueued(scope)) this.phases.delete(scope);
+          return;
+        }
+        // reconcile adopted work before releasing its queue
+        if (phase.historyEntryId === undefined) {
+          // wait for restart recovery before releasing queued work
+          if (!await this.reconcile(transport, agent.id, scope)) return;
+        }
+        // release completed prompts
+        this.settleTrackedRequest(phase.requestId, 'complete', undefined, answer);
         this.phases.delete(scope);
         await this.baselineTransportObservation(transport, agent, false);
-        return;
       }
-      const completion: PromptCompletion = event === undefined || event.type === 'started' ? 'pending' : event.type === 'settled' ? await this.persistAnswer(scope, phase.historyEntryId, event.message) : 'failed';
-      const answer = event?.type === 'settled' ? event.message : undefined;
-      // allow terminal output to finish rendering
-      if (completion === 'pending' && phase.state === 'working') {
-        this.phases.set(scope, { ...phase, state: 'awaiting-answer', changedAt: Date.now() });
-        return;
+      // recover answer tracking lost across restarts
+      if (phase === undefined) {
+        if (!this.reconciled.has(scope) && !await this.reconcile(transport, agent.id, scope)) return;
+        await this.interruptUnresolvedTerminal(agent.id);
+        // idle history alone cannot prove which native turn just ended
+        await this.observeTransportActivity(transport, agent, false);
       }
-      // retry capture and persistence during the grace window
-      if (completion === 'pending' && Date.now() - phase.changedAt < answerCaptureGraceMs) return;
-      // external resets can spin without a turn; never fail work we have not attempted
-      if (completion === 'pending' && phase.historyPrompt === undefined && phase.historyEntryId === undefined) {
-        // reserve the adopted phase while the pane is read and its reset boundary written;
-        // the queue waits until the actual pane is ready
-        if (this.dispatching.has(scope)) return;
-        this.dispatching.add(scope);
-        let anchored = false;
-        try {
-          anchored = await transport.externalReset(agent.id, () => this.phases.get(scope) === phase);
-          if (anchored) {
-            this.phases.delete(scope);
-            this.resetDelivered(scope);
-            await this.baselineTransportObservation(transport, agent, false);
-          }
-        } finally { this.dispatching.delete(scope); }
-        if (anchored) await this.dispatch(transport, agent.id, scope);
-        return;
-      }
-      // save the queue after failed, cancelled, or unrecordable work
-      if (completion !== 'completed') {
-        this.settleTrackedRequest(phase.requestId, 'failed', 'prompt_failed');
-        this.phases.set(scope, { ...phase, state: 'halted', changedAt: Date.now() });
-        await this.baselineTransportObservation(transport, agent, false);
-        // clear the halt after every queued prompt is durable
-        if (await this.saveQueued(scope)) this.phases.delete(scope);
-        return;
-      }
-      // reconcile adopted work before releasing its queue
-      if (phase.historyEntryId === undefined) {
-        // wait for restart recovery before releasing queued work
-        if (!await this.reconcile(transport, agent.id, scope)) return;
-      }
-      // release completed prompts
-      this.settleTrackedRequest(phase.requestId, 'complete', undefined, answer);
-      this.phases.delete(scope);
-      await this.baselineTransportObservation(transport, agent, false);
-    }
-    // recover answer tracking lost across restarts
-    if (phase === undefined) {
-      if (!this.reconciled.has(scope) && !await this.reconcile(transport, agent.id, scope)) return;
-      await this.interruptUnresolvedTerminal(agent.id);
-      // idle history alone cannot prove which native turn just ended
-      await this.observeTransportActivity(transport, agent, false);
-    }
-    await this.dispatch(transport, agent.id, scope);
+      await this.dispatch(transport, agent.id, scope);
+    }, true);
   }
 
   // Recover an answer the Agent finished while the console was down, retrying through the grace
@@ -1171,34 +1264,36 @@ export class PromptService {
   // grace window, its queued prompts drain into Notes and its history is dropped. Scopes from
   // before prompts were per-Agent (keyed by Worktree id) have no live owner and drain the same way.
   async retireDeparted(liveAgentIds: readonly string[]): Promise<void> {
-    if (this.queued === undefined || Date.now() - this.sweptAt < departedSweepMs) return;
-    this.sweptAt = Date.now();
-    const live = new Set(liveAgentIds.map(promptScope));
-    const stored = new Set([...await this.queued.scopes(), ...await this.history?.scopes() ?? []]);
-    for (const scope of this.departedSince.keys()) if (live.has(scope) || !stored.has(scope)) this.departedSince.delete(scope);
-    const now = Date.now();
-    for (const scope of stored) {
-      // a restarting Agent is briefly absent; its restart hands the scope over
-      if (live.has(scope) || this.restartLocks.has(scope)) continue;
-      const since = this.departedSince.get(scope) ?? now;
-      if (now - since < departedAgentGraceMs) {
-        this.departedSince.set(scope, since);
-        continue;
+    return await this.withMaintenanceLease(() => undefined, async () => {
+      if (this.queued === undefined || Date.now() - this.sweptAt < departedSweepMs) return;
+      this.sweptAt = Date.now();
+      const live = new Set(liveAgentIds.map(promptScope));
+      const stored = new Set([...await this.queued.scopes(), ...await this.history?.scopes() ?? []]);
+      for (const scope of this.departedSince.keys()) if (live.has(scope) || !stored.has(scope)) this.departedSince.delete(scope);
+      const now = Date.now();
+      for (const scope of stored) {
+        // a restarting Agent is briefly absent; its restart hands the scope over
+        if (live.has(scope) || this.restartLocks.has(scope)) continue;
+        const since = this.departedSince.get(scope) ?? now;
+        if (now - since < departedAgentGraceMs) {
+          this.departedSince.set(scope, since);
+          continue;
+        }
+        // a prompt with nowhere to go stays queued; retry after another grace window
+        if (!await this.saveQueued(scope)) {
+          this.departedSince.set(scope, now);
+          continue;
+        }
+        await this.history?.clearScope(scope);
+        await this.forget(scope);
       }
-      // a prompt with nowhere to go stays queued; retry after another grace window
-      if (!await this.saveQueued(scope)) {
-        this.departedSince.set(scope, now);
-        continue;
-      }
-      await this.history?.clearScope(scope);
-      await this.forget(scope);
-    }
+    });
   }
 
   // a restarted Agent carries on in its replacement pane: queued prompts and history follow it.
   // Call while the restart lock still holds the departing Agent's scope.
   async handOver(fromAgentId: string, toAgentId: string): Promise<void> {
-    await this.runPromptSource(fromAgentId, async () => await this.handOverNow(fromAgentId, toAgentId), moved => moved);
+    await this.runPromptSource(fromAgentId, async () => await this.handOverNow(fromAgentId, toAgentId), moved => moved, false);
   }
 
   // move one exact agent scope after its durable activity stamp
@@ -1232,27 +1327,29 @@ export class PromptService {
   }
 
   // drain a halted queue's prompts into Notes, in order, one Note per prompt
-  private async saveQueued(scope: string): Promise<boolean> {
-    if (this.dispatching.has(scope) || this.queued === undefined || this.drainUndelivered === undefined) return false;
-    this.dispatching.add(scope);
-    try {
-      // preserve every prompt until its Note is durable
-      while (true) {
-        const prompt = await this.queued.next(scope);
-        if (prompt === undefined) return true;
-        const result = await this.queued.consumeOnSuccess(scope, prompt.id, queued => this.drainUndelivered!(scope, queued));
-        if (result === 'failed') return false;
-        // a durable note recovery is terminal failure for the requested action
-        if (result === 'consumed') {
-          this.settleTrackedRequest(prompt.id, 'failed', 'prompt_not_delivered');
-          await this.calendar?.invalid(prompt.id, 'missing_lifecycle_evidence').catch(() => undefined);
+  private async saveQueued(scope: string, settlement: PromptSettlement = false): Promise<boolean> {
+    return await this.withMaintenanceLease(() => false, async () => {
+      if (this.dispatching.has(scope) || this.queued === undefined || this.drainUndelivered === undefined) return false;
+      this.dispatching.add(scope);
+      try {
+        // preserve every prompt until its Note is durable
+        while (true) {
+          const prompt = await this.queued.next(scope);
+          if (prompt === undefined) return true;
+          const result = await this.queued.consumeOnSuccess(scope, prompt.id, queued => this.drainUndelivered!(scope, queued));
+          if (result === 'failed') return false;
+          // a durable note recovery is terminal failure for the requested action
+          if (result === 'consumed') {
+            this.settleTrackedRequest(prompt.id, 'failed', 'prompt_not_delivered');
+            await this.calendar?.invalid(prompt.id, 'missing_lifecycle_evidence').catch(() => undefined);
+          }
         }
+      } catch {
+        return false;
+      } finally {
+        this.dispatching.delete(scope);
       }
-    } catch {
-      return false;
-    } finally {
-      this.dispatching.delete(scope);
-    }
+    }, settlement);
   }
 
   // scheduled runs may supply a reset instant; interactive resets retain their own
@@ -1266,16 +1363,21 @@ export class PromptService {
       const prompt = await this.queued?.next(scope, hooks === undefined ? undefined : candidate => hooks.admits(agentId, candidate));
       // consume only after the adapter confirms submission
       if (prompt !== undefined) {
-        const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
-        const status = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt), ...(identity === undefined ? {} : { identity }), ...(waited ? { waited: true as const } : {}) });
-        // exact tracked failures halt instead of replaying on a later observation; a busy Agent
-        // keeps the prompt queued for its next settle
-        if (status !== 'submitted' && status !== 'busy' && this.trackedRequests.has(prompt.id)) {
-          const phase = this.phases.get(scope);
-          this.settleTrackedRequest(prompt.id, 'failed', 'prompt_submission_failed');
-          this.phases.set(scope, { ...(phase ?? { state: 'halted' as const, changedAt: Date.now() }), state: 'halted', changedAt: Date.now(), requestId: prompt.id });
-        }
-        if (status === 'submitted') await this.queued?.remove(scope, prompt.id);
+        const lease = this.maintenance?.enterDispatch({ scope, promptId: prompt.id });
+        // the exact frozen queue identity gates the final send and durable consume
+        if (lease !== undefined && !lease.ok) return;
+        try {
+          const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
+          const status = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt), ...(identity === undefined ? {} : { identity }), ...(waited ? { waited: true as const } : {}) });
+          // exact tracked failures halt instead of replaying on a later observation; a busy Agent
+          // keeps the prompt queued for its next settle
+          if (status !== 'submitted' && status !== 'busy' && this.trackedRequests.has(prompt.id)) {
+            const phase = this.phases.get(scope);
+            this.settleTrackedRequest(prompt.id, 'failed', 'prompt_submission_failed');
+            this.phases.set(scope, { ...(phase ?? { state: 'halted' as const, changedAt: Date.now() }), state: 'halted', changedAt: Date.now(), requestId: prompt.id });
+          }
+          if (status === 'submitted') await this.queued?.remove(scope, prompt.id);
+        } finally { if (lease?.ok) lease.release(); }
       }
     } finally { this.dispatching.delete(scope); }
   }
@@ -1286,11 +1388,11 @@ export class PromptService {
     const requestId = options.queuedPromptId;
     const calendar = this.calendar;
     // the Calendar records the exact send intent before the submit keys
-    const intent = requestId === undefined || calendar === undefined ? {} : { intent: (send: SendIntent) => calendar.beforeSend({ id: requestId, agentId, submittedAt: send.sentAt, ...send }) };
+    const intent = requestId === undefined || calendar === undefined || transport !== this.transport ? {} : { intent: (send: SendIntent) => calendar.beforeSend({ id: requestId, agentId, submittedAt: send.sentAt, ...send }) };
     // hold the scope so a quick second submit queues behind this one while its draft renders
-    const delivery = await transport.deliver(agentId, prompt, attachments, { ...options, ...intent }, historyPrompt => {
+    const delivery = await this.withLeasedTransport(agentId, () => transport.deliver(agentId, prompt, attachments, { ...options, ...intent }, historyPrompt => {
       this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt, ...(options.sender === undefined ? {} : { sender: options.sender }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
-    });
+    }));
     // a rejected target cannot leave an admitted interval eligible for later delivery
     if (delivery.status === 'held' && delivery.intended === true && requestId !== undefined) await calendar?.invalid(requestId, 'missing_lifecycle_evidence').catch(() => undefined);
     // halt only when a durable prompt is still waiting
@@ -1302,6 +1404,8 @@ export class PromptService {
     this.clearDavoOwnership(agentId);
     this.senders.set(agentId, sender);
     if (delivery.instant) {
+      // a handled structured command has no native turn and cannot invent Calendar execution
+      if (transport === this.structured && requestId !== undefined) await calendar?.invalid(requestId, 'missing_lifecycle_evidence').catch(() => undefined);
       this.settleTrackedRequest(requestId, 'complete');
       // release the provisional render phase instead of waiting for a nonexistent answer
       this.phases.delete(scope);
@@ -1351,7 +1455,9 @@ export class PromptService {
 
   // reveal a collapsed native question without choosing or submitting an answer
   async openQueuedQuestion(agentId: string, observedCapture: string, mayOpen: () => boolean): Promise<boolean> {
-    return await this.transport.openQueuedQuestion(agentId, observedCapture, mayOpen);
+    return await this.withMaintenanceLease(() => false, async () => {
+      return await this.transport.openQueuedQuestion(agentId, observedCapture, mayOpen);
+    });
   }
 
   // answer the current question directly without queueing a new agent turn; only the operator
@@ -1361,8 +1467,8 @@ export class PromptService {
       const transport = await this.transportFor(agentId);
       // revalidate actual live consent after durable activity stamping
       if (!mayAnswer()) return false;
-      return await transport.answer(agentId, questionId, answer, operator);
-    }, accepted => accepted, preserveDavo);
+      return await this.withLeasedTransport(agentId, () => transport.answer(agentId, questionId, answer, operator));
+    }, accepted => accepted, false, preserveDavo, operator);
   }
 
   // Redirect a working Agent at once, where its Transport can steer. A steer is not queued;
@@ -1382,7 +1488,7 @@ export class PromptService {
         if (outcome === 'sent') await this.history?.record(promptScope(agentId), prompt).catch(() => undefined);
         return outcome;
       } finally { this.ownedTurnMutations.delete(agentId); }
-    }, outcome => outcome === 'sent');
+    }, outcome => outcome === 'sent', 'refused');
   }
 
   // interrupt a working Agent, holding the in-flight prompt's queue rather than releasing it;
@@ -1390,7 +1496,7 @@ export class PromptService {
   async cancel(agentId: string, returned?: (steers: string[]) => void, expected?: { promptId: string; from: string }): Promise<InterruptOutcome> {
     // avoid recursive serialization when pane input already stamped Ctrl+C
     if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.cancelNow(agentId, returned, expected);
-    return await this.runPromptSource(agentId, async () => await this.cancelNow(agentId, returned, expected), outcome => outcome === 'ok');
+    return await this.runPromptSource(agentId, async () => await this.cancelNow(agentId, returned, expected), outcome => outcome === 'ok', 'unavailable');
   }
 
   // perform one interrupt after its caller owns the activity boundary
@@ -1419,14 +1525,23 @@ export class PromptService {
   async close(agentId: string, restart?: RestartPaneTarget): Promise<boolean> {
     // reuse an outer manual activity stamp when one exists
     if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId, restart);
-    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart), closed => closed);
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart), closed => closed, false);
+  }
+
+  // only the scheduler's live settlement context may close without ordinary admission
+  async closeScheduledRun(agentId: string): Promise<boolean> {
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, undefined, true), closed => closed, false, false, 'scheduled-run');
   }
 
   // close one exact transport after its caller owns the activity boundary
-  private async closeNow(agentId: string, restart?: RestartPaneTarget): Promise<boolean> {
+  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false): Promise<boolean> {
     const transport = await this.transportFor(agentId);
-    // a guarded restart must never fall back to unconditional closure on another transport
-    if (!(restart === undefined ? await transport.close(agentId) : transport === this.transport && await this.transport.close(agentId, restart))) return false;
+    // never downgrade an exact restart or scheduled settlement to a different transport
+    const closed = restart !== undefined ? transport === this.transport && await this.transport.close(agentId, restart)
+      : scheduled && transport === this.structured ? await this.structured.closeScheduledRun(agentId)
+      : await transport.close(agentId);
+    // preserve prompt ownership after refusal
+    if (!closed) return false;
     for (const [requestId, request] of this.trackedRequests) {
       if (request.agentId === agentId && request.terminalAt === undefined) this.settleTrackedRequest(requestId, 'interrupted', 'agent_closed');
     }
@@ -1434,7 +1549,8 @@ export class PromptService {
     this.settleTrackedRequest(this.phases.get(promptScope(agentId))?.requestId, 'interrupted', 'agent_closed');
     this.davoOwnedTurns.delete(agentId);
     this.senders.delete(agentId);
-    if (transport === this.structured) await this.saveQueued(promptScope(agentId));
+    // preserve the closed holder's undelivered prompts under the same settlement
+    if (transport === this.structured) await this.saveQueued(promptScope(agentId), scheduled ? 'scheduled-run' : false);
     return true;
   }
 }

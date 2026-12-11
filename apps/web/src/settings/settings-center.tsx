@@ -1318,6 +1318,14 @@ function AgentModelsField({ source, schema, value, path, issues, disabled, onPat
 // keep the top-level default draft beside the cards it controls
 const AdapterDefaultContext = createContext<{ selected: string | undefined; eligible: ReadonlySet<string>; select: (kind: string) => void } | undefined>(undefined);
 
+// disclose the fixed v1 state without creating a settings patch
+function OmxSandboxStatus() {
+  const descriptionId = useId();
+  return <section className="settings-schema-section settings-console-sandbox">
+    <header><div><h3>Sandbox</h3><p id={descriptionId}>OMX v1 tools run without filesystem confinement. Approvals and hook trust are separate.</p></div><label className="client-settings-toggle"><input type="checkbox" role="switch" aria-label="Sandbox" aria-describedby={descriptionId} checked={false} disabled /><span className="client-settings-switch-state">Off</span><span className="client-settings-switch-track" aria-hidden="true" /></label></header>
+  </section>;
+}
+
 // group each adapter without discarding hidden drafts or retaining disclosures
 function AdapterSettingsCard({ label, path, configured, unimplemented, disabled, navigationDisabled, onCollapse, onRemove, children }: { label: string; path: string[]; configured: boolean; unimplemented: boolean; disabled: boolean; navigationDisabled: boolean; onCollapse: () => void; onRemove?: () => void; children: ReactNode }) {
   // start every adapter collapsed until opened or revealed by search
@@ -1331,7 +1339,7 @@ function AdapterSettingsCard({ label, path, configured, unimplemented, disabled,
     // revoke secrets only when an expanded adapter is deliberately hidden
     if (!next && expanded) onCollapse();
     setExpanded(next);
-  }}><summary aria-label={`${label} adapter`} aria-disabled={navigationDisabled || undefined} tabIndex={navigationDisabled ? -1 : 0} onClick={event => { /* block native disclosure toggles while a transaction owns its values */ if (navigationDisabled) event.preventDefault(); }}><h3>{label}</h3>{defaults !== undefined && <DefaultStar name={label} kind="adapter" selected={defaults.selected === kind} disabled={disabled || !defaults.eligible.has(kind)} onSelect={() => { /* stage only an eligible adapter */ defaults.select(kind); }} />}{(!expanded || !configured || unimplemented) && <span className={configured && !unimplemented ? 'settings-adapter-status-configured' : undefined}>{unimplemented ? 'Unimplemented' : configured ? 'Configured' : 'Not configured'}</span>}</summary>{expanded && configured && !unimplemented && onRemove !== undefined && <span className="settings-adapter-card-action"><SettingsRemoveButton ariaLabel={`Remove ${label}`} title={`Remove ${label}`} label={`Remove ${label}`} disabled={disabled} onClick={onRemove} /></span>}<div className="settings-adapter-card-body">{children}</div></details>;
+  }}><summary aria-label={`${label} adapter`} aria-disabled={navigationDisabled || undefined} tabIndex={navigationDisabled ? -1 : 0} onClick={event => { /* block native disclosure toggles while a transaction owns its values */ if (navigationDisabled) event.preventDefault(); }}><h3>{label}</h3>{defaults !== undefined && <DefaultStar name={label} kind="adapter" selected={defaults.selected === kind} disabled={disabled || !defaults.eligible.has(kind)} onSelect={() => { /* stage only an eligible adapter */ defaults.select(kind); }} />}{(!expanded || !configured || unimplemented) && <span className={configured && !unimplemented ? 'settings-adapter-status-configured' : undefined}>{unimplemented ? 'Unimplemented' : configured ? 'Configured' : 'Not configured'}</span>}</summary>{expanded && configured && !unimplemented && onRemove !== undefined && <span className="settings-adapter-card-action"><SettingsRemoveButton ariaLabel={`Remove ${label}`} title={`Remove ${label}`} label={`Remove ${label}`} disabled={disabled} onClick={onRemove} /></span>}<div className="settings-adapter-card-body">{/* show the OMX restriction regardless of adapter configuration */}{kind === 'omx' && <OmxSandboxStatus />}{children}</div></details>;
 }
 
 // render every schema kind with collection-preserving patches

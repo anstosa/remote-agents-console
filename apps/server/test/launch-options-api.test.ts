@@ -6,6 +6,32 @@ import { testConfig } from './helpers/config.js';
 
 // keep restart revision identities server-bound even when agents share a Place
 describe('restart option target identity', () => {
+  // semantic choices cannot hide an unsupported legacy OMX sandbox request
+  it('rejects combined legacy and semantic OMX sandbox input before preparation', async () => {
+    const config = testConfig({ launchHome: '/account', scratchDirectory: '/repo', adapters: {
+      omx: { program: '/usr/bin/omx', args: [], env: {}, launchable: true }
+    } });
+    const options = new LaunchOptionsService(config.adapters, { capabilities: async () => ({}) });
+    const prepare = vi.spyOn(options, 'prepare');
+    const launchHome = vi.fn();
+    const app = await buildApp(config, {
+      auth: await testAuthService(), launchOptions: options,
+      launch: { scratchPlace: async () => ({ kind: 'scratch', id: 'scratch:/repo', home: '/repo' }), resolveLaunchKind: async () => 'omx', launchHome } as never,
+      discovery: { worktreesNow: () => [], projectsNow: () => [], useStructuredAgents: () => undefined } as never,
+      dashboardUpdates: { setLoader: () => undefined, refresh: async () => undefined, close: () => undefined } as never
+    });
+    try {
+      const headers = await authenticatedHeaders(app);
+      const response = await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'omx', sandboxed: true, security: {} } });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: 'invalid_launch_choice' });
+      expect(prepare).not.toHaveBeenCalled();
+      expect(launchHome).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   // independent menus stay valid while changes to the same agent invalidate its menu
   it('isolates two agents in one Place without splitting native discovery', async () => {
     // model each agent's observed native state in the same Place

@@ -30,6 +30,7 @@ import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../src/update-adv
 import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { StructuredAgents } from '../src/transports/structured-agents.js';
 const config: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen:{host:'127.0.0.1',port:8787},publicOrigin:new URL('https://agents.example.com'),trustedProxyIps:new Set(['127.0.0.1']),pollIntervalMs:500,adapters:{},projects:[] };
 const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } };
 
@@ -77,6 +78,27 @@ it('reports an actionable native trust refusal when resuming a structured agent'
     const response = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/resume', headers: await authenticatedHeaders(nativeApp) });
     expect(response.statusCode).toBe(409);
     expect(response.json()).toEqual({ error: 'omx_hook_trust_required' });
+  } finally { await nativeApp.close(); }
+});
+
+// reconnect requires one exact displayed holder identity and never falls through to restart
+it('reconnects only the exact surviving native holder identity', async () => {
+  const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
+  try {
+    const reconnect = vi.spyOn(nativeApp.structuredAgents, 'reconnectHolder').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+    const headers = await authenticatedHeaders(nativeApp);
+    const malformed = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey: 'not-a-server-key' } });
+    expect(malformed.statusCode).toBe(400);
+    expect(reconnect).not.toHaveBeenCalled();
+    const recoveryProcessKey = 'A'.repeat(43);
+    const refused = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey } });
+    expect(refused.statusCode).toBe(409);
+    expect(refused.json()).toEqual({ error: 'The existing native holder could not be reconnected. It was not stopped or restarted.' });
+    const response = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey } });
+    expect(response.statusCode).toBe(204);
+    expect(reconnect).toHaveBeenCalledTimes(2);
+    expect(reconnect).toHaveBeenNthCalledWith(1, 'native', recoveryProcessKey);
+    expect(reconnect).toHaveBeenNthCalledWith(2, 'native', recoveryProcessKey);
   } finally { await nativeApp.close(); }
 });
 describe('HTTP security boundary',()=>{let app:Awaited<ReturnType<typeof buildApp>>;afterEach(async()=>{await app?.close()});it('serves the browser application and its build version for the canonical host',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const response=await app.inject({method:'GET',url:'/',headers:{host:'agents.example.com'}});expect(response.statusCode).toBe(200);expect(response.headers['content-type']).toContain('text/html');expect(response.headers['cross-origin-opener-policy']).toBe('same-origin-allow-popups');expect(response.body).toContain('<!doctype html>');const version=await app.inject({method:'GET',url:'/api/ui-version',headers:{host:'agents.example.com'}});expect(version.statusCode).toBe(200);expect(version.json().version).toMatch(/^\/assets\/index-[\w-]+\.js$/)}, 15_000);it('requires canonical Host and Origin and creates a secure host cookie',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const bad=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'evil.example'}});expect(bad.statusCode).toBe(403);const boot=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'agents.example.com'}});const token=boot.json().csrfToken;const denied=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(denied.statusCode).toBe(403);const ok=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com',origin:'https://agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(ok.statusCode).toBe(200);expect(ok.headers['set-cookie']).toContain('__Host-rac=');expect(ok.headers['set-cookie']).toContain('HttpOnly');expect(ok.headers['set-cookie']).toContain('Secure');expect(ok.headers['content-security-policy']).toContain("default-src 'self'");expect(ok.headers['content-security-policy']).toContain("img-src 'self' data:")}, 15_000)});
@@ -3092,6 +3114,10 @@ describe('workspace files API', () => {
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
     const worktree = { id: 'cora', projectId: 'cora', label: 'Cora', path: '/worktrees/cora', identity: '/worktrees/cora', hostPath: '/home/ubuntu/cora', available: true, pinned: false };
     const agent = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/home/ubuntu/cora', title: 'Ready' });
+    const structuredAgent = { ...agent, id: 'structured-1', pane: undefined, transport: 'structured', panel: 'structured', placeId: worktree.id, kind: 'codex', attention: 'finished', structured: { lifecycle: 'live', revision: 1, switchable: false } } as never;
+    const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-workspace-files-structured.json' });
+    vi.spyOn(structuredAgents, 'agent').mockImplementation(async id => id === structuredAgent.id ? structuredAgent : undefined);
+    vi.spyOn(structuredAgents, 'workspaceIdentity').mockImplementation(async id => id === structuredAgent.id ? { agent: structuredAgent, processGeneration: 3, holder: { pid: 2222, startTime: '555', pane: '%2', socket: '/tmp/holder.sock', host: true } } : undefined);
     const discovery = {
       worktreesNow: () => [worktree],
       place: async () => undefined,
@@ -3103,9 +3129,9 @@ describe('workspace files API', () => {
       list: async (workspace: string, message: string) => workspace === '/worktrees/cora' && message === 'Changed `src/main.ts`.' ? [{ path: 'src/main.ts', size: 12 }] : [],
       preview: async (workspace: string, path: string) => workspace === '/worktrees/cora' && path === 'src/main.ts' ? { path, size: 12, binary: false, truncated: false, content: 'const ok=1;\n' } : undefined,
       // return only one synthetic host temporary image
-      previewTemporaryImage: async (path: string, panePid?: number) => path === '/tmp/screenshot.png' && panePid === 1234 ? { path, size: 8, binary: true, truncated: false, image: { mediaType: 'image/png', base64: 'iVBORw0KGgo=' } } : undefined
+      previewTemporaryImage: async (path: string, panePid?: number) => path === '/tmp/screenshot.png' && (panePid === 1234 || panePid === 2222) ? { path, size: 8, binary: true, truncated: false, image: { mediaType: 'image/png', base64: 'iVBORw0KGgo=' } } : undefined
     };
-    const filesApp = await buildApp({ ...config }, { auth: new AuthService(hash, Buffer.alloc(32, 15).toString('base64url')), discovery: discovery as never, workspaceFiles: workspaceFiles as never });
+    const filesApp = await buildApp({ ...config }, { auth: new AuthService(hash, Buffer.alloc(32, 15).toString('base64url')), discovery: discovery as never, workspaceFiles: workspaceFiles as never, structuredAgents });
     try {
       const boot = await filesApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const login = await filesApp.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': boot.json().csrfToken }, payload: { password: 'synthetic-password' } });
@@ -3113,6 +3139,9 @@ describe('workspace files API', () => {
       const listed = await filesApp.inject({ method: 'POST', url: '/api/agents/agent-1/message-files', headers, payload: { message: 'Changed `src/main.ts`.' } });
       const previewed = await filesApp.inject({ method: 'POST', url: '/api/agents/agent-1/file-preview', headers, payload: { path: 'src/main.ts' } });
       const temporaryImage = await filesApp.inject({ method: 'POST', url: '/api/agents/agent-1/file-preview', headers, payload: { path: '/tmp/screenshot.png' } });
+      const structuredListed = await filesApp.inject({ method: 'POST', url: '/api/agents/structured-1/message-files', headers, payload: { message: 'Changed `src/main.ts`.' } });
+      const structuredPreviewed = await filesApp.inject({ method: 'POST', url: '/api/agents/structured-1/file-preview', headers, payload: { path: 'src/main.ts' } });
+      const structuredTemporaryImage = await filesApp.inject({ method: 'POST', url: '/api/agents/structured-1/file-preview', headers, payload: { path: '/tmp/screenshot.png' } });
       const worktreePreviewed = await filesApp.inject({ method: 'POST', url: '/api/worktrees/cora/file-preview', headers, payload: { path: 'src/main.ts' } });
       const invalid = await filesApp.inject({ method: 'POST', url: '/api/agents/agent-1/file-preview', headers, payload: { path: '' } });
       const missingWorktree = await filesApp.inject({ method: 'POST', url: '/api/worktrees/missing/file-preview', headers, payload: { path: 'src/main.ts' } });
@@ -3120,6 +3149,9 @@ describe('workspace files API', () => {
       expect(listed.json()).toEqual({ files: [{ path: 'src/main.ts', size: 12 }] });
       expect(previewed.json()).toEqual({ path: 'src/main.ts', size: 12, binary: false, truncated: false, content: 'const ok=1;\n' });
       expect(temporaryImage.json()).toEqual({ path: '/tmp/screenshot.png', size: 8, binary: true, truncated: false, image: { mediaType: 'image/png', base64: 'iVBORw0KGgo=' } });
+      expect(structuredListed.json()).toEqual(listed.json());
+      expect(structuredPreviewed.json()).toEqual(previewed.json());
+      expect(structuredTemporaryImage.json()).toEqual(temporaryImage.json());
       expect(worktreePreviewed.json()).toEqual(previewed.json());
       expect(invalid.statusCode).toBe(400);
       expect(missingWorktree.statusCode).toBe(404);

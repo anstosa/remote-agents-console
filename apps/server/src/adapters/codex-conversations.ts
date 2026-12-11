@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFile, readdir, readlink, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { isAbsolute, join } from 'node:path';
 import { readFileHead, readFileTail } from './bounded-file.js';
 import { queueReadyPrompt } from './codex-turns.js';
 import { FileChangeCache } from './file-change-cache.js';
@@ -476,6 +476,48 @@ export async function codexReplyConversation(pane: { pid: number; cwd?: string; 
   // unstable and unreadable generations are not source evidence
   if (tail === undefined) return undefined;
   const parsed = codexReplyRecords(tail.lines, selected.id, tail.truncated);
+  return parsed === undefined ? undefined : { ...parsed, transcriptGeneration: tail.generation };
+}
+
+/** Read only the exact profile and rollout held open by an admitted app-server child. */
+export async function codexStructuredReplyConversation(input: { pid: number; conversationId: string; cwd: string; configDir: string }): Promise<CodexReplyConversation | undefined> {
+  // reject an unverified profile or conversation before inspecting descriptors
+  if (!validCodexThreadId(input.conversationId) || !isAbsolute(input.configDir)) return undefined;
+  const root = procRoot();
+  const home = codexHome();
+  const [profile, local] = await Promise.all([stat(join(root, String(input.pid), 'root', input.configDir.slice(1)), { bigint: true }).catch(() => undefined), stat(home, { bigint: true }).catch(() => undefined)]);
+  // the mounted history must be the exact holder profile, not the console default account
+  if (!profile?.isDirectory() || !local?.isDirectory() || profile.dev !== local.dev || profile.ino !== local.ino) return undefined;
+  const fdRoot = join(root, String(input.pid), 'fd');
+  const descriptors = await readdir(fdRoot).catch(() => []);
+  // bound descriptor collection and require direct holder ownership
+  if (descriptors.length > maxRolloutEntries) return undefined;
+  const files = new Set<string>();
+  // resolve only rollover files for the selected thread and profile
+  for (const descriptor of descriptors) {
+    const fd = join(fdRoot, descriptor);
+    const target = await readlink(fd).catch(() => '');
+    const prefix = `${input.configDir.replace(/\/$/u, '')}/`;
+    // no cross-profile or unrelated thread fallback
+    if (!target.startsWith(prefix)) continue;
+    const relativePath = target.slice(prefix.length);
+    // validate the path before joining it to the mounted account store
+    if (!validRolloutRef({ id: input.conversationId, relativePath })) continue;
+    const file = join(home, relativePath);
+    const [held, mounted] = await Promise.all([stat(fd, { bigint: true }).catch(() => undefined), stat(file, { bigint: true }).catch(() => undefined)]);
+    // require the exact open inode, not a similarly named rollout
+    if (held?.isFile() && mounted?.isFile() && held.dev === mounted.dev && held.ino === mounted.ino) files.add(file);
+  }
+  // multiple or missing matching sources are ambiguous
+  if (files.size !== 1) return undefined;
+  const file = [...files][0]!;
+  const metadata = await rolloutMetadataCache.get(file).catch(() => undefined);
+  // retain the exact selected top-level conversation and workspace
+  if (metadata?.id !== input.conversationId || metadata.parentThreadId !== undefined || metadata.cwd !== input.cwd && metadata.cwd !== await realpath(input.cwd).catch(() => input.cwd)) return undefined;
+  const tail = await readStableJsonlTail(file, maxReplySourceScanBytes).catch(() => undefined);
+  // reject stale, unreadable or incomplete content rather than synthesizing suggestions
+  if (tail === undefined) return undefined;
+  const parsed = codexReplyRecords(tail.lines, input.conversationId, tail.truncated);
   return parsed === undefined ? undefined : { ...parsed, transcriptGeneration: tail.generation };
 }
 

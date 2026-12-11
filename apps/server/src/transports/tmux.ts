@@ -11,7 +11,7 @@ import { codexFamily, type Adapter, type AgentKind, type CompletionBaseline, typ
 import type { Agent } from '../domain/models.js';
 import type { PromptHistoryEntry } from '../prompt-history/service.js';
 import { agentAttentionState } from '../notifications.js';
-import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles } from '../prompts/attachments.js';
+import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles, type AttachmentStagingWorkspace } from '../prompts/attachments.js';
 import { promptScope } from '../prompts/queue.js';
 import type { ResetBoundary, ResetBoundaryStore } from '../prompts/reset-boundaries.js';
 import { validPrompt, type PromptAttachment } from '../prompts/validation.js';
@@ -22,6 +22,7 @@ import { updateAdvisorLabel, updateAdvisorPendingLabel } from '../update-advisor
 import { isFullGitSha } from '../git/revision.js';
 import { screensaverPreviewMode, type ScreensaverPreviewMode } from '../screensaver/identity.js';
 import { NativeQuestionAdmissionError } from '../agent-compatibility/service.js';
+import { NativeStructuredLaunchError } from './native-launch-error.js';
 import type { AgentTransport, ConversationTarget, Gate, InterruptOutcome, LaunchOutcome, QuestionAnswer, RenameOutcome, SwitchOutcome, TurnEvent } from './transport.js';
 
 export const answerCaptureGraceMs = 10_000;
@@ -92,8 +93,6 @@ export type SendIntent = { kind: AgentKind; prompt: string; baseline?: Completio
 export type DeliveryOptions = { discovered?: TmuxTarget; submission?: 'queue' | 'enter' | 'confirmed-enter'; durable?: boolean; resetAt?: number; queuedPromptId?: string; intent?: (send: SendIntent) => Promise<{ arm?: string }> };
 // what restart recovery reads back from the pane, including whether it matched the durable prompt
 export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string; correlation: 'exact' | 'heuristic' };
-// pair the shared staging directory with its agent-visible host namespace
-export type AttachmentStagingWorkspace = { workspace: string; hostWorkspace: string | undefined };
 // what the queue policy lends the Transport: its per-Agent input reservation, taken by every
 // delivery, and word that a reset boundary was restored after a console restart, with the reset
 // command it had already delivered (which leaves the queue)
@@ -113,6 +112,8 @@ export async function launchTmuxAgent(waitForAgent: AgentWaiter, before: Set<str
     // map only the actionable trust refusal into the launch contract
     if (!await start()) return { failure: 'refused' };
   } catch (error) {
+    // expose only fixed content-free native creation stages
+    if (error instanceof NativeStructuredLaunchError) return { failure: 'refused', error: error.reason };
     // preserve every unrelated launch failure for its owning boundary
     if (!(error instanceof NativeQuestionAdmissionError) || error.reason !== 'omx_hook_trust_required') throw error;
     return { failure: 'refused', error: 'omx_hook_trust_required' };

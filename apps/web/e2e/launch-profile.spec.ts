@@ -74,6 +74,82 @@ test('mobile lists the last-used adapter first without a text badge', async ({ p
   await page.screenshot({ path: testInfo.outputPath('last-used-first-mobile.png'), fullPage: true });
 });
 
+test('reviews and trusts selected native hooks without launching an agent', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const posts = await mount(page, { generation: 1, adapters: { codex, omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] });
+  const hookRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
+  let releaseTrust = () => {};
+  const trustGate = new Promise<void>(resolve => { releaseTrust = resolve; });
+  await page.route('**/api/launch/hooks/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    hookRequests.push({ path, body });
+    // return one selectable change and one already trusted hook
+    if (path.endsWith('/review')) return route.fulfill({ json: { reviewId: 'review-1', profile: '/profiles/current', hooks: [
+      { id: 'hook-new', event: 'SessionStart', source: 'plugin', sourcePath: '/plugins/omx/hooks/session-start.js', handler: 'command', trustStatus: 'modified', selectable: true, matcher: 'startup', command: 'node session-start.js', pluginId: 'oh-my-codex' },
+      { id: 'hook-trusted', event: 'Stop', source: 'user', sourcePath: '/profiles/current/hooks/stop.js', handler: 'command', trustStatus: 'trusted', selectable: false, command: 'node stop.js' },
+    ] } });
+    await trustGate;
+    return route.fulfill({ json: { trusted: 1 } });
+  });
+  await toolbar(page).getByRole('button', { name: 'Launch agent', exact: true }).click();
+  const menu = page.getByRole('menu', { name: 'Choose agent' });
+  await expect(menu.getByRole('menuitem', { name: 'Review Codex hooks' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: 'Review OMX hooks' }).click();
+  const dialog = page.getByRole('alertdialog', { name: 'Review OMX hooks' });
+  await expect(dialog).toContainText('/profiles/current');
+  await expect(dialog).toContainText("Trusted lifecycle handlers may execute with the selected Codex profile's permissions");
+  await expect(dialog).toContainText('does not restart existing agents');
+  await expect(dialog).toContainText('/plugins/omx/hooks/session-start.js');
+  await expect(dialog).toContainText('node session-start.js');
+  await expect(dialog).toContainText('trusted · not selectable');
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked();
+  await expect(dialog.getByRole('button', { name: 'Trust 0 selected' })).toBeDisabled();
+  const checkbox = dialog.getByRole('checkbox');
+  await checkbox.check();
+  await dialog.getByRole('button', { name: 'Trust 1 selected' }).click();
+  await expect(checkbox).toBeDisabled();
+  releaseTrust();
+  await expect(dialog).toContainText('1 hook was trusted');
+  expect(posts).toEqual([]);
+  expect(hookRequests).toEqual([
+    { path: '/api/launch/hooks/review', body: { target: { type: 'worktree', id: 'cora' }, kind: 'omx' } },
+    { path: '/api/launch/hooks/trust', body: { target: { type: 'worktree', id: 'cora' }, kind: 'omx', reviewId: 'review-1', selectedIds: ['hook-new'], confirmed: true } },
+  ]);
+  const bounds = await dialog.boundingBox();
+  expect(bounds).not.toBeNull();
+  expect(bounds!.x).toBeGreaterThanOrEqual(0);
+  expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
+  await dialog.getByRole('button', { name: 'Done' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(menu).toBeVisible();
+});
+
+test('requires a fresh hook review after a stale trust commit', async ({ page }) => {
+  await mount(page, { generation: 1, adapters: { codex }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'codex', origin: 'worktree' })] }] });
+  let reviewCount = 0;
+  await page.route('**/api/launch/hooks/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    // return a new opaque review on every refresh
+    if (path.endsWith('/review')) {
+      reviewCount += 1;
+      return route.fulfill({ json: { reviewId: `review-${reviewCount}`, profile: '/profiles/current', hooks: [{ id: `hook-${reviewCount}`, event: 'SessionStart', source: 'plugin', sourcePath: '/plugins/omx/hooks/session-start.js', handler: 'command', trustStatus: 'untrusted', selectable: true, command: 'node session-start.js', pluginId: 'oh-my-codex' }] } });
+    }
+    return route.fulfill({ status: 409, json: { error: 'hook_trust_stale_review' } });
+  });
+  await toolbar(page).getByRole('button', { name: 'Choose agent', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Review Codex hooks' }).click();
+  const dialog = page.getByRole('alertdialog', { name: 'Review Codex hooks' });
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button', { name: 'Trust 1 selected' }).click();
+  await expect(dialog).toContainText('The hook configuration changed');
+  await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+  await dialog.getByRole('button', { name: 'Refresh review' }).click();
+  await expect.poll(() => reviewCount).toBe(2);
+  await expect(dialog.getByRole('checkbox')).not.toBeChecked();
+  await expect(dialog.getByRole('button', { name: 'Trust 0 selected' })).toBeDisabled();
+});
+
 test('launches the resolved kind in one click and lists every configured kind in the menu', async ({ page }) => {
   const posts = await mount(page, { generation: 1, adapters: { codex, claude }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'claude', origin: 'worktree' })] }] });
   const primary = toolbar(page).getByRole('button', { name: 'Launch Claude' });
@@ -215,6 +291,9 @@ test('OMX is its own kind: badged ◈, listed beside Codex, and launched as omx'
   await expect(menu.locator('.launch-agent-line').first()).toHaveAttribute('aria-label', 'OMX agent');
   await expect(menu.getByRole('group', { name: 'OMX agent' }).locator('.launch-card-summary')).not.toContainText('last used here');
   await expect(menu.getByText("Uses Codex's own sandbox", { exact: true })).toHaveCount(0);
+  // never claim native sandboxing for OMX even when the options request fails
+  await expect(menu.getByRole('button', { name: 'OMX security', exact: true })).toHaveAttribute('title', 'OMX v1 tools run without filesystem confinement.');
+  await expect(menu.getByRole('button', { name: 'Codex security', exact: true })).toHaveAttribute('title', "Uses Codex's own sandbox");
   await omxRow.click();
   await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'omx', sandboxed: false } }]);
 });
@@ -569,7 +648,8 @@ test('a + row menu keeps agent states and workspace actions, then closes outside
   expect(posts).toEqual([]);
   // reopening preserves the same mixed choice menu
   await row.getByRole('button', { name: 'More workspace actions' }).click();
-  await expect(menu.getByRole('menuitem')).toHaveCount(4);
+  await expect(menu.getByRole('menuitem', { name: 'Review Codex hooks' })).toBeVisible();
+  await expect(menu.getByRole('menuitem')).toHaveCount(5);
 });
 
 test('an idle agent restarts as another kind from its power menu', async ({ page }) => {
@@ -954,6 +1034,37 @@ test('Effort shows honest placeholders when no configured value or levels are av
   await panel.getByRole('button', { name: /Back to agents/u }).click();
   await card.locator('.launch-card-action').click();
   await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'codex', model: { mode: 'model', id: 'gpt-unknown' }, optionsRevision: 'effort-placeholders' } }]);
+});
+
+// display the fixed filesystem mode while keeping native approvals selectable
+test('OMX v1 shows fixed full access and configurable approvals', async ({ page }) => {
+  const controls = [
+    { id: 'filesystem', label: 'Filesystem', icon: 'file', options: [{ id: 'danger-full-access', label: 'Full access', risk: 'danger', detail: 'OMX v1 tools run without filesystem confinement.' }] },
+    { id: 'approvals', label: 'Approvals', icon: 'hand', options: [{ id: 'inherit', label: 'Default', risk: 'normal', detail: 'Use the configured approval policy.' }, { id: 'on-request', label: 'On request', risk: 'warning', detail: 'Let the Agent request elevated execution.' }, { id: 'never', label: 'Never prompt', risk: 'danger', detail: 'Never request approval.' }] }
+  ];
+  const options = { kinds: [{ kind: 'omx', optionsRevision: 'omx-v1-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable' }, security: { controls, defaults: { filesystem: 'danger-full-access', approvals: 'inherit' }, constraints: [], status: 'ready' } }] };
+  const posts = await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] }, options);
+  await toolbar(page).getByRole('button', { name: 'Choose agent' }).click();
+  const card = page.getByRole('group', { name: 'OMX agent' });
+  const securityTrigger = card.getByRole('button', { name: /^OMX security/u });
+  await expect(securityTrigger).toHaveAccessibleName('OMX security: unsandboxed');
+  await expect(securityTrigger).toHaveClass(/\bdangerous\b/u);
+  await securityTrigger.click();
+  const dialog = card.getByRole('dialog', { name: 'OMX security' });
+  const filesystem = dialog.getByRole('group', { name: 'Filesystem' });
+  await expect(filesystem.getByRole('radio')).toHaveCount(1);
+  await expect(filesystem.getByRole('radio', { name: /Full access/u })).toBeChecked();
+  await expect(filesystem.getByRole('radio', { name: /Full access/u })).toBeDisabled();
+  await expect(dialog).toContainText('OMX v1 tools run without filesystem confinement.');
+  await dialog.getByRole('radio', { name: /Never prompt/u }).check();
+  await expect(securityTrigger).toHaveAccessibleName('OMX security: dangerous override');
+  await expect(dialog.getByRole('radio', { name: /On request/u })).toBeEnabled();
+  await dialog.getByRole('radio', { name: /On request/u }).check();
+  await expect(securityTrigger).toHaveAccessibleName('OMX security: unsandboxed');
+  await page.keyboard.press('Escape');
+  await expect(card.getByRole('menuitem', { name: 'Launch OMX', exact: true })).toBeEnabled();
+  await card.getByRole('menuitem', { name: 'Launch OMX', exact: true }).click();
+  await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'omx', model: { mode: 'native-default' }, security: { filesystem: 'danger-full-access', approvals: 'on-request' }, optionsRevision: 'omx-v1-rev' } }]);
 });
 
 // activated bypass constraints restore every disabled security axis

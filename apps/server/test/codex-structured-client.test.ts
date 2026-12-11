@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { CodexLineClient, nativeCodexAnswers, nativeCodexApproval, nativeCodexApprovalDecision, nativeCodexQuestion, parseCodexRpcLine, type CodexServerRequest } from '../src/transports/codex.js';
+import { CodexLineClient, CodexRpcRequestError, StockOmxSandboxProbeRpcError, nativeCodexAnswers, nativeCodexApproval, nativeCodexApprovalDecision, nativeCodexQuestion, parseCodexRpcLine, type CodexServerRequest } from '../src/transports/codex.js';
 import type { LineChannel } from '../src/transports/structured.js';
 
 // exercise both protocol directions without using an account or a real model
-function fixture() {
+function fixture(diagnoseStockSandboxProbe = false) {
   const request = vi.fn<(value: CodexServerRequest) => void>();
   const notification = vi.fn();
   const failed = vi.fn();
@@ -16,15 +16,83 @@ function fixture() {
     onClose: listener => { disconnected = listener; },
     close: () => {}
   };
-  const client = new CodexLineClient(channel, { request, notification, failed });
+  const client = new CodexLineClient(channel, { request, notification, failed, ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
   return { client, channel, request, notification, failed, sent, receive: (value: unknown) => receive(JSON.stringify(value)), disconnect: () => disconnected(), raw: (line: string) => receive(line) };
 }
 
 const params = { threadId: 'thread-a', turnId: 'turn-a', itemId: 'item-a', isBlocking: false, autoResolutionMs: null, questions: [{ id: 'first', header: 'Choice', question: 'Choose', options: [{ label: 'One', description: '' }, { label: 'Two', description: '' }] }, { id: 'second', header: '', question: 'Describe', options: null }] };
 const native = { id: 0, method: 'item/tool/requestUserInput', params };
 const completeAnswer = { answers: { first: { answers: ['One'] }, second: { answers: ['fixture'] } } };
+const fixedSandboxProbe = { command: ['/usr/bin/pwd'], cwd: '/repo', outputBytesCap: 4096, timeoutMs: 10000 };
+const noFailureFlags = { permissionDenied: false, sandboxSetup: false, namespaceFailure: false, bubblewrapFailure: false, missingFile: false };
 
 describe('Codex structured protocol feasibility client', () => {
+  // retain only the known native refusal boundary and bounded content-free classification
+  it.each([
+    [-32603, 'local environment is not configured', 'local-environment-unavailable'],
+    [-32603, 'exec failed: /private', 'exec-build-failed'],
+    [-32603, 'failed to start managed network proxy: /private', 'managed-proxy-failed'],
+    [-32603, 'failed to spawn command: /private', 'exec-start-failed'],
+    [-32602, 'private malformed input', 'invalid-params'],
+    [-32601, 'private unsupported method', 'other'],
+  ])('classifies exact fixture refusal as %s %s → %s', async (code, message, boundary) => {
+    const f = fixture(true);
+    const pending = f.client.request('command/exec', fixedSandboxProbe);
+    f.receive({ id: JSON.parse(f.sent[0]!).id, error: { code, message, data: 'secret-data' } });
+    const refusal = await pending.catch(value => value);
+    expect(refusal).toBeInstanceOf(StockOmxSandboxProbeRpcError);
+    expect(refusal.rpcRefusal).toEqual({ boundary, code, classification: noFailureFlags });
+    expect(String(refusal)).toBe('Error: Codex app-server rejected the request');
+    expect(JSON.stringify(refusal)).not.toMatch(/private|secret|message|data/u);
+  });
+
+  // the new full-access probe retains only the same exact bounded refusal projection
+  it('classifies the fixed unsandboxed execution refusal', async () => {
+    const f = fixture(true);
+    const pending = f.client.request('command/exec', { ...fixedSandboxProbe, sandboxPolicy: { type: 'dangerFullAccess' } });
+    f.receive({ id: JSON.parse(f.sent[0]!).id, error: { code: -32603, message: 'failed to spawn command: /private permission denied', data: 'secret-data' } });
+    const refusal = await pending.catch(value => value);
+    expect(refusal).toBeInstanceOf(StockOmxSandboxProbeRpcError);
+    expect(refusal.rpcRefusal).toEqual({ boundary: 'exec-start-failed', code: -32603, classification: { ...noFailureFlags, permissionDenied: true } });
+    expect(JSON.stringify(refusal)).not.toMatch(/private|secret|message|data/u);
+  });
+
+  // project bounded known flags without treating arbitrary error data as an observation
+  it('projects only bounded refusal text and omits oversized RPC codes', async () => {
+    const f = fixture(true);
+    const pending = f.client.request('command/exec', fixedSandboxProbe);
+    f.receive({ id: JSON.parse(f.sent[0]!).id, error: { code: Number.MAX_SAFE_INTEGER, message: 'failed to spawn command: /private no such file; bwrap: creating new namespace: operation not permitted; sandbox setup' } });
+    const refusal = await pending.catch(value => value);
+    expect(refusal.rpcRefusal).toEqual({ boundary: 'exec-start-failed', classification: {
+      permissionDenied: true, sandboxSetup: true, namespaceFailure: true, bubblewrapFailure: true, missingFile: true,
+    } });
+    const next = f.client.request('command/exec', fixedSandboxProbe);
+    f.receive({ id: JSON.parse(f.sent[1]!).id, error: { code: -32603, message: 'exec failed: permission denied'.padEnd(4097, 'x'), data: 'permission denied' } });
+    const oversized = await next.catch(value => value);
+    expect(oversized.rpcRefusal).toEqual({ boundary: 'other', code: -32603, classification: noFailureFlags });
+  });
+
+  // ordinary clients and non-exact requests keep the original error shape
+  it.each([
+    [false, 'command/exec', fixedSandboxProbe],
+    [true, 'thread/read', fixedSandboxProbe],
+    [true, 'command/exec', { ...fixedSandboxProbe, command: ['/usr/bin/other'] }],
+    [true, 'command/exec', { ...fixedSandboxProbe, cwd: 'relative' }],
+    [true, 'command/exec', { ...fixedSandboxProbe, timeoutMs: 10001 }],
+    [false, 'command/exec', { ...fixedSandboxProbe, sandboxPolicy: { type: 'dangerFullAccess' } }],
+    [true, 'command/exec', { ...fixedSandboxProbe, sandboxPolicy: { type: 'workspaceWrite' } }],
+    [true, 'command/exec', { ...fixedSandboxProbe, sandboxPolicy: { type: 'dangerFullAccess', extra: true } }],
+    [true, 'command/exec', { ...fixedSandboxProbe, sandboxPolicy: { type: 'dangerFullAccess' }, env: {} }],
+  ] as const)('does not project refusals outside the exact injected request (mode=%s method=%s)', async (enabled, method, probeParams) => {
+    const f = fixture(enabled);
+    const pending = f.client.request(method, probeParams);
+    f.receive({ id: JSON.parse(f.sent[0]!).id, error: { code: -32603, message: 'exec failed: /private', data: 'secret-data' } });
+    const refusal = await pending.catch(value => value);
+    expect(refusal).toBeInstanceOf(CodexRpcRequestError);
+    expect(refusal).not.toBeInstanceOf(StockOmxSandboxProbeRpcError);
+    expect(JSON.stringify(refusal)).toBe('{"code":-32603}');
+  });
+
   // server requests are not client responses, even when ids overlap
   it('routes both request namespaces by envelope shape', async () => {
     const f = fixture();
@@ -37,6 +105,56 @@ describe('Codex structured protocol feasibility client', () => {
     f.receive(native);
     expect(f.request).toHaveBeenCalledTimes(2);
     expect(f.sent).toHaveLength(1);
+  });
+
+  // long native conversations return one bounded history envelope
+  it.each(['thread/resume', 'thread/read'])('accepts an oversized matching %s history response', async method => {
+    const f = fixture();
+    const pending = f.client.request(method, { threadId: 'thread-a' });
+    const id = JSON.parse(f.sent[0]!).id;
+    const result = { thread: { id: 'thread-a', turns: [{ id: 'turn-a', items: [{ type: 'commandExecution', aggregatedOutput: 'x'.repeat(9 * 1024 * 1024) }] }] } };
+    f.receive({ id, result });
+    await expect(pending).resolves.toEqual(result);
+    expect(f.failed).not.toHaveBeenCalled();
+  });
+
+  it('accepts an oversized matching turn page and preserves only a rejected RPC code', async () => {
+    const f = fixture();
+    const pending = f.client.request('thread/turns/list', { threadId: 'thread-a', itemsView: 'full' });
+    const id = JSON.parse(f.sent[0]!).id;
+    const result = { data: [{ id: 'turn-a', itemsView: 'full', items: [{ type: 'commandExecution', aggregatedOutput: 'x'.repeat(9 * 1024 * 1024) }] }], nextCursor: null };
+    f.receive({ id, result });
+    await expect(pending).resolves.toEqual(result);
+
+    const rejected = f.client.request('thread/turns/list', { threadId: 'thread-a' });
+    const rejectedId = JSON.parse(f.sent[1]!).id;
+    f.receive({ id: rejectedId, error: { code: -32601, message: 'private path and token', data: { secret: true } } });
+    const error = await rejected.catch(value => value);
+    expect(error).toBeInstanceOf(CodexRpcRequestError);
+    expect(error).toMatchObject({ code: -32601, message: 'Codex app-server rejected the request' });
+    expect(JSON.stringify(error)).not.toMatch(/private|secret|token/u);
+  });
+
+  // the larger budget cannot authorize unrelated responses or interactive requests
+  it.each(['response', 'request'])('rejects oversized %s during a pending history read', async kind => {
+    const f = fixture();
+    const history = f.client.request('thread/resume', { threadId: 'thread-a' });
+    const historyRejected = expect(history).rejects.toThrow(/protocol could not be reconciled/);
+    const other = f.client.request('model/list');
+    const otherRejected = expect(other).rejects.toThrow(/protocol could not be reconciled/);
+    const id = JSON.parse(f.sent[1]!).id;
+    const large = 'x'.repeat(4 * 1024 * 1024 + 1);
+    // neither a different response id nor a server request can use history's allowance
+    f.receive(kind === 'response' ? { id, result: { thread: { turns: [], padding: large } } } : { ...native, params: { ...params, padding: large } });
+    await historyRejected;
+    await otherRejected;
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.failed).toHaveBeenCalledOnce();
+  });
+
+  // preserve an absolute transport bound even for a matched history request
+  it('rejects a frame beyond the holder history budget before parsing', () => {
+    expect(() => parseCodexRpcLine('x'.repeat(64 * 1024 * 1024 + 1), () => true)).toThrow(/line exceeds the limit/);
   });
 
   // the same observed question may be replayed but not answered twice

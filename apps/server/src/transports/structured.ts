@@ -22,7 +22,7 @@ export type LaunchReport = { loaded: true; sandbox: { engaged: boolean; reason?:
  * A call another call made (a script's) sits under `parentId`; `kept: false` marks one whose
  * result the Conversation did not keep. A script carries its `source`.
  */
-export type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; output?: string; result?: string; diff?: { path: string; patch: string }; source?: string; kept?: false };
+export type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; output?: string; result?: string; diff?: { path: string; patch: string; format?: 'native-add-content' | 'native-delete-content'; truncated?: true }; source?: string; kept?: false };
 /**
  * One line of an Agent's transcript, replaced by a later item with the same id: a prompt (a steer
  * when sent mid-Turn, `queued` when it came from the queue), an answer, thinking (`live` while it
@@ -49,9 +49,234 @@ export type CompactRequest = { instructions?: string; state?: string };
  * A model an Agent can run on: the kind's id for it, its display name and provider, its price per 1M
  * input and output tokens, its context window, and the Efforts it supports.
  */
-export type ModelInfo = { id: string; name: string; provider: string; api?: string; baseUrl?: string; inputPrice?: number; outputPrice?: number; contextWindow?: number; efforts: string[] };
+export type ModelServiceTier = Readonly<{ id: string; name: string; description: string }>;
+export type ModelInfo = { id: string; name: string; provider: string; api?: string; baseUrl?: string; inputPrice?: number; outputPrice?: number; contextWindow?: number; efforts: string[]; serviceTiers?: ModelServiceTier[] };
 /** A model, by the kind's own id for it, and the Effort to run it at. */
 export type ModelSetting = { model: string; effort?: string };
+/** One stable collaboration preset whose hidden developer instructions never cross the protocol boundary. */
+export type NativeCollaborationPreset = Readonly<{
+  name: string;
+  mode?: 'plan' | 'default';
+  model?: string;
+  reasoningEffort?: string;
+  reasoningEffortOverride: 'preserve' | 'clear' | 'replace';
+  developerInstructions: 'unspecified' | 'preserve' | 'clear' | 'replace';
+}>;
+/** Collaboration and recap support observed from one actual native catalog response. */
+export type NativeCollaborationCatalog = Readonly<{
+  presets: readonly NativeCollaborationPreset[];
+  collaborationMode: 'stable' | 'experimental' | 'unsupported' | 'unknown';
+  recap: 'stable' | 'unsupported' | 'unknown';
+}>;
+/** Exact native observation of a collaboration-mode transition. */
+export type NativeCollaborationReadback = Readonly<{
+  conversationId: string;
+  status: 'available' | 'target-unavailable';
+  observationRevision?: string;
+  mode?: 'plan' | 'default';
+} & ({ turnId: string; source?: 'active-turn' | 'settled-rollout' | 'settings-event' } | { turnId?: never; source: 'selected-settings' | 'resumed-settings' })>;
+/** Read-only identity of the configuration already loaded for one exact thread. */
+export type NativeConfigurationFingerprint = Readonly<{ conversationId: string; effectiveConfigDigest: string }>;
+/** A bounded recap receipt for one exact settled thread revision. */
+export type NativeThreadRecap = Readonly<{
+  conversationId: string;
+  turnId: string;
+  summary: string;
+  nextAction?: string;
+  sourceRevision: string;
+  accountRevision: string;
+  model: string;
+  modelProvider: string;
+  cleanedUp: true;
+}>;
+/** The future-generation memory selection and scoped local summary for one exact thread. */
+export type NativeThreadMemoryState = Readonly<{
+  conversationId: string;
+  scope: 'selected-local-profile-pipeline';
+  pipeline?: 'v1' | 'v2';
+  summaryStatus: 'available' | 'unavailable-or-disabled' | 'empty-missing-or-unreadable' | 'disabled-by-configuration' | 'feature-unavailable';
+  summary?: string;
+  v2Ready?: boolean;
+  v2ConsolidatedThreads?: number;
+  futureGenerationMode?: 'enabled' | 'disabled';
+  futureGenerationModeSet: 'stable' | 'unsupported';
+}>;
+/** Exact compare-and-set receipt for a future-generation memory-mode transition. */
+export type NativeThreadMemoryModeReceipt = Readonly<{
+  conversationId: string;
+  previousMode: 'enabled' | 'disabled';
+  resultingMode: 'enabled' | 'disabled';
+  changed: boolean;
+  receiptRevision: string;
+  changesActiveMemoryUse: false;
+}>;
+/** One managed background process identity; generation is present only for exact stop authority. */
+export type NativeBackgroundTerminalIdentity = Readonly<{ itemId: string; processId: string; generation?: string }>;
+/** Complete bounded background-process inventory for the exact selected thread. */
+export type NativeBackgroundTerminalInventory = Readonly<{
+  conversationId: string;
+  terminals: readonly NativeBackgroundTerminalIdentity[];
+  canPreviewStop: boolean;
+}>;
+/** Short-lived server-issued authority for one exact background-process set. */
+export type NativeBackgroundTerminalStopPreview = Readonly<{
+  conversationId: string;
+  all: boolean;
+  terminals: readonly NativeBackgroundTerminalIdentity[];
+  operationId: string;
+  expiresInMs: number;
+  canCommit: true;
+}>;
+/** One bounded outcome from an explicitly confirmed background-process stop. */
+export type NativeBackgroundTerminalStopOutcome = Readonly<{
+  terminal: NativeBackgroundTerminalIdentity;
+  status: 'exit-observed' | 'termination-dispatching' | 'termination-requested' | 'outcome-unconfirmed';
+}>;
+/** Exact affected-set receipt for one consumed stop preview. */
+export type NativeBackgroundTerminalStopReceipt = Readonly<{
+  conversationId: string;
+  operationId: string;
+  terminal: boolean;
+  complete: boolean;
+  outcomes: readonly NativeBackgroundTerminalStopOutcome[];
+}>;
+/** Read-only topology and authority metadata for the exact selected thread. */
+export type NativeThreadTopology = Readonly<{
+  conversationId: string;
+  generation: string;
+  creatorUserId?: string;
+  creatorAccountId?: string;
+  canInspect: boolean;
+  canSelectForDisplay: boolean;
+  canBecomeWritable: boolean;
+  canAcceptDirectInput: boolean;
+  canCloseSideChat: boolean;
+}>;
+/** One untrusted editor selection supplied by the launch-owned native provider. */
+export type NativeIdeContext = Readonly<{
+  conversationId: string;
+  status: 'available' | 'provider-unavailable' | 'provider-busy' | 'scope-changed' | 'invalid-provider-response';
+  workspaceRoot: string;
+  observationDigest?: string;
+  editorInstanceId?: string;
+  selectionRevision?: string;
+  activeFile?: Readonly<{
+    relativePath: string;
+    selections: readonly Readonly<{ start: Readonly<{ line: number; character: number }>; end: Readonly<{ line: number; character: number }> }>[];
+    selectionText: string;
+  }>;
+  openTabs?: readonly string[];
+  untrustedUserContext: true;
+}>;
+/** Current-server-only shared-scope observation that grants no cross-process authority. */
+export type NativeSharedScope = Readonly<{
+  conversationId: string;
+  localLoadedThreadCount: number;
+  localActiveThreadCount: number;
+  localInventoryDigest: string;
+  appServerInstanceId: string;
+  profileIdentityDigest: string;
+  accountOwnerDigest?: string;
+  accountRevision: number;
+  complete: boolean;
+  canMutateSharedProfile: false;
+  canMutateSharedAccount: false;
+  canMutateSharedRuntime: false;
+}>;
+/** Optional native actions proved for one exact live process generation. */
+export type NativeAgentCapabilities = Readonly<{
+  modelList: boolean;
+  skillsList: boolean;
+  skillsTypedInput: boolean;
+  threadSetName: boolean;
+  threadCompactStart: boolean;
+  threadGoalGet: boolean;
+  threadGoalSet: boolean;
+  threadGoalClear: boolean;
+  threadFork: boolean;
+  turnStartModel: boolean;
+  turnStartServiceTier: boolean;
+  turnSteer: boolean;
+  nativeWarningsRead: boolean;
+  nativeDebugConfigRead: boolean;
+  nativeMcpRead: boolean;
+  nativePluginsRead: boolean;
+  nativeUsageRead: boolean;
+  nativeHooksRead: boolean;
+  nativeAppsRead: boolean;
+  nativeChildrenRead: boolean;
+  nativeFeatureRead: boolean;
+  stockConfigSummaryStage?: boolean;
+  stockThreadSettingsUpdate?: boolean;
+  stockPermissionsRead?: boolean;
+  stockImportPreview?: boolean;
+  stockAccountRead?: boolean;
+  stockSandboxReadiness?: boolean;
+  stockRuntimeRead?: boolean;
+  stockFeedbackPreview?: boolean;
+  collaborationModeList?: boolean;
+  turnStartCollaborationMode?: boolean;
+  threadConfigurationFingerprintRead?: boolean;
+  threadRecap?: boolean;
+  threadMemoryStateRead?: boolean;
+  threadMemoryModeSet?: boolean;
+  threadTopologyRead?: boolean;
+  threadIdeContextRead?: boolean;
+  threadSharedScopeRead?: boolean;
+  backgroundTerminalList?: boolean;
+  backgroundTerminalStopPreview?: boolean;
+  backgroundTerminalStopCommit?: boolean;
+}>;
+/** A bounded native diagnostics surface whose rows contain no protocol payloads or private config. */
+export type NativeReadKind = 'warnings' | 'debug-config' | 'mcp' | 'plugins' | 'usage' | 'hooks' | 'apps' | 'subagents' | 'experimental' | 'config' | 'permissions' | 'setup-default-sandbox' | 'import' | 'logout' | 'feedback' | 'daemon';
+/** A fixed stock turn-start presentation preference, not a profile or security change. */
+export type NativeReasoningSummary = 'auto' | 'concise' | 'detailed' | 'none';
+/** One redacted native read result, already safe for direct operator display. */
+export type NativeReadResult = Readonly<{ kind: NativeReadKind; lines: readonly string[] }>;
+/** One direct native child whose exact id remains private to the server connection. */
+export type NativeChildViewCandidate = Readonly<{
+  id: string;
+  createdAt: number;
+  status: 'notLoaded' | 'idle' | 'systemError' | 'active';
+  role?: string;
+  nickname?: string;
+}>;
+/** One complete bounded authored-text projection of an exact direct native child; valid non-text input placeholders are omitted. */
+export type NativeChildView = Readonly<{
+  child: NativeChildViewCandidate;
+  items: readonly TranscriptItem[];
+  activePrompt: boolean;
+  complete: true;
+}>;
+/** One complete bounded authored-text export of the exact selected native thread; valid non-text input placeholders are omitted. */
+export type NativeHistoryExport = Readonly<{
+  conversationId: string;
+  items: readonly TranscriptItem[];
+  activePrompt: boolean;
+  complete: true;
+}>;
+/** One native thread goal with its authoritative accounting counters. */
+export type AgentGoal = Readonly<{
+  threadId: string;
+  objective: string;
+  status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete';
+  tokenBudget?: number;
+  tokensUsed: number;
+  timeUsedSeconds: number;
+  createdAt: number;
+  updatedAt: number;
+}>;
+/** An explicit native goal mutation; user provenance is always supplied by the server. */
+export type AgentGoalUpdate = Readonly<{
+  objective?: string | null;
+  status?: AgentGoal['status'] | null;
+  tokenBudget?: number | null;
+}>;
+/** Exact content-free lifecycle evidence from one native protocol notification. */
+export type NativeAgentLifecycle =
+  | Readonly<{ type: 'started'; conversationId: string; turnId: string; clientUserMessageId: string; at: number }>
+  | Readonly<{ type: 'question-opened' | 'question-resolved'; conversationId: string; turnId: string; requestId: string | number; itemId: string; at: number }>
+  | Readonly<{ type: 'settled'; conversationId: string; turnId: string; outcome: 'done' | 'cancelled' | 'failed'; at: number }>;
 /**
  * A question the Agent asks the operator, open until it is answered or dismissed: its text, what
  * it is about in full (`detail`, shown as written), one answer field, and when it lapses on its own
@@ -78,6 +303,19 @@ export type StructuredEvent =
   | { type: 'background'; tasks: BackgroundTask[] }
   | { type: 'conversation'; id: string; name?: string }
   | { type: 'model'; current: ModelSetting; native?: ModelInfo }
+  // pending is not current until the native thread confirms it
+  | { type: 'model-pending'; pending?: ModelSetting }
+  | { type: 'service-tier'; current?: string }
+  | { type: 'service-tier-pending'; pending?: string }
+  | { type: 'reasoning-summary-pending'; pending?: NativeReasoningSummary }
+  | { type: 'reasoning-summary-observed'; value?: NativeReasoningSummary }
+  | { type: 'collaboration-mode-pending'; pending?: string }
+  | { type: 'collaboration-mode'; current: NativeCollaborationReadback }
+  | { type: 'collaboration-mode-cleared' }
+  | { type: 'goal'; goal?: AgentGoal }
+  | { type: 'capabilities'; capabilities: NativeAgentCapabilities }
+  | { type: 'native-lifecycle'; lifecycle: NativeAgentLifecycle }
+  | { type: 'native-lifecycle-unavailable'; conversationId: string; turnId: string; reason: 'reattach-terminal-without-timestamp' }
   | { type: 'steers'; pending: string[] }
   | { type: 'question'; question: StructuredQuestion }
   | { type: 'question-closed'; id: string }
@@ -96,7 +334,7 @@ export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
  */
 export interface StructuredConnection {
   /** Deliver a prompt as a Turn; an Agent already working answers `busy`. */
-  deliver(prompt: string): Promise<PromptDisposition>;
+  deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string }>): Promise<PromptDisposition>;
   newConversation(): Promise<boolean>;
   /**
    * Switch to a Conversation by the reference its kind's store located; absent when the process
@@ -113,8 +351,60 @@ export interface StructuredConnection {
   /** The models the Agent can reach now. */
   models(): Promise<ModelInfo[]>;
   setModel(setting: ModelSetting): Promise<boolean>;
+  /** Stage one catalog-proved service tier for the next exact native turn. */
+  setServiceTier?(tier: string): Promise<boolean>;
+  /** Stage a presentation-only preference for the selected next native turn. */
+  setReasoningSummary?(value: NativeReasoningSummary): Promise<boolean>;
+  /** Optional native actions proved for this exact connection. */
+  capabilities?(): NativeAgentCapabilities;
+  /** List stable collaboration presets and their native feature support. */
+  collaborationModes?(): Promise<NativeCollaborationCatalog | undefined>;
+  /** Stage one exact catalog preset for the next native turn only. */
+  setCollaborationMode?(name: string): Promise<boolean>;
+  /** Read the selected thread's already-loaded configuration identity. */
+  configurationFingerprint?(): Promise<NativeConfigurationFingerprint | undefined>;
+  /** Generate a bounded recap of the selected thread's latest settled revision. */
+  recap?(): Promise<NativeThreadRecap | undefined>;
+  /** Read the selected thread's scoped memory state without global mutation. */
+  memoryState?(): Promise<NativeThreadMemoryState | undefined>;
+  /** Compare-and-set future-generation memory use for the selected thread. */
+  setMemoryMode?(expected: 'enabled' | 'disabled', mode: 'enabled' | 'disabled'): Promise<NativeThreadMemoryModeReceipt | undefined>;
+  /** Read topology and authority metadata for the exact selected thread. */
+  topology?(): Promise<NativeThreadTopology | undefined>;
+  /** Read launch-provider editor context as untrusted user context. */
+  ideContext?(): Promise<NativeIdeContext | undefined>;
+  /** Read current-server shared scope without acquiring mutation authority. */
+  sharedScope?(): Promise<NativeSharedScope | undefined>;
+  /** Read exact managed background process incarnations for the selected thread. */
+  backgroundTerminals?(): Promise<NativeBackgroundTerminalInventory | undefined>;
+  /** Mint one short-lived stop preview for an exact nonempty process set. */
+  previewBackgroundTerminalStop?(request: Readonly<{ all: boolean; terminals: readonly NativeBackgroundTerminalIdentity[] }>): Promise<NativeBackgroundTerminalStopPreview | undefined>;
+  /** Consume one exact preview through an explicit confirmed operator effect. */
+  commitBackgroundTerminalStop?(operationId: string, confirmed: true): Promise<NativeBackgroundTerminalStopReceipt | undefined>;
+  /** Confirm the exact saved thread and pending request have reconciled on a reattached native child. */
+  reconcileNative?(conversationId: string): Promise<boolean>;
+  /** Read one proved native diagnostics surface without changing native or account state. */
+  readNative?(kind: NativeReadKind): Promise<NativeReadResult | undefined>;
+  /** List exact direct native children for server-private opaque-key minting. */
+  listNativeChildren?(): Promise<readonly NativeChildViewCandidate[] | undefined>;
+  /** Inspect one exact direct child without selecting, resuming, or changing it. */
+  inspectNativeChild?(childId: string): Promise<NativeChildView | undefined>;
+  /** Export the complete bounded transcript projection for the exact selected native thread. */
+  exportNativeHistory?(): Promise<NativeHistoryExport | undefined>;
+  /** Read the current native thread goal when supported. */
+  goal?(): Promise<AgentGoal | undefined>;
+  /** Apply an explicit operator goal mutation and return its authoritative result. */
+  setGoal?(update: AgentGoalUpdate): Promise<AgentGoal | undefined>;
+  /** Clear the current native thread goal through explicit operator authority. */
+  clearGoal?(): Promise<boolean>;
+  /** Fork through the latest exact settled native turn and select the new Conversation. */
+  forkConversation?(): Promise<boolean>;
+  /** Stock OMX forks into a different wrapper; the source stays selected. */
+  stockOmxForkBoundary?(): Promise<Readonly<{ sourceThreadId: string; lastTurnId: string }> | undefined>;
   /** The commands the Agent's process offers at its prompt, as typed there; absent when its protocol cannot list them. */
   commands?(): Promise<PromptCommand[]>;
+  /** Start a Turn with one exact enabled skill selected from the current native catalog. */
+  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>): Promise<PromptDisposition>;
   /** Redirect the working Agent with `prompt` (an idle one starts a Turn with it); false when refused. */
   steer(prompt: string): Promise<boolean>;
   /**
@@ -156,6 +446,7 @@ export interface LineChannel {
  * Agent's, on every process of it and every reattach to one, and `tools` the console's tools it
  * may use.
  */
+export type StockOmxForkBoundary = Readonly<{ sourceThreadId: string; lastTurnId: string }>;
 export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
 /**
  * The console's tools an Agent may call, as the console decides them for that Agent: what the

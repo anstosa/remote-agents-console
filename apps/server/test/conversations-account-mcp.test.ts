@@ -91,6 +91,8 @@ describe('conversation account MCP boundary', () => {
         if (property === 'agents') return async () => [];
         // the fixture owns no saved process
         if (property === 'saved') return async () => undefined;
+        // Calendar registration is app wiring, not a selected-agent lifecycle effect
+        if (property === 'useCalendarLifecycle') return () => undefined;
         // any unexpected lifecycle action is observable
         return async () => { lifecycle.push(String(property)); return undefined; };
       }

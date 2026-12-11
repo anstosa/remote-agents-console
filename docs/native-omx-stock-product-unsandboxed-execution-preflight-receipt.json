@@ -1,0 +1,79 @@
+{
+  "activeBytes": 63745949,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "build": {
+    "server": "sha256:8daecda4c645b1b987512c7e4c999063297daebd2d6e71c515262bb775b59bf5",
+    "web": "sha256:ac007e924ab795d5300df9a783b136a5378050b685fd18283da848c9c975ff7a"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 12177408,
+    "allocatedBytesRemoved": 69230592,
+    "evidenceBytesRemoved": 57344,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 105930752
+  },
+  "effectiveSandbox": "danger-full-access",
+  "modelRequests": 0,
+  "nativeExecution": {
+    "category": "exact-pwd",
+    "classification": {
+      "bubblewrapFailure": false,
+      "missingFile": false,
+      "namespaceFailure": false,
+      "permissionDenied": false,
+      "sandboxSetup": false
+    },
+    "effectiveSandbox": "danger-full-access",
+    "exitCode": 0,
+    "expectedOutput": true,
+    "status": "passed"
+  },
+  "nativeExecutionFeasible": true,
+  "pidIsolatedNativeControl": null,
+  "provider": "stock-omx",
+  "quarantineCount": 0,
+  "retainedSession": {
+    "closeMutationCount": 1,
+    "inspectMutationCount": 0,
+    "noRepeatedLoginTrustOrLaunch": true,
+    "ordinaryPromptAdmissions": 0,
+    "sameAgentThreadAndProcessGeneration": true,
+    "sameBrowserDevice": true,
+    "sameOwnerReceipt": "sha256:6377ee2c7d6a445bc5ffbc4c4671c566286c828807b5fd077bc5acad064fdaa3",
+    "separateBrowserProcesses": 3
+  },
+  "sameStoppedOwner": true,
+  "schema": "rac-stock-omx-product-unsandboxed-execution-preflight-report/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "standaloneNativeControl": null,
+  "standaloneOmxControl": null,
+  "status": "complete",
+  "toolSandboxEnabled": false,
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:d7226e42b57d6bd8ccaafcb1d5e7d861fc00941b0320a71985ca365552442d2e",
+    "writes": 10
+  }
+}

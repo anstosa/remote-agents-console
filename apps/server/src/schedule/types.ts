@@ -19,9 +19,10 @@ export type ScheduleRunStatus = typeof scheduleRunStatuses[number];
  *
  * An *unattended* (scheduler-fired) Run is a managed lifecycle: it launches fresh, records `running`
  * with `startedAt` and `sawWorking: false`, and the scheduler's reconcile pass watches its pane —
- * flipping `sawWorking` once it observes `working`, then advancing to a terminal status (`completed`,
- * `needs-input`, `timed-out`, or `failed`) and closing the pane. `launched` remains the terminal
- * success of an *attended* Run now, whose pane is left open.
+ * flipping `sawWorking` once it observes `working`, retaining `needs-input` with the exact `agentId`
+ * until the operator explicitly answers, then advancing to a terminal status (`completed`, `timed-out`,
+ * or `failed`) and closing the pane. `launched` remains the terminal success of an *attended* Run now,
+ * whose pane is left open.
  */
 export type ScheduleLastRun = { at: string; status: ScheduleRunStatus; detail?: string; agentId?: string; startedAt?: string; sawWorking?: boolean };
 

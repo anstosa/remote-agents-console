@@ -62,6 +62,8 @@ const totalAttachmentBytes = (stored: StoredNotes) => Object.values(stored).flat
 const totalAttachmentFootprint = (stored: StoredNotes) => Object.values(stored).flat().reduce((total, note) => total + promptAttachmentsStorageFootprint(note.attachments ?? []), 0);
 // approximate one retained snapshot's serialized content footprint
 const noteStorageFootprint = (note: WorktreeNote) => Buffer.byteLength(note.text) + Buffer.byteLength(note.title ?? '') + promptAttachmentsStorageFootprint(note.attachments ?? []);
+// managed Runs retain their exact schedule and note until they settle
+const activeScheduleRun = (note: WorktreeNote): boolean => note.schedule?.lastRun?.status === 'running' || note.schedule?.lastRun?.status === 'needs-input';
 
 export class WorktreeNoteService {
   private mutation = Promise.resolve();
@@ -250,8 +252,9 @@ export class WorktreeNoteService {
     });
   }
 
-  // delete one note and retain an exact, short-lived restoration snapshot
-  async deleteWithUndo(worktreeId: string, noteId: string, by: NoteAuthor = 'operator', expected?: WorktreeNoteLocation): Promise<WorktreeNoteDeletion | 'locked' | undefined> {
+  // delete one note and retain an exact, short-lived restoration snapshot; active managed Runs return
+  // `schedule-running` without changing their note or lifecycle record
+  async deleteWithUndo(worktreeId: string, noteId: string, by: NoteAuthor = 'operator', expected?: WorktreeNoteLocation): Promise<WorktreeNoteDeletion | 'locked' | 'schedule-running' | undefined> {
     // reject malformed identifiers before entering the mutation queue
     if (!validWorktreeId(worktreeId) || !validNoteId(noteId)) return undefined;
     return await this.serialize(async () => {
@@ -268,6 +271,8 @@ export class WorktreeNoteService {
       // refuse locks before changing the stored collection
       if (notes[index]!.locked === true) return 'locked';
       if (!this.mayChange(notes[index]!, by)) return undefined;
+      // preserve a managed holder and any unanswered question it owns
+      if (activeScheduleRun(notes[index]!)) return 'schedule-running';
       const existingOrder = this.deletionOrders.get(resolved.key);
       const newIds = existingOrder === undefined ? [] : notes.map(note => note.id).filter(id => !existingOrder.includes(id));
       const deletionOrder = existingOrder === undefined ? notes.map(note => note.id) : [...newIds, ...existingOrder];
@@ -327,13 +332,15 @@ export class WorktreeNoteService {
     });
   }
 
-  // set or replace one note's Schedule; validates the record's shape (the route validates
-  // target existence and cron parseability, which this store cannot see)
+  // set or replace one note's Schedule; validates the record's shape (the route validates target
+  // existence and cron parseability, which this store cannot see) and leaves active Runs unchanged
   async setSchedule(worktreeId: string, noteId: string, schedule: Schedule, by: NoteAuthor = 'operator'): Promise<WorktreeNote | undefined> {
     if (!validWorktreeId(worktreeId) || !validNoteId(noteId) || !validSchedule(schedule)) return undefined;
     return await this.mutate(stored => {
       const note = this.visibleNote(stored, worktreeId, noteId)?.note;
       if (note === undefined || !this.mayChange(note, by)) return undefined;
+      // never replace the lifecycle record of an active managed Run
+      if (activeScheduleRun(note)) return undefined;
       this.claim(note, by);
       note.schedule = schedule;
       return { ...note };
@@ -352,13 +359,15 @@ export class WorktreeNoteService {
     });
   }
 
-  // remove one note's Schedule, keeping the note
+  // remove one inactive note's Schedule, keeping the note
   async removeSchedule(worktreeId: string, noteId: string, by: NoteAuthor = 'operator'): Promise<WorktreeNote | undefined> {
     if (!validWorktreeId(worktreeId) || !validNoteId(noteId)) return undefined;
     return await this.mutate(stored => {
       const note = this.visibleNote(stored, worktreeId, noteId)?.note;
       // require one role-mutable Note
       if (note === undefined || !this.mayChange(note, by)) return undefined;
+      // never remove the lifecycle record of an active managed Run
+      if (activeScheduleRun(note)) return undefined;
       this.claim(note, by);
       delete note.schedule;
       return { ...note };

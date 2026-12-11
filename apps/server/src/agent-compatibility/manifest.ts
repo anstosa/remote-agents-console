@@ -73,12 +73,20 @@ function diagnostics(value: unknown, kind: NativeQuestionKind): NativeQuestionDi
 // parse a launch selection without treating it as discovered proof
 export function parseNativeQuestionLaunchContext(value: unknown): NativeQuestionLaunchContext {
   const record = objectRecord(value);
-  const optionalKeys = ['profile', 'model', 'reasoningEffort', 'security'].filter(key => record?.[key] !== undefined);
+  const optionalKeys = ['profile', 'model', 'reasoningEffort', 'responseOrigin', 'security'].filter(key => record?.[key] !== undefined);
   // require the exact normal-mode selection shape
   if (record === undefined || record.interactionMode !== 'default' || !exactKeys(record, ['cwd', 'interactionMode', ...optionalKeys])) throw new Error('invalid native question launch context');
   const strings = [record.cwd, ...optionalKeys.filter(key => key !== 'security').map(key => record[key])];
   // reject empty, unbounded, or control-bearing selectors
   if (!strings.every(item => typeof item === 'string' && item.length > 0 && item.length <= maximumLaunchValueLength && !/[\u0000-\u001f\u007f]/u.test(item)) || !isAbsolute(record.cwd as string)) throw new Error('invalid native question launch context');
+  let responseOrigin: string | undefined;
+  // accept only one canonical public response origin
+  try {
+    const parsed = record.responseOrigin === undefined ? undefined : new URL(record.responseOrigin as string);
+    responseOrigin = parsed !== undefined && (parsed.protocol === 'https:' || parsed.protocol === 'http:') && parsed.username === '' && parsed.password === '' && parsed.origin === record.responseOrigin ? parsed.origin : undefined;
+  } catch { responseOrigin = undefined; }
+  // require an exact credential-free http(s) origin when one is present
+  if (record.responseOrigin !== undefined && responseOrigin === undefined) throw new Error('invalid native question launch context');
   const security = record.security === undefined ? undefined : objectRecord(record.security);
   // accept only the semantic Codex security axes and their reviewed enum values
   if (security !== undefined && (!exactKeys(security, Object.keys(security).filter(key => key === 'filesystem' || key === 'approvals' || key === 'bypass')) || Object.keys(security).length === 0 || !Object.entries(security).every(([key, selected]) => typeof selected === 'string' && launchSecurityValues[key as keyof typeof launchSecurityValues]?.has(selected)))) throw new Error('invalid native question launch context');
@@ -88,6 +96,7 @@ export function parseNativeQuestionLaunchContext(value: unknown): NativeQuestion
     ...(typeof record.profile === 'string' ? { profile: record.profile } : {}),
     ...(typeof record.model === 'string' ? { model: record.model } : {}),
     ...(typeof record.reasoningEffort === 'string' ? { reasoningEffort: record.reasoningEffort } : {}),
+    ...(responseOrigin === undefined ? {} : { responseOrigin }),
     ...(security === undefined ? {} : { security: Object.freeze({ ...security }) as Readonly<Record<string, string>> })
   });
 }

@@ -1,13 +1,28 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PromptCommand } from '../adapters/types.js';
-import { CodexLineClient, nativeCodexAnswers, nativeCodexApproval, nativeCodexApprovalDecision, nativeCodexInteractiveRequest, type CodexRpcId, type CodexRpcNotification, type CodexServerRequest, type NativeCodexAnswers, type NativeCodexInteractiveRequest } from './codex.js';
-import { bounded, isObject, oneLine, summary, text, type AgentUsage, type ClientContext, type Json, type ModelInfo, type ModelSetting, type ProtocolClient, type StructuredEvent, type TranscriptItem, type TranscriptTool } from './structured.js';
+import { hasNativeOmxWorkflowHookFloor } from '../adapters/native-omx-hooks.js';
+import { readStockConfigControl } from '../commands/stock-config-controls.js';
+import { stockManagementReadRequest, stockManagementReadResult, stockManagementEffectBlocker } from '../commands/stock-management-controls.js';
+import { CodexLineClient, CodexRpcRequestError, nativeCodexAnswers, nativeCodexApproval, nativeCodexApprovalDecision, nativeCodexInteractiveRequest, type CodexRpcId, type CodexRpcNotification, type CodexServerRequest, type NativeCodexAnswers, type NativeCodexInteractiveRequest } from './codex.js';
+import { stockOmxActivationInput, verifyStockOmxActivation, type StockOmxActivation } from './stock-omx-activation.js';
+import { createStockOmxDeviceLogin, StockOmxDeviceLoginError, type StockOmxDeviceLoginController, type StockOmxDeviceLoginDriver } from './stock-omx-device-login.js';
+import { createStockOmxSandboxProbe, type StockOmxSandboxProbeController, type StockOmxSandboxProbeDriver } from './stock-omx-sandbox-probe.js';
+import { createStockOmxWorkflowCancel, type StockOmxWorkflowCancelController, type StockOmxWorkflowCancelDriver } from './stock-omx-workflow-cancel.js';
+import { stockOmxApprovalFilePreview, stockOmxApprovalObservation, stockOmxLifecycleObservation, type StockOmxApprovalFilePreview, type StockOmxLifecycleObservation } from './stock-omx-observation.js';
+import { nativeCodexBackgroundTerminalPage, nativeCodexBackgroundTerminalSelection, nativeCodexBackgroundTerminalStopPreview, nativeCodexBackgroundTerminalStopReceipt, nativeCodexBackgroundTerminals, nativeCodexCollaborationCatalog, nativeCodexCollaborationObservation, nativeCodexCollaborationReadback, nativeCodexResumedCollaboration, nativeCodexCollaborationSelection, nativeCodexConfigurationFingerprint, nativeCodexIdeContext, nativeCodexMemoryModeReceipt, nativeCodexMemoryState, nativeCodexSharedScope, nativeCodexStockBackgroundTerminals, nativeCodexStockMemoryState, nativeCodexThreadRecap, nativeCodexTopology } from './native-codex-contracts.js';
+import { bounded, isObject, oneLine, summary, text, type AgentGoal, type AgentGoalUpdate, type AgentUsage, type ClientContext, type Json, type ModelInfo, type ModelSetting, type NativeAgentCapabilities, type NativeAgentLifecycle, type NativeBackgroundTerminalIdentity, type NativeBackgroundTerminalInventory, type NativeBackgroundTerminalStopPreview, type NativeBackgroundTerminalStopReceipt, type NativeChildView, type NativeChildViewCandidate, type NativeCollaborationCatalog, type NativeConfigurationFingerprint, type NativeHistoryExport, type NativeIdeContext, type NativeReadKind, type NativeReadResult, type NativeReasoningSummary, type NativeSharedScope, type NativeThreadMemoryModeReceipt, type NativeThreadMemoryState, type NativeThreadRecap, type NativeThreadTopology, type ProtocolClient, type StructuredEvent, type TranscriptItem, type TranscriptTool } from './structured.js';
 
 const maxHistoryTurns = 2_048;
 const maxHistoryItems = 20_000;
+const maxHistoryExportBytes = 32 * 1024 * 1024;
+const maxTranscriptText = 64 * 1024;
+const maxHistoryPageSize = 64;
+const maxHistoryPages = Math.ceil(maxHistoryTurns / maxHistoryPageSize);
 const maxCatalogPages = 8;
 const maxCatalogModels = 800;
 const maxCommands = 512;
+const backgroundTerminalReceiptPollWindowMs = 5_000;
+const backgroundTerminalReceiptPollIntervalMs = 250;
 const safeToken = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
 
 /** Exact native request identity, before process and holder authority fields are added by the owner. */
@@ -26,17 +41,66 @@ export type CodexNativeRequestIdentity = {
 export type CodexAgentSchema = {
   modelList: boolean;
   skillsList: boolean;
+  skillsTypedInput: boolean;
   threadSetName: boolean;
   threadCompactStart: boolean;
+  threadGoalGet: boolean;
+  threadGoalSet: boolean;
+  threadGoalClear: boolean;
+  threadFork: boolean;
+  turnStartModel: boolean;
+  turnStartServiceTier: boolean;
+  /** Legacy source compatibility only; stable model updates use turn/start. */
   threadSettingsUpdate: boolean;
   turnSteer: boolean;
+  nativeWarningsRead: boolean;
+  nativeDebugConfigRead: boolean;
+  nativeMcpRead: boolean;
+  nativePluginsRead: boolean;
+  nativeUsageRead: boolean;
+  nativeHooksRead: boolean;
+  nativeAppsRead: boolean;
+  nativeChildrenRead: boolean;
+  nativeFeatureRead: boolean;
+  stockConfigSummaryStage: boolean;
+  stockThreadSettingsUpdate: boolean;
+  stockPermissionsRead: boolean;
+  stockImportPreview: boolean;
+  stockAccountRead: boolean;
+  stockSandboxReadiness: boolean;
+  stockRuntimeRead: boolean;
+  stockFeedbackPreview: boolean;
+  collaborationModeList: boolean;
+  turnStartCollaborationMode: boolean;
+  threadConfigurationFingerprintRead: boolean;
+  threadRecap: boolean;
+  threadMemoryStateRead: boolean;
+  threadMemoryModeSet: boolean;
+  threadTopologyRead: boolean;
+  threadIdeContextRead: boolean;
+  threadSharedScopeRead: boolean;
+  backgroundTerminalList: boolean;
+  backgroundTerminalStopPreview: boolean;
+  backgroundTerminalStopCommit: boolean;
 };
+
+/** Admission result with an independently negotiated optional feature overlay. */
+export type CodexAgentRuntimeVerification = boolean | Readonly<{
+  admitted: true;
+  capabilities?: Partial<CodexAgentSchema>;
+}>;
 
 /** Owner callbacks that fence durable answer submission and observe upstream resolution. */
 export type CodexAgentClientOptions = {
   schema?: Partial<CodexAgentSchema>;
   nativeQuestionFeatureNames?: readonly string[];
-  verifyNativeRuntime?: (initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<boolean>;
+  verifyNativeRuntime?: (initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<CodexAgentRuntimeVerification>;
+  verifyReattachedCapabilities?: (runtimeVersion: string | undefined, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined>;
+  stockOmxActivation?: StockOmxActivation;
+  qualifyStockOmxDeviceLogin?: (driver: StockOmxDeviceLoginDriver) => Promise<void>;
+  qualifyStockOmxSandboxProbe?: (driver: StockOmxSandboxProbeDriver) => Promise<void>;
+  qualifyStockOmxWorkflowCancel?: Readonly<{ executable: string; verifyOwner(): Promise<boolean>; qualify(driver: StockOmxWorkflowCancelDriver): Promise<void> }>;
+  observeStockOmxLifecycle?: (receipt: StockOmxLifecycleObservation) => void;
   authorizeNativeAnswer?: (
     identity: CodexNativeRequestIdentity,
     answers: NativeCodexAnswers,
@@ -70,6 +134,219 @@ type NativeDialog = {
 };
 
 type CancelWaiter = { turnId: string; resolve: (closed: boolean) => void };
+type NameWaiter = { name: string; resolve: (observed: boolean) => void };
+
+type CompactWaiter = {
+  turnId?: string;
+  itemId?: string;
+  itemSettled: boolean;
+  turnSettled: boolean;
+  failed: boolean;
+  resolve: (settled: boolean) => void;
+};
+
+type CatalogSkill = { name: string; path: string; description?: string };
+type PendingCollaborationMode = { name: string; mode: 'plan' | 'default'; value: Json };
+type PendingCollaborationObservation = { conversationId: string; turnId: string; mode: 'plan' | 'default'; selectionEpoch: number; afterSequence: number };
+type PendingBackgroundTerminalStop = Readonly<{
+  conversationId: string;
+  selectionEpoch: number;
+  terminals: readonly NativeBackgroundTerminalIdentity[];
+  expiresAt: number;
+}>;
+
+type BoundedBackgroundTerminalReceiptRead = Readonly<{ value: unknown }>;
+
+const stockAuthModes = new Set(['apikey', 'chatgpt', 'chatgptAuthTokens', 'headers', 'agentIdentity', 'personalAccessToken', 'bedrockApiKey', 'bedrockAccessKeys']);
+const stockPlanTypes = new Set(['free', 'go', 'plus', 'pro', 'prolite', 'promax', 'team', 'self_serve_business_prolite', 'self_serve_business_usage_based', 'business', 'ent26', 'enterprise_cbp_automation', 'enterprise_cbp_usage_based', 'enterprise', 'edu', 'edu_plus', 'edu_pro', 'sci', 'sci_plus', 'unknown']);
+
+// require every source-pinned field and reject every unreviewed field
+function exactStockLifecycleKeys(value: Json, required: readonly string[], allowed: readonly string[] = required): boolean {
+  const keys = Object.keys(value);
+  return required.every(key => keys.includes(key)) && keys.every(key => allowed.includes(key));
+}
+
+// bound structured refresh payloads without interpreting their private values
+function stockLifecycleJsonFits(value: Json, maximum: number): boolean {
+  return Buffer.byteLength(JSON.stringify(value)) <= maximum;
+}
+
+// accept only source-pinned harmless lifecycle refresh shapes before a stock thread owns turns
+function harmlessStockPreOwnerNotification(notice: CodexRpcNotification, selectedThreadId?: string): boolean {
+  const params = isObject(notice.params) ? notice.params : undefined;
+  if (params === undefined) return false;
+  const threadMatches = params.threadId === null || selectedThreadId !== undefined && params.threadId === selectedThreadId;
+  // MCP startup refreshes are read-only and may bind only the selected thread or no thread
+  if (notice.method === 'mcpServer/startupStatus/updated') {
+    const duration = params.durationMs;
+    return exactStockLifecycleKeys(params, ['threadId', 'name', 'status'], ['threadId', 'name', 'environmentId', 'status', 'durationMs', 'error', 'failureReason'])
+      && threadMatches && typeof params.name === 'string' && safeToken.test(params.name)
+      && (params.environmentId === null || params.environmentId === undefined || typeof params.environmentId === 'string' && safeToken.test(params.environmentId))
+      && (params.status === 'starting' || params.status === 'ready' || params.status === 'failed' || params.status === 'cancelled')
+      && (duration === null || duration === undefined || Number.isSafeInteger(duration) && Number(duration) >= 0 && Number(duration) <= 86_400_000)
+      && (params.error === null || params.error === undefined || typeof params.error === 'string' && params.error.length <= 16_384)
+      && (params.failureReason === null || params.failureReason === undefined || params.failureReason === 'reauthenticationRequired');
+  }
+  // account identity refreshes contain no thread, turn or callback authority
+  if (notice.method === 'account/updated') {
+    return exactStockLifecycleKeys(params, ['authMode', 'planType', 'reason'])
+      && (params.authMode === null || typeof params.authMode === 'string' && stockAuthModes.has(params.authMode))
+      && (params.planType === null || typeof params.planType === 'string' && stockPlanTypes.has(params.planType))
+      && (params.reason === null || params.reason === 'workspaceRoutingReady' || params.reason === 'unknown');
+  }
+  // rate-limit refreshes remain bounded opaque account metadata
+  if (notice.method === 'account/rateLimits/updated') {
+    const rateLimits = isObject(params.rateLimits) ? params.rateLimits : undefined;
+    return exactStockLifecycleKeys(params, ['rateLimits']) && rateLimits !== undefined
+      && exactStockLifecycleKeys(rateLimits, ['limitId', 'limitName', 'normalModelSlug', 'primary', 'secondary', 'credits', 'individualLimit', 'spendControlReached', 'planType', 'rateLimitReachedType'])
+      && (rateLimits.planType === null || typeof rateLimits.planType === 'string' && stockPlanTypes.has(rateLimits.planType))
+      && stockLifecycleJsonFits(params, 64 * 1024);
+  }
+  // app catalog refreshes are bounded data and cannot select or invoke an app
+  if (notice.method === 'app/list/updated') {
+    return exactStockLifecycleKeys(params, ['data']) && Array.isArray(params.data) && params.data.length <= 256
+      && stockLifecycleJsonFits(params, 256 * 1024);
+  }
+  // global remote-control status has no thread, turn, callback or unreviewed fields
+  if (notice.method === 'remoteControl/status/changed') {
+    return exactStockLifecycleKeys(params, ['status', 'serverName', 'installationId', 'environmentId'])
+      && (params.status === 'disabled' || params.status === 'connecting' || params.status === 'connected' || params.status === 'errored')
+      && typeof params.serverName === 'string' && safeToken.test(params.serverName)
+      && typeof params.installationId === 'string' && safeToken.test(params.installationId)
+      && (params.environmentId === null || typeof params.environmentId === 'string' && safeToken.test(params.environmentId));
+  }
+  // configuration warnings are bounded display-only native diagnostics
+  if (notice.method === 'configWarning') {
+    return exactStockLifecycleKeys(params, ['summary', 'details'], ['summary', 'details', 'path', 'range'])
+      && typeof params.summary === 'string' && params.summary.length <= 16_384
+      && (params.details === null || typeof params.details === 'string' && params.details.length <= 16_384)
+      && (params.path === null || params.path === undefined || typeof params.path === 'string' && params.path.length <= 8192)
+      && (params.range === null || params.range === undefined || isObject(params.range) && stockLifecycleJsonFits(params.range, 2048));
+  }
+  // deprecation notices are bounded display-only native diagnostics
+  if (notice.method === 'deprecationNotice') {
+    return exactStockLifecycleKeys(params, ['summary', 'details'])
+      && typeof params.summary === 'string' && params.summary.length <= 16_384
+      && (params.details === null || typeof params.details === 'string' && params.details.length <= 16_384);
+  }
+  // warnings may bind only the selected thread or no thread and carry no callback
+  if (notice.method === 'warning') {
+    return exactStockLifecycleKeys(params, ['threadId', 'message']) && threadMatches
+      && typeof params.message === 'string' && params.message.length <= 16_384;
+  }
+  return false;
+}
+
+// accept only the exact idle selected-thread status while same-holder login is pending
+function harmlessStockLoginStatus(notice: CodexRpcNotification, selectedThreadId?: string): boolean {
+  const params = isObject(notice.params) ? notice.params : undefined;
+  const status = isObject(params?.status) ? params.status : undefined;
+  return notice.method === 'thread/status/changed' && selectedThreadId !== undefined && params?.threadId === selectedThreadId
+    && exactStockLifecycleKeys(params, ['threadId', 'status']) && status !== undefined
+    && exactStockLifecycleKeys(status, ['type']) && status.type === 'idle';
+}
+
+// read every stock terminal page before publishing one complete inventory
+async function stockBackgroundTerminals(request: (method: string, params?: unknown) => Promise<unknown>, conversationId: string, firstValue: unknown): Promise<NativeBackgroundTerminalInventory | undefined> {
+  const terminals: NativeBackgroundTerminalIdentity[] = [];
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  // pagination remains bounded even if a future server returns an endless catalog
+  for (let pageIndex = 0; pageIndex < maxCatalogPages; pageIndex += 1) {
+    const value = pageIndex === 0 ? firstValue : await request('thread/backgroundTerminals/list', { threadId: conversationId, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+    const page = nativeCodexBackgroundTerminalPage(value);
+    // malformed pages cannot establish a complete process inventory
+    if (page === undefined || page.terminals.length === 0 && page.nextCursor !== undefined) return undefined;
+    terminals.push(...page.terminals);
+    // the final page is complete only after the stock cursor is exhausted
+    if (page.nextCursor === undefined) return nativeCodexStockBackgroundTerminals(terminals, conversationId);
+    // repeated cursors cannot be followed safely
+    if (cursors.has(page.nextCursor)) return undefined;
+    cursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  return undefined;
+}
+
+// read the stock selected-thread summary and optional profile readiness metadata
+async function stockMemoryState(request: (method: string, params?: unknown) => Promise<unknown>, conversationId: string): Promise<NativeThreadMemoryState | undefined> {
+  const summary = await request('thread/memory/read', { threadId: conversationId });
+  let status: unknown;
+  try {
+    status = await request('memory/status', {});
+  } catch {
+    // the selected summary remains useful when optional profile readiness is unavailable
+  }
+  return nativeCodexStockMemoryState(summary, conversationId, status);
+}
+
+// prefer stock reads while retaining the stronger optional future read contract
+async function selectedMemoryState(request: (method: string, params?: unknown) => Promise<unknown>, conversationId: string): Promise<NativeThreadMemoryState | undefined> {
+  try {
+    const stock = await stockMemoryState(request, conversationId);
+    // a valid stock response is the complete selected-thread result
+    return stock;
+  } catch (error) {
+    // only exact method absence can select the stronger optional future contract
+    if (!(error instanceof CodexRpcRequestError) || error.code !== -32601) return undefined;
+  }
+  try {
+    return nativeCodexMemoryState(await request('thread/memory/state/read', { threadId: conversationId }), conversationId);
+  } catch {
+    // neither safe read contract is available
+    return undefined;
+  }
+}
+
+// prefer stock pagination while retaining a future exact-incarnation inventory
+async function selectedBackgroundTerminals(request: (method: string, params?: unknown) => Promise<unknown>, conversationId: string): Promise<NativeBackgroundTerminalInventory | undefined> {
+  let firstValue: unknown;
+  try {
+    firstValue = await request('thread/backgroundTerminals/list', { threadId: conversationId, limit: 100 });
+  } catch (error) {
+    // only exact method absence can select the stronger optional future contract
+    if (!(error instanceof CodexRpcRequestError) || error.code !== -32601) return undefined;
+    try {
+      return nativeCodexBackgroundTerminals(await request('thread/backgroundTerminals/control/list', { threadId: conversationId }), conversationId);
+    } catch {
+      // neither safe inventory contract is available
+      return undefined;
+    }
+  }
+  try {
+    return await stockBackgroundTerminals(request, conversationId, firstValue);
+  } catch {
+    // a later page failure cannot prove that the stock method itself is absent
+    return undefined;
+  }
+}
+
+// bound only machine receipt re-reads without imposing a deadline on user input
+async function boundedBackgroundTerminalReceiptRead(read: () => Promise<unknown>, deadline: number): Promise<BoundedBackgroundTerminalReceiptRead | undefined> {
+  const remainingMs = deadline - Date.now();
+  // an exhausted window never starts another protocol request
+  if (remainingMs <= 0) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), remainingMs); });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(read).then(value => ({ value }), () => undefined),
+      timeout
+    ]);
+  } finally {
+    // every response or synchronous request failure disarms the technical deadline
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+// pace repeat receipt reads while keeping the whole settlement window bounded
+async function waitForBackgroundTerminalReceiptPoll(deadline: number): Promise<boolean> {
+  const remainingMs = deadline - Date.now();
+  // no delay or request is permitted after the settlement window closes
+  if (remainingMs <= 0) return false;
+  await new Promise(resolve => setTimeout(resolve, Math.min(backgroundTerminalReceiptPollIntervalMs, remainingMs)));
+  return Date.now() < deadline;
+}
 
 type HistoryResult = {
   items: TranscriptItem[];
@@ -87,10 +364,46 @@ type CodexNativeContext = NonNullable<ClientContext['nativeCodex']> & {
 const defaultSchema: CodexAgentSchema = {
   modelList: false,
   skillsList: false,
+  skillsTypedInput: false,
   threadSetName: false,
   threadCompactStart: false,
+  threadGoalGet: false,
+  threadGoalSet: false,
+  threadGoalClear: false,
+  threadFork: false,
+  turnStartModel: false,
+  turnStartServiceTier: false,
   threadSettingsUpdate: false,
-  turnSteer: false
+  turnSteer: false,
+  nativeWarningsRead: false,
+  nativeDebugConfigRead: false,
+  nativeMcpRead: false,
+  nativePluginsRead: false,
+  nativeUsageRead: false,
+  nativeHooksRead: false,
+  nativeAppsRead: false,
+  nativeChildrenRead: false,
+  nativeFeatureRead: false,
+  stockConfigSummaryStage: false,
+  stockThreadSettingsUpdate: false,
+  stockPermissionsRead: false,
+  stockImportPreview: false,
+  stockAccountRead: false,
+  stockSandboxReadiness: false,
+  stockRuntimeRead: false,
+  stockFeedbackPreview: false,
+  collaborationModeList: false,
+  turnStartCollaborationMode: false,
+  threadConfigurationFingerprintRead: false,
+  threadRecap: false,
+  threadMemoryStateRead: false,
+  threadMemoryModeSet: false,
+  threadTopologyRead: false,
+  threadIdeContextRead: false,
+  threadSharedScopeRead: false,
+  backgroundTerminalList: false,
+  backgroundTerminalStopPreview: false,
+  backgroundTerminalStopCommit: false
 };
 
 // derive a local opaque id without publishing native request identifiers
@@ -129,15 +442,22 @@ function fileChange(item: Json): TranscriptTool | undefined {
   // require one stable item id and the native change array
   if (typeof item.id !== 'string' || !Array.isArray(item.changes)) return undefined;
   const changes = item.changes.filter(isObject).filter(change => typeof change.path === 'string' && typeof change.diff === 'string');
-  const patch = bounded(changes.map(change => change.diff as string).join('\n'));
+  const rawPatch = changes.map(change => change.diff as string).join('\n');
+  const patch = bounded(rawPatch);
   const paths = changes.map(change => change.path as string);
+  // only a single native add or delete carries whole-file content rather than unified hunks
+  const kind = item.changes.length === 1 && changes.length === 1 ? changes[0]?.kind : undefined;
+  const format = isObject(kind) && Object.keys(kind).length === 1
+    ? kind.type === 'add' ? 'native-add-content' as const : kind.type === 'delete' ? 'native-delete-content' as const : undefined
+    : undefined;
   return {
     id: item.id,
     kind: 'tool',
     name: 'Edit',
     summary: oneLine(paths.length === 1 ? paths[0]! : `${paths.length} files`),
     state: toolState(item.status),
-    ...(patch === '' ? {} : { diff: { path: paths.length === 1 ? paths[0]! : '', patch } })
+    ...(patch === '' && format === undefined ? {} : { diff: { path: paths.length === 1 ? paths[0]! : '', patch,
+      ...(format === undefined ? {} : { format, ...(rawPatch === patch ? {} : { truncated: true as const }) }) } })
   };
 }
 
@@ -253,6 +573,165 @@ export function codexHistory(turnsValue: unknown): HistoryResult {
   return { items, activePrompt, ...(activeTurnId === undefined ? {} : { activeTurnId }), ...(previewAnswer === undefined ? {} : { previewAnswer }) };
 }
 
+// accept one well-formed non-text user input that authored-message exports intentionally omit
+function validNonTextUserInput(value: unknown): boolean {
+  const input = isObject(value) ? value : undefined;
+  // every supported placeholder carries a stable nonempty identity field
+  if (input === undefined || typeof input.type !== 'string') return false;
+  switch (input.type) {
+    case 'image': {
+      const camel = typeof input.imageUrl === 'string' ? input.imageUrl : undefined;
+      const snake = typeof input.image_url === 'string' ? input.image_url : undefined;
+      const url = camel ?? snake;
+      // accept either installed spelling but reject conflicting duplicate fields
+      return url !== undefined && url.length > 0 && (camel === undefined || snake === undefined || camel === snake);
+    }
+    case 'localImage':
+    case 'local_image':
+      return typeof input.path === 'string' && input.path.length > 0;
+    case 'skill':
+    case 'mention':
+      return typeof input.name === 'string' && input.name.length > 0 && typeof input.path === 'string' && input.path.length > 0;
+    default:
+      return false;
+  }
+}
+
+// prove that one recognized native item is complete in the authored-text transcript projection
+function exactTranscriptItemFits(value: unknown): boolean {
+  const item = isObject(value) ? value : undefined;
+  // unknown or malformed items are outside the supported transcript projection
+  if (item === undefined || typeof item.type !== 'string') return true;
+  // compare only source fields whose transcript values use the shared text bound
+  switch (item.type) {
+    case 'userMessage': {
+      // a recognized authored message must have nonempty structured content
+      if (!Array.isArray(item.content) || item.content.length === 0) return false;
+      const textParts: string[] = [];
+      // malformed text and unknown placeholder shapes cannot be silently omitted
+      for (const rawPart of item.content) {
+        const part = isObject(rawPart) ? rawPart : undefined;
+        // retain exact authored text while allowing documented non-text placeholders
+        if (part?.type === 'text') {
+          if (typeof part.text !== 'string') return false;
+          textParts.push(part.text);
+        } else if (!validNonTextUserInput(part)) return false;
+      }
+      // attachment-only messages are outside authored-text scope; present text must project visibly
+      return textParts.length === 0 || textParts.join('\n').length > 0 && textParts.join('\n').length <= maxTranscriptText;
+    }
+    case 'agentMessage':
+      return typeof item.text === 'string' && item.text.length > 0 && item.text.length <= maxTranscriptText;
+    case 'plan':
+      return typeof item.text !== 'string' || item.text.length <= maxTranscriptText;
+    case 'reasoning':
+      return [...Array.isArray(item.summary) ? item.summary.filter((part): part is string => typeof part === 'string') : [], ...Array.isArray(item.content) ? item.content.filter((part): part is string => typeof part === 'string') : []].join('\n').length <= maxTranscriptText;
+    case 'commandExecution':
+      return typeof item.aggregatedOutput !== 'string' || item.aggregatedOutput.length <= maxTranscriptText;
+    case 'fileChange':
+      return !Array.isArray(item.changes) || item.changes.filter(isObject).filter(change => typeof change.path === 'string' && typeof change.diff === 'string').map(change => change.diff as string).join('\n').length <= maxTranscriptText;
+    case 'mcpToolCall': {
+      const result = isObject(item.result) ? text(item.result.content) : '';
+      const error = isObject(item.error) && typeof item.error.message === 'string' ? item.error.message : '';
+      return (result === '' ? error : result).length <= maxTranscriptText;
+    }
+    case 'dynamicToolCall':
+      return !Array.isArray(item.contentItems) || item.contentItems.map(part => isObject(part) && typeof part.text === 'string' ? part.text : '').filter(Boolean).join('\n').length <= maxTranscriptText;
+    default:
+      return true;
+  }
+}
+
+// project exact bounded history only when no retained text or aggregate output is truncated
+function completeCodexHistory(turnsValue: unknown): HistoryResult | undefined {
+  // the ordinary history validator owns turn and item cardinality checks
+  if (!Array.isArray(turnsValue)) return undefined;
+  // one oversized retained item makes a full export unavailable
+  if (turnsValue.some(turn => isObject(turn) && Array.isArray(turn.items) && !turn.items.every(exactTranscriptItemFits))) return undefined;
+  const history = codexHistory(turnsValue);
+  // bound the aggregate export rather than silently returning a partial projection
+  if (Buffer.byteLength(JSON.stringify(history.items)) > maxHistoryExportBytes) return undefined;
+  return history;
+}
+
+type NativeTurnPage = Readonly<{ turns: readonly Json[]; nextCursor?: string; backwardsCursor?: string }>;
+
+// accept one opaque pagination cursor without interpreting or displaying it
+function nativeHistoryCursor(value: unknown): string | undefined {
+  // control characters and oversized values cannot become follow-up request parameters
+  if (typeof value !== 'string' || value.length === 0 || value.length > 4_096 || /[\u0000-\u001f\u007f]/u.test(value)) return undefined;
+  return value;
+}
+
+// validate one stock full-item turn page before it enters a complete export
+function nativeTurnPage(value: unknown): NativeTurnPage | undefined {
+  const response = isObject(value) ? value : undefined;
+  const rows = Array.isArray(response?.data) && response.data.length <= maxHistoryPageSize ? response.data : undefined;
+  const nextCursor = response?.nextCursor === null || response?.nextCursor === undefined ? undefined : nativeHistoryCursor(response.nextCursor);
+  const backwardsCursor = response?.backwardsCursor === null || response?.backwardsCursor === undefined ? undefined : nativeHistoryCursor(response.backwardsCursor);
+  // cursor and row fields must match the generated stock response exactly
+  if (rows === undefined || nextCursor === undefined && response?.nextCursor !== null && response?.nextCursor !== undefined
+      || backwardsCursor === undefined && response?.backwardsCursor !== null && response?.backwardsCursor !== undefined) return undefined;
+  const turns: Json[] = [];
+  // every page row must prove full persisted items and a recognized lifecycle state
+  for (const row of rows) {
+    const turn = isObject(row) ? row : undefined;
+    if (turn === undefined || typeof turn.id !== 'string' || !safeToken.test(turn.id) || turn.itemsView !== 'full'
+        || !Array.isArray(turn.items) || !['completed', 'interrupted', 'failed', 'inProgress'].includes(String(turn.status))) return undefined;
+    turns.push(turn);
+  }
+  return { turns, ...(nextCursor === undefined ? {} : { nextCursor }), ...(backwardsCursor === undefined ? {} : { backwardsCursor }) };
+}
+
+// collect a complete bounded stock history and recheck its newest turn for concurrent change
+async function paginatedCodexHistory(request: (method: string, params?: unknown) => Promise<unknown>, conversationId: string): Promise<HistoryResult | undefined> {
+  const turns: Json[] = [];
+  const turnIds = new Set<string>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  let rawBytes = 0;
+  // the fixed page ceiling matches the reviewed turn-count bound
+  for (let pageIndex = 0; pageIndex < maxHistoryPages; pageIndex += 1) {
+    const page = nativeTurnPage(await request('thread/turns/list', { threadId: conversationId, limit: maxHistoryPageSize, sortDirection: 'asc', itemsView: 'full', ...(cursor === undefined ? {} : { cursor }) }));
+    // empty continuing pages, duplicate turns and repeated cursors cannot prove completion
+    if (page === undefined || page.turns.length === 0 && page.nextCursor !== undefined) return undefined;
+    rawBytes += Buffer.byteLength(JSON.stringify(page.turns));
+    // raw native history and its item count remain bounded before projection
+    if (rawBytes > maxHistoryExportBytes || turns.length + page.turns.length > maxHistoryTurns) return undefined;
+    for (const turn of page.turns) {
+      // one duplicate id makes cursor pagination ambiguous
+      if (turnIds.has(turn.id as string)) return undefined;
+      turnIds.add(turn.id as string);
+      turns.push(turn);
+    }
+    // the exhausted cursor completes pagination
+    if (page.nextCursor === undefined) {
+      const latest = nativeTurnPage(await request('thread/turns/list', { threadId: conversationId, limit: 1, sortDirection: 'desc', itemsView: 'full' }));
+      const newest = turns.at(-1);
+      // a new or changed newest turn invalidates the multi-page snapshot
+      if (latest === undefined || latest.turns.length !== (newest === undefined ? 0 : 1)
+          || newest !== undefined && JSON.stringify(latest.turns[0]) !== JSON.stringify(newest)) return undefined;
+      return completeCodexHistory(turns);
+    }
+    // the final allowed page must exhaust its cursor
+    if (pageIndex === maxHistoryPages - 1 || cursors.has(page.nextCursor)) return undefined;
+    cursors.add(page.nextCursor);
+    cursor = page.nextCursor;
+  }
+  return undefined;
+}
+
+// find the newest exact terminal boundary in validated thread history
+function latestSettledTurn(turns: readonly Json[]): string | undefined {
+  // scan newest first so the fork includes every settled turn
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    // only installed terminal statuses establish a fork boundary
+    if (typeof turn?.id === 'string' && (turn.status === 'completed' || turn.status === 'interrupted' || turn.status === 'failed')) return turn.id;
+  }
+  return undefined;
+}
+
 // parse one thread snapshot from start, resume, or read results
 function threadSnapshot(value: unknown): ThreadSnapshot | undefined {
   const response = isObject(value) ? value : undefined;
@@ -276,6 +755,27 @@ function threadSnapshot(value: unknown): ThreadSnapshot | undefined {
   };
 }
 
+// validate one stable read response against its exact thread and workspace
+function exactReadThread(value: unknown, threadId: string, cwd: string): ThreadSnapshot | undefined {
+  const response = isObject(value) ? value : undefined;
+  const thread = isObject(response?.thread) ? response.thread : undefined;
+  const snapshot = threadSnapshot(value);
+  // thread/read must echo the exact requested identity and workspace
+  if (thread === undefined || snapshot === undefined || snapshot.id !== threadId || thread.cwd !== cwd) return undefined;
+  return snapshot;
+}
+
+// validate one child read against the complete direct-child inventory identity
+function exactChildRead(value: unknown, parentThreadId: string, cwd: string, listed: NativeChildSummary): { child: NativeChildSummary; snapshot: ThreadSnapshot } | undefined {
+  const response = isObject(value) ? value : undefined;
+  const thread = isObject(response?.thread) ? response.thread : undefined;
+  const child = nativeChild(thread, parentThreadId, cwd);
+  const snapshot = exactReadThread(value, listed.id, cwd);
+  // immutable ownership and presentation metadata must agree across list and read
+  if (child === null || child === undefined || snapshot === undefined || child.id !== listed.id || child.createdAt !== listed.createdAt || child.role !== listed.role || child.nickname !== listed.nickname) return undefined;
+  return { child, snapshot };
+}
+
 // parse one bounded model record without inferring unsupported efforts
 function modelInfo(value: unknown): ModelInfo | undefined {
   const model = isObject(value) ? value : undefined;
@@ -290,12 +790,28 @@ function modelInfo(value: unknown): ModelInfo | undefined {
     if (typeof entry?.reasoningEffort !== 'string' || !safeToken.test(entry.reasoningEffort) || efforts.includes(entry.reasoningEffort)) continue;
     efforts.push(entry.reasoningEffort);
   }
+  const serviceTiers: NonNullable<ModelInfo['serviceTiers']> = [];
+  const tierIds = new Set<string>();
+  let validTiers = model.serviceTiers === undefined || Array.isArray(model.serviceTiers) && model.serviceTiers.length <= 32;
+  // retain only a complete bounded service-tier catalog for this model
+  for (const raw of validTiers && Array.isArray(model.serviceTiers) ? model.serviceTiers : []) {
+    const tier = isObject(raw) ? raw : undefined;
+    // one malformed or duplicate tier disables this model's dynamic tier actions
+    if (tier === undefined || typeof tier.id !== 'string' || !safeToken.test(tier.id) || tierIds.has(tier.id) || typeof tier.name !== 'string' || tier.name.trim() === '' || typeof tier.description !== 'string') {
+      validTiers = false;
+      serviceTiers.length = 0;
+      break;
+    }
+    tierIds.add(tier.id);
+    serviceTiers.push({ id: tier.id, name: oneLine(tier.name), description: oneLine(tier.description) });
+  }
   return {
     id,
     name: typeof model.displayName === 'string' && model.displayName.trim() !== '' ? oneLine(model.displayName) : id,
     provider: typeof model.provider === 'string' && model.provider !== '' ? model.provider : 'openai',
     ...(typeof model.contextWindow === 'number' && model.contextWindow > 0 ? { contextWindow: model.contextWindow } : {}),
-    efforts
+    efforts,
+    ...(validTiers && serviceTiers.length > 0 ? { serviceTiers } : {})
   };
 }
 
@@ -312,7 +828,450 @@ function agentUsage(value: unknown): AgentUsage | undefined {
 
 // combine the reviewed schema defaults with a generation-specific proof result
 function resolvedSchema(value: Partial<CodexAgentSchema> | undefined): CodexAgentSchema {
-  return { ...defaultSchema, ...value };
+  const resolved = { ...defaultSchema };
+  // optional entries become available only from explicit boolean proof
+  for (const key of Object.keys(defaultSchema) as Array<keyof CodexAgentSchema>) resolved[key] = value?.[key] === true;
+  return resolved;
+}
+
+// omit the legacy experimental write from the published stable capability surface
+function capabilitySnapshot(schema: CodexAgentSchema): NativeAgentCapabilities {
+  return {
+    modelList: schema.modelList,
+    skillsList: schema.skillsList,
+    skillsTypedInput: schema.skillsTypedInput,
+    threadSetName: schema.threadSetName,
+    threadCompactStart: schema.threadCompactStart,
+    threadGoalGet: schema.threadGoalGet,
+    threadGoalSet: schema.threadGoalSet,
+    threadGoalClear: schema.threadGoalClear,
+    threadFork: schema.threadFork,
+    turnStartModel: schema.turnStartModel,
+    turnStartServiceTier: schema.turnStartServiceTier,
+    turnSteer: schema.turnSteer,
+    nativeWarningsRead: schema.nativeWarningsRead,
+    nativeDebugConfigRead: schema.nativeDebugConfigRead,
+    nativeMcpRead: schema.nativeMcpRead,
+    nativePluginsRead: schema.nativePluginsRead,
+    nativeUsageRead: schema.nativeUsageRead,
+    nativeHooksRead: schema.nativeHooksRead,
+    nativeAppsRead: schema.nativeAppsRead,
+    nativeChildrenRead: schema.nativeChildrenRead,
+    nativeFeatureRead: schema.nativeFeatureRead,
+    ...(schema.stockConfigSummaryStage ? { stockConfigSummaryStage: true } : {}),
+    ...(schema.stockThreadSettingsUpdate ? { stockThreadSettingsUpdate: true } : {}),
+    ...(schema.stockPermissionsRead ? { stockPermissionsRead: true } : {}),
+    ...(schema.stockImportPreview ? { stockImportPreview: true } : {}),
+    ...(schema.stockAccountRead ? { stockAccountRead: true } : {}),
+    ...(schema.stockSandboxReadiness ? { stockSandboxReadiness: true } : {}),
+    ...(schema.stockRuntimeRead ? { stockRuntimeRead: true } : {}),
+    ...(schema.stockFeedbackPreview ? { stockFeedbackPreview: true } : {}),
+    collaborationModeList: schema.collaborationModeList,
+    turnStartCollaborationMode: schema.turnStartCollaborationMode,
+    threadConfigurationFingerprintRead: schema.threadConfigurationFingerprintRead,
+    threadRecap: schema.threadRecap,
+    threadMemoryStateRead: schema.threadMemoryStateRead,
+    threadMemoryModeSet: schema.threadMemoryModeSet,
+    threadTopologyRead: schema.threadTopologyRead,
+    threadIdeContextRead: schema.threadIdeContextRead,
+    threadSharedScopeRead: schema.threadSharedScopeRead,
+    backgroundTerminalList: schema.backgroundTerminalList,
+    backgroundTerminalStopPreview: schema.backgroundTerminalStopPreview,
+    backgroundTerminalStopCommit: schema.backgroundTerminalStopCommit
+  };
+}
+
+const configLayerTypes = new Set(['packagedDefaults', 'mdm', 'system', 'enterpriseManaged', 'user', 'project', 'sessionFlags', 'legacyManagedConfigTomlFromFile', 'legacyManagedConfigTomlFromMdm']);
+const hookEventNames = new Set(['preModelRequest', 'postModelRequest', 'preToolUse', 'permissionRequest', 'postToolUse', 'preCompact', 'postCompact', 'sessionStart', 'sessionEnd', 'userPromptSubmit', 'subagentStart', 'subagentStop', 'stop', 'interrupt']);
+const hookSources = new Set(['system', 'user', 'project', 'mdm', 'sessionFlags', 'plugin', 'cloudRequirements', 'cloudManagedConfig', 'legacyManagedConfigFile', 'legacyManagedConfigMdm', 'unknown']);
+const hookTrustStatuses = new Set(['managed', 'untrusted', 'trusted', 'modified']);
+
+// accept one bounded display label without terminal control characters
+function nativeDisplayLabel(value: unknown): string | undefined {
+  // native labels must remain printable and short enough for one operator row
+  if (typeof value !== 'string' || value.trim() === '' || value.length > 256 || /[\u0000-\u001f\u007f]/u.test(value)) return undefined;
+  return value.trim();
+}
+
+// summarize safe effective values and fixed source classes without exposing private layer metadata
+function nativeDebugConfigResult(value: unknown, requirementsValue?: unknown): NativeReadResult | undefined {
+  const response = isObject(value) ? value : undefined;
+  // includeLayers must return one complete bounded layer array
+  if (!isObject(response?.config) || !isObject(response.origins) || !Array.isArray(response.layers) || response.layers.length > 64) return undefined;
+  const counts = new Map<string, number>();
+  const order: string[] = [];
+  // retain only fixed schema layer types
+  for (const raw of response.layers) {
+    const layer = isObject(raw) ? raw : undefined;
+    const name = isObject(layer?.name) ? layer.name : undefined;
+    // raw config, origin and path fields never enter the result
+    if (layer === undefined || !isObject(layer.config) || typeof layer.version !== 'string' || typeof name?.type !== 'string' || !configLayerTypes.has(name.type)) return undefined;
+    counts.set(name.type, (counts.get(name.type) ?? 0) + 1);
+    order.push(name.type);
+  }
+  const breakdown = [...counts.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([name, count]) => `${name}: ${count}`).join(', ');
+  const config = response.config;
+  const model = config.model === null || config.model === undefined ? undefined : typeof config.model === 'string' && safeToken.test(config.model) ? config.model : null;
+  const provider = config.model_provider === null || config.model_provider === undefined ? undefined : typeof config.model_provider === 'string' && safeToken.test(config.model_provider) ? config.model_provider : null;
+  const effort = config.model_reasoning_effort === null || config.model_reasoning_effort === undefined ? undefined : typeof config.model_reasoning_effort === 'string' && safeToken.test(config.model_reasoning_effort) ? config.model_reasoning_effort : null;
+  const sandboxModes = new Set(['read-only', 'workspace-write', 'danger-full-access']);
+  const sandbox = config.sandbox_mode === null || config.sandbox_mode === undefined ? undefined : typeof config.sandbox_mode === 'string' && sandboxModes.has(config.sandbox_mode) ? config.sandbox_mode : null;
+  const scalarApproval = typeof config.approval_policy === 'string' && ['untrusted', 'on-request', 'never'].includes(config.approval_policy) ? config.approval_policy : undefined;
+  const granularApproval = isObject(config.approval_policy) && isObject(config.approval_policy.granular)
+    && typeof config.approval_policy.granular.sandbox_approval === 'boolean' && typeof config.approval_policy.granular.rules === 'boolean'
+    && typeof config.approval_policy.granular.mcp_elicitations === 'boolean' ? 'granular' : undefined;
+  const approval = config.approval_policy === null || config.approval_policy === undefined ? undefined : scalarApproval ?? granularApproval ?? null;
+  // malformed allowlisted fields invalidate the summary instead of leaking arbitrary values
+  if (model === null || provider === null || effort === null || sandbox === null || approval === null) return undefined;
+  const effective = [model === undefined ? undefined : `Model: ${model}.`, provider === undefined ? undefined : `Model provider: ${provider}.`, effort === undefined ? undefined : `Reasoning effort: ${effort}.`, approval === undefined ? undefined : `Approval policy: ${approval}.`, sandbox === undefined ? undefined : `Sandbox mode: ${sandbox}.`].filter((line): line is string => line !== undefined);
+  const sources: string[] = [];
+  // retain only known configuration keys and fixed source enums, never origin paths or values
+  for (const key of ['model', 'model_provider', 'model_reasoning_effort', 'model_reasoning_summary', 'model_verbosity', 'approval_policy', 'sandbox_mode']) {
+    const raw = response.origins[key];
+    if (raw === undefined) continue;
+    const origin = isObject(raw) && isObject(raw.name) ? raw.name : undefined;
+    if (typeof origin?.type !== 'string' || !configLayerTypes.has(origin.type)) return undefined;
+    sources.push(`${key}: ${origin.type}`);
+  }
+  const requirementsResponse = requirementsValue === undefined ? undefined : isObject(requirementsValue) ? requirementsValue : null;
+  const requirements = requirementsResponse?.requirements;
+  // count only top-level managed requirement fields and never display their values
+  if (requirementsResponse === null || requirements !== null && requirements !== undefined && !isObject(requirements)) return undefined;
+  const requirementCount = requirements === null ? 0 : isObject(requirements) && Object.keys(requirements).length <= 128 ? Object.keys(requirements).length : undefined;
+  return { kind: 'debug-config', lines: [`Configuration layers: ${response.layers.length}.`, breakdown === '' ? 'Layer types: none.' : `Layer types: ${breakdown}.`, order.length === 0 ? 'Native layer order: none.' : `Native layer order: ${order.join(' → ')}.`, ...(requirementCount === undefined ? [] : [`Managed requirement fields: ${requirementCount}.`]), ...effective, ...(sources.length === 0 ? [] : [`Effective setting sources: ${sources.join('; ')}.`])] };
+}
+
+// read safe config and requirement metadata without making debug output depend on the optional count
+async function nativeDebugConfig(request: (method: string, params?: unknown) => Promise<unknown>, cwd: string): Promise<NativeReadResult | undefined> {
+  const config = await request('config/read', { cwd, includeLayers: true });
+  let requirements: unknown;
+  try {
+    requirements = await request('configRequirements/read');
+  } catch {
+    // older runtimes retain the allowlisted config summary without a requirement count
+  }
+  return nativeDebugConfigResult(config, requirements);
+}
+
+// summarize configured MCP registrations without starting servers or exposing names and endpoints
+function nativeMcpResult(value: unknown, observed: ReadonlyMap<string, 'starting' | 'ready' | 'failed' | 'cancelled'>): NativeReadResult | undefined {
+  const response = isObject(value) ? value : undefined;
+  const config = isObject(response?.config) ? response.config : undefined;
+  // config/read is the safe source because status discovery may connect configured servers
+  if (config === undefined || !isObject(response?.origins)) return undefined;
+  const servers = config.mcp_servers === undefined || config.mcp_servers === null ? [] : isObject(config.mcp_servers) ? Object.values(config.mcp_servers) : undefined;
+  // malformed private config yields no display result
+  if (servers === undefined || servers.length > 256) return undefined;
+  let enabled = 0;
+  // count registrations without retaining their private keys or commands
+  for (const raw of servers) {
+    const server = isObject(raw) ? raw : undefined;
+    // enabled is optional and defaults to true
+    if (server === undefined || server.enabled !== undefined && typeof server.enabled !== 'boolean') return undefined;
+    // only an explicit false disables a registration
+    if (server.enabled !== false) enabled += 1;
+  }
+  const counts = new Map<string, number>();
+  // aggregate only fixed native startup states, never server identities or errors
+  for (const status of observed.values()) counts.set(status, (counts.get(status) ?? 0) + 1);
+  const runtime = observed.size === 0
+    ? 'Runtime status: no exact selected-thread status observed on this connection.'
+    : `Observed runtime status: ${['starting', 'ready', 'failed', 'cancelled'].map(status => `${status}: ${counts.get(status) ?? 0}`).join(', ')}.`;
+  return { kind: 'mcp', lines: [`Configured MCP servers: ${servers.length}.`, `Enabled: ${enabled}; disabled: ${servers.length - enabled}.`, runtime, 'Server names, commands, endpoints, errors, and authentication are redacted.'] };
+}
+
+// summarize one bounded local plugin catalog without exposing marketplace paths or remote metadata
+function nativePluginsResult(value: unknown): NativeReadResult | undefined {
+  const response = isObject(value) ? value : undefined;
+  // local discovery must return a bounded marketplace array
+  if (!Array.isArray(response?.marketplaces) || response.marketplaces.length > 64) return undefined;
+  const plugins: Array<{ name: string; installed: boolean; enabled: boolean; version?: string }> = [];
+  // flatten only safe catalog presentation fields
+  for (const rawMarketplace of response.marketplaces) {
+    const marketplace = isObject(rawMarketplace) ? rawMarketplace : undefined;
+    // marketplace paths and load errors are intentionally ignored
+    if (marketplace === undefined || typeof marketplace.name !== 'string' || !Array.isArray(marketplace.plugins) || marketplace.plugins.length > 512) return undefined;
+    // validate each public plugin row before exposing any catalog
+    for (const rawPlugin of marketplace.plugins) {
+      const plugin = isObject(rawPlugin) ? rawPlugin : undefined;
+      const name = nativeDisplayLabel(plugin?.name);
+      const version = plugin?.localVersion === null || plugin?.localVersion === undefined ? undefined : nativeDisplayLabel(plugin.localVersion);
+      // omit all private and remote identifiers from the result
+      if (plugin === undefined || name === undefined || typeof plugin.installed !== 'boolean' || typeof plugin.enabled !== 'boolean' || plugin.localVersion !== null && plugin.localVersion !== undefined && version === undefined || plugins.length >= 255) return undefined;
+      plugins.push({ name, installed: plugin.installed, enabled: plugin.enabled, ...(version === undefined ? {} : { version }) });
+    }
+  }
+  plugins.sort((left, right) => left.name.localeCompare(right.name));
+  const lines = plugins.map(plugin => `${plugin.name} — ${plugin.installed ? 'installed' : 'available'}, ${plugin.enabled ? 'enabled' : 'disabled'}${plugin.version === undefined ? '' : `, version ${plugin.version}`}.`);
+  return { kind: 'plugins', lines: [`Local plugins: ${plugins.length}.`, ...(lines.length === 0 ? ['No local plugins were reported.'] : lines)] };
+}
+
+// summarize hook state using fixed enums while withholding commands, paths, keys, and plugin identities
+function nativeHooksResult(value: unknown, cwd: string): NativeReadResult | undefined {
+  const response = isObject(value) ? value : undefined;
+  // one exact workspace entry avoids combining unrelated private configuration
+  if (!Array.isArray(response?.data) || response.data.length > 64) return undefined;
+  const entries = response.data.filter(entry => isObject(entry) && entry.cwd === cwd);
+  const entry = entries[0];
+  // duplicate or missing workspace state is ambiguous
+  if (entries.length !== 1 || !isObject(entry) || !Array.isArray(entry.hooks) || !Array.isArray(entry.errors) || !Array.isArray(entry.warnings) || entry.hooks.length > 512) return undefined;
+  const hooks = entry.hooks;
+  const errors = entry.errors;
+  const warnings = entry.warnings;
+  const events = new Map<string, number>();
+  const sources = new Map<string, number>();
+  const trust = new Map<string, number>();
+  let enabled = 0;
+  // retain only schema enums and booleans, never executable hook metadata
+  for (const rawHook of hooks) {
+    const hook = isObject(rawHook) ? rawHook : undefined;
+    // malformed rows cannot be safely summarized
+    if (hook === undefined || typeof hook.eventName !== 'string' || !hookEventNames.has(hook.eventName) || typeof hook.source !== 'string' || !hookSources.has(hook.source) || typeof hook.trustStatus !== 'string' || !hookTrustStatuses.has(hook.trustStatus) || typeof hook.enabled !== 'boolean') return undefined;
+    events.set(hook.eventName, (events.get(hook.eventName) ?? 0) + 1);
+    sources.set(hook.source, (sources.get(hook.source) ?? 0) + 1);
+    trust.set(hook.trustStatus, (trust.get(hook.trustStatus) ?? 0) + 1);
+    // count enabled rows without exposing their handlers
+    if (hook.enabled) enabled += 1;
+  }
+  // format only fixed enum counters into deterministic rows
+  const totals = (values: Map<string, number>): string => [...values.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([name, count]) => `${name}: ${count}`).join(', ') || 'none';
+  return {
+    kind: 'hooks',
+    lines: [
+      `Hooks: ${hooks.length} total; ${enabled} enabled; ${hooks.length - enabled} disabled.`,
+      `Events: ${totals(events)}.`,
+      `Sources: ${totals(sources)}.`,
+      `Trust: ${totals(trust)}.`,
+      `Load diagnostics: ${warnings.length} warnings; ${errors.length} errors.`
+    ]
+  };
+}
+
+// validate and format one rate-limit window without account identifiers
+function nativeUsageWindow(value: unknown, label: string): string | undefined {
+  // null means the server has no window for this slot
+  if (value === null || value === undefined) return `${label}: unavailable.`;
+  const window = isObject(value) ? value : undefined;
+  // percentages and optional counters must retain exact safe integers
+  if (window === undefined || !Number.isSafeInteger(window.usedPercent) || Number(window.usedPercent) < 0 || Number(window.usedPercent) > 100 || window.windowDurationMins !== null && window.windowDurationMins !== undefined && (!Number.isSafeInteger(window.windowDurationMins) || Number(window.windowDurationMins) < 0) || window.resetsAt !== null && window.resetsAt !== undefined && (!Number.isSafeInteger(window.resetsAt) || Number(window.resetsAt) < 0)) return undefined;
+  const duration = window.windowDurationMins === null || window.windowDurationMins === undefined ? 'unknown window' : `${window.windowDurationMins} minute window`;
+  const reset = window.resetsAt === null || window.resetsAt === undefined ? 'reset unavailable' : `resets at Unix ${window.resetsAt}`;
+  return `${label}: ${window.usedPercent}% used; ${duration}; ${reset}.`;
+}
+
+// summarize included usage without account, credit, upsell, or authentication metadata
+function nativeUsageResult(value: unknown): NativeReadResult | undefined {
+  const response = isObject(value) ? value : undefined;
+  const limits = isObject(response?.rateLimits) ? response.rateLimits : undefined;
+  // the historical rateLimits bucket is the stable bounded view
+  if (limits === undefined) return undefined;
+  const primary = nativeUsageWindow(limits.primary, 'Primary usage');
+  const secondary = nativeUsageWindow(limits.secondary, 'Secondary usage');
+  // a malformed window invalidates the result
+  if (primary === undefined || secondary === undefined) return undefined;
+  return { kind: 'usage', lines: [primary, secondary, 'Account identifiers, credits, authentication, and upsell metadata are redacted.'] };
+}
+
+type NativeChildSummary = NativeChildViewCandidate;
+
+// accept one optional bounded child label while distinguishing absence from malformed input
+function nativeChildLabel(value: unknown): { valid: boolean; value?: string } {
+  // null and omission both mean no label
+  if (value === null || value === undefined) return { valid: true };
+  const label = nativeDisplayLabel(value);
+  return label === undefined ? { valid: false } : { valid: true, value: label };
+}
+
+// validate one direct child while refusing inconsistent parent ownership metadata
+function nativeChild(value: unknown, parentThreadId: string, cwd: string): NativeChildSummary | null | undefined {
+  const thread = isObject(value) ? value : undefined;
+  const source = isObject(thread?.source) ? thread.source : undefined;
+  const subAgent = isObject(source?.subAgent) ? source.subAgent : undefined;
+  const spawn = isObject(subAgent?.thread_spawn) ? subAgent.thread_spawn : undefined;
+  const sourceParent = typeof spawn?.parent_thread_id === 'string' ? spawn.parent_thread_id : undefined;
+  const topMatches = thread?.parentThreadId === parentThreadId;
+  const sourceMatches = sourceParent === parentThreadId;
+  // rows unrelated on both ownership fields are safely excluded
+  if (!topMatches && !sourceMatches) return null;
+  // one-sided ownership, another cwd, or an invalid hidden id makes the child ambiguous
+  if (!topMatches || !sourceMatches || thread?.cwd !== cwd || typeof thread.id !== 'string' || !safeToken.test(thread.id) || !Number.isSafeInteger(thread.createdAt) || Number(thread.createdAt) < 0) return undefined;
+  const status = isObject(thread.status) ? thread.status : undefined;
+  const statusTypes: NativeChildSummary['status'][] = ['notLoaded', 'idle', 'systemError', 'active'];
+  // status is displayed only from the fixed stable enum
+  if (status === undefined || !statusTypes.includes(status.type as NativeChildSummary['status']) || status.type === 'active' && (!Array.isArray(status.activeFlags) || !status.activeFlags.every(flag => flag === 'waitingOnApproval' || flag === 'waitingOnUserInput'))) return undefined;
+  const topRole = nativeChildLabel(thread.agentRole);
+  const sourceRole = nativeChildLabel(spawn?.agent_role);
+  const topNickname = nativeChildLabel(thread.agentNickname);
+  const sourceNickname = nativeChildLabel(spawn?.agent_nickname);
+  // label disagreement could join metadata from different ownership records
+  if (!topRole.valid || !sourceRole.valid || !topNickname.valid || !sourceNickname.valid || topRole.value !== undefined && sourceRole.value !== undefined && topRole.value !== sourceRole.value || topNickname.value !== undefined && sourceNickname.value !== undefined && topNickname.value !== sourceNickname.value) return undefined;
+  const role = topRole.value ?? sourceRole.value;
+  const nickname = topNickname.value ?? sourceNickname.value;
+  return {
+    id: thread.id,
+    createdAt: Number(thread.createdAt),
+    status: status.type as NativeChildSummary['status'],
+    ...(role === undefined ? {} : { role }),
+    ...(nickname === undefined ? {} : { nickname })
+  };
+}
+
+// read every bounded direct-parent catalog page across both archived scopes
+async function nativeChildren(request: (method: string, params?: unknown) => Promise<unknown>, parentThreadId: string, cwd: string): Promise<NativeChildSummary[] | undefined> {
+  const children: NativeChildSummary[] = [];
+  const childIds = new Set<string>();
+  // archived and non-archived histories are disjoint required scopes
+  for (const archived of [false, true]) {
+    let cursor: string | undefined;
+    const cursors = new Set<string>();
+    let completed = false;
+    // bounded pagination must reach an explicit terminal cursor
+    for (let page = 0; page < maxCatalogPages; page += 1) {
+      // the ordinary catalog omits empty-preview native children
+      const value = await request('thread/list', { archived, currentAccountOnly: true, cwd, parentThreadId, limit: 100, sourceKinds: ['subAgentThreadSpawn'], useStateDbOnly: true, sortKey: 'created_at', sortDirection: 'asc', ...(cursor === undefined ? {} : { cursor }) });
+      const response = isObject(value) ? value : undefined;
+      // oversized or malformed pages cannot establish complete ownership
+      if (!Array.isArray(response?.data) || response.data.length > 100 || response.nextCursor !== undefined && response.nextCursor !== null && (typeof response.nextCursor !== 'string' || response.nextCursor.length === 0 || response.nextCursor.length > 4096)) return undefined;
+      // collect only exact direct children from the selected native thread
+      for (const rawThread of response.data) {
+        const child = nativeChild(rawThread, parentThreadId, cwd);
+        // independently exclude rows outside the selected parent
+        if (child === null) continue;
+        // ambiguous ownership or duplicate pages fail closed
+        if (child === undefined || childIds.has(child.id) || children.length >= 255) return undefined;
+        childIds.add(child.id);
+        children.push(child);
+      }
+      // a null or absent cursor proves this archived scope complete
+      if (response.nextCursor === undefined || response.nextCursor === null) {
+        completed = true;
+        break;
+      }
+      // cursor cycles can never prove complete pagination
+      if (cursors.has(response.nextCursor)) return undefined;
+      cursors.add(response.nextCursor);
+      cursor = response.nextCursor;
+    }
+    // exhausting the page bound refuses a partial overview
+    if (!completed) return undefined;
+  }
+  children.sort((left, right) => left.createdAt - right.createdAt || (left.nickname ?? '').localeCompare(right.nickname ?? '') || left.id.localeCompare(right.id));
+  return children;
+}
+
+// render a private direct-child inventory without publishing native ids
+async function nativeChildrenResult(request: (method: string, params?: unknown) => Promise<unknown>, parentThreadId: string, cwd: string): Promise<NativeReadResult | undefined> {
+  const children = await nativeChildren(request, parentThreadId, cwd);
+  // incomplete discovery cannot support even a redacted overview
+  if (children === undefined) return undefined;
+  const lines = children.map((child, index) => `${index + 1}. ${child.nickname ?? 'Unnamed subagent'} — role ${child.role ?? 'default'}; status ${child.status}.`);
+  return { kind: 'subagents', lines: [`Direct subagents: ${children.length}.`, ...(lines.length === 0 ? ['No direct subagents were reported.'] : lines)] };
+}
+
+// read a complete bounded experimental-feature catalog for the selected thread
+async function nativeFeaturesResult(request: (method: string, params?: unknown) => Promise<unknown>, threadId: string): Promise<NativeReadResult | undefined> {
+  const features: Array<{ name: string; stage: string; enabled: boolean; defaultEnabled: boolean }> = [];
+  const names = new Set<string>();
+  const cursors = new Set<string>();
+  const stages = new Set(['beta', 'underDevelopment', 'stable', 'deprecated', 'removed']);
+  let cursor: string | undefined;
+  let completed = false;
+  // bounded pagination must reach its explicit terminal cursor
+  for (let page = 0; page < maxCatalogPages; page += 1) {
+    const value = await request('experimentalFeature/list', { threadId, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+    const response = isObject(value) ? value : undefined;
+    // every row must fit the safe fixed feature projection
+    if (!Array.isArray(response?.data) || response.data.length > 100 || response.nextCursor !== undefined && response.nextCursor !== null && (typeof response.nextCursor !== 'string' || response.nextCursor.length === 0 || response.nextCursor.length > 4096)) return undefined;
+    // validate and retain only stable keys, stages and booleans
+    for (const rawFeature of response.data) {
+      const feature = isObject(rawFeature) ? rawFeature : undefined;
+      // duplicate or arbitrary labels make the catalog unsafe to display
+      if (feature === undefined || typeof feature.name !== 'string' || !safeToken.test(feature.name) || names.has(feature.name) || typeof feature.stage !== 'string' || !stages.has(feature.stage) || typeof feature.enabled !== 'boolean' || typeof feature.defaultEnabled !== 'boolean' || features.length >= 255) return undefined;
+      names.add(feature.name);
+      features.push({ name: feature.name, stage: feature.stage, enabled: feature.enabled, defaultEnabled: feature.defaultEnabled });
+    }
+    // a null or absent cursor proves the feature catalog complete
+    if (response.nextCursor === undefined || response.nextCursor === null) {
+      completed = true;
+      break;
+    }
+    // cursor cycles can never prove complete pagination
+    if (cursors.has(response.nextCursor)) return undefined;
+    cursors.add(response.nextCursor);
+    cursor = response.nextCursor;
+  }
+  // exhausting the page bound refuses a partial catalog
+  if (!completed) return undefined;
+  features.sort((left, right) => left.name.localeCompare(right.name));
+  const lines = features.map(feature => `${feature.name} — ${feature.stage}; ${feature.enabled ? 'enabled' : 'disabled'}; default ${feature.defaultEnabled ? 'enabled' : 'disabled'}.`);
+  return { kind: 'experimental', lines: [`Native features: ${features.length}.`, ...(lines.length === 0 ? ['No native features were reported.'] : lines)] };
+}
+
+// accept old boolean admission while keeping every absent optional row false
+function verifiedSchema(result: CodexAgentRuntimeVerification): CodexAgentSchema | undefined {
+  // false always refuses the mandatory runtime
+  if (result === false) return undefined;
+  // legacy true proves admission but no optional capability
+  if (result === true) return resolvedSchema(undefined);
+  // malformed optional projection never fabricates an available method
+  if (!isObject(result) || result.admitted !== true) return undefined;
+  return resolvedSchema(isObject(result.capabilities) ? result.capabilities as Partial<CodexAgentSchema> : undefined);
+}
+
+// parse one authoritative native goal without weakening accounting fields
+function agentGoal(value: unknown, expectedThreadId: string): AgentGoal | undefined {
+  const goal = isObject(value) ? value : undefined;
+  const statuses: AgentGoal['status'][] = ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'];
+  // bind every result to the exact selected thread and complete counters
+  if (goal === undefined || goal.threadId !== expectedThreadId || typeof goal.objective !== 'string' || goal.objective.length > 64 * 1024 || !statuses.includes(goal.status as AgentGoal['status'])) return undefined;
+  const counters = [goal.tokensUsed, goal.timeUsedSeconds, goal.createdAt, goal.updatedAt];
+  // native int64 values outside JavaScript's exact range cannot be represented truthfully
+  if (counters.some(counter => !Number.isSafeInteger(counter) || Number(counter) < 0) || goal.tokenBudget !== null && goal.tokenBudget !== undefined && (!Number.isSafeInteger(goal.tokenBudget) || Number(goal.tokenBudget) < 0)) return undefined;
+  return {
+    threadId: expectedThreadId,
+    objective: bounded(goal.objective),
+    status: goal.status as AgentGoal['status'],
+    ...(goal.tokenBudget === null || goal.tokenBudget === undefined ? {} : { tokenBudget: Number(goal.tokenBudget) }),
+    tokensUsed: Number(goal.tokensUsed),
+    timeUsedSeconds: Number(goal.timeUsedSeconds),
+    createdAt: Number(goal.createdAt),
+    updatedAt: Number(goal.updatedAt)
+  };
+}
+
+// validate an explicit operator goal mutation before the protocol write
+function goalMutation(value: AgentGoalUpdate): AgentGoalUpdate | undefined {
+  const statuses: AgentGoal['status'][] = ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'];
+  // preserve omission separately from explicit null
+  if (value.objective !== undefined && value.objective !== null && (typeof value.objective !== 'string' || value.objective.length > 64 * 1024)) return undefined;
+  // unknown statuses never reach the native thread
+  if (value.status !== undefined && value.status !== null && !statuses.includes(value.status)) return undefined;
+  // token budgets must retain exact nonnegative integer semantics
+  if (value.tokenBudget !== undefined && value.tokenBudget !== null && (!Number.isSafeInteger(value.tokenBudget) || value.tokenBudget < 0)) return undefined;
+  return value;
+}
+
+// select one unambiguous enabled skill catalog for the exact current cwd
+function catalogSkills(value: unknown, cwd: string): CatalogSkill[] | undefined {
+  const response = isObject(value) ? value : undefined;
+  // malformed or oversized catalog discovery disables only skill-dependent rows
+  if (!Array.isArray(response?.data) || response.data.length > 128) return undefined;
+  const entries = response.data.filter(entry => isObject(entry) && entry.cwd === cwd);
+  // duplicate workspace entries make name-to-path selection ambiguous
+  if (entries.length !== 1 || !Array.isArray(entries[0]!.skills) || !Array.isArray(entries[0]!.errors) || entries[0]!.errors.length > 0 || entries[0]!.skills.length > maxCommands) return undefined;
+  const found: CatalogSkill[] = [];
+  const names = new Set<string>();
+  // validate every enabled row before exposing any typed selection
+  for (const raw of entries[0]!.skills) {
+    const skill = isObject(raw) ? raw : undefined;
+    // disabled rows have no invocation authority
+    if (skill?.enabled === false) continue;
+    // incomplete enabled rows invalidate the dependent overlay
+    if (skill?.enabled !== true || typeof skill.name !== 'string' || !safeToken.test(skill.name) || typeof skill.path !== 'string' || skill.path.length === 0 || skill.path.length > 4096 || names.has(skill.name)) return undefined;
+    names.add(skill.name);
+    found.push({ name: skill.name, path: skill.path, ...(typeof skill.description === 'string' && skill.description.trim() !== '' ? { description: oneLine(skill.description) } : {}) });
+  }
+  return found;
 }
 
 // read one bounded runtime version from initialize metadata when the server supplies it
@@ -350,6 +1309,7 @@ function omxRuntimeReady(hooksValue: unknown, skillsValue: unknown, cwd: string)
   // both exact discovery surfaces are mandatory
   if (hooks === undefined || skills === undefined) return false;
   let omxHooks = 0;
+  const maintainedHooks: Record<string, unknown>[] = [];
   // reject any hook load error and every untrusted or disabled OMX hook
   for (const rawEntry of hooks) {
     const entry = isObject(rawEntry) ? rawEntry : undefined;
@@ -361,13 +1321,14 @@ function omxRuntimeReady(hooksValue: unknown, skillsValue: unknown, cwd: string)
       // unrelated hooks do not contribute OMX identity
       if (hook?.source !== 'plugin' || typeof hook.pluginId !== 'string' || hook.pluginId.split('@')[0] !== 'oh-my-codex') continue;
       omxHooks += 1;
+      maintainedHooks.push(hook);
       const trusted = hook.trustStatus === 'trusted' || hook.isManaged === true && hook.trustStatus === 'managed';
       // no trust bypass or modified/disabled hook can pass revalidation
       if (hook.enabled !== true || !trusted) return false;
     }
   }
-  // at least one actual maintained hook must be loaded
-  if (omxHooks === 0) return false;
+  // the maintained workflow floor must be loaded on this exact process
+  if (omxHooks === 0 || !hasNativeOmxWorkflowHookFloor(maintainedHooks)) return false;
   // require the maintained enabled skill in the addressed workspace entry
   for (const rawEntry of skills) {
     const entry = isObject(rawEntry) ? rawEntry : undefined;
@@ -381,34 +1342,90 @@ function omxRuntimeReady(hooksValue: unknown, skillsValue: unknown, cwd: string)
 
 // create one protocol client whose per-process callbacks own answer durability
 export function createCodexAgentClient(options: CodexAgentClientOptions = {}): ProtocolClient {
-  const schema = resolvedSchema(options.schema);
+  const configuredSchema = resolvedSchema(options.schema);
   const featureNames = new Set(options.nativeQuestionFeatureNames ?? ['default_mode_request_user_input']);
   // reject an empty or unsafe compatibility feature declaration
   if (featureNames.size === 0 || [...featureNames].some(name => !safeToken.test(name))) throw new Error('Codex native question feature schema is invalid');
   return (channel, emit, context) => {
+    // capability proof belongs to this exact process generation, never another connection
+    let schema = { ...configuredSchema };
     const nativeContext = context.nativeCodex as CodexNativeContext | undefined;
+    // the isolated no-model diagnostic cannot coexist with authentication or reattachment
+    if (options.qualifyStockOmxSandboxProbe !== undefined && (options.stockOmxActivation === undefined
+      || options.qualifyStockOmxDeviceLogin !== undefined || nativeContext?.kind !== 'omx'
+      || context.attached !== undefined || nativeContext.resume !== undefined
+      || nativeContext.sandbox !== undefined && nativeContext.sandbox !== 'danger-full-access' || nativeContext.approvalPolicy !== undefined)) throw new Error('Stock OMX sandbox qualification scope is unavailable');
+    // cancellation qualification is only available to the retained stock owner, never a fresh or plain agent
+    if (options.qualifyStockOmxWorkflowCancel !== undefined && (options.stockOmxActivation === undefined
+      || options.qualifyStockOmxDeviceLogin !== undefined || options.qualifyStockOmxSandboxProbe !== undefined
+      || nativeContext?.kind !== 'omx' || context.attached === undefined || nativeContext.resume === undefined)) throw new Error('Stock OMX workflow cancellation qualification scope is unavailable');
     let rpc!: CodexLineClient;
     let threadId = nativeContext?.resume;
     let currentModel = context.model;
+    let pendingModel: ModelSetting | undefined;
+    let pendingServiceTier: string | undefined;
+    let pendingReasoningSummary: NativeReasoningSummary | undefined;
+    let observedReasoningSummary: NativeReasoningSummary | undefined;
+    let pendingCollaborationMode: PendingCollaborationMode | undefined;
+    let pendingCollaborationObservation: PendingCollaborationObservation | undefined;
+    let collaborationSettingsSequence = 0;
+    let latestCollaborationSettings: { sequence: number; value: unknown } | undefined;
+    type SelectedSettingsAttempt = { threadId: string; epoch: number; floor: number; matches: (event: unknown) => boolean; matched?: unknown; sawEvent: boolean };
+    let selectedSettingsAttempt: SelectedSettingsAttempt | undefined;
+    let turnNotificationSequence = 0;
+    let latestNotifiedTurnId: string | undefined;
+    let collaborationCatalog: NativeCollaborationCatalog | undefined;
+    const backgroundTerminalStops = new Map<string, PendingBackgroundTerminalStop>();
     let currentName: string | undefined;
     let activeTurnId: string | undefined;
+    let lastSettledTurnId: string | undefined;
     let working: boolean | undefined = context.attached === undefined ? false : undefined;
     let starting = false;
     let cancelling = false;
     let selecting = false;
     let selectingThreadId: string | undefined;
+    let selectionEpoch = 0;
     let reconciling = nativeContext?.resume !== undefined;
     let ownerClosed = false;
     let exited = false;
-    let runtimeVersion: string | undefined;
+    let runtimeVersion: string | undefined = nativeContext?.runtimeVersion;
+    let runtimePlatform: string | undefined;
     let cancelWaiter: CancelWaiter | undefined;
+    let nameWaiter: NameWaiter | undefined;
+    let compactWaiter: CompactWaiter | undefined;
     let sequence = 0;
     let recoveryUnknownShown = false;
+    // a stock wrapper is never ready solely because the native thread was opened
+    let stockOwnerReady = options.stockOmxActivation === undefined;
+    let stockAccountAuthenticated = options.qualifyStockOmxDeviceLogin === undefined && options.qualifyStockOmxSandboxProbe === undefined;
+    let stockDeviceLogin: StockOmxDeviceLoginController | undefined;
+    let stockSandboxProbe: StockOmxSandboxProbeController | undefined;
+    let stockWorkflowCancel: StockOmxWorkflowCancelController | undefined;
+    // ordinary writes remain unavailable until both the fixed command and private state proof pass
+    let stockWorkflowCancelApproved = options.qualifyStockOmxWorkflowCancel === undefined;
+    let stockActivationViolation = false;
+    let stockBootstrapStage = context.attached === undefined ? 'initialize' : 'reattach_owner';
+    let stockActivationViolationStage: string | undefined;
+    let stockActivationViolationMethod: string | undefined;
+    let stockActivation: { notices: CodexRpcNotification[]; settle: () => void; frozen: boolean } | undefined;
+    const stockReplay: Array<CodexServerRequest | CodexRpcNotification> = [];
+    let nativeWarningCount = 0;
+    let nativeConfigWarningCount = 0;
+    const nativeWarnings: string[] = [];
+    const nativeMcpStatuses = new Map<string, 'starting' | 'ready' | 'failed' | 'cancelled'>();
     const startedTurns = new Set<string>();
+    const notifiedStartedTurns = new Set<string>();
+    const publishedLifecycleStarts = new Set<string>();
+    const managedStartCorrelations = new Map<string, string>();
+    const pendingLifecycle = new Map<string, NativeAgentLifecycle[]>();
     const settledTurns = new Set<string>();
+    const turnOutcomes = new Map<string, 'completed' | 'interrupted' | 'failed'>();
+    const lifecycleSettledTurns = new Set<string>();
     const assistantText = new Map<string, string>();
     const reasoningText = new Map<string, string>();
     const tools = new Map<string, TranscriptTool>();
+    // retain only bounded native file preview digests for the optional private qualification observer
+    const approvalPreviews = new Map<string, StockOmxApprovalFilePreview>();
     const dialogs = new Map<string, NativeDialog>();
     const dialogByRequest = new Map<CodexRpcId, NativeDialog>();
     const replayChecks: Promise<void>[] = [];
@@ -420,13 +1437,44 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // explicit client detach leaves the holder child running
       if (ownerClosed || exited) return;
       exited = true;
+      // transport loss cannot leave an initialization waiting for a terminal receipt
+      if (stockActivation !== undefined) {
+        stockActivationViolation = true;
+        stockActivationViolationStage = 'activation_transport_loss';
+        stockActivation.settle();
+      }
+      // same-holder authentication cannot survive loss of its sole native writer
+      stockDeviceLogin?.fail('transport');
+      stockSandboxProbe?.fail('transport');
+      stockWorkflowCancel?.fail('transport');
       // unresolved accepted writes become unknown when their exact child is lost
       if (!lossRecorded && options.onNativeLoss !== undefined) {
         for (const dialog of dialogs.values()) void Promise.resolve(options.onNativeLoss(dialog.identity, 'process-lost')).catch(() => undefined);
       }
       cancelWaiter?.resolve(false);
       cancelWaiter = undefined;
+      nameWaiter?.resolve(false);
+      nameWaiter = undefined;
+      compactWaiter?.resolve(false);
+      compactWaiter = undefined;
       emit({ type: 'exited' });
+    };
+
+    // finish compaction only after both its exact item and turn settle
+    const settleCompact = (): void => {
+      const waiter = compactWaiter;
+      // no compaction is awaiting authoritative lifecycle evidence
+      if (waiter === undefined) return;
+      // process loss cannot leave the operation pending forever
+      if (ownerClosed || exited) {
+        compactWaiter = undefined;
+        waiter.resolve(false);
+        return;
+      }
+      // acknowledgement and either lifecycle half are insufficient
+      if (!waiter.itemSettled || !waiter.turnSettled) return;
+      compactWaiter = undefined;
+      waiter.resolve(!waiter.failed);
     };
 
     // finish cancel only after both the exact turn and its question requests close
@@ -446,8 +1494,46 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       waiter.resolve(true);
     };
 
+    // queue fresh-child lifecycle until its managed turn correlation is authoritative
+    const nativeLifecycle = (lifecycle: Exclude<NativeAgentLifecycle, { type: 'started' }>): void => {
+      const awaitingManagedStart = starting && !managedStartCorrelations.has(lifecycle.turnId);
+      // only pre-existing reattach turns bypass new managed-start correlation
+      if ((context.attached !== undefined && !awaitingManagedStart) || publishedLifecycleStarts.has(lifecycle.turnId)) {
+        emit({ type: 'native-lifecycle', lifecycle });
+        return;
+      }
+      const queued = pendingLifecycle.get(lifecycle.turnId) ?? [];
+      // bound optional calendar evidence without affecting the native process
+      if (queued.length < 8) queued.push(lifecycle);
+      pendingLifecycle.set(lifecycle.turnId, queued);
+      // discard only the oldest uncorrelated optional turn when the bound is exceeded
+      if (pendingLifecycle.size > 128) pendingLifecycle.delete(pendingLifecycle.keys().next().value as string);
+    };
+
+    // publish an exact managed start only after response and notification agree
+    const publishLifecycleStart = (id: string): void => {
+      const clientUserMessageId = managedStartCorrelations.get(id);
+      // an unrelated or notification-only turn cannot claim a managed delivery
+      if (threadId === undefined || clientUserMessageId === undefined || !notifiedStartedTurns.has(id) || publishedLifecycleStarts.has(id)) return;
+      publishedLifecycleStarts.add(id);
+      emit({ type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: threadId, turnId: id, clientUserMessageId, at: Date.now() } });
+      const queued = pendingLifecycle.get(id) ?? [];
+      pendingLifecycle.delete(id);
+      // preserve authoritative receipt order after the correlated start
+      for (const lifecycle of queued) emit({ type: 'native-lifecycle', lifecycle });
+    };
+
     // publish one turn start at most once
-    const turnStarted = (id: string): void => {
+    const turnStarted = (id: string, authoritative = false): void => {
+      // retain exact notification evidence even when the start response arrived first
+      if (authoritative) {
+        turnNotificationSequence += 1;
+        latestNotifiedTurnId = id;
+        notifiedStartedTurns.add(id);
+        publishLifecycleStart(id);
+      }
+      // another exact turn supersedes an unconfirmed settings observation
+      if (pendingCollaborationObservation !== undefined && pendingCollaborationObservation.turnId !== id) pendingCollaborationObservation = undefined;
       // duplicate start notifications replace no lifecycle state
       if (startedTurns.has(id) || settledTurns.has(id)) return;
       startedTurns.add(id);
@@ -463,7 +1549,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const terminal = turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : undefined;
       // ignore nonterminal turn snapshots
       if (terminal === undefined) return;
+      // a settled staged turn can no longer acquire current mode from a delayed event
+      if (pendingCollaborationObservation?.turnId === turn.id) pendingCollaborationObservation = undefined;
       settledTurns.add(turn.id);
+      turnOutcomes.set(turn.id, terminal);
+      lifecycleSettledTurns.add(turn.id);
+      lastSettledTurnId = turn.id;
       startedTurns.add(turn.id);
       // only the matching active turn retires current working state
       if (activeTurnId === turn.id) {
@@ -474,6 +1565,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const message = assistantText.get(turn.id) ?? '';
       emit({ type: 'transcript', item: { id: `${turn.id}:settled`, kind: 'settled', outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed' } });
       emit({ type: 'turn', turn: terminal === 'completed' ? { type: 'settled', message } : terminal === 'interrupted' ? { type: 'aborted' } : { type: 'failed' }, ...(terminal === 'completed' && message.trim() !== '' ? { previewAnswer: message } : {}) });
+      // terminal native notification is the authoritative calendar boundary
+      if (threadId !== undefined) nativeLifecycle({ type: 'settled', conversationId: threadId, turnId: turn.id, outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed', at: Date.now() });
+      // bind a compaction turn to its terminal status
+      if (compactWaiter?.turnId === turn.id) {
+        compactWaiter.turnSettled = true;
+        compactWaiter.failed ||= terminal !== 'completed';
+        settleCompact();
+      }
       settleCancel();
     };
 
@@ -495,6 +1594,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           nativeFields: dialog.native.questions
         }
       });
+      nativeLifecycle({ type: 'question-opened', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at: Date.now() });
     };
 
     // show an uncertain accepted answer without exposing a resend action
@@ -578,6 +1678,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const published = dialog.published;
       dialogs.delete(dialog.identity.questionId);
       dialogByRequest.delete(dialog.identity.requestId);
+      nativeLifecycle({ type: 'question-resolved', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at: Date.now() });
       // exact native resolution retires an unknown recovery warning
       if (dialog.recoveryUnknown === true) clearRecoveryUnknown();
       // close only an aggregate that this connection actually published
@@ -586,7 +1687,22 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // publish one authoritative item snapshot or replacement
-    const itemEvent = (value: unknown): void => {
+    const itemEvent = (value: unknown, completed = false, notificationTurnId?: unknown): void => {
+      const nativeItem = isObject(value) ? value : undefined;
+      // bind only an exact compaction item from the operation's own turn
+      if (compactWaiter !== undefined && nativeItem?.type === 'contextCompaction' && typeof nativeItem.id === 'string' && typeof notificationTurnId === 'string' && (compactWaiter.turnId === undefined || compactWaiter.turnId === notificationTurnId)) {
+        compactWaiter.turnId = notificationTurnId;
+        compactWaiter.itemId = nativeItem.id;
+        const outcome = turnOutcomes.get(notificationTurnId);
+        // a terminal turn may have arrived before its final compaction item
+        if (outcome !== undefined) {
+          compactWaiter.turnSettled = true;
+          compactWaiter.failed ||= outcome !== 'completed';
+        }
+        // item completion is authoritative even if its start notification was missed
+        if (completed) compactWaiter.itemSettled = true;
+        settleCompact();
+      }
       const item = codexTranscriptItem(value);
       // ignore only native item kinds this schema does not map
       if (item === undefined) return;
@@ -597,9 +1713,122 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       emit({ type: 'transcript', item });
     };
 
+    // publish only a stock settings event that follows the exact staged turn request
+    const publishCollaborationObservation = (): void => {
+      const pending = pendingCollaborationObservation;
+      const observed = latestCollaborationSettings;
+      // a stale selection, earlier event or absent staged turn proves no current mode
+      if (pending === undefined || observed === undefined || observed.sequence <= pending.afterSequence
+          || threadId !== pending.conversationId || selectionEpoch !== pending.selectionEpoch) return;
+      const readback = nativeCodexCollaborationObservation(observed.value, pending.conversationId, pending.turnId);
+      // only the exact requested mode promotes current state
+      if (readback?.mode !== pending.mode) return;
+      pendingCollaborationObservation = undefined;
+      emit({ type: 'collaboration-mode', current: readback });
+    };
+
+    // write only selected-thread presentation or collaboration settings and require a later exact native event
+    const updateSelectedSettings = async (change: { collaborationMode: Json } | { summary: NativeReasoningSummary }, matches: (event: unknown) => boolean): Promise<{ status: 'updated'; event: unknown } | { status: 'unsupported' | 'denied' | 'unverified' }> => {
+      const selectedThreadId = threadId;
+      const epoch = selectionEpoch;
+      const floor = collaborationSettingsSequence;
+      if (selectedThreadId === undefined || !idle() || selecting || selectedSettingsAttempt !== undefined) return { status: 'denied' };
+      const attempt: SelectedSettingsAttempt = { threadId: selectedThreadId, epoch, floor, matches, sawEvent: false };
+      selectedSettingsAttempt = attempt;
+      const current = (): boolean => selectedThreadId === threadId && epoch === selectionEpoch && !selecting && !ownerClosed && !exited && idle();
+      try {
+        const result = await rpc.request('thread/settings/update', { threadId: selectedThreadId, ...change });
+        // the stock operation acknowledges with an empty response and separate settings event
+        if (!isObject(result) || Object.keys(result).length !== 0 || !current()) return { status: 'unverified' };
+        const deadline = Date.now() + 1_000;
+        // retain one matching event even when unrelated events precede or follow it
+        while (current()) {
+          if (attempt.matched !== undefined) return { status: 'updated', event: attempt.matched };
+          if (Date.now() >= deadline) break;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return { status: 'unverified' };
+      } catch (error) {
+        // only method absence permits the old staged next-turn behavior
+        if (error instanceof CodexRpcRequestError && error.code === -32601 && current() && !attempt.sawEvent) {
+          publishContractCapabilities({ stockThreadSettingsUpdate: false });
+          return { status: 'unsupported' };
+        }
+        // a definitive RPC refusal without any observed change leaves the prior observation intact
+        return { status: error instanceof CodexRpcRequestError && !attempt.sawEvent ? 'denied' : 'unverified' };
+      } finally {
+        // late settings notifications cannot satisfy an already-retired operation
+        if (selectedSettingsAttempt === attempt) selectedSettingsAttempt = undefined;
+      }
+    };
+
     // consume one notification only when its exact schema and thread binding are known
     const notification = (notice: CodexRpcNotification): void => {
       const params = isObject(notice.params) ? notice.params : undefined;
+      // initialization notifications are separate from ordinary prompt and transcript state
+      if (stockActivation !== undefined) {
+        // exact passive lifecycle refreshes have no selected-turn or owner effect
+        if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)) return;
+        if (stockActivation.frozen || stockActivation.notices.length >= 256) {
+          stockActivationViolation = true;
+          stockActivationViolationStage = stockActivation.frozen ? 'activation_notice_after_freeze' : 'activation_notice_overflow';
+        }
+        else stockActivation.notices.push(notice);
+        if (stockActivationViolation || notice.method === 'turn/completed') stockActivation.settle();
+        return;
+      }
+      // a no-model probe accepts only passive refreshes, not additional native execution
+      if (stockSandboxProbe !== undefined) {
+        if (!harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)
+          && !harmlessStockLoginStatus(notice, threadId ?? selectingThreadId)) stockSandboxProbe.fail('unexpected-notice');
+        return;
+      }
+      // the fixture-only login owns only exact account completion and passive refreshes
+      if (stockDeviceLogin !== undefined && !stockAccountAuthenticated) {
+        // an exact correlated completion is consumed by the closed login state machine
+        if (stockDeviceLogin.notification(notice)) return;
+        // source-pinned account and catalog refreshes have no turn or callback effect
+        if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)
+          || harmlessStockLoginStatus(notice, threadId ?? selectingThreadId)) return;
+        stockDeviceLogin.fail('unexpected-notice');
+        return;
+      }
+      // the fresh stock owner has not yet acquired ordinary turn authority
+      if (!stockOwnerReady) {
+        if (context.attached !== undefined) {
+          // retain exact replay order without publishing anything before owner verification
+          if (stockReplay.length < 2_048) stockReplay.push(notice);
+          else {
+            stockActivationViolation = true;
+            stockActivationViolationStage = 'reattach_notice_overflow';
+          }
+        } else if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)) {
+          // the exact global lifecycle refresh has no thread, turn, callback or owner effect
+          return;
+        } else if (notice.method === 'thread/goal/cleared' && nativeContext?.resume !== undefined && selecting
+            && selectingThreadId === nativeContext.resume && params !== undefined
+            && exactStockLifecycleKeys(params, ['threadId']) && params.threadId === nativeContext.resume) {
+          // stock resume reports the selected goal absence before the owner is established
+          return;
+        } else if (notice.method !== 'thread/started' && notice.method !== 'thread/status/changed' && notice.method !== 'warning' && notice.method !== 'configWarning') {
+          stockActivationViolation = true;
+          // only the bounded native method name may diagnose an unknown pre-owner notice
+          stockActivationViolationMethod = /^[A-Za-z0-9_/.-]{1,64}$/u.test(notice.method) ? notice.method : undefined;
+          stockActivationViolationStage = new Map([
+            ['thread/name/updated', 'pre_owner_notice_thread_name'],
+            ['thread/tokenUsage/updated', 'pre_owner_notice_thread_usage'],
+            ['account/rateLimits/updated', 'pre_owner_notice_rate_limits'],
+            ['model/rerouted', 'pre_owner_notice_model_rerouted'],
+            ['turn/started', 'pre_owner_notice_turn_started'],
+            ['turn/completed', 'pre_owner_notice_turn_completed'],
+            ['item/started', 'pre_owner_notice_item_started'],
+            ['item/completed', 'pre_owner_notice_item_completed'],
+            ['hook/started', 'pre_owner_notice_hook_started'],
+            ['hook/completed', 'pre_owner_notice_hook_completed'],
+          ]).get(notice.method) ?? 'pre_owner_notice_other';
+        }
+        return;
+      }
       // authoritative request resolution uses its own exact request identity map
       if (notice.method === 'serverRequest/resolved') {
         const requestId = typeof params?.requestId === 'number' && Number.isSafeInteger(params.requestId) || typeof params?.requestId === 'string' && params.requestId.length > 0 && params.requestId.length <= 256 ? params.requestId as CodexRpcId : undefined;
@@ -627,12 +1856,25 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }
       // ignore notifications from another loaded app-server thread
       if (typeof params?.threadId === 'string' && threadId !== undefined && params.threadId !== threadId) return;
+      // optional disposable qualification observes only selected, already-proved stock owner events
+      if (options.stockOmxActivation !== undefined && options.observeStockOmxLifecycle !== undefined) {
+        const receipt = stockOmxLifecycleObservation(notice, threadId);
+        if (receipt !== undefined) options.observeStockOmxLifecycle(receipt);
+        const preview = stockOmxApprovalFilePreview(notice, threadId);
+        // discard older digests rather than widening the private observation budget
+        if (preview !== undefined) {
+          if (approvalPreviews.size >= 64) approvalPreviews.delete(approvalPreviews.keys().next().value!);
+          approvalPreviews.set(preview.itemId, preview);
+        }
+        // a new or completed turn cannot lend a stale file preview to another request
+        if (notice.method === 'turn/started' || notice.method === 'turn/completed') approvalPreviews.clear();
+      }
       // route only installed notification shapes
       switch (notice.method) {
         case 'turn/started': {
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // require one native turn id
-          if (typeof turn?.id === 'string') turnStarted(turn.id);
+          if (typeof turn?.id === 'string') turnStarted(turn.id, true);
           return;
         }
         case 'turn/completed': {
@@ -643,7 +1885,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         }
         case 'item/started':
         case 'item/completed':
-          itemEvent(params?.item);
+          itemEvent(params?.item, notice.method === 'item/completed', params?.turnId);
           return;
         case 'item/agentMessage/delta': {
           // append only one exact item's bounded text delta
@@ -687,7 +1929,75 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             currentName = bounded(params.threadName);
             // bind the name to a selected conversation
             if (threadId !== undefined) emit({ type: 'conversation', id: threadId, name: currentName });
+            // resolve only the exact requested name after native read-back
+            if (nameWaiter?.name === currentName) {
+              const waiter = nameWaiter;
+              nameWaiter = undefined;
+              waiter.resolve(true);
+            }
           }
+          return;
+        case 'thread/settings/updated': {
+          // a missing or foreign thread id cannot prove selected settings
+          if (threadId === undefined || params?.threadId !== threadId || selecting) return;
+          collaborationSettingsSequence += 1;
+          latestCollaborationSettings = { sequence: collaborationSettingsSequence, value: params };
+          // preserve only matching exact-thread evidence for the outstanding settings request
+          const attempt = selectedSettingsAttempt;
+          if (attempt !== undefined && attempt.threadId === threadId && attempt.epoch === selectionEpoch && collaborationSettingsSequence > attempt.floor) {
+            attempt.sawEvent = true;
+            if (attempt.matches(params)) attempt.matched = params;
+          }
+          publishCollaborationObservation();
+          const settings = isObject(params?.threadSettings) ? params.threadSettings : undefined;
+          // only an exact native settings event can report the observed summary preference
+          if (settings !== undefined && Object.hasOwn(settings, 'summary')) {
+            const value = settings.summary;
+            if (value === 'auto' || value === 'concise' || value === 'detailed' || value === 'none' || value === null) {
+              observedReasoningSummary = value ?? undefined;
+              emit({ type: 'reasoning-summary-observed', value: observedReasoningSummary });
+            }
+          }
+          const model = typeof settings?.model === 'string' && safeToken.test(settings.model) ? settings.model : undefined;
+          const effort = settings?.effort === null ? undefined : typeof settings?.effort === 'string' && safeToken.test(settings.effort) ? settings.effort : undefined;
+          // incomplete settings cannot confirm a requested model transition
+          if (model === undefined) return;
+          currentModel = { model, ...(effort === undefined ? {} : { effort }) };
+          emit({ type: 'model', current: currentModel });
+          // promote only the pending request that matches observed stable settings
+          if (pendingModel !== undefined && pendingModel.model === model && (pendingModel.effort === undefined || pendingModel.effort === effort)) {
+            pendingModel = undefined;
+            emit({ type: 'model-pending' });
+          }
+          const serviceTier = settings?.serviceTier === null ? undefined : typeof settings?.serviceTier === 'string' && safeToken.test(settings.serviceTier) ? settings.serviceTier : undefined;
+          emit({ type: 'service-tier', ...(serviceTier === undefined ? {} : { current: serviceTier }) });
+          // promote only the pending tier matching observed stable settings
+          if (pendingServiceTier !== undefined && pendingServiceTier === serviceTier) {
+            pendingServiceTier = undefined;
+            emit({ type: 'service-tier-pending' });
+          }
+          return;
+        }
+        case 'mcpServer/startupStatus/updated': {
+          const statuses = new Set(['starting', 'ready', 'failed', 'cancelled']);
+          const environmentId = params?.environmentId === null || params?.environmentId === undefined ? '' : typeof params.environmentId === 'string' && safeToken.test(params.environmentId) ? params.environmentId : undefined;
+          const name = params?.name;
+          const status = params?.status;
+          // only exact selected-thread bounded identities and fixed states enter the aggregate
+          if (params?.threadId !== threadId || typeof name !== 'string' || !safeToken.test(name)
+              || typeof status !== 'string' || !statuses.has(status) || environmentId === undefined || nativeMcpStatuses.size >= 256 && !nativeMcpStatuses.has(JSON.stringify([name, environmentId]))) return;
+          nativeMcpStatuses.set(JSON.stringify([name, environmentId]), status as 'starting' | 'ready' | 'failed' | 'cancelled');
+          return;
+        }
+        case 'thread/goal/updated': {
+          const goal = threadId === undefined ? undefined : agentGoal(params?.goal, threadId);
+          // malformed goal notifications cannot replace authoritative state
+          if (goal !== undefined) emit({ type: 'goal', goal });
+          return;
+        }
+        case 'thread/goal/cleared':
+          // bind clearing to the current exact thread through the common filter above
+          if (threadId !== undefined && params?.threadId === threadId) emit({ type: 'goal' });
           return;
         case 'thread/status/changed': {
           const status = isObject(params?.status) ? params.status : undefined;
@@ -697,7 +2007,23 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (status?.type === 'active') working = true;
           return;
         }
-        case 'warning':
+        case 'warning': {
+          const message = typeof params?.message === 'string' ? params.message : typeof params?.summary === 'string' ? params.summary : undefined;
+          // retain only exact general warning text already displayed in this selected-thread scope
+          if (typeof params?.message === 'string' && params.threadId === threadId) {
+            nativeWarningCount += 1;
+            // keep only the four most recent already-displayed warnings
+            if (nativeWarnings.length >= 4) nativeWarnings.shift();
+            nativeWarnings.push(bounded(params.message));
+          }
+          // show only bounded user-facing native diagnostics
+          if (message !== undefined) emit({ type: 'transcript', item: { id: `codex-notice-${sequence += 1}`, kind: 'notice', text: bounded(message), tone: 'warning' } });
+          return;
+        }
+        case 'configWarning':
+          // count only the stable summary-bearing notification and discard path and details
+          if (typeof params?.summary === 'string' && threadId !== undefined) nativeConfigWarningCount += 1;
+          return;
         case 'deprecationNotice': {
           const message = typeof params?.message === 'string' ? params.message : typeof params?.summary === 'string' ? params.summary : undefined;
           // show only bounded user-facing native diagnostics
@@ -711,8 +2037,45 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
 
     // refuse every unsupported callback without exposing or granting its payload
     const serverRequest = (request: CodexServerRequest): void => {
+      // a newly arriving request invalidates cancellation eligibility without answering it
+      if (stockWorkflowCancel !== undefined && !stockWorkflowCancelApproved) stockWorkflowCancel.fail('owner-unavailable');
+      // no native question or approval can be answered by a no-model probe
+      if (stockSandboxProbe !== undefined) {
+        stockSandboxProbe.fail('unexpected-request');
+        // genuine input remains unanswered for exact fixture retirement
+        if (request.method !== 'item/tool/requestUserInput' && nativeCodexApproval(request) === undefined) rpc.refuse(request);
+        return;
+      }
+      // no native question or approval may cross the pending authentication gate
+      if (stockDeviceLogin !== undefined && !stockAccountAuthenticated) {
+        stockDeviceLogin.fail('unexpected-request');
+        // the holder client is already assigned before post-owner authentication starts
+        if (rpc !== undefined) rpc.refuse(request);
+        else earlyUnsupported.push(request);
+        return;
+      }
+      // preserve original-connection replay until proven; never answer startup callbacks
+      if (!stockOwnerReady) {
+        if (context.attached !== undefined && stockReplay.length < 2_048) stockReplay.push(request);
+        else {
+          stockActivationViolation = true;
+          stockActivationViolationStage = request.method === 'item/tool/requestUserInput'
+            ? 'pre_owner_request_user_input'
+            : nativeCodexApproval(request) !== undefined ? 'pre_owner_request_approval' : 'pre_owner_request_other';
+          stockActivation?.settle();
+        }
+        return;
+      }
       // exact native input and installed one-shot approvals are the only accepted callbacks
       if (request.method === 'item/tool/requestUserInput' || nativeCodexApproval(request) !== undefined) {
+        // observe the native request and exact effect only in the explicitly injected qualification driver
+        if (options.stockOmxActivation !== undefined && options.observeStockOmxLifecycle !== undefined) {
+          const approval = nativeCodexApproval(request);
+          if (approval !== undefined) {
+            const receipt = stockOmxApprovalObservation(request, threadId, codexQuestionId(request), approvalPreviews.get(approval.itemId));
+            if (receipt !== undefined) options.observeStockOmxLifecycle(receipt);
+          }
+        }
         openNativeQuestion(request);
         return;
       }
@@ -724,7 +2087,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       rpc.refuse(request);
     };
 
-    rpc = new CodexLineClient(channel, { request: serverRequest, notification, failed: () => processFailed() });
+    // keep native refusal diagnostics disabled in ordinary transports
+    rpc = new CodexLineClient(channel, { request: serverRequest, notification, failed: () => processFailed(),
+      ...(options.qualifyStockOmxSandboxProbe === undefined ? {} : { diagnoseStockSandboxProbe: true }) });
     // refuse each synchronously replayed unsupported callback after assignment
     for (const request of earlyUnsupported) rpc.refuse(request);
 
@@ -734,18 +2099,53 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // retire only local display caches when selecting another exact thread
       if (changedThread) {
         startedTurns.clear();
+        notifiedStartedTurns.clear();
+        publishedLifecycleStarts.clear();
+        managedStartCorrelations.clear();
+        pendingLifecycle.clear();
         settledTurns.clear();
+        turnOutcomes.clear();
+        lifecycleSettledTurns.clear();
         assistantText.clear();
         reasoningText.clear();
         tools.clear();
+        approvalPreviews.clear();
+        // pending settings are scoped to the prior exact conversation
+        if (pendingModel !== undefined) {
+          pendingModel = undefined;
+          emit({ type: 'model-pending' });
+        }
+        // pending tier selection is scoped to the prior exact conversation
+        if (pendingServiceTier !== undefined) {
+          pendingServiceTier = undefined;
+          emit({ type: 'service-tier-pending' });
+        }
+      // summary preferences belong only to the selected conversation
+      if (pendingReasoningSummary !== undefined) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
+      if (observedReasoningSummary !== undefined) { observedReasoningSummary = undefined; emit({ type: 'reasoning-summary-observed' }); }
+        // pending collaboration selection belongs only to the prior exact conversation
+        if (pendingCollaborationMode !== undefined) {
+          pendingCollaborationMode = undefined;
+          emit({ type: 'collaboration-mode-pending' });
+        }
+        pendingCollaborationObservation = undefined;
+        latestCollaborationSettings = undefined;
+        nativeMcpStatuses.clear();
+        nativeWarningCount = 0;
+        nativeConfigWarningCount = 0;
+        nativeWarnings.length = 0;
+        collaborationCatalog = undefined;
       }
       threadId = snapshot.id;
       currentName = snapshot.name;
       const history = codexHistory(snapshot.turns);
+      lastSettledTurnId = latestSettledTurn(snapshot.turns);
       activeTurnId = history.activeTurnId;
       working = history.activePrompt || snapshot.status === 'active';
       emit({ type: 'conversation', id: snapshot.id, ...(snapshot.name === undefined ? {} : { name: snapshot.name }) });
       emit({ type: 'history', conversationId: snapshot.id, items: history.items, ...(history.previewAnswer === undefined ? {} : { previewAnswer: history.previewAnswer }), ...(history.activePrompt ? { activePrompt: true } : {}) });
+      // a terminal seen only in reattach history has no trustworthy lifecycle timestamp
+      if (context.attached !== undefined && reconciling && !history.activePrompt && lastSettledTurnId !== undefined && !lifecycleSettledTurns.has(lastSettledTurnId)) emit({ type: 'native-lifecycle-unavailable', conversationId: snapshot.id, turnId: lastSettledTurnId, reason: 'reattach-terminal-without-timestamp' });
       // publish the model only when the native response names it
       if (snapshot.model !== undefined) {
         currentModel = { model: snapshot.model, ...(snapshot.effort === undefined ? {} : { effort: snapshot.effort }) };
@@ -755,9 +2155,191 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (history.activeTurnId !== undefined) turnStarted(history.activeTurnId);
     };
 
+    // publish one capability patch proved by an actual response from this process
+    const publishContractCapabilities = (patch: Partial<CodexAgentSchema>): void => {
+      schema = { ...schema, ...patch };
+      emit({ type: 'capabilities', capabilities: capabilitySnapshot(schema) });
+    };
+
+    // begin bounded read-only discovery without delaying startup on an older server
+    const beginNativeContractDiscovery = (): void => {
+      const selectedThreadId = threadId;
+      const epoch = selectionEpoch;
+      // discovery requires one exact selected thread
+      if (selectedThreadId === undefined) return;
+      collaborationCatalog = undefined;
+      backgroundTerminalStops.clear();
+      publishContractCapabilities({
+        nativeAppsRead: false,
+        collaborationModeList: false,
+        turnStartCollaborationMode: false,
+        threadConfigurationFingerprintRead: false,
+        threadRecap: false,
+        threadMemoryStateRead: false,
+        threadMemoryModeSet: false,
+        threadTopologyRead: false,
+        threadIdeContextRead: false,
+        threadSharedScopeRead: false,
+        backgroundTerminalList: false,
+        backgroundTerminalStopPreview: false,
+        backgroundTerminalStopCommit: false
+      });
+      // bind every asynchronous proof to this exact selection frontier
+      const current = (): boolean => threadId === selectedThreadId && selectionEpoch === epoch && !selecting && !ownerClosed && !exited;
+
+      // installed app inventory is the committed cached snapshot, never app/list discovery
+      const appScope = { cwd: context.cwd, threadId: selectedThreadId };
+      const appRead = stockManagementReadRequest('apps', appScope);
+      if (appRead !== undefined) void rpc.request(appRead.method, appRead.params).then(value => {
+        if (current() && stockManagementReadResult(appRead, value, appScope) !== undefined) publishContractCapabilities({ nativeAppsRead: true });
+      }).catch(() => undefined);
+
+      void rpc.request('collaborationMode/list', {}).then(value => {
+        const catalog = nativeCodexCollaborationCatalog(value);
+        // stale or malformed catalog responses prove no capability
+        if (!current() || catalog === undefined) return;
+        collaborationCatalog = catalog;
+        publishContractCapabilities({ collaborationModeList: true, turnStartCollaborationMode: catalog.collaborationMode === 'stable' || catalog.collaborationMode === 'experimental', threadRecap: catalog.recap === 'stable' });
+      }).catch(() => undefined);
+
+      void rpc.request('thread/configuration/fingerprint', { threadId: selectedThreadId }).then(value => {
+        const fingerprint = nativeCodexConfigurationFingerprint(value, selectedThreadId);
+        // only an exact current-thread response proves the read surface
+        if (!current() || fingerprint === undefined) return;
+        publishContractCapabilities({ threadConfigurationFingerprintRead: true });
+      }).catch(() => undefined);
+
+      void selectedMemoryState((method, params) => rpc.request(method, params), selectedThreadId).then(memory => {
+        // mutation support is derived only from the actual scoped state response
+        if (!current() || memory === undefined) return;
+        publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: memory.futureGenerationModeSet === 'stable' });
+      }).catch(() => undefined);
+
+      void rpc.request('thread/topology/read', { threadId: selectedThreadId }).then(value => {
+        const topology = nativeCodexTopology(value, selectedThreadId);
+        // topology metadata never grants authority when the response is malformed or stale
+        if (!current() || topology === undefined) return;
+        publishContractCapabilities({ threadTopologyRead: true });
+      }).catch(() => undefined);
+
+      void rpc.request('thread/ideContext/read', { threadId: selectedThreadId, workspaceRoot: context.cwd }).then(value => {
+        const ide = nativeCodexIdeContext(value, selectedThreadId, context.cwd);
+        // only the launch-owned provider's exact response proves IDE reads
+        if (!current() || ide === undefined) return;
+        publishContractCapabilities({ threadIdeContextRead: true });
+      }).catch(() => undefined);
+
+      void rpc.request('thread/sharedScope/read', { threadId: selectedThreadId }).then(value => {
+        const shared = nativeCodexSharedScope(value, selectedThreadId);
+        // shared-scope reads remain unavailable unless all mutation grants are false
+        if (!current() || shared === undefined) return;
+        publishContractCapabilities({ threadSharedScopeRead: true });
+      }).catch(() => undefined);
+
+      void selectedBackgroundTerminals((method, params) => rpc.request(method, params), selectedThreadId).then(inventory => {
+        // only an exact actual inventory response proves list and preview support
+        if (!current() || inventory === undefined) return;
+        publishContractCapabilities({ backgroundTerminalList: true, backgroundTerminalStopPreview: inventory.canPreviewStop, backgroundTerminalStopCommit: false });
+      }).catch(() => undefined);
+    };
+
+    // establish exact stopped native activation before publishing the selected thread
+    const activateStockOwner = async (snapshot: ThreadSnapshot, restored: boolean): Promise<ThreadSnapshot> => {
+      const activation = options.stockOmxActivation;
+      stockBootstrapStage = 'owner_guard';
+      // a pending or active restored turn requires a separate explicit recovery path
+      if (activation === undefined || nativeContext?.kind !== 'omx' || snapshot.status !== 'idle' || stockActivationViolation || dialogs.size !== 0) throw new Error('Stock OMX initialization is unavailable');
+      const request = (method: string, params?: unknown) => rpc.request(method, params);
+      stockBootstrapStage = 'owner_prepare';
+      const hooks = await activation.prepare(snapshot.id, restored, request);
+      if (stockActivationViolation) throw new Error('Stock OMX initialization observed unexpected activity');
+      emit({ type: 'status', key: 'omx-initialization', text: restored ? 'Initializing OMX (native history compaction may run)' : 'Initializing OMX (no model request)' });
+      let settle!: () => void;
+      const completed = new Promise<void>(resolve => { settle = resolve; });
+      const evidence = { notices: [] as CodexRpcNotification[], settle, frozen: false };
+      stockActivation = evidence;
+      // this is an internal startup readiness bound, never an operator question deadline
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Stock OMX initialization did not settle')), 120_000); });
+        stockBootstrapStage = 'owner_turn_start';
+        const result = await Promise.race([request('turn/start', { threadId: snapshot.id, input: [{ type: 'text', text: stockOmxActivationInput, text_elements: [] }] }), deadline]);
+        const turn = isObject(result) && isObject(result.turn) ? result.turn : undefined;
+        if (typeof turn?.id !== 'string') throw new Error('Stock OMX initialization turn identity is unavailable');
+        stockBootstrapStage = 'owner_turn_settle';
+        await Promise.race([completed, deadline]);
+        // observe the exact terminal native selection without starting another turn
+        stockBootstrapStage = 'owner_thread_read';
+        const read = await Promise.race([request('thread/read', { threadId: snapshot.id, includeTurns: true }), deadline]);
+        const current = exactReadThread(read, snapshot.id, context.cwd);
+        // nothing can extend the verified terminal receipt while host proof is pending
+        evidence.frozen = true;
+        stockBootstrapStage = 'owner_receipt_verify';
+        let receiptStage = 'unknown';
+        const receipt = verifyStockOmxActivation(snapshot.id, turn.id, restored, hooks, evidence.notices, stage => { receiptStage = stage; });
+        // preserve each independent receipt refusal as one fixed launch stage
+        if (stockActivationViolation) {
+          stockBootstrapStage = `owner_receipt_violation_${stockActivationViolationStage ?? 'unknown'}`;
+          throw new Error('Stock OMX native owner could not be proved');
+        }
+        if (current === undefined) {
+          stockBootstrapStage = 'owner_receipt_thread_read';
+          throw new Error('Stock OMX native owner could not be proved');
+        }
+        if (current.status !== 'idle') {
+          stockBootstrapStage = 'owner_receipt_thread_status';
+          throw new Error('Stock OMX native owner could not be proved');
+        }
+        if (receipt === undefined) {
+          stockBootstrapStage = `owner_receipt_${receiptStage}`;
+          throw new Error('Stock OMX native owner could not be proved');
+        }
+        stockBootstrapStage = 'owner_prove';
+        if (!await Promise.race([activation.prove(receipt, request), deadline]) || stockActivationViolation) throw new Error('Stock OMX native owner could not be proved');
+        stockOwnerReady = true;
+        // retain the exact selection epoch while the fixture independently proves the committed owner
+        if (options.qualifyStockOmxSandboxProbe !== undefined) {
+          const selectedEpoch = selectionEpoch;
+          stockSandboxProbe = createStockOmxSandboxProbe(snapshot.id, context.cwd, request,
+            () => stockOwnerReady && !ownerClosed && !exited && !selecting && threadId === snapshot.id && selectionEpoch === selectedEpoch && idle(),
+            nativeContext.sandbox === 'danger-full-access' ? 'danger-full-access' : undefined);
+        }
+        // device authentication starts asynchronously so the proved owner can be published live first
+        if (options.qualifyStockOmxDeviceLogin !== undefined) {
+          const login = createStockOmxDeviceLogin(snapshot.id, request);
+          stockDeviceLogin = login;
+          stockAccountAuthenticated = false;
+          void login.whenAuthenticated().then(() => {
+            // the exact same holder's readback opens turns before success is externally published
+            if (stockDeviceLogin === login && !ownerClosed && !exited) stockAccountAuthenticated = true;
+          }).catch(() => undefined);
+          void Promise.resolve().then(() => options.qualifyStockOmxDeviceLogin!(login.driver)).then(() => {
+            // returning without native readback cannot open ordinary turn admission
+            if (!login.authenticated()) throw new StockOmxDeviceLoginError('qualification-incomplete');
+            // retire only the still-current completed injection controller
+            if (stockDeviceLogin === login && stockAccountAuthenticated) stockDeviceLogin = undefined;
+          }).catch(error => {
+            const category = error instanceof StockOmxDeviceLoginError ? error.category : 'qualification-incomplete';
+            login.fail(category);
+            // disposable diagnostics retain only the fixed refusal category
+            console.warn(`[native stock OMX login] ${category}`);
+          });
+        }
+        stockBootstrapStage = 'owner_complete';
+        return current;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        stockActivation = undefined;
+        emit({ type: 'status', key: 'omx-initialization' });
+      }
+    };
+
     // start or resume one exact thread and validate pending input reconciliation
     const selectThread = async (resume?: string): Promise<boolean> => {
       const resumed = resume !== undefined;
+      // every selection attempt invalidates reads begun against the prior frontier
+      selectionEpoch += 1;
+      backgroundTerminalStops.clear();
       selecting = true;
       selectingThreadId = resume;
       // isolate replay checks to this exact resume operation
@@ -774,6 +2356,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           ? await rpc.request('thread/start', {
             cwd: context.cwd,
             ...(context.model?.model === undefined ? {} : { model: context.model.model }),
+            ...(options.stockOmxActivation === undefined ? {} : { allowProviderModelFallback: false }),
             ...(nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
             ...(nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
           })
@@ -784,9 +2367,15 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             ...(context.attached !== undefined || nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
             ...(context.attached !== undefined || nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
           });
-        const snapshot = threadSnapshot(result);
+        let snapshot = threadSnapshot(result);
         // never accept a start or resume response without the requested identity
         if (snapshot === undefined || resume !== undefined && snapshot.id !== resume) throw new Error('Codex app-server thread response is invalid');
+        // bind subsequent pre-owner refreshes to the exact native selection response
+        selectingThreadId = snapshot.id;
+        // stock selection never accepts a provider fallback or an unproved resumed model
+        if (options.stockOmxActivation !== undefined && context.model?.model !== undefined && snapshot.model !== context.model.model) throw new Error('Stock OMX selected model changed');
+        // a real stock owner must settle its visible startup before ordinary history or questions
+        if (options.stockOmxActivation !== undefined && context.attached === undefined) snapshot = await activateStockOwner(snapshot, resumed);
         // complete every replay authority check before state becomes visible
         await Promise.all(replayChecks);
         // every resume must reconcile waiting state with exactly one replayed request
@@ -815,6 +2404,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           else if (!waiting && recovery !== undefined && recovery !== 'none') throw new Error('Codex app-server native answer resume conflicted');
         }
         observeThread(snapshot);
+        // a genuine stock resume may report effective settings without attributing them to an invented turn
+        if (resumed) {
+          const mode = nativeCodexResumedCollaboration(result, snapshot.id);
+          if (mode !== undefined) emit({ type: 'collaboration-mode', current: mode });
+          else emit({ type: 'collaboration-mode-cleared' });
+        }
         // publish accepted replays only after authority, status, history, and thread agree
         if (resumed) {
           // restore each reconciled aggregate after its conversation history
@@ -831,11 +2426,13 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
 
     // revalidate effective native input and OMX identity on this exact fresh process
     const validateRuntime = async (): Promise<void> => {
+      stockBootstrapStage = 'validate_features';
       const features = await rpc.request('experimentalFeature/list', {});
       // configuration drift that disabled native input blocks this child
       if (!nativeQuestionFeatureEnabled(features, featureNames)) throw new Error('Codex native questions are not enabled');
       // Codex requires no OMX plugin identity
       if (nativeContext?.kind !== 'omx') return;
+      stockBootstrapStage = 'validate_runtime';
       const [hooks, skills] = await Promise.all([
         rpc.request('hooks/list', { cwds: [context.cwd] }),
         rpc.request('skills/list', { cwds: [context.cwd], forceReload: true })
@@ -850,9 +2447,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (nativeContext === undefined) throw new Error('Codex app-server context is unavailable');
       // only a fresh connection performs initialization
       if (context.attached === undefined) {
+        stockBootstrapStage = 'initialize';
         const initialized = await rpc.request('initialize', { clientInfo: { name: 'remote-agent-console', title: 'Remote Agent Console', version: '1.0.0' }, capabilities: { experimentalApi: true, requestAttestation: false } });
         // accept only one object response before sending the initialization notification
         if (!isObject(initialized)) throw new Error('Codex app-server initialization is invalid');
+        // host platform is observed from the actual native initialization, not the RAC container
+        runtimePlatform = typeof initialized.platformOs === 'string' && safeToken.test(initialized.platformOs) ? initialized.platformOs : undefined;
         const observedVersion = initializedVersion(initialized);
         // conflicting admission and live metadata cannot establish one runtime identity
         if (observedVersion !== undefined && nativeContext.runtimeVersion !== undefined && observedVersion !== nativeContext.runtimeVersion) throw new Error('Codex app-server runtime version changed');
@@ -860,17 +2460,91 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         // a new managed child requires both launch nonce and observed runtime metadata
         if (nativeContext.nonce === undefined || nativeContext.nonce === '' || runtimeVersion === undefined) throw new Error('Codex app-server launch report metadata is unavailable');
         rpc.notify('initialized');
-        // verify the fully spawned runtime before any thread can be started or resumed
-        if (options.verifyNativeRuntime !== undefined && !await options.verifyNativeRuntime(initialized, (method, params) => rpc.request(method, params))) throw new Error('Codex app-server runtime verification failed');
+        // verify mandatory admission and independently adopt this exact child's optional overlay
+        if (options.verifyNativeRuntime !== undefined) {
+          stockBootstrapStage = 'runtime_verify';
+          const runtimeVerification = await options.verifyNativeRuntime(initialized, (method, params) => rpc.request(method, params));
+          stockBootstrapStage = runtimeVerification === false ? 'runtime_result_false'
+            : runtimeVerification === true ? 'runtime_result_true'
+              : isObject(runtimeVerification) && runtimeVerification.admitted === true ? 'runtime_result_admitted' : 'runtime_result_malformed';
+          const verified = verifiedSchema(runtimeVerification);
+          // mandatory verification remains fail-closed regardless of optional rows
+          if (verified === undefined) throw new Error('Codex app-server runtime verification failed');
+          schema = verified;
+        }
         await validateRuntime();
       } else if (nativeContext.resume === undefined) {
         // reattach requires an exact stored thread
         throw new Error('Codex app-server reattach lacks an exact thread');
       }
+      // revalidate the same retained owner before processing buffered operator requests
+      if (context.attached !== undefined && options.stockOmxActivation !== undefined) {
+        stockBootstrapStage = 'reattach_owner';
+        if (nativeContext.resume === undefined || stockActivationViolation || !await options.stockOmxActivation.reattach(nativeContext.resume)) throw new Error('Stock OMX reattach owner is unavailable');
+        stockOwnerReady = true;
+        for (const envelope of stockReplay.splice(0)) {
+          // preserve request/resolution ordering on the originating connection
+          if (envelope.kind === 'notification') notification(envelope);
+          else serverRequest(envelope);
+        }
+      }
+      // exact selection and pending-request reconciliation precede every optional reattach probe
+      stockBootstrapStage = 'select_thread';
       await selectThread(nativeContext.resume);
+      if (context.attached !== undefined && options.verifyReattachedCapabilities !== undefined) {
+        try {
+          // reattach negotiates optional rows only after this holder restored its answer authority
+          schema = resolvedSchema(await options.verifyReattachedCapabilities(nativeContext.runtimeVersion, (method, params) => rpc.request(method, params)));
+        } catch {
+          // optional reattach discovery failure keeps the admitted holder usable with all rows false
+          schema = resolvedSchema(undefined);
+        }
+      }
+      // only the explicitly injected retained-owner fixture receives the one-shot cancellation driver
+      if (options.qualifyStockOmxWorkflowCancel !== undefined && threadId !== undefined) {
+        const qualification = options.qualifyStockOmxWorkflowCancel;
+        const selectedThread = threadId;
+        const selectedEpoch = selectionEpoch;
+        const sequenceFloor = turnNotificationSequence;
+        const settledFloor = lastSettledTurnId;
+        const controller = createStockOmxWorkflowCancel(selectedThread, context.cwd, qualification.executable,
+          (method, params) => rpc.request(method, params),
+          () => stockOwnerReady && stockAccountAuthenticated && !ownerClosed && !exited && threadId === selectedThread
+            && selectionEpoch === selectedEpoch && turnNotificationSequence === sequenceFloor && lastSettledTurnId === settledFloor
+            && !recoveryUnknownShown && selectedSettingsAttempt === undefined && idle(),
+          qualification.verifyOwner);
+        stockWorkflowCancel = controller;
+        void Promise.resolve().then(() => qualification.qualify(controller.driver)).then(() => {
+          // only the callback's completed state proof plus an exact native success opens ordinary use
+          if (!controller.passed() || ownerClosed || exited || threadId !== selectedThread || selectionEpoch !== selectedEpoch
+              || turnNotificationSequence !== sequenceFloor || lastSettledTurnId !== settledFloor || !idle()) {
+            controller.fail('qualification-incomplete');
+            return;
+          }
+          stockWorkflowCancelApproved = true;
+        }).catch(() => {
+          controller.fail('qualification-incomplete');
+          console.warn('[native stock OMX workflow cancel] qualification-incomplete');
+        });
+      }
+      // the no-model probe needs no optional catalog discovery or operator controls
+      if (stockSandboxProbe === undefined) beginNativeContractDiscovery();
       // report only after the new child established its exact native thread
       if (context.attached === undefined) emit({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: runtimeVersion!, nonce: nativeContext.nonce! } });
+      // the injected fixture waits for an independent machine checkpoint before using its driver
+      if (stockSandboxProbe !== undefined) {
+        const probe = stockSandboxProbe;
+        void Promise.resolve().then(() => options.qualifyStockOmxSandboxProbe!(probe.driver)).then(() => {
+          if (!probe.finished()) probe.fail('qualification-incomplete');
+        }).catch(() => {
+          probe.fail('qualification-incomplete');
+          console.warn('[native stock OMX sandbox probe] qualification-incomplete');
+        });
+      }
     })().catch(error => {
+      // disposable qualification records only a fixed stock stage, never native payloads or errors
+      if (stockActivationViolationStage === 'pre_owner_notice_other' && stockActivationViolationMethod !== undefined) console.warn(`[native stock OMX notice] ${stockActivationViolationMethod}`);
+      if (options.stockOmxActivation !== undefined && nativeContext?.kind === 'omx') console.warn(`[native stock OMX launch] ${stockActivationViolationStage ?? `bootstrap_${stockBootstrapStage}`}`);
       // bootstrap failure detaches and reports the unusable process connection
       if (!ownerClosed) {
         rpc.close();
@@ -885,7 +2559,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     const ready = async (): Promise<boolean> => {
       try {
         await bootstrap;
-        return !ownerClosed && !exited && threadId !== undefined;
+        // a diagnostic holder never grants ordinary operator turn or control admission
+        return options.qualifyStockOmxSandboxProbe === undefined && stockWorkflowCancelApproved && stockOwnerReady && !ownerClosed && !exited && threadId !== undefined;
       } catch {
         // hide protocol details from ordinary operations
         return false;
@@ -893,7 +2568,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // require a fully idle selected thread for between-turn operations
-    const idle = (): boolean => working === false && !starting && !cancelling && !selecting && dialogs.size === 0 && activeTurnId === undefined;
+    const idle = (): boolean => working === false && !starting && !cancelling && !selecting && compactWaiter === undefined && nameWaiter === undefined && dialogs.size === 0 && activeTurnId === undefined;
 
     // list all bounded native model pages from the proved schema
     const models = async (): Promise<ModelInfo[]> => {
@@ -923,72 +2598,132 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       return [];
     };
 
-    // list enabled typed skills and service-tier slash commands only when proved
+    // list enabled typed skills only when their exact native catalog is proved
     const commands = async (): Promise<PromptCommand[]> => {
       // no schema proof means no advertised prompt commands
       if (!schema.skillsList || !await ready()) return [];
-      const [skillsValue, modelsValue] = await Promise.all([
-        rpc.request('skills/list', { cwds: [context.cwd], forceReload: false }),
-        schema.modelList ? rpc.request('model/list', { limit: 100 }) : Promise.resolve(undefined)
-      ]);
-      const commands = new Map<string, PromptCommand>();
-      const skills = isObject(skillsValue) && Array.isArray(skillsValue.data) ? skillsValue.data : [];
-      // collect enabled skills from the exact current cwd entry
-      for (const rawEntry of skills) {
-        const entry = isObject(rawEntry) ? rawEntry : undefined;
-        // ignore unrelated or malformed workspace entries
-        if (entry === undefined || entry.cwd !== context.cwd || !Array.isArray(entry.skills)) continue;
-        // retain bounded enabled skill commands
-        for (const rawSkill of entry.skills) {
-          const skill = isObject(rawSkill) ? rawSkill : undefined;
-          // a disabled or unsafe skill is not offered as a command
-          if (skill?.enabled !== true || typeof skill.name !== 'string' || !safeToken.test(skill.name)) continue;
-          commands.set(`$${skill.name}`, { name: `$${skill.name}`, ...(typeof skill.description === 'string' && skill.description.trim() !== '' ? { description: oneLine(skill.description) } : {}) });
+      const skills = catalogSkills(await rpc.request('skills/list', { cwds: [context.cwd], forceReload: false }), context.cwd);
+      // malformed optional catalog data disables only contextual skills
+      if (skills === undefined) return [];
+      return skills.map(skill => ({ name: `$${skill.name}`, ...(skill.description === undefined ? {} : { description: skill.description }) })).sort((left, right) => left.name.localeCompare(right.name));
+    };
+
+    // start one native turn without promoting its pending model before observation
+    const startTurn = async (input: Json[], requestedClientId: string = randomUUID()): Promise<'started' | 'busy' | 'refused'> => {
+      // refuse delivery without one idle selected thread
+      if (!stockAccountAuthenticated || !await ready() || !idle() || selectedSettingsAttempt !== undefined || threadId === undefined || requestedClientId.length === 0 || requestedClientId.length > 512 || /[\u0000-\u001f\u007f]/u.test(requestedClientId)) return working === true || starting || selectedSettingsAttempt !== undefined ? 'busy' : 'refused';
+      starting = true;
+      const selectedThreadId = threadId;
+      const attachedSetting = schema.turnStartModel ? pendingModel : undefined;
+      const attachedTier = schema.turnStartServiceTier ? pendingServiceTier : undefined;
+      const attachedSummary = schema.stockConfigSummaryStage ? pendingReasoningSummary : undefined;
+      const attachedMode = schema.turnStartCollaborationMode ? pendingCollaborationMode : undefined;
+      const collaborationObservationFloor = collaborationSettingsSequence;
+      const collaborationTurnNotificationFloor = turnNotificationSequence;
+      try {
+        const result = await rpc.request('turn/start', {
+          threadId: selectedThreadId,
+          input,
+          clientUserMessageId: requestedClientId,
+          ...(attachedSetting === undefined ? {} : { model: attachedSetting.model, ...(attachedSetting.effort === undefined ? {} : { effort: attachedSetting.effort }) }),
+          ...(attachedTier === undefined ? {} : { serviceTier: attachedTier }),
+          ...(attachedSummary === undefined ? {} : { summary: attachedSummary }),
+          ...(attachedMode === undefined ? {} : { collaborationMode: attachedMode.value })
+        });
+        const turn = isObject(result) && isObject(result.turn) ? result.turn : undefined;
+        // require the exact native turn start response
+        if (typeof turn?.id !== 'string') {
+          // a refused turn must not silently retain the attempted preference
+          if (attachedSummary !== undefined && pendingReasoningSummary === attachedSummary) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
+          // a refused start also clears the exact attached tier transition
+          if (pendingServiceTier === attachedTier && attachedTier !== undefined) {
+            pendingServiceTier = undefined;
+            emit({ type: 'service-tier-pending' });
+          }
+          // a refused start consumes only the exact attached next-turn mode
+          if (pendingCollaborationMode === attachedMode && attachedMode !== undefined) {
+            pendingCollaborationMode = undefined;
+            emit({ type: 'collaboration-mode-pending' });
+          }
+          return 'refused';
         }
-      }
-      const nativeModels = isObject(modelsValue) && Array.isArray(modelsValue.data) ? modelsValue.data : [];
-      // collect bounded native service-tier commands
-      for (const rawModel of nativeModels) {
-        const model = isObject(rawModel) ? rawModel : undefined;
-        // ignore models without an explicit tier catalog
-        if (!Array.isArray(model?.serviceTiers)) continue;
-        // retain one safe slash command per tier
-        for (const rawTier of model.serviceTiers) {
-          const tier = isObject(rawTier) ? rawTier : undefined;
-          const name = typeof tier?.name === 'string' ? `/${tier.name.trim().toLowerCase()}` : '';
-          // ignore unsafe or duplicate dynamic command names
-          if (tier === undefined || !/^\/[a-z0-9][a-z0-9-]{0,127}$/u.test(name)) continue;
-          commands.set(name, { name, ...(typeof tier.description === 'string' && tier.description.trim() !== '' ? { description: oneLine(tier.description) } : {}) });
+        const previousCorrelation = managedStartCorrelations.get(turn.id);
+        // conflicting response correlation makes this process unusable
+        if (previousCorrelation !== undefined && previousCorrelation !== requestedClientId) {
+          rpc.close();
+          processFailed();
+          return 'refused';
         }
+        managedStartCorrelations.set(turn.id, requestedClientId);
+        publishLifecycleStart(turn.id);
+        turnStarted(turn.id);
+        // acceptance consumes the next-turn preference without fabricating observed settings
+        if (attachedSummary !== undefined && pendingReasoningSummary === attachedSummary) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
+        // next-turn mode selection is consumed by this accepted turn even if read-back fails
+        if (pendingCollaborationMode === attachedMode && attachedMode !== undefined) {
+          pendingCollaborationMode = undefined;
+          emit({ type: 'collaboration-mode-pending' });
+        }
+        // promote collaboration state only after a contract-specific native observation
+        if (attachedMode !== undefined) {
+          // stock Codex proves current mode only through its exact thread-settings event
+          if (collaborationCatalog?.collaborationMode === 'experimental') {
+            // terminal-before-response races cannot be relabeled by a delayed settings event
+            if (!settledTurns.has(turn.id) && activeTurnId === turn.id
+                && (turnNotificationSequence === collaborationTurnNotificationFloor || latestNotifiedTurnId === turn.id)) {
+              pendingCollaborationObservation = { conversationId: selectedThreadId, turnId: turn.id, mode: attachedMode.mode, selectionEpoch, afterSequence: collaborationObservationFloor };
+              publishCollaborationObservation();
+            }
+          } else {
+            try {
+              const readbackValue = await rpc.request('collaborationMode/list', { threadId: selectedThreadId, turnId: turn.id });
+              const readback = nativeCodexCollaborationReadback(readbackValue, selectedThreadId, turn.id);
+              // mismatched or unavailable settings never become effective local state
+              if (readback?.status === 'available' && readback.mode === attachedMode.mode && threadId === selectedThreadId) emit({ type: 'collaboration-mode', current: readback });
+            } catch {
+              // read-back failure does not relabel an already accepted native turn
+            }
+          }
+        }
+        return 'started';
+      } catch {
+        // a failed delivery retires only the exact attempted summary setting
+        if (attachedSummary !== undefined && pendingReasoningSummary === attachedSummary) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
+        // a failed write also clears the exact attached tier transition
+        if (pendingServiceTier === attachedTier && attachedTier !== undefined) {
+          pendingServiceTier = undefined;
+          emit({ type: 'service-tier-pending' });
+        }
+        // a failed write also retires the exact attempted next-turn mode
+        if (pendingCollaborationMode === attachedMode && attachedMode !== undefined) {
+          pendingCollaborationMode = undefined;
+          emit({ type: 'collaboration-mode-pending' });
+        }
+        return 'refused';
+      } finally {
+        starting = false;
       }
-      return [...commands.values()].slice(0, maxCommands).sort((left, right) => left.name.localeCompare(right.name));
     };
 
     return {
+      // prove readiness only for the exact conversation on an existing holder
+      async reconcileNative(conversationId) {
+        return context.attached !== undefined && await ready() && threadId === conversationId;
+      },
       // deliver one text prompt as a new native turn
-      async deliver(prompt) {
-        // refuse delivery without one idle selected thread
-        if (!await ready() || !idle() || threadId === undefined) return working === true || starting ? 'busy' : 'refused';
-        starting = true;
-        try {
-          const result = await rpc.request('turn/start', { threadId, input: [{ type: 'text', text: prompt, text_elements: [] }], clientUserMessageId: randomUUID(), ...(currentModel?.effort === undefined ? {} : { effort: currentModel.effort }) });
-          const turn = isObject(result) && isObject(result.turn) ? result.turn : undefined;
-          // require the exact native turn start response
-          if (typeof turn?.id !== 'string') return 'refused';
-          turnStarted(turn.id);
-          return 'started';
-        } catch {
-          // native refusal starts no turn
-          return 'refused';
-        } finally {
-          starting = false;
-        }
+      async deliver(prompt, correlation) {
+        return await startTurn([{ type: 'text', text: prompt, text_elements: [] }], correlation?.clientUserMessageId);
       },
       // start a fresh thread only between turns
       async newConversation() {
         // thread creation cannot race active work
-        if (!await ready() || !idle()) return false;
-        try { return await selectThread(); } catch {
+        if (options.stockOmxActivation !== undefined || !await ready() || !idle()) return false;
+        try {
+          const selected = await selectThread();
+          // refresh optional contracts only after exact selection succeeds
+          if (selected) beginNativeContractDiscovery();
+          return selected;
+        } catch {
           // a rejected start keeps the current thread
           return false;
         }
@@ -996,62 +2731,656 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // resume one exact stored thread only between turns
       async switchConversation(reference) {
         // thread switching cannot race active work
-        if (!await ready() || !idle()) return false;
-        try { return await selectThread(reference); } catch {
+        if (options.stockOmxActivation !== undefined || !await ready() || !idle()) return false;
+        try {
+          const selected = await selectThread(reference);
+          // refresh optional contracts only after exact selection succeeds
+          if (selected) beginNativeContractDiscovery();
+          return selected;
+        } catch {
           // a failed resume leaves native subscription state uncertain
           rpc.close();
           processFailed();
           return false;
         }
       },
+      // fork through the latest exact settled boundary and select its new thread
+      async stockOmxForkBoundary() {
+        // the source client only reports a boundary, never creates or selects the child
+        if (options.stockOmxActivation === undefined || !schema.threadFork || !await ready() || !idle() || threadId === undefined || lastSettledTurnId === undefined) return undefined;
+        return { sourceThreadId: threadId, lastTurnId: lastSettledTurnId };
+      },
+      async forkConversation() {
+        const sourceThreadId = threadId;
+        const boundary = lastSettledTurnId;
+        // an empty or active thread has no proved eligible fork boundary
+        if (options.stockOmxActivation !== undefined || !schema.threadFork || !await ready() || !idle() || sourceThreadId === undefined || boundary === undefined) return false;
+        starting = true;
+        try {
+          const result = await rpc.request('thread/fork', { threadId: sourceThreadId, lastTurnId: boundary });
+          const fork = threadSnapshot(result);
+          // require a distinct idle fork containing the exact requested terminal boundary
+          if (fork === undefined || fork.id === sourceThreadId || fork.status === 'active' || latestSettledTurn(fork.turns) !== boundary) return false;
+          starting = false;
+          const selected = await selectThread(fork.id);
+          // an altered resume boundary makes the selected fork ambiguous
+          if (!selected || lastSettledTurnId !== boundary) {
+            rpc.close();
+            processFailed();
+            return false;
+          }
+          beginNativeContractDiscovery();
+          return true;
+        } catch {
+          // native refusal keeps the original selected thread
+          return false;
+        } finally {
+          starting = false;
+        }
+      },
       // set the current native thread name only when the proved method exists
       async renameConversation(name) {
         // missing proof or active work refuses rename
-        if (!schema.threadSetName || !await ready() || !idle() || threadId === undefined) return false;
+        if (!schema.threadSetName || name.length > 64 * 1024 || !await ready() || !idle() || threadId === undefined) return false;
+        const observed = new Promise<boolean>(resolve => { nameWaiter = { name, resolve }; });
         try {
           await rpc.request('thread/name/set', { threadId, name });
-          currentName = name;
-          emit({ type: 'conversation', id: threadId, name });
-          return true;
+          return await observed;
         } catch {
-          // preserve the prior observed name
+          // preserve the prior observed name and retire this exact wait
+          if (nameWaiter?.name === name) {
+            const waiter = nameWaiter;
+            nameWaiter = undefined;
+            waiter.resolve(false);
+          }
           return false;
         }
       },
       // request native compaction without pretending custom instructions were accepted
       async compact(request) {
         // missing proof or active work refuses compaction
-        if (!schema.threadCompactStart || !await ready() || !idle() || threadId === undefined) return 'Native compaction is unavailable.';
+        if (!stockAccountAuthenticated || !schema.threadCompactStart || !await ready() || !idle() || threadId === undefined) return 'Native compaction is unavailable.';
         // native compaction accepts no custom summary contract
         if (request.instructions?.trim() || request.state !== undefined) return 'Codex cannot apply custom compaction instructions through this protocol.';
+        const settled = new Promise<boolean>(resolve => { compactWaiter = { itemSettled: false, turnSettled: false, failed: false, resolve }; });
         try {
           await rpc.request('thread/compact/start', { threadId });
-          return undefined;
+          return await settled ? undefined : 'Codex did not complete conversation compaction.';
         } catch {
+          // retire only the operation whose acknowledgement was refused
+          const waiter = compactWaiter;
+          compactWaiter = undefined;
+          waiter?.resolve(false);
           // report native compaction refusal truthfully
           return 'Codex did not compact the conversation.';
         }
       },
       models,
-      // update future turns only through the proved native settings method
+      // stage a stable model override for the next exact turn
       async setModel(setting: ModelSetting) {
         // missing proof or active work refuses model changes
-        if (!schema.threadSettingsUpdate || !await ready() || !idle() || threadId === undefined) return false;
+        if (!schema.turnStartModel || !await ready() || !idle() || threadId === undefined || !safeToken.test(setting.model) || setting.effort !== undefined && !safeToken.test(setting.effort)) return false;
+        const priorTarget = pendingModel?.model ?? currentModel?.model;
+        // a tier selected for another model cannot cross the model transition
+        if (pendingServiceTier !== undefined && priorTarget !== setting.model) {
+          pendingServiceTier = undefined;
+          emit({ type: 'service-tier-pending' });
+        }
+        pendingModel = { model: setting.model, ...(setting.effort === undefined ? {} : { effort: setting.effort }) };
+        // keep an already staged mode aligned because native mode settings override top-level model fields
+        if (pendingCollaborationMode !== undefined) {
+          const preset = collaborationCatalog?.presets.find(candidate => candidate.name === pendingCollaborationMode?.name);
+          const value = preset === undefined ? undefined : nativeCodexCollaborationSelection(preset, setting.model, setting.effort);
+          // catalog drift retires the mode instead of sending conflicting settings
+          if (value === undefined || preset?.mode === undefined) {
+            pendingCollaborationMode = undefined;
+            emit({ type: 'collaboration-mode-pending' });
+          } else pendingCollaborationMode = { name: preset.name, mode: preset.mode, value };
+        }
+        emit({ type: 'model-pending', pending: pendingModel });
+        return true;
+      },
+      // stage one exact catalog tier for the next native turn
+      async setServiceTier(tier) {
+        // tier selection needs both stable turn input and the exact current model catalog
+        if (!schema.turnStartServiceTier || !schema.modelList || !safeToken.test(tier) || !await ready() || !idle() || currentModel === undefined) return false;
+        const targetModel = pendingModel?.model ?? currentModel.model;
+        const catalog = await models();
+        // a concurrent turn or changed model invalidates the catalog selection
+        if (!idle() || (pendingModel?.model ?? currentModel?.model) !== targetModel) return false;
+        const selected = catalog.find(model => model.id === targetModel)?.serviceTiers?.find(candidate => candidate.id === tier);
+        // unknown dynamic names never fall back to prompt text
+        if (selected === undefined) return false;
+        pendingServiceTier = selected.id;
+        emit({ type: 'service-tier-pending', pending: selected.id });
+        return true;
+      },
+      // a fixed presentation preference is staged without changing the shared native profile
+      async setReasoningSummary(value) {
+        if (!schema.stockConfigSummaryStage || !['auto', 'concise', 'detailed', 'none'].includes(value) || !await ready() || !idle() || threadId === undefined || selecting) return false;
+        // prefer the actual stock selected-thread settings write when available
+        if (schema.stockThreadSettingsUpdate) {
+          const selectedThreadId = threadId;
+          const outcome = await updateSelectedSettings({ summary: value }, event => {
+            const params = isObject(event) ? event : undefined;
+            return params?.threadId === selectedThreadId && isObject(params.threadSettings) && params.threadSettings.summary === value;
+          });
+          if (outcome.status === 'denied' || outcome.status === 'unverified') return false;
+          if (outcome.status === 'updated') {
+            // a later native event may report another summary rather than the requested effect
+            const latest = isObject(latestCollaborationSettings?.value) && isObject(latestCollaborationSettings.value.threadSettings) ? latestCollaborationSettings.value.threadSettings : undefined;
+            if (latest !== undefined && Object.hasOwn(latest, 'summary') && latest.summary !== value) return false;
+            if (pendingReasoningSummary !== undefined) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
+            return true;
+          }
+        }
+        pendingReasoningSummary = value;
+        emit({ type: 'reasoning-summary-pending', pending: value });
+        return true;
+      },
+      // expose only the capability state proved for this exact process
+      capabilities() { return capabilitySnapshot(schema); },
+      // list collaboration presets only from one validated native response
+      async collaborationModes(): Promise<NativeCollaborationCatalog | undefined> {
+        // catalog reads wait for exact-child admission
+        if (!await ready()) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
         try {
-          await rpc.request('thread/settings/update', { threadId, model: setting.model, ...(setting.effort === undefined ? {} : { effort: setting.effort }) });
-          currentModel = setting;
-          emit({ type: 'model', current: setting });
-          return true;
+          const catalog = nativeCodexCollaborationCatalog(await rpc.request('collaborationMode/list', {}));
+          // a concurrent thread transition invalidates the catalog for this connection frontier
+          if (catalog === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          collaborationCatalog = catalog;
+          publishContractCapabilities({ collaborationModeList: true, turnStartCollaborationMode: catalog.collaborationMode === 'stable' || catalog.collaborationMode === 'experimental', threadRecap: catalog.recap === 'stable' });
+          return catalog;
         } catch {
-          // preserve the prior observed model
+          // unsupported or refused discovery exposes no inferred catalog
+          return undefined;
+        }
+      },
+      // stage one exact preset for the next accepted native turn
+      async setCollaborationMode(name): Promise<boolean> {
+        // selection requires response-proved stock or stable support and an idle exact thread
+        if (!schema.turnStartCollaborationMode || !safeToken.test(name) || !await ready() || !idle() || threadId === undefined
+            || collaborationCatalog?.collaborationMode !== 'stable' && collaborationCatalog?.collaborationMode !== 'experimental') return false;
+        const matches = collaborationCatalog.presets.filter(preset => preset.name === name);
+        // duplicate or absent names never fall back to an arbitrary preset
+        if (matches.length !== 1) return false;
+        const selected = matches[0]!;
+        const value = nativeCodexCollaborationSelection(selected, pendingModel?.model ?? currentModel?.model, pendingModel?.effort ?? currentModel?.effort);
+        // presets without faithful stable turn-start semantics are explicitly refused
+        if (value === undefined || selected.mode === undefined) return false;
+        // stock settings/update changes only the selected thread's subsequent-turn preset
+        if (schema.stockThreadSettingsUpdate && collaborationCatalog.collaborationMode === 'experimental') {
+          const selectedThreadId = threadId;
+          const epoch = selectionEpoch;
+          const outcome = await updateSelectedSettings({ collaborationMode: value }, event => {
+            const observed = nativeCodexCollaborationObservation(event, selectedThreadId);
+            const settings = isObject(event) && isObject(event.threadSettings) && isObject(event.threadSettings.collaborationMode) && isObject(event.threadSettings.collaborationMode.settings) ? event.threadSettings.collaborationMode.settings : undefined;
+            const requested = isObject(value) && isObject(value.settings) ? value.settings : undefined;
+            // match the requested native mode and model; built-in instructions are expanded by stock Codex
+            return observed?.mode === selected.mode && settings !== undefined && requested !== undefined && settings.model === requested.model
+              && (requested.reasoning_effort === undefined || settings.reasoning_effort === requested.reasoning_effort);
+          });
+          // preserve a prior valid observation on native denial; only an ambiguous effect retires it
+          if (outcome.status === 'denied') return false;
+          if (outcome.status === 'unverified') {
+            if (selectedThreadId === threadId && epoch === selectionEpoch) emit({ type: 'collaboration-mode-cleared' });
+            return false;
+          }
+          if (outcome.status === 'updated') {
+            const observed = nativeCodexCollaborationObservation(outcome.event, selectedThreadId);
+            if (observed === undefined) return false;
+            // a later complete conflicting settings event must not be overwritten by older proof
+            const latest = nativeCodexCollaborationObservation(latestCollaborationSettings?.value, selectedThreadId);
+            if (latest !== undefined && latest.mode !== observed.mode) { emit({ type: 'collaboration-mode', current: latest }); return false; }
+            pendingCollaborationMode = undefined;
+            emit({ type: 'collaboration-mode-pending' });
+            emit({ type: 'collaboration-mode', current: observed });
+            return true;
+          }
+        }
+        pendingCollaborationMode = { name: selected.name, mode: selected.mode, value };
+        emit({ type: 'collaboration-mode-pending', pending: selected.name });
+        return true;
+      },
+      // read the already-loaded configuration identity for the selected thread
+      async configurationFingerprint(): Promise<NativeConfigurationFingerprint | undefined> {
+        // fingerprint reads require one stable selection frontier
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const fingerprint = nativeCodexConfigurationFingerprint(await rpc.request('thread/configuration/fingerprint', { threadId: selectedThreadId }), selectedThreadId);
+          // stale or malformed responses never establish configuration identity
+          if (fingerprint === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadConfigurationFingerprintRead: true });
+          return fingerprint;
+        } catch {
+          // read refusal changes no local configuration claim
+          return undefined;
+        }
+      },
+      // generate a recap only through explicitly advertised stable authority
+      async recap(): Promise<NativeThreadRecap | undefined> {
+        const selectedThreadId = threadId;
+        const expectedTurnId = lastSettledTurnId;
+        // recap cannot probe support, race active work, or summarize an unsettled frontier
+        if (!schema.threadRecap || !await ready() || !idle() || selectedThreadId === undefined || expectedTurnId === undefined) return undefined;
+        const epoch = selectionEpoch;
+        try {
+          const recap = nativeCodexThreadRecap(await rpc.request('thread/recap', { threadId: selectedThreadId, expectedTurnId }), selectedThreadId, expectedTurnId);
+          // exact source and selection stability are mandatory after model-backed work
+          if (recap === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting || lastSettledTurnId !== expectedTurnId) return undefined;
+          return recap;
+        } catch {
+          // native refusal or cleanup failure exposes no partial summary
+          return undefined;
+        }
+      },
+      // read one exact selected thread's scoped memory state
+      async memoryState(): Promise<NativeThreadMemoryState | undefined> {
+        // scoped reads require a stable selected thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const memory = await selectedMemoryState((method, params) => rpc.request(method, params), selectedThreadId);
+          // stale or malformed memory cannot become operator-visible state
+          if (memory === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: memory.futureGenerationModeSet === 'stable' });
+          return memory;
+        } catch {
+          // read refusal changes no memory capability claim
+          return undefined;
+        }
+      },
+      // compare-and-set future-generation memory use and verify exact read-back
+      async setMemoryMode(expected, mode): Promise<NativeThreadMemoryModeReceipt | undefined> {
+        // the persistent thread setting cannot race a turn or bypass advertised CAS support
+        if (!schema.threadMemoryModeSet || !await ready() || !idle() || threadId === undefined) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const receipt = nativeCodexMemoryModeReceipt(await rpc.request('thread/memoryMode/set', { threadId: selectedThreadId, expectedMode: expected, mode }), selectedThreadId, expected, mode);
+          // a malformed receipt cannot authorize the follow-up read
+          if (receipt === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          const state = nativeCodexMemoryState(await rpc.request('thread/memory/state/read', { threadId: selectedThreadId }), selectedThreadId);
+          // exact resulting mode must be observed on the unchanged selected thread
+          if (state?.futureGenerationMode !== mode || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: state.futureGenerationModeSet === 'stable' });
+          return receipt;
+        } catch {
+          // CAS refusal leaves current memory selection unchanged
+          return undefined;
+        }
+      },
+      // read exact topology metadata without previewing or committing mutations
+      async topology(): Promise<NativeThreadTopology | undefined> {
+        // topology reads require one stable selected thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const topology = nativeCodexTopology(await rpc.request('thread/topology/read', { threadId: selectedThreadId }), selectedThreadId);
+          // a selection race or malformed authority record fails closed
+          if (topology === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadTopologyRead: true });
+          return topology;
+        } catch {
+          // read refusal grants no topology capability
+          return undefined;
+        }
+      },
+      // read editor context only through the native launch-owned provider
+      async ideContext(): Promise<NativeIdeContext | undefined> {
+        // provider reads require one stable selected workspace thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const ide = nativeCodexIdeContext(await rpc.request('thread/ideContext/read', { threadId: selectedThreadId, workspaceRoot: context.cwd }), selectedThreadId, context.cwd);
+          // invalid provider or selection responses never become trusted instructions
+          if (ide === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadIdeContextRead: true });
+          return ide;
+        } catch {
+          // absent providers expose no synthetic editor state
+          return undefined;
+        }
+      },
+      // read current-server shared scope while requiring every mutation grant to remain false
+      async sharedScope(): Promise<NativeSharedScope | undefined> {
+        // shared-scope reads require one stable selected thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const shared = nativeCodexSharedScope(await rpc.request('thread/sharedScope/read', { threadId: selectedThreadId }), selectedThreadId);
+          // stale, malformed, or authority-expanding responses fail closed
+          if (shared === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ threadSharedScopeRead: true });
+          return shared;
+        } catch {
+          // read refusal grants no shared-scope claim
+          return undefined;
+        }
+      },
+      // list exact managed background process incarnations without host process access
+      async backgroundTerminals(): Promise<NativeBackgroundTerminalInventory | undefined> {
+        // inventory reads require one stable selected thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const inventory = await selectedBackgroundTerminals((method, params) => rpc.request(method, params), selectedThreadId);
+          // stale or malformed inventories grant neither read nor preview capability
+          if (inventory === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
+          publishContractCapabilities({ backgroundTerminalList: true, backgroundTerminalStopPreview: inventory.canPreviewStop });
+          return inventory;
+        } catch {
+          // unsupported or shared scope exposes no inferred process inventory
+          return undefined;
+        }
+      },
+      // mint one short-lived stop authority for an exact nonempty affected set
+      async previewBackgroundTerminalStop(request): Promise<NativeBackgroundTerminalStopPreview | undefined> {
+        const terminals = nativeCodexBackgroundTerminalSelection(request.terminals);
+        // previewing requires response-proved sole-controller support and an idle exact thread
+        if (typeof request.all !== 'boolean' || terminals === undefined || !schema.backgroundTerminalStopPreview || !await ready() || !idle() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        const selection = { all: request.all, terminals };
+        try {
+          const preview = nativeCodexBackgroundTerminalStopPreview(await rpc.request('thread/backgroundTerminals/control/preview', { threadId: selectedThreadId, all: selection.all, terminals: selection.terminals }), selectedThreadId, selection);
+          // no token survives selection drift or a malformed affected-set readback
+          if (preview === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting || !idle()) return undefined;
+          backgroundTerminalStops.set(preview.operationId, { conversationId: selectedThreadId, selectionEpoch: epoch, terminals: preview.terminals, expiresAt: Date.now() + preview.expiresInMs });
+          publishContractCapabilities({ backgroundTerminalStopCommit: true });
+          return preview;
+        } catch {
+          // native scope refusal mints no local commit authority
+          return undefined;
+        }
+      },
+      // consume one exact preview through an explicit confirmed operator effect
+      async commitBackgroundTerminalStop(operationId, confirmed): Promise<NativeBackgroundTerminalStopReceipt | undefined> {
+        const preview = backgroundTerminalStops.get(operationId);
+        // confirmation, expiry, and id must all match before awaiting readiness
+        if (confirmed !== true || !schema.backgroundTerminalStopCommit || preview === undefined || preview.expiresAt <= Date.now()) return undefined;
+        // process readiness cannot consume a preview after another caller or selection frontier
+        if (!await ready() || backgroundTerminalStops.get(operationId) !== preview || preview.expiresAt <= Date.now() || !idle() || threadId !== preview.conversationId || selectionEpoch !== preview.selectionEpoch || selecting || ownerClosed || exited) return undefined;
+        // the local token is one-use even if transport delivery or native validation fails
+        backgroundTerminalStops.delete(operationId);
+        // bind every initial and duplicate receipt read to the consumed preview frontier
+        const currentScope = (): boolean => threadId === preview.conversationId && selectionEpoch === preview.selectionEpoch && !selecting && idle() && !ownerClosed && !exited;
+        // duplicate calls use the exact operation id and cannot select a new target
+        const requestReceipt = (): Promise<unknown> => rpc.request('thread/backgroundTerminals/control/commit', { threadId: preview.conversationId, operationId, confirmed: true });
+        try {
+          let receipt = nativeCodexBackgroundTerminalStopReceipt(await requestReceipt(), preview.conversationId, operationId, preview.terminals);
+          // exact affected-set receipts cannot cross a thread selection or active-turn boundary
+          if (receipt === undefined || !currentScope()) return undefined;
+          // terminal receipts already contain the strongest upstream observation available
+          if (receipt.terminal) return receipt;
+          const deadline = Date.now() + backgroundTerminalReceiptPollWindowMs;
+          let immediate = true;
+          // only validated nonterminal receipts authorize bounded idempotent re-reads
+          while (Date.now() < deadline) {
+            // every re-read starts inside the same exact idle selection frontier
+            if (!currentScope()) return undefined;
+            // the first duplicate read is immediate; later reads are paced
+            if (!immediate && !await waitForBackgroundTerminalReceiptPoll(deadline)) break;
+            immediate = false;
+            // scope drift during the wait fails closed before another request
+            if (!currentScope()) return undefined;
+            const reread = await boundedBackgroundTerminalReceiptRead(requestReceipt, deadline);
+            // a response cannot cross a thread selection or active-turn boundary
+            if (!currentScope()) return undefined;
+            // ambiguous transport failure or timeout never triggers another request
+            if (reread === undefined) return receipt;
+            const nextReceipt = nativeCodexBackgroundTerminalStopReceipt(reread.value, preview.conversationId, operationId, preview.terminals);
+            // malformed duplicate receipts cannot justify another protocol request
+            if (nextReceipt === undefined) return receipt;
+            receipt = nextReceipt;
+            // only the native receipt can prove terminal settlement
+            if (receipt.terminal) return receipt;
+          }
+          // the strongest proved incomplete receipt is safe only in the unchanged scope
+          return currentScope() ? receipt : undefined;
+        } catch {
+          // an ambiguous transport failure never triggers an automatic retry
+          return undefined;
+        }
+      },
+      // read one bounded native surface without exposing raw protocol payloads
+      async readNative(kind: NativeReadKind): Promise<NativeReadResult | undefined> {
+        // reads wait for exact-child admission and never run on an exited connection
+        if (!await ready()) return undefined;
+        try {
+          // warnings are connection-local observations, not a historical native query
+          if (kind === 'warnings') return schema.nativeWarningsRead ? { kind, lines: [`Warnings observed for this selected thread on this connection: ${nativeWarningCount + nativeConfigWarningCount}.`, `General warnings: ${nativeWarningCount}; configuration warnings: ${nativeConfigWarningCount}.`, ...(nativeWarnings.length === 0 ? ['No recent displayed general warnings.'] : ['Recent displayed general warnings:', ...nativeWarnings]), 'Configuration warning text, paths, and details are redacted.'] } : undefined;
+          // config diagnostics disclose only layer categories and counts
+          if (kind === 'debug-config') return schema.nativeDebugConfigRead ? await nativeDebugConfig((method, params) => rpc.request(method, params), context.cwd) : undefined;
+          // MCP diagnostics use config metadata so no server is started or contacted
+          if (kind === 'mcp') return schema.nativeMcpRead ? nativeMcpResult(await rpc.request('config/read', { cwd: context.cwd, includeLayers: false }), nativeMcpStatuses) : undefined;
+          // prefer the passive installed catalog, falling back only for an absent method
+          if (kind === 'plugins') {
+            if (!schema.nativePluginsRead || threadId === undefined || selecting) return undefined;
+            const scope = { cwd: context.cwd, threadId };
+            const epoch = selectionEpoch;
+            const read = stockManagementReadRequest(kind, scope);
+            if (read === undefined) return undefined;
+            try {
+              const result = stockManagementReadResult(read, await rpc.request(read.method, read.params), scope);
+              return threadId === scope.threadId && selectionEpoch === epoch && !selecting ? result : undefined;
+            } catch (error) {
+              // a denial, malformed response, or transport failure cannot fall through to another catalog
+              if (!(error instanceof CodexRpcRequestError) || error.code !== -32601 || threadId !== scope.threadId || selectionEpoch !== epoch || selecting) return undefined;
+              const result = nativePluginsResult(await rpc.request('plugin/list', { cwds: [context.cwd], forceRefetch: false, marketplaceKinds: ['local'] }));
+              return threadId === scope.threadId && selectionEpoch === epoch && !selecting ? result : undefined;
+            }
+          }
+          // usage is a read-only account snapshot and never consumes reset credits
+          if (kind === 'usage') return schema.nativeUsageRead ? nativeUsageResult(await rpc.request('account/rateLimits/read')) : undefined;
+          // hook reads expose only fixed enums and aggregate load counts
+          if (kind === 'hooks') return schema.nativeHooksRead ? nativeHooksResult(await rpc.request('hooks/list', { cwds: [context.cwd] }), context.cwd) : undefined;
+          // subagent reads bind complete thread-list pagination to one selected parent
+          if (kind === 'subagents') {
+            const selectedThreadId = threadId;
+            // no selected thread means there is no parent ownership boundary
+            if (!schema.nativeChildrenRead || selectedThreadId === undefined || selecting) return undefined;
+            const result = await nativeChildrenResult((method, params) => rpc.request(method, params), selectedThreadId, context.cwd);
+            // a concurrent switch invalidates the entire multi-page result
+            return threadId === selectedThreadId && !selecting ? result : undefined;
+          }
+          // feature reads use the selected thread's refreshed project-local configuration
+          if (kind === 'experimental') {
+            const selectedThreadId = threadId;
+            // no selected thread means feature enablement cannot be scoped exactly
+            if (!schema.nativeFeatureRead || selectedThreadId === undefined || selecting) return undefined;
+            const result = await nativeFeaturesResult((method, params) => rpc.request(method, params), selectedThreadId);
+            // a concurrent switch invalidates the entire multi-page result
+            return threadId === selectedThreadId && !selecting ? result : undefined;
+          }
+          // these additional stock controls are scoped to the exact selected holder, never a caller-supplied thread
+          const selectedThreadId = threadId;
+          const epoch = selectionEpoch;
+          if (selectedThreadId === undefined || selecting) return undefined;
+          const current = (): boolean => threadId === selectedThreadId && selectionEpoch === epoch && !selecting && !ownerClosed && !exited;
+          if (kind === 'config' || kind === 'permissions' || kind === 'setup-default-sandbox') {
+            const permitted = kind === 'config' ? schema.nativeDebugConfigRead : kind === 'permissions' ? schema.stockPermissionsRead : schema.stockSandboxReadiness;
+            if (!permitted) return undefined;
+            const platform = runtimePlatform === 'windows' || runtimePlatform === 'win32' ? 'win32' : runtimePlatform === 'macos' || runtimePlatform === 'darwin' ? 'darwin' : runtimePlatform === 'linux' ? 'linux' : undefined;
+            const result = await readStockConfigControl((method, params) => rpc.request(method, params), kind === 'setup-default-sandbox' ? 'sandbox-readiness' : kind, { threadId: selectedThreadId, cwd: context.cwd, platform });
+            if (result === undefined || !current()) return undefined;
+            return { kind, lines: [...result.lines, ...(kind === 'config' ? [`Observed reasoning summary: ${observedReasoningSummary ?? 'unavailable'}.`, `Next-turn reasoning summary: ${pendingReasoningSummary ?? 'none staged'}.`, ...(schema.stockConfigSummaryStage ? ['Use /config summary auto|concise|detailed|none to select a reasoning summary (staged on older supported runtimes).'] : [])] : [])] };
+          }
+          if (kind === 'apps' || kind === 'import' || kind === 'logout') {
+            const permitted = kind === 'apps' ? schema.nativeAppsRead : kind === 'import' ? schema.stockImportPreview : schema.stockAccountRead;
+            if (!permitted) return undefined;
+            const scope = { cwd: context.cwd, threadId: selectedThreadId };
+            const read = stockManagementReadRequest(kind, scope);
+            if (read === undefined) return undefined;
+            const result = stockManagementReadResult(read, await rpc.request(read.method, read.params), scope);
+            if (result === undefined || !current()) return undefined;
+            return { kind, lines: result.lines };
+          }
+          if (kind === 'feedback' || kind === 'daemon') {
+            const permitted = kind === 'feedback' ? schema.stockFeedbackPreview : schema.stockRuntimeRead;
+            if (!permitted || !current()) return undefined;
+            const blocker = stockManagementEffectBlocker(kind);
+            return { kind, lines: [...(kind === 'daemon' ? [`Selected native app-server: connected.`, `Runtime version: ${runtimeVersion ?? 'unavailable'}.`] : ['No diagnostic bundle has been created or submitted.']), ...(blocker === undefined ? [] : [blocker.reason])] };
+          }
+          // no generic stock or custom method passthrough
+          return undefined;
+        } catch {
+          // read failure changes no native or cached state
+          return undefined;
+        }
+      },
+      // list exact direct children for server-private opaque-key minting
+      async listNativeChildren(): Promise<readonly NativeChildViewCandidate[] | undefined> {
+        // child inventory requires the proved account- and workspace-scoped list surface
+        if (!schema.nativeChildrenRead || !await ready() || threadId === undefined || selecting) return undefined;
+        const parentThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const children = await nativeChildren((method, params) => rpc.request(method, params), parentThreadId, context.cwd);
+          // a concurrent selection or closed connection invalidates the whole inventory
+          if (children === undefined || threadId !== parentThreadId || selectionEpoch !== epoch || selecting || ownerClosed || exited) return undefined;
+          return children.map(child => ({ ...child }));
+        } catch {
+          // read failure changes no native or cached state
+          return undefined;
+        }
+      },
+      // inspect one exact direct child without selecting or resuming it
+      async inspectNativeChild(childId: string): Promise<NativeChildView | undefined> {
+        // unsafe ids and missing list proof never reach thread/read
+        if (!schema.nativeChildrenRead || !safeToken.test(childId) || !await ready() || threadId === undefined || selecting) return undefined;
+        const parentThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const children = await nativeChildren((method, params) => rpc.request(method, params), parentThreadId, context.cwd);
+          const listed = children?.find(child => child.id === childId);
+          // complete membership and a stable selected parent are mandatory before reading
+          if (listed === undefined || threadId !== parentThreadId || selectionEpoch !== epoch || selecting || ownerClosed || exited) return undefined;
+          const value = await rpc.request('thread/read', { threadId: childId, includeTurns: true });
+          const read = exactChildRead(value, parentThreadId, context.cwd, listed);
+          // never publish a child read across a parent selection boundary
+          if (read === undefined || threadId !== parentThreadId || selectionEpoch !== epoch || selecting || ownerClosed || exited) return undefined;
+          const history = completeCodexHistory(read.snapshot.turns);
+          // a truncated projection is not a complete read-only child view
+          if (history === undefined) return undefined;
+          return { child: read.child, items: history.items, activePrompt: history.activePrompt, complete: true };
+        } catch {
+          // malformed, oversized, or failed reads expose no partial child history
+          return undefined;
+        }
+      },
+      // export a fresh complete bounded projection of the selected thread
+      async exportNativeHistory(): Promise<NativeHistoryExport | undefined> {
+        // export waits for admission and one stable selected native thread
+        if (!await ready() || threadId === undefined || selecting) return undefined;
+        const selectedThreadId = threadId;
+        const epoch = selectionEpoch;
+        try {
+          const before = exactReadThread(await rpc.request('thread/read', { threadId: selectedThreadId, includeTurns: false }), selectedThreadId, context.cwd);
+          // bind pagination to one fresh exact thread and workspace observation
+          if (before === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting || ownerClosed || exited) return undefined;
+          let history: HistoryResult | undefined;
+          try {
+            history = await paginatedCodexHistory((method, params) => rpc.request(method, params), selectedThreadId);
+          } catch (error) {
+            // fallback only for an absent method or an exact empty-rollout read after stock -32600
+            if (!(error instanceof CodexRpcRequestError) || error.code !== -32601 && error.code !== -32600) return undefined;
+            const fallback = exactReadThread(await rpc.request('thread/read', { threadId: selectedThreadId, includeTurns: true }), selectedThreadId, context.cwd);
+            // stock no-rollout refusal may prove only an actually empty exact thread
+            if (fallback === undefined || error.code === -32600 && fallback.turns.length !== 0) return undefined;
+            history = completeCodexHistory(fallback.turns);
+          }
+          // malformed pagination or any projection truncation cannot claim completeness
+          if (history === undefined) return undefined;
+          const after = exactReadThread(await rpc.request('thread/read', { threadId: selectedThreadId, includeTurns: false }), selectedThreadId, context.cwd);
+          // recheck native and local selection identity after every page and fallback read
+          if (after === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting || ownerClosed || exited) return undefined;
+          return { conversationId: selectedThreadId, items: history.items, activePrompt: history.activePrompt, complete: true };
+        } catch {
+          // oversized or failed reads are never mislabeled as complete exports
+          return undefined;
+        }
+      },
+      // read the current authoritative native goal
+      async goal() {
+        // missing proof or absent thread exposes no goal state
+        if (!schema.threadGoalGet || !await ready() || threadId === undefined) return undefined;
+        try {
+          const result = await rpc.request('thread/goal/get', { threadId });
+          const goal = isObject(result) && result.goal !== null ? agentGoal(result.goal, threadId) : undefined;
+          // a malformed non-null response is never treated as no goal
+          if (isObject(result) && result.goal !== null && goal === undefined) return undefined;
+          emit({ type: 'goal', ...(goal === undefined ? {} : { goal }) });
+          return goal;
+        } catch {
+          // read failure changes no observed goal state
+          return undefined;
+        }
+      },
+      // mutate the current native goal through explicit user provenance
+      async setGoal(update: AgentGoalUpdate) {
+        const mutation = goalMutation(update);
+        // mutation cannot race a turn or carry an empty/invalid request
+        if (!schema.threadGoalSet || mutation === undefined || Object.keys(mutation).length === 0 || !await ready() || !idle() || threadId === undefined) return undefined;
+        try {
+          const result = await rpc.request('thread/goal/set', { threadId, ...mutation, origin: 'user' });
+          const goal = isObject(result) ? agentGoal(result.goal, threadId) : undefined;
+          // only the complete authoritative goal is published
+          if (goal === undefined) return undefined;
+          emit({ type: 'goal', goal });
+          return goal;
+        } catch {
+          // native refusal changes no observed goal state
+          return undefined;
+        }
+      },
+      // clear the current native goal through explicit user provenance
+      async clearGoal() {
+        // clearing cannot race active work
+        if (!schema.threadGoalClear || !await ready() || !idle() || threadId === undefined) return false;
+        try {
+          const result = await rpc.request('thread/goal/clear', { threadId, origin: 'user' });
+          const cleared = isObject(result) && result.cleared === true;
+          // the exact successful response is authoritative even when no notification follows
+          if (cleared) emit({ type: 'goal' });
+          return cleared;
+        } catch {
+          // native refusal preserves current goal state
           return false;
         }
       },
-      ...(schema.skillsList ? { commands } : {}),
+      commands,
+      // invoke one exact enabled skill by its catalog path
+      async invokeSkill(name, prompt, correlation) {
+        // typed input requires both catalog and input-shape proof
+        if (!schema.skillsList || !schema.skillsTypedInput || !safeToken.test(name) || !await ready() || !idle()) return 'refused';
+        try {
+          const skills = catalogSkills(await rpc.request('skills/list', { cwds: [context.cwd], forceReload: false }), context.cwd);
+          const selected = skills?.find(skill => skill.name === name);
+          // absent or ambiguous catalog selection never falls back to plain text
+          if (selected === undefined) return 'refused';
+          const input: Json[] = [{ type: 'skill', name: selected.name, path: selected.path }];
+          // retain optional accompanying prose as a separate typed block
+          if (prompt !== undefined && prompt !== '') input.push({ type: 'text', text: prompt, text_elements: [] });
+          return await startTurn(input, correlation?.clientUserMessageId);
+        } catch {
+          // catalog failure starts no turn
+          return 'refused';
+        }
+      },
       // steer only the exact active turn advertised by the proved schema
       async steer(prompt) {
         // absent method proof refuses steering
-        if (!schema.turnSteer || !await ready()) return false;
+        if (!stockAccountAuthenticated || !schema.turnSteer || !await ready()) return false;
         // an idle thread starts a normal turn instead
         if (working !== true || activeTurnId === undefined || threadId === undefined || dialogs.size > 0) return await this.deliver(prompt) === 'started';
         try {
@@ -1089,7 +3418,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       async answerNative(questionId, supplied, operator = false) {
         const dialog = dialogs.get(questionId);
         // an absent, resolving, or unauthorised callback cannot write upstream
-        if (dialog === undefined || dialog.resolving || !operator || options.authorizeNativeAnswer === undefined) return false;
+        if (!stockWorkflowCancelApproved || !stockAccountAuthenticated || dialog === undefined || dialog.resolving || !operator || options.authorizeNativeAnswer === undefined) return false;
         const answers = nativeCodexAnswers(dialog.request, supplied);
         // partial or invalid answer sets never reach durable authority
         if (answers === undefined) return false;
@@ -1125,8 +3454,16 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // detach this RAC client while leaving the holder child and unanswered request alive
       close() {
         ownerClosed = true;
+        // an unfinished fixture login can no longer read the same-holder account
+        stockDeviceLogin?.fail('transport');
+        stockSandboxProbe?.fail('transport');
+        stockWorkflowCancel?.fail('transport');
         cancelWaiter?.resolve(false);
         cancelWaiter = undefined;
+        nameWaiter?.resolve(false);
+        nameWaiter = undefined;
+        compactWaiter?.resolve(false);
+        compactWaiter = undefined;
         rpc.close();
       }
     };

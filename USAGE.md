@@ -517,3 +517,20 @@ one operator's coding-agent workspaces. Authentication, strict Host/Origin check
 short-lived WebSocket tickets, bounded caches, and target revalidation reduce
 risk, but the console still inherits the privileges of the host account that
 runs it.
+
+OMX v1 runs tools **without filesystem or network sandboxing**. Its Sandbox
+switch in Settings → Agents → OMX is Off and disabled while sandbox support is
+deferred. Native approval policy and hook trust remain separate; full access
+does not mean that every command requests approval. Existing agents are not
+reconfigured by changing the launch implementation. See the
+[qualification evidence](docs/native-omx-stock-probe-evidence.md#2026-12-10--authorized-unsandboxed-omx-v1-and-device-mount-repair).
+
+Stock OMX workflow state also needs its native `omx-runtime` helper. An isolated
+or overridden home must retain access to the stock runtime cache; finding the
+OMX CLI alone does not prove that workflow-state writes work. Disposable
+qualification checks this dependency before requesting device authentication.
+For the explicitly approved qualification profile, the fixture first verifies the
+exact approved installed runtime, transfers only those bytes into private storage,
+and uses stock OMX's cache publisher. Resolver, schema and lease checks must pass
+before native login. It does not download assets, install packages, or change the
+host cache; other homes still need their own supported stock runtime setup.

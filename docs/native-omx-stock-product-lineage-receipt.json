@@ -1,0 +1,58 @@
+{
+  "activeBytes": 64080624,
+  "approvedReviewDigest": "sha256:af5135649d9abd5567204b8e58d64df370ceec815578bac8939d80fde95a1a5f",
+  "build": {
+    "server": "sha256:543cfd6ea03db0d5e3b7d9a8a7aa172ae509cc8f4a7675fc88d3212380846b5c",
+    "web": "sha256:521ce47f721f62875209ee882637a4a1ee7df8e415c2631962e4166149c02a9a"
+  },
+  "cleanup": {
+    "listenerClosed": true,
+    "productClosedReceipt": true,
+    "quarantineCount": 0,
+    "remainingAgentRecords": 0,
+    "remainingPrivatePostBaselineProcesses": 0,
+    "tmuxClosed": true
+  },
+  "compiledProduct": true,
+  "contained": true,
+  "credentials": {
+    "credentialEnvironmentObserved": 0,
+    "credentialFilesObserved": 0
+  },
+  "disposal": {
+    "allocatedBytesAtReady": 11948032,
+    "allocatedBytesRemoved": 69644288,
+    "evidenceBytesRemoved": 65536,
+    "fixtureRemoved": true,
+    "gracefulRacClose": true,
+    "kernelActiveCeilingBytes": 285212672,
+    "quarantineBytes": 0,
+    "retainedRawBytes": 0,
+    "sampledTmpfsPeakBytes": 105959424
+  },
+  "lineage": {
+    "distinctForkThreadAndRoot": true,
+    "forkOwnerDigest": "sha256:4619b7c10959b2e3164ac3d85b65040e44f7d27911472bc790c68db29990f364",
+    "gracefulRetirements": 3,
+    "newOwnerDigest": "sha256:ee364c4cf8fc3b3df7c6d1e59426e482d0a8f7ce3d8af42453409d13c1128bb2",
+    "realModelRequests": 0,
+    "resumedOwnerDigest": "sha256:382528b4fe670a85a63c8ebb51afd81ae87d46ecf023ca34fdb0036c932bb025",
+    "sameThreadAndRoot": true,
+    "sourceStillLive": true
+  },
+  "modelRequests": 0,
+  "provider": "stock-omx",
+  "quarantineCount": 0,
+  "schema": "rac-stock-omx-product-lineage-report/v1",
+  "sharedRoots": {
+    "sharedRootIdentitiesUnchanged": true,
+    "sharedRootIdentityCount": 12
+  },
+  "status": "complete",
+  "trust": {
+    "extraTrustedRows": 0,
+    "nativeExactReadback": true,
+    "stateDigest": "sha256:36bda1a4888e2fa02c47b0a8b63045187f1f42ec1dd9b0b7b3ebb4d7416121e2",
+    "writes": 10
+  }
+}

@@ -207,6 +207,19 @@ export function compileNativeLaunch(kind: AgentKind, input: Pick<LaunchInput, 'm
 
 /** describe actual native execution controls without claiming RAC/MCP authority. */
 export function nativeSecurityManifest(kind: AgentKind, capabilities: NativeLaunchCapabilities = {}): LaunchSecurityManifest {
+  // v1 defers OMX sandboxing without changing independently discovered approval controls
+  if (kind === 'omx') {
+    const native = nativeSecurityManifest('codex', capabilities);
+    return {
+      status: 'partial',
+      controls: [{ id: 'filesystem', label: 'Filesystem', icon: 'warning', options: [
+        { id: 'danger-full-access', label: 'Unsandboxed', risk: 'danger', detail: 'OMX v1 tools run with the launch account’s filesystem and network access.' }
+      ] }, ...native.controls.filter(control => control.id !== 'filesystem')],
+      defaults: { ...native.defaults, filesystem: 'danger-full-access' },
+      constraints: native.constraints,
+      message: 'Sandbox support is deferred for OMX v1. Native approval policy and hook trust remain separate.'
+    };
+  }
   if (kind === 'pi') return {
     status: 'ready',
     controls: [{ id: 'sandbox', label: 'Tool sandbox', icon: 'shield', options: [
@@ -216,7 +229,7 @@ export function nativeSecurityManifest(kind: AgentKind, capabilities: NativeLaun
     defaults: { sandbox: 'on' },
     constraints: []
   };
-  if ((kind === 'codex' || kind === 'omx') && capabilities.filesystem && capabilities.approvals && capabilities.bypass) return {
+  if (kind === 'codex' && capabilities.filesystem && capabilities.approvals && capabilities.bypass) return {
     status: 'ready',
     controls: [
       { id: 'filesystem', label: 'Filesystem', icon: 'file', options: [

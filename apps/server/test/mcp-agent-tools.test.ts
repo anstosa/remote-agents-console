@@ -137,7 +137,7 @@ describe('MCP agent operations', () => {
     expect(start).not.toHaveBeenCalled();
   });
 
-  it('reserves a generation-fenced restart through marker persistence and rechecks Close', async () => {
+  it('reserves a generation-fenced restart through marker persistence and refuses concurrent Close', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-mcp-restart-cas-'));
     const file = join(root, 'structured.json');
     await writeFile(file, JSON.stringify([{ id: 'agent-1', kind: 'pi', placeId: 'place-1', home: root, sandboxed: true, lifecycle: 'live', origin: 'operator', launchedAt: 1, processGeneration: 4 }]));
@@ -148,19 +148,38 @@ describe('MCP agent operations', () => {
     const held = new Promise<void>(resolve => { release = resolve; });
     (agents as unknown as { mutation: Promise<void> }).mutation = held;
     const fenced = agents.restartAtGeneration('agent-1', 4, 'command-1');
-    await vi.waitFor(() => expect((agents as unknown as { live: Map<string, { busy: boolean }> }).live.get('agent-1')?.busy).toBe(true));
-    await expect(agents.restart('agent-1')).resolves.toBe(false);
-    const live = (agents as unknown as { live: Map<string, { busy: boolean; connection?: { setModel: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> } }> }).live.get('agent-1')!;
-    const setModel = vi.fn(async () => true);
-    live.connection = { setModel, close: vi.fn() };
-    await expect(agents.setModel('agent-1', { model: 'gpt-test' })).resolves.toBe('busy');
-    expect(setModel).not.toHaveBeenCalled();
-    const closing = agents.close('agent-1');
-    await vi.waitFor(async () => expect(await agents.has('agent-1')).toBe(false));
-    release();
-    await expect(fenced).resolves.toBe('target_changed');
-    await expect(closing).resolves.toBe(true);
-    expect(start).not.toHaveBeenCalled();
+    let closing: Promise<boolean> | undefined;
+    // observe the reservation before allowing persistence
+    try {
+      await vi.waitFor(() => expect((agents as unknown as { live: Map<string, { busy: boolean }> }).live.get('agent-1')?.busy).toBe(true));
+      await expect(agents.restart('agent-1')).resolves.toBe(false);
+      const live = (agents as unknown as { live: Map<string, { busy: boolean; connection?: { setModel: ReturnType<typeof vi.fn>; close: ReturnType<typeof vi.fn> } }> }).live.get('agent-1')!;
+      const setModel = vi.fn(async () => true);
+      live.connection = { setModel, close: vi.fn() };
+      await expect(agents.setModel('agent-1', { model: 'gpt-test' })).resolves.toBe('busy');
+      expect(setModel).not.toHaveBeenCalled();
+      // close must leave the reserved lifecycle identity intact
+      let closeOutcome: boolean | undefined;
+      closing = agents.close('agent-1');
+      // observe refusal without blocking the eventual gate release
+      void closing.then(outcome => { closeOutcome = outcome; }, () => {});
+      await vi.waitFor(() => expect(closeOutcome).toBe(false));
+      await expect(agents.has('agent-1')).resolves.toBe(true);
+      await expect(agents.processGeneration('agent-1')).resolves.toBe(4);
+      await expect(agents.lifecycleCommandMarker('agent-1')).resolves.toEqual({ commandId: 'command-1', expectedGeneration: 4 });
+      expect(live.connection.close).not.toHaveBeenCalled();
+      expect(start).not.toHaveBeenCalled();
+    } finally {
+      // drain the held operation even after an assertion failure
+      release();
+      await Promise.allSettled([fenced, closing]);
+    }
+    await expect(fenced).resolves.toBe('invalid_state');
+    expect(start).toHaveBeenCalledOnce();
+    // a settled lifecycle reservation permits a fresh close
+    await expect(agents.close('agent-1')).resolves.toBe(true);
+    await expect(agents.has('agent-1')).resolves.toBe(false);
+    expect(start).toHaveBeenCalledOnce();
   });
 
   it('reserves a generation-fenced resume while its marker save is pending', async () => {
