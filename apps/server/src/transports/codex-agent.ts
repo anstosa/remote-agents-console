@@ -207,6 +207,10 @@ function harmlessStockPreOwnerNotification(notice: CodexRpcNotification, selecte
     return exactStockLifecycleKeys(params, ['data']) && Array.isArray(params.data) && params.data.length <= 256
       && stockLifecycleJsonFits(params, 256 * 1024);
   }
+  // local skill invalidation carries no metadata or execution authority
+  if (notice.method === 'skills/changed') {
+    return exactStockLifecycleKeys(params, []);
+  }
   // global remote-control status has no thread, turn, callback or unreviewed fields
   if (notice.method === 'remoteControl/status/changed') {
     return exactStockLifecycleKeys(params, ['status', 'serverName', 'installationId', 'environmentId'])
