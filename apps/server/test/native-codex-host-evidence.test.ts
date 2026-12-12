@@ -700,6 +700,49 @@ describe('native Codex host evidence', () => {
     } finally { await rm(storeDirectory, { recursive: true, force: true }); }
   });
 
+  // stock activation also requires trusted lifecycle hooks supplied by launch settings
+  it.each([['observer', 'modified'], ['stopper', 'untrusted']] as const)('requires review of a %s session flag before stock launch admission', async (role, initialTrust) => {
+    const root = '/home/ansel/.codex/plugins/cache/openai/oh-my-codex/9.9.9';
+    const cwd = '/host/workspace';
+    const spec = nativeStockOmxProcessSpec(configs, { omxRoot: '/host/rac/state/omx/session-flag-trust', hostCheckout: '/host/rac', responseOrigin: 'https://workspace.example.test' });
+    const context = nativeStockOmxLaunchContext(cwd, spec);
+    const target = { source: 'sessionFlags', eventName: 'sessionStart', enabled: true, trustStatus: initialTrust as string };
+    const trustedFlag = { ...target, trustStatus: 'trusted' };
+    const overrides = { 'hooks/list': { data: [{ cwd, warnings: [], errors: [], hooks: [
+      { source: 'plugin', pluginId: 'oh-my-codex@9.9.9', enabled: true, trustStatus: 'trusted', sourcePath: `${root}/hooks/user-prompt.js`, eventName: 'userPromptSubmit' },
+      { source: 'plugin', pluginId: 'oh-my-codex@9.9.9', enabled: true, trustStatus: 'trusted', sourcePath: `${root}/hooks/session-start.js`, eventName: 'sessionStart' },
+      ...(role === 'observer' ? [target, trustedFlag] : [trustedFlag, target]),
+      { ...trustedFlag, trustStatus: 'untrusted', enabled: false },
+    ] }] } };
+    const methods: string[] = [];
+    const fixture = source('omx', methods, windows(), 'trusted', overrides);
+    const storeDirectory = await mkdtemp(join(tmpdir(), 'rac-stock-hook-trust-'));
+    try {
+      const discovery = new NativeCodexManifestDiscovery({
+        evidence: { collect: async (_kind, selected) => await fixture.evidence.collectStock(selected, spec) },
+        identityKey: Buffer.alloc(32, 1), hostBridgeIdentity: runtime.fingerprint,
+      });
+      const service = new NativeQuestionCompatibilityService({ storeDirectory, discovery });
+      await expect(service.prepareLaunch('omx', context)).resolves.toEqual({
+        state: 'refused', readiness: { state: 'unavailable', reason: 'omx_hook_trust_required' },
+      });
+      expect(fixture.holder.closeHolder).toHaveBeenCalledOnce();
+      expect(fixture.retireStockCreator).toHaveBeenCalledOnce();
+
+      fixture.retireStockCreator.mockResolvedValueOnce(undefined);
+      await expect(service.prepareLaunch('omx', context)).resolves.toEqual({
+        state: 'refused', readiness: { state: 'unavailable', reason: 'compatibility_probe_unavailable' },
+      });
+      expect(fixture.holder.closeHolder).toHaveBeenCalledOnce();
+
+      target.trustStatus = 'trusted';
+      await expect(service.prepareLaunch('omx', context)).resolves.toMatchObject({ state: 'admitted' });
+      expect(methods).not.toContain('config/batchWrite');
+      expect(methods).not.toContain('thread/start');
+      expect(methods).not.toContain('turn/start');
+    } finally { await rm(storeDirectory, { recursive: true, force: true }); }
+  });
+
   // native question support must be proven even without the manual canary
   it.each([{ data: [] }, { data: [{ name: 'default_mode_request_user_input', enabled: false }] }])('refuses unavailable native input feature %#', async features => {
     const fixture = source('codex', [], windows(), 'trusted', { 'experimentalFeature/list': features });

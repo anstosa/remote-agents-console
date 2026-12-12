@@ -1,13 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises';
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AdapterConfigs } from '../src/adapters/types.js';
 import { nativeStockOmxLaunchContext, nativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
+import { NativeQuestionDiscoveryProblem } from '../src/agent-compatibility/contracts.js';
 import type { NativeHookTrustSnapshot } from '../src/agent-compatibility/hook-trust.js';
+import { captureStockOmxWorkspaceEligibility } from '../src/transports/stock-omx-owner.js';
 import type { HolderWindows } from '../src/transports/structured-agents.js';
 
-const doubles = vi.hoisted(() => ({ collectStock: vi.fn(), stockHookTrustSnapshot: vi.fn(), trustReviewedStockHooks: vi.fn() }));
+// substitute only the host transport and disposable app-server effects
+const doubles = vi.hoisted(() => ({ workspaceEligible: vi.fn(), collectStock: vi.fn(), stockHookTrustSnapshot: vi.fn(), trustReviewedStockHooks: vi.fn() }));
 
 vi.mock('../src/adapters/native-codex-host-evidence.js', () => ({
   NativeCodexHostEvidence: class {
@@ -19,7 +22,10 @@ vi.mock('../src/adapters/native-codex-host-evidence.js', () => ({
 }));
 
 vi.mock('../src/transports/stock-omx-host-capture.js', () => ({
-  StockOmxHostCapture: class {},
+  StockOmxHostCapture: class {
+    // let tests execute the exact workspace predicate without tmux
+    workspaceEligible(workspace: string): Promise<boolean> { return doubles.workspaceEligible(workspace); }
+  },
 }));
 
 import { buildStockOmxRuntime } from '../src/transports/stock-omx-runtime.js';
@@ -55,7 +61,10 @@ async function environment(): Promise<{ root: string }> {
   return { root };
 }
 
+// isolate metadata and host-check doubles between cases
 beforeEach(() => {
+  doubles.workspaceEligible.mockReset();
+  doubles.workspaceEligible.mockResolvedValue(true);
   doubles.collectStock.mockReset();
   doubles.collectStock.mockResolvedValue({ observation: true });
   doubles.stockHookTrustSnapshot.mockReset();
@@ -124,6 +133,47 @@ describe('stock OMX runtime factory', () => {
     expect(await readdir(join(fixture.root, '.data', 'structured', 'stock-omx-metadata'))).toEqual([
       expect.stringMatching(/^metadata-[0-9a-f-]{36}$/u),
     ]);
+  });
+
+  // a settled refusal survives lease cleanup without taking up a quarantine slot
+  it('preserves review-required admission after removing the retired metadata root', async () => {
+    const fixture = await environment();
+    const runtime = await buildStockOmxRuntime(windows, configs);
+    const context = runtime!.provider.launchContext('/work/project', {});
+    doubles.collectStock.mockRejectedValue(new NativeQuestionDiscoveryProblem('omx_hook_trust_required'));
+
+    await expect(runtime!.compatibility.prepareLaunch('omx', context)).resolves.toEqual({
+      state: 'refused', readiness: { state: 'unavailable', reason: 'omx_hook_trust_required' },
+    });
+    expect(await readdir(join(fixture.root, '.data', 'structured', 'stock-omx-metadata'))).toEqual([]);
+  });
+
+  // exercise the real host predicate before any compatibility or hook probe can spawn
+  it('rejects group-writable workspaces without consuming metadata roots and retries after repair', async () => {
+    const fixture = await environment();
+    const workspace = join(fixture.root, 'workspace');
+    await mkdir(workspace);
+    await chmod(workspace, 0o775);
+    const runtime = await buildStockOmxRuntime(windows, configs);
+    const context = runtime!.provider.launchContext(workspace, {});
+    const metadata = join(fixture.root, '.data', 'structured', 'stock-omx-metadata');
+    // use the same mode and ownership predicate as the later owner baseline
+    doubles.workspaceEligible.mockImplementation(async (path: string) => (await captureStockOmxWorkspaceEligibility(path)).eligible);
+
+    await expect(runtime!.metadata.collect('omx', context)).rejects.toThrow('Stock OMX workspace is ineligible');
+    await expect(runtime!.hookTrust.status('omx', context)).rejects.toMatchObject({ code: 'hook_trust_unavailable' });
+    expect(doubles.workspaceEligible).toHaveBeenNthCalledWith(1, workspace);
+    expect(doubles.workspaceEligible).toHaveBeenNthCalledWith(2, workspace);
+    expect(doubles.collectStock).not.toHaveBeenCalled();
+    expect(doubles.stockHookTrustSnapshot).not.toHaveBeenCalled();
+    expect(await readdir(metadata)).toEqual([]);
+
+    await chmod(workspace, 0o755);
+    await expect(runtime!.metadata.collect('omx', context)).resolves.toEqual({ observation: true });
+    await expect(runtime!.hookTrust.status('omx', context)).resolves.toEqual({ untrusted: 1 });
+    expect(doubles.collectStock).toHaveBeenCalledOnce();
+    expect(doubles.stockHookTrustSnapshot).toHaveBeenCalledOnce();
+    expect(await readdir(metadata)).toEqual([]);
   });
 
   it('routes stock hook review and commit through fresh roots and cleans each proved retirement', async () => {

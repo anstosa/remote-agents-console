@@ -7,7 +7,7 @@ import { hostVisibleRepoRoot } from '../adapters/files.js';
 import { NativeCodexHostEvidence } from '../adapters/native-codex-host-evidence.js';
 import { NativeCodexManifestDiscovery, type NativeCodexHostEvidenceCollector } from '../adapters/native-codex-manifest.js';
 import { nativeStockOmxLaunchContext, nativeStockOmxProcessSpec, type NativeStockOmxProcessSpec } from '../adapters/native-codex-launch.js';
-import type { NativeQuestionDiscoverySource, NativeQuestionKind, NativeQuestionLaunchContext } from '../agent-compatibility/contracts.js';
+import { NativeQuestionDiscoveryProblem, type NativeQuestionDiscoverySource, type NativeQuestionKind, type NativeQuestionLaunchContext } from '../agent-compatibility/contracts.js';
 import { NativeHookTrustError, NativeHookTrustService, type NativeHookTrustEvidence, type NativeHookTrustSnapshot } from '../agent-compatibility/hook-trust.js';
 import { parseNativeQuestionLaunchContext } from '../agent-compatibility/manifest.js';
 import { NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
@@ -230,12 +230,24 @@ class StockMetadataRootPool {
 // own normalized context selection and the generated root lease for every metadata operation
 class StockMetadataCoordinator implements NativeCodexHostEvidenceCollector, NativeHookTrustEvidence {
   // share one pool between compatibility discovery and hook review or commit
-  constructor(private readonly evidence: NativeCodexHostEvidence, private readonly configs: AdapterConfigs, private readonly hostCheckout: string, private readonly roots: StockMetadataRootPool) {}
+  constructor(private readonly evidence: NativeCodexHostEvidence, private readonly configs: AdapterConfigs, private readonly hostCheckout: string, private readonly roots: StockMetadataRootPool, private readonly capture: StockOmxHostCapture) {}
 
   // collect one immutable compatibility observation through a fresh stock wrapper
   async collect(kind: NativeQuestionKind, contextValue: NativeQuestionLaunchContext): Promise<Awaited<ReturnType<NativeCodexHostEvidence['collectStock']>>> {
     if (kind !== 'omx') throw new Error('Stock OMX metadata context is invalid');
-    return await this.withSpec(contextValue, async (context, spec) => await this.evidence.collectStock(context, spec));
+    // pass a settled trust refusal through the root lease so review retries do not exhaust it
+    const result = await this.withSpec(contextValue, async (context, spec) => {
+      try {
+        return await this.evidence.collectStock(context, spec);
+      } catch (error) {
+        // evidence replaces the trust refusal if exact retirement or pane cleanup is unproved
+        if (error instanceof NativeQuestionDiscoveryProblem && error.reason === 'omx_hook_trust_required') return error;
+        throw error;
+      }
+    });
+    // preserve the actionable discovery reason after the verified root is removed
+    if (result instanceof NativeQuestionDiscoveryProblem) throw result;
+    return result;
   }
 
   // read hooks through a fresh stock wrapper and exact graceful retirement
@@ -258,6 +270,12 @@ class StockMetadataCoordinator implements NativeCodexHostEvidenceCollector, Nati
     const coordinate = this.spec(context, join(this.hostCheckout, '.data', 'structured', 'stock-omx-metadata-coordinate'));
     // reject context drift before allocating a quarantinable root
     if (!isDeepStrictEqual(nativeStockOmxLaunchContext(context.cwd, coordinate, context.security), context)) throw new Error('Stock OMX metadata context changed');
+    // reject known-invalid workspaces before reserving a root while preserving the later owner check
+    if (!await this.capture.workspaceEligible(context.cwd)) {
+      console.warn('[native stock OMX metadata] Workspace must be canonical, owned by the launch user, and not group- or world-writable.');
+      throw new Error('Stock OMX workspace is ineligible');
+    }
+    // allocate only after the read-only host preflight succeeds
     return await this.roots.run(async root => {
       const spec = this.spec(context, root);
       // generated roots must not affect the normalized compatibility selection
@@ -301,7 +319,7 @@ export async function buildStockOmxRuntime(
   const roots = await StockMetadataRootPool.open(hostCheckout);
   const capture = new StockOmxHostCapture();
   const evidence = new NativeCodexHostEvidence(windows, configs, { stockCapture: capture, stockContainedEnvironment: options.containedLaunches === true });
-  const metadata = new StockMetadataCoordinator(evidence, configs, hostCheckout, roots);
+  const metadata = new StockMetadataCoordinator(evidence, configs, hostCheckout, roots, capture);
   const manifest = new NativeCodexManifestDiscovery({ evidence: metadata, identityKey, hostBridgeIdentity: evidence.bridgeIdentity });
   const discovery: NativeQuestionDiscoverySource = manifest;
   const compatibility = new NativeQuestionCompatibilityService({

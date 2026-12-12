@@ -687,15 +687,16 @@ function readableCollaborationModes(value: unknown): boolean {
 type SelectedOmx = { hooks: Record<string, unknown>[]; skills: Record<string, unknown>[]; hookPaths: string[]; skillPaths: string[]; roots: string[]; version: string };
 
 // select only the effective trusted OMX hooks and maintained native interview skill
-function selectedOmx(hooksValue: unknown, skillsValue: unknown): SelectedOmx | undefined {
+function selectedOmx(hooksValue: unknown, skillsValue: unknown, stockMetadata: boolean): SelectedOmx | undefined {
   const hookCatalog = isObject(hooksValue) && Array.isArray(hooksValue.data) ? hooksValue.data : undefined;
   const skillCatalog = isObject(skillsValue) && Array.isArray(skillsValue.data) ? skillsValue.data : undefined;
   // malformed discovery cannot prove an OMX installation
   if (hookCatalog === undefined || skillCatalog === undefined) return undefined;
-  const hooks = hookCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.hooks) ? entry.hooks.filter(isObject) : [] as Record<string, unknown>[])
-    .filter(hook => hook.source === 'plugin' && typeof hook.pluginId === 'string' && hook.pluginId.split('@')[0] === 'oh-my-codex' && hook.enabled === true);
-  // never validate a partially reviewed plugin after its hooks change
-  if (hooks.some(hook => hook.trustStatus !== 'trusted' && !(hook.isManaged === true && hook.trustStatus === 'managed'))) throw new NativeQuestionDiscoveryProblem('omx_hook_trust_required');
+  const enabledHooks = hookCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.hooks) ? entry.hooks.filter(isObject) : [] as Record<string, unknown>[])
+    .filter(hook => hook.enabled === true);
+  const hooks = enabledHooks.filter(hook => hook.source === 'plugin' && typeof hook.pluginId === 'string' && hook.pluginId.split('@')[0] === 'oh-my-codex');
+  // stock startup requires the full enabled inventory to be trusted, not only the plugin manifest rows
+  if ((stockMetadata ? enabledHooks : hooks).some(hook => hook.trustStatus !== 'trusted' && !(hook.isManaged === true && hook.trustStatus === 'managed'))) throw new NativeQuestionDiscoveryProblem('omx_hook_trust_required');
   const loadErrors = hookCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.errors) ? entry.errors : []);
   const skills = skillCatalog.flatMap(entry => isObject(entry) && Array.isArray(entry.skills) ? entry.skills.filter(isObject) : [] as Record<string, unknown>[])
     .filter(skill => skill.enabled === true && (skill.name === 'deep-interview' || skill.name === 'oh-my-codex:deep-interview'));
@@ -1275,7 +1276,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       if (version === undefined || isObject(initialized) && typeof initialized.codexHome === 'string' && initialized.codexHome !== process.codexHome) throw new Error('native Codex runtime version unavailable');
       // distinguish plugin metadata from executable version evidence
       stage = 'omx_metadata';
-      const selected = kind === 'omx' ? selectedOmx(hooks, skills) : undefined;
+      const selected = kind === 'omx' ? selectedOmx(hooks, skills, metadataBaseline) : undefined;
       if (kind === 'omx' && selected === undefined) throw new Error('native OMX metadata unavailable');
       const paths = contextPaths(process.home, process.codexHome, context.cwd);
       const instructions = stockSessionInstructionsPath(config, process.stockOmx?.root);

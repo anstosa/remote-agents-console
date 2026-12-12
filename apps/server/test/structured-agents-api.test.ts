@@ -28,7 +28,7 @@ import { LaunchOptionsService } from '../src/launch/options.js';
 import { TmuxAdapter } from '../src/tmux/adapter.js';
 import { GithubService } from '../src/github/service.js';
 import { graphqlGithub, sha, type PullFixture } from './helpers/github-graphql.js';
-import { scratchProjectId } from '../src/places/places.js';
+import { adhocScratchPlace, scratchProjectId } from '../src/places/places.js';
 import { screensaverRuntimeIdentity } from '../src/screensaver/identity.js';
 import { MaintenanceGate } from '../src/maintenance/gate.js';
 import { fakeReadyNativeOmxHolder } from './helpers/native-omx-owner.js';
@@ -1567,6 +1567,44 @@ describe('a structured Agent over HTTP', () => {
     expect(fake.closed()).toBe(true);
     expect(await dashboardAgent(id)).toBeUndefined();
     await app.close();
+  });
+
+  // both close routes distinguish a refused recovery from a missing agent
+  it.each([['DELETE', ''], ['POST', '/deactivate']] as const)('reports a retained stock OMX close conflict through %s', async (method, suffix) => {
+    const fake = fakeAgent();
+    const start = fake.processes.start;
+    fake.processes.stockOmxStartup = true;
+    // leave the failed launch without a holder, next to a live sibling
+    fake.processes.start = async (launch, emit) => launch.kind === 'omx' ? undefined : await start(launch, emit);
+    let settled = false;
+    // keep the exact startup identity until the provider proves settlement
+    const closeIntent = vi.fn(async () => settled ? { state: 'settled-preparation' as const } : undefined);
+    fake.processes.closeStockOmxIntent = closeIntent;
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    try {
+      const place = adhocScratchPlace(root);
+      const sibling = await structuredAgents.launch(place, 'pi');
+      expect(sibling).toBeDefined();
+      expect(await structuredAgents.launch(place, 'omx')).toBeUndefined();
+      const retained = (await structuredAgents.agents()).find(agent => agent.kind === 'omx')!;
+      expect(retained.structured?.lifecycle).toBe('failed');
+      const url = `/api/agents/${retained.id}${suffix}`;
+
+      const conflict = await app.inject({ method, url, headers });
+      expect(conflict.statusCode).toBe(409);
+      expect(conflict.json()).toEqual({ error: 'The agent is still present, but could not be safely closed. Try closing it again.' });
+      expect(await structuredAgents.has(retained.id)).toBe(true);
+
+      settled = true;
+      expect((await app.inject({ method, url, headers })).statusCode).toBe(204);
+      expect(await structuredAgents.has(retained.id)).toBe(false);
+      expect(closeIntent).toHaveBeenCalledTimes(2);
+      expect(await structuredAgents.agent(sibling!)).toMatchObject({ structured: { lifecycle: 'live' } });
+      expect(fake.closed()).toBe(false);
+      expect((await app.inject({ method: 'DELETE', url: `/api/agents/${retained.id}`, headers })).statusCode).toBe(404);
+    } finally {
+      await app.close();
+    }
   });
 
   it('launches Sandboxed by default, live once its sandbox reports engaged, under a fresh nonce each time', async () => {

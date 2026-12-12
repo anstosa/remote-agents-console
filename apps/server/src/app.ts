@@ -3862,10 +3862,19 @@ Tokens used: ${goal.tokensUsed}`;
     await dashboardUpdates.refresh().catch(() => undefined);
     return reply.code(204).send();
   });
-  // close a structured Agent; the Conductor has no Close, and turns off when its configuration is removed
-  const closeStructured = async (id: string, reply: FastifyReply) => (await structuredAgents.agent(id))?.structured?.role === 'conductor'
-    ? reply.code(409).send({ error: 'The Conductor turns off when its configuration is removed.' })
-    : await prompts.close(id) ? reply.code(204).send() : reply.code(404).send({ error: 'target unavailable' });
+  // distinguish a refused close from a missing structured agent
+  const closeStructured = async (id: string, reply: FastifyReply) => {
+    const agent = await structuredAgents.agent(id);
+    // do not switch transports if the selected structured agent disappears
+    if (agent === undefined) return reply.code(404).send({ error: 'target unavailable' });
+    // the conductor only turns off when its configuration is removed
+    if (agent.structured?.role === 'conductor') return reply.code(409).send({ error: 'The Conductor turns off when its configuration is removed.' });
+    // preserve queue settlement through the normal prompt close path
+    if (await prompts.close(id)) return reply.code(204).send();
+    // a concurrent close can remove the agent while this request is refused
+    if (!await structuredAgents.has(id)) return reply.code(404).send({ error: 'target unavailable' });
+    return reply.code(409).send({ error: 'The agent is still present, but could not be safely closed. Try closing it again.' });
+  };
   app.delete('/api/agents/:id', async (request, reply) => { controlled(request, true); const id = (request.params as { id: string }).id; if (await structuredAgents.has(id)) return await closeStructured(id, reply); const target = await discovery.target(id); if (!target || discovery.worktreesNow().some(worktree => worktreeMatchesWorkspace(worktree, target.agent.home)) || !await prompts.close(id)) return reply.code(404).send({ error: 'target unavailable' }); return reply.code(204).send(); });
   // permanently close one idle configured agent
   app.post('/api/agents/:id/deactivate', async (request, reply) => {
