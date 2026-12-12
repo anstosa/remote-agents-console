@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { NativeQuestionField, PromptCommand, QuestionField } from '../adapters/types.js';
 import type { QuestionAnswer, TurnEvent } from './transport.js';
@@ -527,56 +528,113 @@ export const holderArgv = (socket: string, argv: readonly string[]): string[] =>
  */
 export type HolderHello = { holder: 1; pid: number; startTime?: string; from: number; dropped: number };
 
+// options for opening a provisional holder data channel
+type HolderConnectOptions = { from?: number; attempts?: number; intervalMs?: number; timeoutMs?: number; signal?: AbortSignal };
+
 /**
  * Connect to a holder's socket, retrying while the holder starts, having read `from` of its
  * child's lines already, and read its hello. Every later line is the child's, as the child wrote it.
+ * `timeoutMs` bounds each connect and hello together, without multiplying the retry window.
+ * `signal` cancels queued retries and remains effective until the socket closes.
  */
-export async function connectHolder(path: string, { from = 0, attempts = 100, intervalMs = 100 } = {}): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
+export async function connectHolder(path: string, { from = 0, attempts = 100, intervalMs = 100, timeoutMs = 1_000, signal }: HolderConnectOptions = {}): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
+  const deadline = performance.now() + attempts * intervalMs + timeoutMs;
+  // a silent peer cannot reset the overall retry window
   for (let attempt = 0; attempt < attempts; attempt += 1) {
-    const socket = await new Promise<Socket | undefined>(resolve => {
-      const candidate = connect(path);
-      candidate.once('connect', () => resolve(candidate));
-      candidate.once('error', () => resolve(undefined));
-    });
-    if (socket !== undefined) {
-      const connected = await holderChannel(socket, from);
-      if (connected !== undefined) return connected;
+    const remaining = Math.ceil(deadline - performance.now());
+    // a cancelled attempt must not acquire a holder writer
+    if (signal?.aborted || remaining <= 0) return undefined;
+    const connected = await holderChannel(connect(path), from, Math.min(timeoutMs, remaining), signal);
+    // the socket abort listener has already detached a cancelled result
+    if (signal?.aborted) return undefined;
+    // a complete hello leaves the channel open for the protocol client
+    if (connected !== undefined) return connected;
+    // wait only when another attempt can still start
+    if (attempt + 1 < attempts && deadline > performance.now()) {
+      try { await delay(Math.min(intervalMs, Math.max(0, deadline - performance.now())), undefined, { signal }); }
+      catch (error) {
+        // aborting a retry delay is a normal refusal to connect
+        if (signal?.aborted) return undefined;
+        throw error;
+      }
     }
-    await new Promise(resolve => setTimeout(resolve, intervalMs));
   }
   return undefined;
 }
 
-// wrap a connected socket, resolving once its hello arrives
-function holderChannel(socket: Socket, from: number): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
+// start collecting lines before the socket connects
+function holderChannel(socket: Socket, from: number, timeoutMs: number, signal?: AbortSignal): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
   return new Promise(resolve => {
     const lineListeners: Array<(line: string) => void> = [];
     const closeListeners: Array<() => void> = [];
     const early: string[] = [];
     let hello: HolderHello | undefined;
+    let closed = false;
+    // cancel the local transport without touching its holder
+    const destroy = (): void => { socket.destroy(); };
+    // cover both the socket connect and a missing hello
+    const deadline = setTimeout(destroy, timeoutMs);
     const channel: LineChannel = {
-      send: line => { if (!socket.destroyed) socket.write(`${line}\n`); },
-      onLine: listener => { lineListeners.push(listener); for (const line of early.splice(0)) listener(line); },
-      onClose: listener => { closeListeners.push(listener); },
-      close: () => { socket.end(); }
+      // forward complete frames only while the socket is open
+      send(line) {
+        // ignore writes after transport loss
+        if (!socket.destroyed) socket.write(`${line}\n`);
+      },
+      // replay early lines in their original order
+      onLine(listener) {
+        lineListeners.push(listener);
+        // drain the buffer once
+        for (const line of early.splice(0)) listener(line);
+      },
+      // proof verification can finish after the close event
+      onClose(listener) {
+        // notify late subscribers instead of retaining them forever
+        if (closed) listener(); else closeListeners.push(listener);
+      },
+      // flush any complete outgoing lines during intentional detach
+      close() { socket.end(); }
     };
+    // separate the initial holder frame from child output
     const lines = lineSplitter(line => {
+      // discard trailing frames from a rejected socket read
+      if (socket.destroyed) return;
+      // the first frame must identify the holder protocol
       if (hello === undefined) {
         try { hello = JSON.parse(line) as HolderHello; } catch { socket.destroy(); return; }
+        // a malformed hello cannot leave a live candidate behind
         if (hello?.holder !== 1) { hello = undefined; socket.destroy(); return; }
+        clearTimeout(deadline);
         resolve({ channel, hello });
         return;
       }
+      // the caller may still be verifying native proof
       if (lineListeners.length === 0) early.push(line);
+      // deliver child output without rewriting it
       for (const listener of lineListeners) listener(line);
     });
     socket.setEncoding('utf8');
-    socket.write(`${JSON.stringify({ from })}\n`);
-    socket.on('data', chunk => lines.push(chunk as unknown as string));
-    socket.on('error', () => {});
-    socket.on('close', () => {
-      if (hello === undefined) resolve(undefined);
-      for (const listener of closeListeners) listener();
+    // send the requested replay cursor on connection
+    socket.once('connect', () => {
+      // cancellation may have raced the connect event
+      if (!socket.destroyed) socket.write(`${JSON.stringify({ from })}\n`);
     });
+    // frame the stream before a protocol client has subscribed
+    socket.on('data', chunk => lines.push(chunk as unknown as string));
+    // failures must release the candidate before a retry
+    socket.on('error', destroy);
+    // settle opening and notify active listeners exactly once
+    socket.once('close', () => {
+      closed = true;
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', destroy);
+      // a close before hello never grants a channel
+      if (hello === undefined) resolve(undefined);
+      // remove subscriptions before notifying them
+      for (const listener of closeListeners.splice(0)) listener();
+    });
+    // keep cancellation armed after hello until the socket detaches
+    signal?.addEventListener('abort', destroy, { once: true });
+    // an already cancelled candidate never writes its cursor
+    if (signal?.aborted) destroy();
   });
 }

@@ -35,7 +35,7 @@ export interface StockOmxOwnerLifecycle {
   releaseAttempt?(attempt: StockOmxLaunchAttempt): Promise<void>;
   recoverPrepared?(root: StockOmxConversationRecord, workspace: string, holder?: HolderRef): Promise<StockOmxLaunchAttemptSnapshot | undefined>;
   open(place: Place, agentId: string, spec: NativeStockOmxProcessSpec, attempt?: StockOmxLaunchAttempt): Promise<StockConnection | undefined>;
-  attach(holder: HolderRef): Promise<StockConnection['connected'] | undefined>;
+  attach(holder: HolderRef, signal?: AbortSignal): Promise<StockConnection['connected'] | undefined>;
   close(holder: HolderRef, root: StockOmxConversationRecord, workspace?: string): Promise<void>;
   retired(root: StockOmxConversationRecord, workspace?: string): Promise<StockOmxRetirementProof | undefined>;
   forkCreator(place: Place, root: StockOmxConversationRecord, boundary: StockOmxForkBoundary): Promise<StockOmxForkReceipt | undefined>;
@@ -552,7 +552,9 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   }
 
   // same-holder reattachment retains the original native request connection and answer journal
-  async attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string }): Promise<StructuredProcess | undefined> {
+  async attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined> {
+    // expired attempts cannot open another controller or start native reconciliation
+    if (at.signal?.aborted === true) return undefined;
     // a no-model diagnostic holder cannot acquire operator authority via reattachment
     if (this.deps.qualifySandboxProbe !== undefined) return undefined;
     // the retained cancellation fixture must remain contained and separately authenticated
@@ -562,13 +564,14 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     const conversation = at.conversation;
     if (adapter === undefined || proof === undefined || conversation === undefined || holder.stockOmx?.owner === undefined || !validStockOmxHolderControl(holder.stockOmx, holder, conversation)) return undefined;
     const root = await this.exactRoot(holder, conversation);
-    if (root?.owner === null || root?.owner === undefined || root.generation !== holder.stockOmx.generation || !isDeepStrictEqual(root.owner, holder.stockOmx.owner) || !await this.deps.compatibility.verifyLiveProof(proof)) return undefined;
+    if (root?.owner === null || root?.owner === undefined || root.generation !== holder.stockOmx.generation || !isDeepStrictEqual(root.owner, holder.stockOmx.owner) || !await this.deps.compatibility.verifyLiveProof(proof) || at.signal?.aborted) return undefined;
     // the fixed qualification cannot attach a retired or uncontained owner
     if (this.deps.qualifyWorkflowCancel !== undefined && (root.phase !== 'committed' || root.retirement != null || root.owner.containment === undefined)) return undefined;
     const verify = async (): Promise<boolean> => await this.deps.capture.reattach({ receipt: root.owner!, stateRoot: join(root.rootPath, '.omx', 'state'), workspace: at.cwd, uid: root.owner!.wrapper.uid });
-    if (!await verify()) return undefined;
-    const connected = await this.deps.lifecycle.attach(holder);
-    if (connected === undefined || connected.hello.pid !== holder.pid || connected.hello.startTime !== holder.startTime || connected.hello.startTime === undefined) { connected?.channel.close(); return undefined; }
+    if (!await verify() || at.signal?.aborted) return undefined;
+    const connected = await this.deps.lifecycle.attach(holder, at.signal);
+    // cancellation never grants a late provider result protocol authority
+    if (at.signal?.aborted || connected === undefined || connected.hello.pid !== holder.pid || connected.hello.startTime !== holder.startTime || connected.hello.startTime === undefined) { connected?.channel.close(); return undefined; }
     const journal = bindNativeAnswerJournal(this.deps.journal, proof, { pid: connected.hello.pid, startTime: connected.hello.startTime });
     // recover the fixed executable only from the same provider configuration and admitted wrapper proof
     const qualification = this.deps.qualifyWorkflowCancel === undefined ? undefined : this.spec(root.rootPath, {}).stockOmx;

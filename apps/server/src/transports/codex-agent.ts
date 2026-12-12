@@ -22,6 +22,9 @@ const maxHistoryPages = Math.ceil(maxHistoryTurns / maxHistoryPageSize);
 const maxCatalogPages = 8;
 const maxCatalogModels = 800;
 const maxCommands = 512;
+// bound journal work retained behind live native resolution callbacks
+const maxPendingNativeResolutions = 32;
+const defaultReattachTimeoutMs = 30_000;
 const backgroundTerminalReceiptPollWindowMs = 5_000;
 const backgroundTerminalReceiptPollIntervalMs = 250;
 const safeToken = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
@@ -97,6 +100,7 @@ export type CodexAgentClientOptions = {
   nativeQuestionFeatureNames?: readonly string[];
   verifyNativeRuntime?: (initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<CodexAgentRuntimeVerification>;
   verifyReattachedCapabilities?: (runtimeVersion: string | undefined, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined>;
+  reattachTimeoutMs?: number;
   stockOmxActivation?: StockOmxActivation;
   qualifyStockOmxDeviceLogin?: (driver: StockOmxDeviceLoginDriver) => Promise<void>;
   qualifyStockOmxSandboxProbe?: (driver: StockOmxSandboxProbeDriver) => Promise<void>;
@@ -1399,6 +1403,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let selectingThreadId: string | undefined;
     let selectionEpoch = 0;
     let reconciling = nativeContext?.resume !== undefined;
+    let replayingHolder = context.attached !== undefined;
     let ownerClosed = false;
     let exited = false;
     let runtimeVersion: string | undefined = nativeContext?.runtimeVersion;
@@ -1441,15 +1446,34 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     const approvalPreviews = new Map<string, StockOmxApprovalFilePreview>();
     const dialogs = new Map<string, NativeDialog>();
     const dialogByRequest = new Map<CodexRpcId, NativeDialog>();
+    let nativeResolutionFrontier = Promise.resolve();
     const replayChecks: Promise<void>[] = [];
     const replayedResolutions: CodexRpcId[] = [];
     const earlyUnsupported: CodexServerRequest[] = [];
+    let reattachTimer: NodeJS.Timeout | undefined;
+    let interruptReattach: ((reason: string) => void) | undefined;
+
+    // disarm the bootstrap deadline after one transport outcome
+    const finishReattach = (reason?: string): void => {
+      // a detach must release waiters even while a host verifier is pending
+      if (reason !== undefined) interruptReattach?.(reason);
+      interruptReattach = undefined;
+      clearTimeout(reattachTimer);
+      reattachTimer = undefined;
+    };
+
+    // stale host or journal completion cannot reopen the closed channel
+    const requireAttachedConnection = (): void => {
+      // fresh startup follows its own process lifecycle
+      if (context.attached !== undefined && (ownerClosed || exited)) throw new Error('Codex app-server reattach is no longer current');
+    };
 
     // emit process loss once without closing or answering a native question
     const processFailed = (lossRecorded = false): void => {
       // explicit client detach leaves the holder child running
       if (ownerClosed || exited) return;
       exited = true;
+      finishReattach('Codex app-server reattach channel closed');
       // transport loss cannot leave an initialization waiting for a terminal receipt
       if (stockActivation !== undefined) {
         stockActivationViolation = true;
@@ -1591,8 +1615,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
 
     // publish the exact native aggregate without any expiry or dismissal path
     const publishNativeQuestion = (dialog: NativeDialog): void => {
-      // publish a replayed identity only after owner reconciliation accepts it
-      if (dialog.published || dialog.recoveryUnknown === true) return;
+      // unresolved journal work cannot grant publication or successor answer authority
+      if (ownerClosed || exited || dialog.published || dialog.resolving || dialog.recoveryUnknown === true || dialogs.get(dialog.identity.questionId) !== dialog || [...dialogs.values()].some(pending => pending.resolving)) return;
       dialog.published = true;
       const first = dialog.native.questions[0]!;
       emit({
@@ -1639,8 +1663,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (expectedThreadId === undefined || native.threadId !== expectedThreadId) throw new Error('Codex app-server native question changed thread');
       // a live question cannot replace another active turn identity
       if (!reconciling && activeTurnId !== undefined && native.turnId !== activeTurnId) throw new Error('Codex app-server native question changed turn');
-      // one turn cannot expose multiple unrelated pending request identities
-      if (dialogs.size > 0) throw new Error('Codex app-server native question state is ambiguous');
+      // one active callback may follow resolved callbacks awaiting bounded durable closure
+      if (dialogs.has(questionId) || dialogs.size >= maxPendingNativeResolutions || [...dialogs.values()].some(dialog => !dialog.resolving)) throw new Error('Codex app-server native question state is ambiguous');
       const identity: CodexNativeRequestIdentity = {
         kind: nativeContext?.kind ?? 'codex',
         questionId,
@@ -1669,34 +1693,63 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       publishNativeQuestion(dialog);
     };
 
-    // close a question only after its exact upstream resolution and durable callback
-    const resolveNativeQuestion = async (notification: CodexRpcNotification): Promise<void> => {
-      const params = isObject(notification.params) ? notification.params : undefined;
-      const dialog = params === undefined ? undefined : dialogByRequest.get(params.requestId as CodexRpcId);
-      // unrelated or malformed resolution notifications cannot close local input
-      if (dialog === undefined || params?.threadId !== dialog.identity.threadId || dialog.resolving) return;
-      dialog.resolving = true;
+    // retire the exact dialog from both local indexes
+    const removeNativeQuestion = (dialog: NativeDialog): void => {
+      // an older closure cannot erase a successor that reused its lookup key
+      if (dialogs.get(dialog.identity.questionId) === dialog) dialogs.delete(dialog.identity.questionId);
+      // native rpc ids may be reused after upstream resolution
+      if (dialogByRequest.get(dialog.identity.requestId) === dialog) dialogByRequest.delete(dialog.identity.requestId);
+    };
+
+    // durably record exact resolution before releasing any live input
+    const recordNativeResolution = async (dialog: NativeDialog, replayed: boolean): Promise<void> => {
+      // queued journal work cannot reopen a detached connection
+      if (ownerClosed || exited) return;
       try {
         await options.onNativeResolution?.(dialog.identity);
       } catch {
-        dialog.resolving = false;
         // persist ambiguity before detaching this unusable connection
         try { await options.onNativeLoss?.(dialog.identity, 'resolution-callback-failed'); } catch {
           // loss persistence failure cannot restore answer authority
         }
+        // replay reconciliation owns failure before it can publish history
+        if (replayed) throw new Error('Codex app-server replay resolution could not be recorded');
         rpc.close();
         processFailed(true);
         return;
       }
-      const published = dialog.published;
-      dialogs.delete(dialog.identity.questionId);
-      dialogByRequest.delete(dialog.identity.requestId);
+      // durable completion cannot publish after either kind of connection detaches
+      if (ownerClosed || exited) return;
+      // historical dialogs were already removed in wire order
+      if (!replayed) removeNativeQuestion(dialog);
       nativeLifecycle({ type: 'question-resolved', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at: Date.now() });
       // exact native resolution retires an unknown recovery warning
       if (dialog.recoveryUnknown === true) clearRecoveryUnknown();
       // close only an aggregate that this connection actually published
-      if (published) emit({ type: 'question-closed', id: dialog.identity.questionId });
+      if (dialog.published) emit({ type: 'question-closed', id: dialog.identity.questionId });
+      // publish only the retained live successor after all preceding resolutions settle
+      if (!reconciling) {
+        // intermediate callbacks already resolved on the wire remain hidden
+        for (const pending of dialogs.values()) publishNativeQuestion(pending);
+      }
       settleCancel();
+    };
+
+    // reconcile historical callbacks in wire order without bypassing journal checks
+    const resolveNativeQuestion = (dialog: NativeDialog, thread: unknown): void => {
+      // unrelated or duplicate resolutions cannot retire this dialog
+      if (thread !== dialog.identity.threadId || dialog.resolving) return;
+      dialog.resolving = true;
+      const replayed = reconciling && !dialog.published;
+      // the next replay frame may already contain another exact pending callback
+      if (replayed) removeNativeQuestion(dialog);
+      // preserve native wire order across asynchronous journal callbacks
+      const recorded = nativeResolutionFrontier.then(() => recordNativeResolution(dialog, replayed));
+      nativeResolutionFrontier = recorded;
+      // resumed publication must still await every exact journal callback
+      if (replayed) replayChecks.push(recorded);
+      // observe failures even before bootstrap can await its replay frontier
+      void recorded.catch(() => undefined);
     };
 
     // publish one authoritative item snapshot or replacement
@@ -1864,7 +1917,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           });
           return;
         }
-        void resolveNativeQuestion(notice);
+        // matched requests carry the full durable question identity
+        if (dialog !== undefined) resolveNativeQuestion(dialog, params?.threadId);
         return;
       }
       // ignore notifications from another loaded app-server thread
@@ -2100,11 +2154,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       rpc.refuse(request);
     };
 
-    // keep native refusal diagnostics disabled in ordinary transports
+    // permit discarding stale history only during same holder reconciliation
     rpc = new CodexLineClient(channel, { request: serverRequest, notification, failed: () => processFailed(),
+      replayingHolder: () => replayingHolder,
       ...(options.qualifyStockOmxSandboxProbe === undefined ? {} : { diagnoseStockSandboxProbe: true }) });
-    // refuse each synchronously replayed unsupported callback after assignment
-    for (const request of earlyUnsupported) rpc.refuse(request);
 
     // emit one validated thread snapshot and its authoritative history
     const observeThread = (snapshot: ThreadSnapshot): void => {
@@ -2394,8 +2447,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         if (options.stockOmxActivation !== undefined && context.model?.model !== undefined && snapshot.model !== context.model.model) throw new Error('Stock OMX selected model changed');
         // a real stock owner must settle its visible startup before ordinary history or questions
         if (options.stockOmxActivation !== undefined && context.attached === undefined) snapshot = await activateStockOwner(snapshot, resumed);
-        // complete every replay authority check before state becomes visible
-        await Promise.all(replayChecks);
+        // wait for replay checks added while earlier journal writes were pending
+        let checked = 0;
+        do {
+          const batch = replayChecks.slice(checked);
+          checked += batch.length;
+          await Promise.all(batch);
+          requireAttachedConnection();
+        } while (checked < replayChecks.length);
         // every resume must reconcile waiting state with exactly one replayed request
         if (resumed) {
           // missing native status cannot prove that no input is hidden
@@ -2411,7 +2470,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           const expectedFlag = dialog === undefined || !('approval' in dialog.native) ? 'waitingOnUserInput' : 'waitingOnApproval';
           // question and approval callbacks cannot satisfy one another's resume status
           if (waiting && waitingFlags[0] !== expectedFlag) throw new Error('Codex app-server pending question kind changed');
-          const recovery = await options.onNativeResume?.(snapshot.id, dialog?.identity, replayedResolutions);
+          const checkedResolutions = [...replayedResolutions];
+          const recovery = await options.onNativeResume?.(snapshot.id, dialog?.identity, checkedResolutions);
+          requireAttachedConnection();
+          // never expose a question that the native snapshot and journal did not check
+          if (checked !== replayChecks.length || checkedResolutions.length !== replayedResolutions.length
+            || dialogs.values().next().value !== dialog) throw new Error('Codex app-server native replay changed during reconciliation');
           // exact pending answers are either new/unanswered or explicitly unknown
           if (waiting && recovery !== undefined) {
             if (recovery === 'unknown') publishRecoveryUnknown(dialog!);
@@ -2437,6 +2501,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       } finally {
         // later live questions are ordinary requests rather than resume replay
         if (resumed) reconciling = false;
+        replayingHolder = false;
         selecting = false;
         selectingThreadId = undefined;
       }
@@ -2459,8 +2524,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (!omxRuntimeReady(hooks, skills, context.cwd)) throw new Error('OMX native runtime could not be revalidated');
     };
 
-    // perform the handshake only for a new child connection, never holder reattach
-    const bootstrap = (async (): Promise<void> => {
+    // initialize a fresh child or reconcile the exact retained thread
+    const negotiate = async (): Promise<void> => {
+      requireAttachedConnection();
+      // refuse buffered unsupported callbacks only while this channel remains usable
+      for (const request of earlyUnsupported) rpc.refuse(request);
       // managed Codex clients require one explicit native context
       if (nativeContext === undefined) throw new Error('Codex app-server context is unavailable');
       // only a fresh connection performs initialization
@@ -2499,6 +2567,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (context.attached !== undefined && options.stockOmxActivation !== undefined) {
         stockBootstrapStage = 'reattach_owner';
         if (nativeContext.resume === undefined || stockActivationViolation || !await options.stockOmxActivation.reattach(nativeContext.resume)) throw new Error('Stock OMX reattach owner is unavailable');
+        requireAttachedConnection();
         stockOwnerReady = true;
         for (const envelope of stockReplay.splice(0)) {
           // preserve request/resolution ordering on the originating connection
@@ -2509,14 +2578,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // exact selection and pending-request reconciliation precede every optional reattach probe
       stockBootstrapStage = 'select_thread';
       await selectThread(nativeContext.resume);
+      requireAttachedConnection();
+      // optional capability probes cannot publish after detach
       if (context.attached !== undefined && options.verifyReattachedCapabilities !== undefined) {
+        let capabilities: Partial<CodexAgentSchema> | undefined;
         try {
           // reattach negotiates optional rows only after this holder restored its answer authority
-          schema = resolvedSchema(await options.verifyReattachedCapabilities(nativeContext.runtimeVersion, (method, params) => rpc.request(method, params)));
+          capabilities = await options.verifyReattachedCapabilities(nativeContext.runtimeVersion, (method, params) => rpc.request(method, params));
         } catch {
           // optional reattach discovery failure keeps the admitted holder usable with all rows false
-          schema = resolvedSchema(undefined);
         }
+        requireAttachedConnection();
+        schema = resolvedSchema(capabilities);
       }
       // only the explicitly injected retained-owner fixture receives the one-shot cancellation driver
       if (options.qualifyStockOmxWorkflowCancel !== undefined && threadId !== undefined) {
@@ -2559,7 +2632,17 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           console.warn('[native stock OMX sandbox probe] qualification-incomplete');
         });
       }
-    })().catch(error => {
+    };
+    // only the transport handshake has a deadline
+    const interrupted = context.attached === undefined ? undefined : new Promise<never>((_resolve, reject) => {
+      // trigger the same fail closed path for timeout or connection loss
+      interruptReattach = reason => reject(new Error(reason));
+      reattachTimer = setTimeout(() => interruptReattach?.('Codex app-server reattach timed out'), options.reattachTimeoutMs ?? defaultReattachTimeoutMs);
+      reattachTimer.unref();
+    });
+    const handshake = negotiate();
+    // bound recovery even while a verifier is waiting outside the rpc client
+    const bootstrap = (interrupted === undefined ? handshake : Promise.race([handshake, interrupted]).finally(() => finishReattach())).catch(error => {
       // disposable qualification records only a fixed stock stage, never native payloads or errors
       if (stockActivationViolationStage === 'pre_owner_notice_other' && stockActivationViolationMethod !== undefined) console.warn(`[native stock OMX notice] ${stockActivationViolationMethod}`);
       if (options.stockOmxActivation !== undefined && nativeContext?.kind === 'omx') console.warn(`[native stock OMX launch] ${stockActivationViolationStage ?? `bootstrap_${stockBootstrapStage}`}`);
@@ -3440,7 +3523,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       async answerNative(questionId, supplied, operator = false) {
         const dialog = dialogs.get(questionId);
         // an absent, resolving, or unauthorised callback cannot write upstream
-        if (!stockWorkflowCancelApproved || !stockAccountAuthenticated || dialog === undefined || dialog.resolving || !operator || options.authorizeNativeAnswer === undefined) return false;
+        if (ownerClosed || exited || !stockWorkflowCancelApproved || !stockAccountAuthenticated || dialog === undefined || !dialog.published || dialog.resolving || !operator || options.authorizeNativeAnswer === undefined) return false;
         const answers = nativeCodexAnswers(dialog.request, supplied);
         // partial or invalid answer sets never reach durable authority
         if (answers === undefined) return false;
@@ -3476,6 +3559,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // detach this RAC client while leaving the holder child and unanswered request alive
       close() {
         ownerClosed = true;
+        finishReattach('Codex app-server reattach detached');
         // an unfinished fixture login can no longer read the same-holder account
         stockDeviceLogin?.fail('transport');
         stockSandboxProbe?.fail('transport');

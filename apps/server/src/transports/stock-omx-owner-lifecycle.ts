@@ -329,17 +329,19 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
   }
 
   // reconnect only the exact surviving persisted holder generation and cursor
-  async attach(holder: HolderRef): Promise<StockConnection['connected'] | undefined> {
+  async attach(holder: HolderRef, signal?: AbortSignal): Promise<StockConnection['connected'] | undefined> {
     try {
+      // an expired provider cannot race a newer controller to the data socket
+      if (signal?.aborted === true) return undefined;
       const endpoint = holder.stockOmxHolder === undefined ? undefined : decodeStockOmxHolderEndpoint(holder.stockOmxHolder);
       // both persisted wrapper identity fields and the host holder proof are mandatory
       if (holder.host !== true || holder.nativeOmx !== undefined || endpoint === undefined
           || holder.pid === undefined || holder.pid <= 1 || holder.startTime === undefined || !/^\d+$/u.test(holder.startTime)
           || holder.stockOmx !== undefined && endpoint.stateRoot !== join(holder.stockOmx.rootPath, '.omx', 'state')
-          || !await this.dependencies.windows.holderRunning(holder)) return undefined;
-      const connected = await this.connect(holder.socket, { from: holder.read ?? 0 });
+          || !await this.dependencies.windows.holderRunning(holder) || signal?.aborted) return undefined;
+      const connected = await this.connect(holder.socket, { from: holder.read ?? 0, ...(signal === undefined ? {} : { signal }) });
       // a replacement process or stale data socket is never reattached
-      if (connected?.hello.pid !== holder.pid || connected.hello.startTime !== holder.startTime) { connected?.channel.close(); return undefined; }
+      if (signal?.aborted || connected?.hello.pid !== holder.pid || connected.hello.startTime !== holder.startTime) { connected?.channel.close(); return undefined; }
       return connected;
     } catch {
       return undefined;

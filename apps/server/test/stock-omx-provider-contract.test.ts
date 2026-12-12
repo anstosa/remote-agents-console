@@ -29,6 +29,56 @@ function provisional(base: string): StockOmxHolderControl {
   return { schema: 'rac-stock-omx-holder/v1', rootId, rootPath: join(base, 'stock-omx-roots', rootId), reservationId, generation: 1 };
 }
 
+// late proof completion cannot acquire or initialize a superseded native controller
+test.each(['proof', 'capture', 'hello'] as const)('stock provider cancels reattachment during %s', async phase => {
+  const stockOmx = { ...provisional('/private'), owner, generation: 2 };
+  const holder: HolderRef = { agentId: 'agent-1', socket: '/private/data.sock', pane: '%10', host: true, tmuxSocket: '/private/tmux', pid: wrapper.pid, startTime: wrapper.startTime, stockOmx, nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64), processProofId: 'proof_123456789012345678901234', admittedAt: new Date().toISOString() } };
+  const controller = new AbortController();
+  let release!: () => void;
+  // retain one asynchronous verification beyond the caller lifetime
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const close = vi.fn();
+  const onLine = vi.fn();
+  const connected = { channel: { close, onLine, onClose: vi.fn(), send: vi.fn() }, hello: { holder: 1, pid: wrapper.pid, startTime: wrapper.startTime, from: 0, dropped: 0 } };
+  // emulate slow immutable admission verification
+  const verifyLiveProof = vi.fn(async () => {
+    // cancellation can arrive during durable proof discovery
+    if (phase === 'proof') await gate;
+    return true;
+  });
+  // emulate slow host owner verification without affecting the child
+  const reattach = vi.fn(async () => {
+    // cancellation can arrive while the host bridge reads ownership
+    if (phase === 'capture') await gate;
+    return true;
+  });
+  // emulate a socket returned after its opening attempt expired
+  const attach = vi.fn(async () => {
+    // no late channel may reach native protocol construction
+    if (phase === 'hello') await gate;
+    return connected;
+  });
+  const provider = new StockOmxProvider({
+    store: { snapshot: async () => ({ records: [{ ...stockOmx, threadId, owner }] }) },
+    compatibility: { verifyLiveProof }, capture: { reattach }, lifecycle: { attach }
+  } as unknown as StockOmxProviderDependencies);
+  const pending = provider.attach(holder, () => {}, { cwd: '/workspace', conversation: threadId, signal: controller.signal });
+  try {
+    await vi.waitFor(() => expect(phase === 'proof' ? verifyLiveProof : phase === 'capture' ? reattach : attach).toHaveBeenCalledOnce());
+    controller.abort();
+  } finally {
+    release();
+  }
+  await expect(pending).resolves.toBeUndefined();
+  // protocol initialization must not write or consume any replay after cancellation
+  expect(onLine).not.toHaveBeenCalled();
+  // only the late provisional channel is closed
+  if (phase === 'hello') {
+    expect(attach).toHaveBeenCalledWith(holder, controller.signal);
+    expect(close).toHaveBeenCalledOnce();
+  } else expect(attach).not.toHaveBeenCalled();
+});
+
 // construct one structurally exact persisted attempt without creating a process or network route
 function retainedAttempt(base: string, agentId: string, stateRoot: string): StockOmxLaunchAttempt {
   const attemptId = 'attempt-019b0053-f4c5-4e19-8000-000000000010';
