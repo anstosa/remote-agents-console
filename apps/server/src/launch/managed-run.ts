@@ -11,8 +11,11 @@ import type { LaunchOutcome } from '../transports/transport.js';
 // whether a freshly launched pane became ready for its first prompt, per the Adapter's `ready` rule
 export type ReadinessOutcome = { state: 'ready' } | { state: 'blocked'; reason: string } | { state: 'timed-out' };
 export type FreshLaunchFailure = 'launch-refused' | 'no-agent' | 'not-ready-blocked' | 'not-ready-timeout' | 'delivery-failed';
+// distinguish retained stock recovery from a pane callers may close
+export type FreshLaunchRecovery = { status: 'failed'; reason: 'launch-refused'; detail: 'omx_stock_launch_recovery_required'; recoveryAgentId: string; agentId?: never };
 // `detail` carries a blocked readiness's reason; `agentId` survives only when the pane is left open
-export type FreshLaunchOutcome = { status: 'launched'; agentId: string } | { status: 'failed'; reason: FreshLaunchFailure; detail?: string; agentId?: string };
+export type FreshLaunchOutcome = { status: 'launched'; agentId: string } | FreshLaunchRecovery
+  | { status: 'failed'; reason: FreshLaunchFailure; detail?: string; agentId?: string; recoveryAgentId?: never };
 // The caller's steps for one fresh launch: launch the Agent through its Transport, which answers
 // with the new Agent, wait for its readiness, then `prepare` it (best-effort: name the
 // conversation) and deliver the prompt. `close` removes a pane that never became ready. A
@@ -31,6 +34,10 @@ export type FreshLaunchSteps = {
 // a failed delivery leaves the ready pane open and names it.
 export async function launchFresh(steps: FreshLaunchSteps): Promise<FreshLaunchOutcome> {
   const launched = await steps.launch();
+  // preserve only the exact no-handoff trust refusal for attended launch recovery
+  if (!('agent' in launched) && launched.failure === 'refused' && launched.error === 'omx_hook_trust_required' && launched.agentId === undefined) return { status: 'failed', reason: 'launch-refused', detail: launched.error };
+  // preserve an ambiguous stock attempt without marking it as a closeable pane
+  if (!('agent' in launched) && launched.failure === 'refused' && launched.error === 'omx_stock_launch_recovery_required' && launched.agentId !== undefined) return { status: 'failed', reason: 'launch-refused', detail: launched.error, recoveryAgentId: launched.agentId };
   // a refused launch (an unconfigured or unlaunchable kind, or a busy worktree) pastes nothing
   if (!('agent' in launched)) return { status: 'failed', reason: launched.failure === 'refused' ? 'launch-refused' : 'no-agent' };
   const { agent } = launched;

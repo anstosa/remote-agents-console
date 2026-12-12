@@ -37,6 +37,18 @@ describe('managed run fresh launch', () => {
     await expect(launchFresh(steps({ deliver: async () => false }))).resolves.toEqual({ status: 'failed', reason: 'delivery-failed', agentId: 'agent-2' });
   });
 
+  // an ambiguous stock attempt is a recovery record rather than a ready pane
+  it('preserves a stock recovery identity without readiness, delivery or cleanup', async () => {
+    const run = steps({ launch: async () => ({ failure: 'refused', error: 'omx_stock_launch_recovery_required', agentId: 'retained-1' }) });
+    await expect(launchFresh(run)).resolves.toEqual({ status: 'failed', reason: 'launch-refused', detail: 'omx_stock_launch_recovery_required', recoveryAgentId: 'retained-1' });
+    expect(run.calls).toEqual([]);
+  });
+
+  // a non-recovery refusal must not forward arbitrary text or an unrelated ID
+  it('keeps arbitrary launch refusals generic', async () => {
+    await expect(launchFresh(steps({ launch: async () => ({ failure: 'refused', error: 'private launch detail', agentId: 'unrelated-1' }) }))).resolves.toEqual({ status: 'failed', reason: 'launch-refused' });
+  });
+
   it('never delivers after a prepare that left unconfirmed input in the pane', async () => {
     const deliver = vi.fn(async () => true);
     await expect(launchFresh(steps({ prepare: async () => false, deliver }))).resolves.toEqual({ status: 'failed', reason: 'delivery-failed', detail: 'the agent did not accept input', agentId: 'agent-2' });

@@ -39,7 +39,8 @@ export type RenameOutcome = 'sent' | 'unavailable' | 'busy' | 'unsent' | 'stuck'
  */
 export type ConversationTarget = { kind: AgentKind; id: string; worktreeId: string; chosenAt: number };
 /** The Agent now on the Conversation (a new one when the switch restarted it), or why there is none. */
-export type SwitchOutcome = { status: 'switched'; agentId: string } | { status: 'unavailable' | 'busy' | 'failed' | 'timed-out'; error: string };
+// a failed replacement can still produce an exact recovery record
+export type SwitchOutcome = { status: 'switched'; agentId: string } | { status: 'unavailable' | 'busy' | 'failed' | 'timed-out'; error: string; agentId?: string };
 
 /**
  * The operations every Transport performs on an Agent it looks up by id. `answer` and `rename`

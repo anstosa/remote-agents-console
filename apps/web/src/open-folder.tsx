@@ -1,5 +1,6 @@
 import { createContext, useEffect, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useHookTrustRequest } from './hook-trust-actions.js';
 import { PanelIcon, panelIcons } from './panel-header.js';
 import { LaunchSplitButton, type LaunchChoice, type LaunchResolution } from './launch-profile.js';
 
@@ -42,6 +43,7 @@ function FolderActions({ path, label, resolution, pending, onOpen }: { path: str
 
 // The Other locations modal: a path field, then the recently opened folders.
 export function OpenFolderDialog({ initialPath = '', request, placeFor, onClose, onOpened }: { initialPath?: string; request: (url: string, init?: RequestInit) => Promise<Response>; placeFor: (path: string) => ListedFolder | undefined; onClose: () => void; onOpened: (opened: FolderOpened, action: FolderAction, label: string) => void | Promise<void> }) {
+  const requestWithHookTrust = useHookTrustRequest(request);
   const [path, setPath] = useState(initialPath);
   const [recents, setRecents] = useState<RecentFolder[]>();
   const [error, setError] = useState<string>();
@@ -64,7 +66,10 @@ export function OpenFolderDialog({ initialPath = '', request, placeFor, onClose,
     setPending({ path: folder, action });
     setError(undefined);
     try {
-      const response = await request('/api/folders/open', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: folder, action, ...choice }) });
+      const init = { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: folder, action, ...choice }) };
+      const response = action === 'agent' ? await requestWithHookTrust({ type: 'folder', path: folder }, '/api/folders/open', init) : await request('/api/folders/open', init);
+      // keep the path editable when review is closed
+      if (response === undefined) return;
       const payload = await response.json().catch(() => undefined) as Partial<FolderOpened> & { error?: unknown } | undefined;
       if (!response.ok || typeof payload?.placeId !== 'string') return setError(typeof payload?.error === 'string' ? payload.error : 'That folder could not be opened.');
       await onOpened(payload as FolderOpened, action, label(folder));

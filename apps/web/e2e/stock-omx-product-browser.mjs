@@ -70,6 +70,8 @@ export async function verifyStockOmxProductBrowser({ baseUrl, passwordFile, prof
         violations.push('off-origin-http');
         return route.abort('blockedbyclient');
       }
+      // hook status is an exact read-only POST and carries no trust authority
+      if (url.origin === origin.origin && method === 'POST' && url.pathname === '/api/launch/hooks/status') return route.continue();
       if (url.origin === origin.origin && url.pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
         mutations.push(`${method} ${url.pathname}`);
         // trust, launch, prompt and control mutations are never part of H1

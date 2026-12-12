@@ -6,6 +6,7 @@ import { usePhoneLayout } from './panel-header.js';
 import { FlyoutBackdrop } from './flyout-portal.js';
 import { SettingsSelect } from './settings/select.js';
 import { HookTrustDialog, type HookTrustKind } from './hook-trust-dialog.js';
+import { useHookTrustStatus } from './hook-trust-status.js';
 import type { EffortSelection, LaunchCatalogModel, LaunchKindManifest, LaunchOptionsResponse, LaunchSelectionTarget, ManualLaunchChoice, ModelSelection, NativeLaunchSecurity } from '../../server/src/launch/options-types.js';
 
 // The closed registry of agent kinds, in resolution/priority order (duplicated from the
@@ -357,6 +358,7 @@ type AgentLaunchCardProps = {
   updateControl?: ReactNode;
   accountControl?: ReactNode;
   hookControl?: ReactNode;
+  untrustedHooks?: boolean;
   onLaunch: (choice: LaunchChoice) => void;
 };
 
@@ -374,6 +376,7 @@ function AgentLaunchCard({
   updateControl,
   accountControl,
   hookControl,
+  untrustedHooks,
   onLaunch,
 }: AgentLaunchCardProps) {
   const [model, setModel] = useState<ModelSelection>(
@@ -610,7 +613,7 @@ function AgentLaunchCard({
         <button
           type="button"
           role="menuitem"
-          className="launch-card-trigger launch-card-launch launch-card-action"
+          className={`launch-card-trigger launch-card-launch launch-card-action${untrustedHooks ? ' hook-trust-attention' : ''}`}
           aria-label={`${verb} ${agentKindLabel[kind]}`}
           title={launchUnavailableReason ?? `${verb} ${agentKindLabel[kind]}`}
           disabled={!capability.launchable || manifest.modelPolicy.state === "empty" || disabled || loading}
@@ -861,6 +864,7 @@ export function LaunchMenu({
   // keep catalog hooks mounted while visiting account submenus
   const kinds = configuredKinds(adapters);
   const options = useLaunchOptions(target, kinds, adapters, verb);
+  const hookStatus = useHookTrustStatus(request, target, kinds);
   // put the remembered launch kind first without changing the other adapters' registry order
   const orderedKinds = [...kinds].sort((left, right) => Number(right === resolution?.kind) - Number(left === resolution?.kind));
   // retain the existing account submenu
@@ -993,6 +997,7 @@ export function LaunchMenu({
               manifest={manifest}
               disabled={launchDisabled}
               loading={options.loading}
+              untrustedHooks={(kind === 'codex' || kind === 'omx') && (hookStatus[kind] ?? 0) > 0}
               versionContent={versionContent}
               versionError={status?.error || undefined}
               accountName={accountName}
@@ -1013,7 +1018,7 @@ export function LaunchMenu({
               hookControl={(kind === 'codex' || kind === 'omx') && target !== undefined && request !== undefined ? <button
                 type="button"
                 role="menuitem"
-                className="launch-hook-review"
+                className={`launch-hook-review${(hookStatus[kind] ?? 0) > 0 ? ' hook-trust-attention' : ''}`}
                 data-context-flyout
                 aria-label={`Review ${agentKindLabel[kind]} hooks`}
                 title={`Review ${agentKindLabel[kind]} hooks`}
@@ -1089,6 +1094,11 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   const updateLabel = updateInProgress ? 'update in progress' : 'update available';
   const phone = usePhoneLayout();
   const [open, setOpen] = useState(false);
+  const request = useContext(LaunchOptionsContext);
+  // observe persistent toolbar controls and visible choosers without probing hidden rows
+  const hookStatus = useHookTrustStatus(request, showAgentSettings || open ? target : undefined, configuredKinds(adapters));
+  const hookAttention = Object.values(hookStatus).some(count => count > 0);
+  const attentionClass = hookAttention ? ' hook-trust-attention' : '';
   const [accountsView, setAccountsView] = useState<AgentKind>();
   const openerRef = useRef<HTMLButtonElement>(null);
   // close both flyout pages for every dismissal path
@@ -1139,7 +1149,7 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   const menuEntries = entries.map(entry => ({ ...entry, onSelect: () => { closeMenu(); entry.onSelect(); } }));
   const minimizedTitle = minimized === undefined ? undefined : `Show the minimized agent panel (${minimized.count} Agent${minimized.count === 1 ? '' : 's'})`;
   const minimizedBadge = minimized !== undefined && <span className="saved-prompts-count launch-minimized-count" aria-hidden="true">{minimized.count}</span>;
-  const primaryButton = primary === undefined ? undefined : <button type="button" className={`${primaryClass} launch-primary`} aria-label={primary.ariaLabel} disabled={disabled} onClick={() => { closeMenu(); primary.onSelect(); }}>{primary.label}</button>;
+  const primaryButton = primary === undefined ? undefined : <button type="button" className={`${primaryClass} launch-primary${attentionClass}`} aria-label={primary.ariaLabel} disabled={disabled} onClick={() => { closeMenu(); primary.onSelect(); }}>{primary.label}</button>;
   // both phone and desktop controls open the same anchored menu, including extra actions
   let menuLabel = 'Choose agent';
   // name the place and mixed-action flyouts explicitly
@@ -1155,12 +1165,12 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   const resolvedPolicyEmpty = resolvedKind !== undefined && adapters?.[resolvedKind]?.allowedModels?.length === 0;
   const noConfiguredLaunchChoice = configured.length > 0 && configured.every(kind => adapters?.[kind]?.launchable !== true || adapters?.[kind]?.allowedModels?.length === 0);
   // the empty card keeps a direct action; place rows explicitly retain their chooser
-  if (placeActions && entries.length === 0 && !alwaysShowMenu) return primaryButton ?? <button type="button" className={`${primaryClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={`Launch ${label}`} disabled={disabled || launchDisabled || pending || resolvedPolicyEmpty || (resolution !== undefined && resolution.kind === undefined)} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{verb}</button>;
+  if (placeActions && entries.length === 0 && !alwaysShowMenu) return primaryButton ?? <button type="button" className={`${primaryClass}${attentionClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={`Launch ${label}`} disabled={disabled || launchDisabled || pending || resolvedPolicyEmpty || (resolution !== undefined && resolution.kind === undefined)} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{verb}</button>;
   // launcher rows keep their split action even on a phone; the full-size Launch uses one chooser
   if (phone && !compact && primary === undefined) {
     // retain update feedback when the minimized panel replaces the phone chooser
     if (minimized !== undefined) return <span className={`launch-split launch-menu-only${quiet ? ' quiet' : ''}${updatesAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-status-button' : ''}`}>
-      <button type="button" className="queue launch-menu-trigger" aria-label={updatesAvailable ? `Show agent — ${updateLabel}` : 'Show agent'} aria-description={minimizedTitle} title={minimizedTitle} onClick={minimized.onShow}>
+      <button type="button" className={`queue launch-menu-trigger${attentionClass}`} aria-label={updatesAvailable ? `Show agent — ${updateLabel}` : 'Show agent'} aria-description={minimizedTitle} title={minimizedTitle} onClick={minimized.onShow}>
         {resolution?.kind === undefined ? <span className="launch-kind-mark" aria-hidden="true">+</span> : <KindMark kind={resolution.kind} />}
         <span className="launch-menu-trigger-label">Show agent</span>{minimizedBadge}
       </button>
@@ -1169,7 +1179,7 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
     </span>;
     return <>
       <span className={`launch-split launch-menu-only${quiet ? ' quiet' : ''}${updatesAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-status-button' : ''}`} ref={anchorRef}>
-        <button type="button" className={`queue launch-menu-trigger${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={updatesAvailable ? `${verb} agent — ${updateLabel}` : `${verb} agent`} aria-haspopup="menu" data-context-flyout aria-expanded={open} disabled={disabled || pending} title={disabled ? disabledReason : undefined} onClick={event => { /* toggle the same menu on phone */ if (open) closeMenu(); else openMenu(event.currentTarget); }}>
+        <button type="button" className={`queue launch-menu-trigger${attentionClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={updatesAvailable ? `${verb} agent — ${updateLabel}` : `${verb} agent`} aria-haspopup="menu" data-context-flyout aria-expanded={open} disabled={disabled || pending} title={disabled ? disabledReason : undefined} onClick={event => { /* toggle the same menu on phone */ if (open) closeMenu(); else openMenu(event.currentTarget); }}>
           {pending && <span className="update-progress-ring" aria-hidden="true" />}{resolution?.kind === undefined ? <span className="launch-kind-mark" aria-hidden="true">+</span> : <KindMark kind={resolution.kind} />}
           <span className="launch-menu-trigger-label">{verb} agent</span><span className="flyout-caret" aria-hidden="true" />
         </button>
@@ -1181,7 +1191,7 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   }
   // no resolution from the server: a plain, chevron-less launch of the default kind (or the
   // replacement primary), rendered exactly like the pre-split-button launch control
-  if (resolution === undefined && !alwaysShowMenu && !placeActions) return primaryButton ?? <button type="button" className={`${primaryClass}${quiet ? ' launch-quiet' : ''}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} disabled={disabled || launchDisabled || pending || noConfiguredLaunchChoice} onClick={() => launch()}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{actionCopy(verb, undefined)}</button>;
+  if (resolution === undefined && !alwaysShowMenu && !placeActions) return primaryButton ?? <button type="button" className={`${primaryClass}${attentionClass}${quiet ? ' launch-quiet' : ''}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} disabled={disabled || launchDisabled || pending || noConfiguredLaunchChoice} onClick={() => launch()}>{pending && <span className="update-progress-ring" aria-hidden="true" />}{actionCopy(verb, undefined)}</button>;
   const none = configured.length === 0;
   const sandboxed = defaultSandboxed(resolvedKind === undefined ? undefined : adapters?.[resolvedKind]);
   const hint = primary === undefined && resolution !== undefined && !placeActions ? launchHint(adapters, resolution) : undefined;
@@ -1193,9 +1203,9 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   return <>
     {!compact && hint !== undefined && <small className="launch-hint">{hint}</small>}
     <span className={`launch-split${compact ? ' compact' : ''}${quiet ? ' quiet' : ''}${updatesAvailable ? ' updates-available' : ''}${updateInProgress ? ' updates-in-progress progress-status-button' : ''}`} role="group" data-context-dropdown aria-label={`${verb} agent`} ref={anchorRef}>
-      {primaryButton ?? (minimized !== undefined ? <button type="button" className={`${primaryClass} launch-primary`} aria-description={minimizedTitle} title={minimizedTitle} onClick={() => { closeMenu(); minimized.onShow(); }}>
+      {primaryButton ?? (minimized !== undefined ? <button type="button" className={`${primaryClass} launch-primary${attentionClass}`} aria-description={minimizedTitle} title={minimizedTitle} onClick={() => { closeMenu(); minimized.onShow(); }}>
         {resolvedKind !== undefined && <KindMark kind={resolvedKind} />}<span className="launch-primary-label">Show agent</span>{minimizedBadge}
-      </button> : <button type="button" className={`${primaryClass} launch-primary${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={placeActions ? `${verb} ${label}` : actionCopy(verb, resolvedKind)} disabled={(resolution !== undefined && resolvedKind === undefined) || resolvedPolicyEmpty || disabled || launchDisabled || pending} title={primaryTitle} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>
+      </button> : <button type="button" className={`${primaryClass} launch-primary${attentionClass}${pending ? ' progress-border progress-green' : ''}`} aria-busy={pending || undefined} aria-label={placeActions ? `${verb} ${label}` : actionCopy(verb, resolvedKind)} disabled={(resolution !== undefined && resolvedKind === undefined) || resolvedPolicyEmpty || disabled || launchDisabled || pending} title={primaryTitle} onClick={() => launch(resolvedLaunchChoice(adapters, resolution))}>
         {/* identify resolved launches without replacing their glyph during progress */}{pending && <span className="update-progress-ring" aria-hidden="true" />}{resolvedKind !== undefined && <KindMark kind={resolvedKind} />}<span className="launch-primary-label">{visibleAction}</span>{!placeActions && sandboxed && <LockIcon />}
       </button>)}
       <button type="button" className={`launch-chevron${compact ? ' compact' : ''}`} aria-label={updatesAvailable ? `${menuLabel} — ${updateLabel}` : menuLabel} aria-haspopup="menu" data-context-flyout aria-expanded={open} disabled={(none && entries.length === 0) || disabled || pending} onClick={event => { /* toggle the split flyout */ if (open) closeMenu(); else openMenu(event.currentTarget); }}><ChevronIcon /></button>

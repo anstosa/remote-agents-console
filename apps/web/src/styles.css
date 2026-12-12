@@ -1883,6 +1883,11 @@ button > .flyout-caret { --caret-mask: url("data:image/svg+xml,%3Csvg xmlns='htt
 :root { --progress-register-animation: progress-register 0s linear; --progress-breathe-center: .675; --progress-breathe-amplitude: .325; --progress-spinner-multiplier: 2; --progress-breathe-hint: opacity; --progress-spinner-hint: transform; }
 /* replace the attention pulse with a quiet track beneath the breathing border */
 .tabs .tab-row-lead .server-selector.updates-in-progress, .workspace-toolbar-actions .launch-split.updates-in-progress { animation: none; box-shadow: none; filter: none; }
+/* retain a static warning when motion is reduced */
+.hook-trust-attention, .workspace-toolbar-actions .launch-split.hook-trust-attention { outline: 1px solid var(--red); outline-offset: -1px; animation: hook-trust-pulse 1.4s ease-in-out infinite; }
+@keyframes hook-trust-pulse { 0%, 100% { box-shadow: 0 0 .15rem color-mix(in srgb, var(--red) 25%, transparent); } 50% { box-shadow: inset 0 0 .65rem color-mix(in srgb, var(--red) 25%, transparent), 0 0 .65rem color-mix(in srgb, var(--red) 65%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .hook-trust-attention, .workspace-toolbar-actions .launch-split.hook-trust-attention { animation: none; } }
+:root[data-motion="reduced"] .hook-trust-attention, :root[data-motion="reduced"] .workspace-toolbar-actions .launch-split.hook-trust-attention { animation: none; }
 /* dim each existing track without overriding the server button's keyboard focus outline */
 .tabs .tab-row-lead .server-selector.updates-in-progress { border-color: color-mix(in srgb, var(--mauve) 30%, transparent); }
 .launch-split.updates-in-progress { position: relative; overflow: visible; }
@@ -2752,6 +2757,11 @@ body:has(.dialog) > .toast-region { z-index: calc(var(--layer-dialog) + 1); }
 .launch-security-icon, .launch-account-icon, .launch-update-icon, .launch-hooks-icon { width: 1rem; height: 1rem; fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; stroke-width: 1.8; }
 .launch-card-summary .launch-hook-review { display: inline-flex; min-width: 0; min-height: 1.2rem; align-items: center; gap: .25rem; padding: .05rem .3rem; border: 1px solid var(--surface-2); border-radius: calc(var(--control-radius) - .1rem); background: transparent; box-shadow: none; color: var(--subtext-0); font: 700 .62rem/1 var(--font-mono); }
 .launch-card-summary .launch-hook-review:hover { border-color: var(--lavender); background: var(--surface-0); color: var(--text); filter: none; }
+/* share action geometry without changing the hook control's compact height */
+.launch-card-main :is(.launch-card-launch, .launch-hook-review) { box-sizing: border-box; width: 4.25rem; min-width: 4.25rem; border-radius: var(--control-radius); }
+/* align hook review with the launch action below it */
+.launch-card-main > .launch-card-summary:has(.launch-hook-review) { padding-right: .35rem !important; }
+
 /* keep nested dismissal targets out of menu button hover styles */
 .launch-card-main .launch-card-backdrop { position: fixed; inset: 0; z-index: 4; width: 100%; height: 100%; padding: 0; border: 0; border-radius: 0; background: transparent; box-shadow: none; cursor: default; }
 .launch-card-popover { position: fixed; top: calc(var(--standard-control-size) + .62rem); right: .35rem; z-index: 5; display: grid; grid-template-columns: minmax(0, 1fr); width: max-content; max-width: calc(100vw - 1rem); max-height: min(27rem, 70dvh, var(--flyout-available-height, 70dvh)); gap: .55rem; overflow-x: hidden; overflow-y: auto; padding: .65rem; border: 1px solid color-mix(in srgb, var(--lavender) 55%, var(--surface-2)); border-radius: var(--control-radius); background: var(--mantle); box-shadow: 0 .7rem 1.8rem #0008; }

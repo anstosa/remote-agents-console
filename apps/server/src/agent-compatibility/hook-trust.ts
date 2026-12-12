@@ -104,9 +104,14 @@ export class NativeHookTrustService {
   // retain only one current review for each authenticated controller/target scope
   constructor(private readonly evidence: NativeHookTrustEvidence) {}
 
-  // render a review from current same-profile native metadata without executing a hook or turn
-  async preview(scope: string, kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeHookTrustPreview> {
-    this.validScope(scope);
+  // count hooks requiring attention without issuing or invalidating review authority
+  async status(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<{ untrusted: number }> {
+    const snapshot = await this.readSnapshot(kind, context);
+    return { untrusted: snapshot.hooks.filter(hook => hook.trustStatus === 'untrusted' || hook.trustStatus === 'modified').length };
+  }
+
+  // share the validated native observation between status and review
+  private async readSnapshot(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeHookTrustSnapshot> {
     let snapshot: NativeHookTrustSnapshot;
     try {
       snapshot = await this.evidence.hookTrustSnapshot(kind, context);
@@ -115,13 +120,19 @@ export class NativeHookTrustService {
       if (error instanceof NativeHookTrustError) throw error;
       throw new NativeHookTrustError('hook_trust_unavailable', 503);
     }
-    // an invalid evidence implementation cannot mint review authority
+    // reject malformed evidence before reporting status or issuing a review
     if (!this.validSnapshot(snapshot)) {
-      // malformed evidence cannot create a review, but the refusal should be diagnosable
-      console.warn('[native hook review] invalid_snapshot');
+      // report shape failures without emitting native metadata
+      console.warn('[native hook inventory] invalid_snapshot');
       throw new NativeHookTrustError('hook_trust_unavailable', 503);
     }
-    snapshot = Object.freeze({ profile: snapshot.profile, binding: snapshot.binding, hooks: Object.freeze(snapshot.hooks.map(hook => Object.freeze({ ...hook }))) });
+    return Object.freeze({ profile: snapshot.profile, binding: snapshot.binding, hooks: Object.freeze(snapshot.hooks.map(hook => Object.freeze({ ...hook }))) });
+  }
+
+  // render a review from current same-profile native metadata without executing a hook or turn
+  async preview(scope: string, kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeHookTrustPreview> {
+    this.validScope(scope);
+    const snapshot = await this.readSnapshot(kind, context);
     // invalidate an older review for this exact browser/controller scope
     for (const [id, record] of this.reviews) {
       // superseded confirmations cannot authorize a later write

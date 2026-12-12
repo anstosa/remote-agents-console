@@ -112,8 +112,8 @@ export async function launchTmuxAgent(waitForAgent: AgentWaiter, before: Set<str
     // map only the actionable trust refusal into the launch contract
     if (!await start()) return { failure: 'refused' };
   } catch (error) {
-    // expose only fixed content-free native creation stages
-    if (error instanceof NativeStructuredLaunchError) return { failure: 'refused', error: error.reason };
+    // retain exact staged recovery identities without claiming the agent started
+    if (error instanceof NativeStructuredLaunchError) return { failure: 'refused', error: error.reason, ...(error.agentId === undefined ? {} : { agentId: error.agentId }) };
     // preserve every unrelated launch failure for its owning boundary
     if (!(error instanceof NativeQuestionAdmissionError) || error.reason !== 'omx_hook_trust_required') throw error;
     return { failure: 'refused', error: 'omx_hook_trust_required' };

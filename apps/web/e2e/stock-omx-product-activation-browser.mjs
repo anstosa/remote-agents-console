@@ -186,6 +186,8 @@ export async function activateStockOmxProductBrowser({ baseUrl, passwordFile, pr
       // update discovery is excluded from this disposable profile; do not start background host probes
       if (url.origin === origin.origin && method === 'GET' && ['/api/agents/updates', '/api/server/update-available'].includes(url.pathname)) return denyExcluded();
       // admit only the reviewed product mutations and the exact returned-agent close
+      // hook status is an exact read-only POST and carries no trust authority
+      if (url.origin === origin.origin && method === 'POST' && url.pathname === '/api/launch/hooks/status') return route.continue();
       if (url.origin === origin.origin && url.pathname.startsWith('/api/') && method !== 'GET' && method !== 'HEAD') {
         // rendered real-question navigation may issue these local bookkeeping attempts; none reaches the server
         {

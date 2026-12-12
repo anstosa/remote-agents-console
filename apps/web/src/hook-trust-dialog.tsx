@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { LaunchSelectionTarget } from '../../server/src/launch/options-types.js';
+import { publishHookTrustCommit, publishHookTrustStatus } from './hook-trust-status.js';
 import { SplitConfirmation } from './split-confirmation.js';
 import './hook-trust-dialog.css';
 
@@ -31,6 +32,8 @@ type HookTrustDialogProps = {
   target: LaunchSelectionTarget;
   request: (url: string, init?: RequestInit) => Promise<Response>;
   onClose: () => void;
+  onTrusted?: () => void;
+  continueIfTrusted?: boolean;
 };
 
 const reviewErrorCopy: Record<string, string> = {
@@ -79,24 +82,24 @@ function hookReview(value: unknown): HookReview | undefined {
   return { reviewId: record.reviewId, profile: record.profile, hooks: hooks as HookReviewRow[] };
 }
 
-// display one exact handler detail when present
-function handlerDetail(row: HookReviewRow): string | undefined {
-  return row.command ?? (row.server === undefined ? row.tool : row.tool === undefined ? row.server : `${row.server} · ${row.tool}`);
-}
-
-// review and explicitly trust selected hooks without launching an agent
-export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDialogProps) {
+// review exact hooks and resume a waiting action only after verified trust
+export function HookTrustDialog({ kind, target, request, onClose, onTrusted, continueIfTrusted = false }: HookTrustDialogProps) {
   const [refreshRevision, setRefreshRevision] = useState(0);
   const [review, setReview] = useState<HookReview>();
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string>();
-  const [trusted, setTrusted] = useState<number>();
+  const awaitingReadback = useRef(false);
+  const onTrustedRef = useRef(onTrusted);
+  onTrustedRef.current = onTrusted;
   const lifecycle = useRef(0);
   const targetKey = JSON.stringify(target);
 
-  // load a fresh target-bound review and leave every hook unchecked
+  // never carry a trust continuation across target or profile-kind changes
+  useEffect(() => { awaitingReadback.current = false; }, [kind, targetKey]);
+
+  // load a fresh target-bound review and preselect only eligible hooks
   useEffect(() => {
     lifecycle.current += 1;
     const abort = new AbortController();
@@ -104,7 +107,6 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
     setSelected(new Set());
     setLoading(true);
     setError(undefined);
-    setTrusted(undefined);
     void (async () => {
       try {
         const response = await request('/api/launch/hooks/review', {
@@ -119,7 +121,17 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
         const parsed = response.ok ? hookReview(payload) : undefined;
         // require a complete native review before enabling trust
         if (parsed === undefined) setError(responseError(payload, 'The current hooks could not be reviewed.'));
-        else setReview(parsed);
+        else {
+          setReview(parsed);
+          setSelected(new Set(parsed.hooks.filter(row => row.selectable).map(row => row.id)));
+          const untrusted = parsed.hooks.filter(row => row.trustStatus === 'untrusted' || row.trustStatus === 'modified').length;
+          publishHookTrustStatus(target, kind, untrusted);
+          // resume after explicit trust and readback; the server still fences nonselectable hooks
+          if ((awaitingReadback.current && !parsed.hooks.some(row => row.selectable)) || (continueIfTrusted && untrusted === 0)) {
+            awaitingReadback.current = false;
+            onTrustedRef.current?.();
+          }
+        }
       } catch {
         // report transport loss without retaining partial review state
         if (!abort.signal.aborted) setError('The current hooks could not be reviewed.');
@@ -132,7 +144,7 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
       lifecycle.current += 1;
       abort.abort();
     };
-  }, [kind, request, targetKey, refreshRevision]);
+  }, [kind, request, targetKey, refreshRevision, continueIfTrusted]);
 
   // toggle only one server-provided selectable review id
   const toggle = (id: string, checked: boolean) => {
@@ -145,7 +157,7 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
     });
   };
 
-  // commit only the exact unchecked-by-default selections from this review
+  // commit only the explicitly confirmed selections from this review
   const commit = async () => {
     // require a current review and an explicit selection
     if (review === undefined || selected.size === 0 || submitting) return;
@@ -165,8 +177,9 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
       const exactReceipt = response.ok && payload !== null && typeof payload === 'object' && 'trusted' in payload && Number.isSafeInteger(payload.trusted) && Number(payload.trusted) === selectedIds.length && selectedIds.length > 0;
       // publish success only for an exact positive receipt
       if (exactReceipt) {
-        setTrusted(selectedIds.length);
-        setSelected(new Set());
+        awaitingReadback.current = true;
+        publishHookTrustCommit();
+        setRefreshRevision(value => value + 1);
       } else {
         // retire stale review ids before the operator can retry
         setReview(undefined);
@@ -186,38 +199,39 @@ export function HookTrustDialog({ kind, target, request, onClose }: HookTrustDia
     }
   };
 
-  const selectableCount = review?.hooks.filter(row => row.selectable).length ?? 0;
-  const complete = trusted !== undefined;
+  // sort a copy without changing the opaque review selection
+  const rows = [...(review?.hooks ?? [])].sort((left, right) => {
+    // keep untrusted hooks above trusted and managed handlers
+    const trusted = (row: HookReviewRow) => row.trustStatus === 'trusted' || row.trustStatus === 'managed';
+    return Number(trusted(left)) - Number(trusted(right));
+  });
   return (
     <SplitConfirmation
       target={document.body}
       title={`Review ${kind === 'omx' ? 'OMX' : 'Codex'} hooks`}
-      description={complete
-        ? <p>{trusted} {trusted === 1 ? 'hook was' : 'hooks were'} trusted. Close this review and retry the launch manually.</p>
-        : <><p>Review the current native handlers and select only the hooks you trust. Nothing is selected automatically.</p><p>Trusted lifecycle handlers may execute with the selected Codex profile&apos;s permissions. This updates trust for that profile; it does not restart existing agents, automatically start a launch, or make unsupported OMX launches available.</p>{review !== undefined && <p>Profile: <code>{review.profile}</code></p>}</>}
-      confirmLabel={complete ? 'Done' : `Trust ${selected.size} selected`}
-      confirmDisabled={!complete && (review === undefined || selected.size === 0)}
+      description={null}
+      cancelLabel="Close"
+      confirmLabel={selected.size === 0 ? 'Trust' : `Trust ${selected.size}`}
+      confirmDisabled={review === undefined || selected.size === 0 || loading}
       pending={submitting}
       tone="normal"
       onCancel={onClose}
-      onConfirm={complete ? onClose : commit}
+      onConfirm={commit}
     >
       <div className="hook-trust-dialog">
         {loading && <p className="hook-trust-status" role="status">Loading current hooks…</p>}
         {error !== undefined && <div className="hook-trust-status hook-trust-error" role="alert"><p>{error}</p><button type="button" onClick={() => { /* request a new opaque review */ setRefreshRevision(value => value + 1); }}>Refresh review</button></div>}
-        {review !== undefined && !complete && <>
-          <p className="hook-trust-summary">{selectableCount === 0 ? 'No untrusted or modified hooks are available to select.' : `${selectableCount} ${selectableCount === 1 ? 'hook requires' : 'hooks require'} an explicit trust decision.`}</p>
+        {review !== undefined && <>
           <div className="hook-trust-list">
             {/* render every exact reviewed row */}
-            {review.hooks.map(row => {
-              const detail = handlerDetail(row);
-              return <label key={row.id} className={`hook-trust-row${row.selectable ? '' : ' hook-trust-row-disabled'}`}>
-                {row.selectable ? <input type="checkbox" checked={selected.has(row.id)} disabled={submitting} onChange={event => toggle(row.id, event.target.checked)} /> : <span className="hook-trust-row-spacer" aria-hidden="true" />}
+            {rows.map(row => {
+              const trusted = row.trustStatus === 'trusted' || row.trustStatus === 'managed';
+              return <label key={row.id} className={`hook-trust-row hook-trust-row-${trusted ? 'trusted' : 'untrusted'}${row.selectable ? '' : ' hook-trust-row-disabled'}`}>
+                <input type="checkbox" checked={trusted || selected.has(row.id)} disabled={trusted || !row.selectable || submitting || loading} onChange={event => { /* apply the explicit selection */ toggle(row.id, event.target.checked); }} />
                 <span className="hook-trust-row-copy">
-                  <span className="hook-trust-row-heading"><strong>{row.event}</strong><span>{row.trustStatus}{row.selectable ? '' : ' · not selectable'}</span></span>
+                  <span className="hook-trust-row-heading"><strong>{row.event}</strong><span>{row.trustStatus}</span></span>
                   <small>{row.source}{row.pluginId === undefined ? '' : ` · ${row.pluginId}`} · {row.handler}{row.matcher === undefined ? '' : ` · ${row.matcher}`}</small>
                   <code>{row.sourcePath}</code>
-                  {detail !== undefined && <pre>{detail}</pre>}
                 </span>
               </label>;
             })}

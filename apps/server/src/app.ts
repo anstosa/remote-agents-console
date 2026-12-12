@@ -50,7 +50,7 @@ import { QueuedPromptService, type QueuedPrompt, type QueuedPromptOrigin } from 
 import { LaunchService, type TmuxSession } from './launch/service.js';
 import { LaunchOptionsService, LaunchOptionsError, resolveReviewLaunchModel, type LaunchOptionsContext } from './launch/options.js';
 import type { LaunchSelectionTarget, PreparedLaunchChoice } from './launch/options-types.js';
-import { launchFresh, managedRunProgress, type FreshLaunchFailure, type ReadinessOutcome } from './launch/managed-run.js';
+import { launchFresh, managedRunProgress, type FreshLaunchFailure, type FreshLaunchRecovery, type ReadinessOutcome } from './launch/managed-run.js';
 import { atPlace, createAgentWaiter, inWorktree, reviewRunAgent, launchPollAttempts, launchPollDelay as defaultLaunchPollDelay, launchPollIntervalMs, launchReadyTimeoutSeconds } from './launch/wait.js';
 import { scratchLaunchKey, validIssue, WorktreeLaunchStore } from './worktrees/store.js';
 import { OpenedFolderStore, resolveFolderPath } from './places/opened-folders.js';
@@ -477,7 +477,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (error instanceof NativeHookTrustError) return reply.code(error.statusCode).send({ error: error.code });
     // preserve the reviewed native trust refusal on direct lifecycle routes
     if (error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') return reply.code(409).send({ error: error.reason });
-    if (error instanceof NativeStructuredLaunchError) return reply.code(409).send({ error: error.reason });
+    // surface the exact replacement only when its retained record needs recovery
+    if (error instanceof NativeStructuredLaunchError) return reply.code(409).send({ error: error.reason, ...(error.agentId === undefined ? {} : { agentId: error.agentId }) });
     // redact parser errors before settings and power endpoint wrappers can run
     if (request.url.startsWith('/api/settings') || request.url.split('?', 1)[0] === '/api/server/power') return reply.code(failure.statusCode === 413 ? 413 : 400).send({ error: 'invalid_settings_request' });
     // normalize review parser failures
@@ -2018,24 +2019,32 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const scope = createHash('sha256').update(JSON.stringify([owner.id, generation, targetType, target.scope, target.context.targetId, context.cwd])).digest('hex');
     return { kind, context, scope } as const;
   };
-  // authenticated preview can show actual commands but cannot write trust or start a turn
-  app.post('/api/launch/hooks/review', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
+  // use the same profile and active-controller fence for both native hook reads
+  const readHookTrust = async (request: FastifyRequest, reply: FastifyReply, mode: 'review' | 'status') => {
     const owner = controlled(request, true);
     const generation = control.reservationGeneration(owner.id);
+    // require a current controller reservation before native inspection
     if (generation === undefined) throw inactiveClient();
     reply.header('Cache-Control', 'no-store');
     const raw = body(request);
-    // accept only review target and kind, not native procedure arguments
+    // accept only the target and kind, not native procedure arguments
     if (Object.keys(raw).some(key => key !== 'target' && key !== 'kind')) throw new LaunchOptionsError(400, 'hook_trust_invalid_request');
     // select only the same provider's verified hook trust evidence
     const service = raw.kind === 'omx' && nativeCodexRuntime?.stockOmx !== undefined ? nativeCodexRuntime.stockOmxHookTrust : nativeCodexRuntime?.hookTrust;
+    // never read from an unrelated native provider as a fallback
     if (service === undefined) throw new LaunchOptionsError(409, 'hook_trust_unavailable');
     const selected = await hookReviewContext(raw, owner, generation);
-    const review = await service.preview(selected.scope, selected.kind, selected.context);
+    const result = mode === 'status'
+      ? await service.status(selected.kind, selected.context)
+      : await service.preview(selected.scope, selected.kind, selected.context);
     // do not release profile metadata to a displaced controller
     if (!control.renewReservation(owner.id, generation)) throw inactiveClient();
-    return review;
-  });
+    return result;
+  };
+  // return only a count for launch indicators without superseding an open review
+  app.post('/api/launch/hooks/status', { config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, (request, reply) => readHookTrust(request, reply, 'status'));
+  // authenticated preview can show actual commands but cannot write trust or start a turn
+  app.post('/api/launch/hooks/review', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, (request, reply) => readHookTrust(request, reply, 'review'));
   // trust only the precise rows the same controller explicitly approved
   app.post('/api/launch/hooks/trust', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const owner = controlled(request, true);
@@ -4060,7 +4069,8 @@ Tokens used: ${goal.tokensUsed}`;
   type RunOutcome =
     | { status: 'launched'; agentId: string }
     | { status: 'skipped'; detail: string; agentId?: string }
-    | { status: 'failed'; detail: string; reason: RunFailureReason; agentId?: string };
+    | FreshLaunchRecovery
+    | { status: 'failed'; detail: string; reason: RunFailureReason; agentId?: string; recoveryAgentId?: never };
   // A reset settles within ~2 s (Claude) / ~1.5 s (Codex); poll a little past that so the
   // Adapter's own budget, not this cap, ends the wait. The injectable poll delay paces it in tests.
   const resetSettleAttempts = 20;
@@ -4154,6 +4164,7 @@ Tokens used: ${goal.tokensUsed}`;
   // falls back to the Worktree or root url)
   const notReadyDetail = `agent did not become ready in ${launchReadyTimeoutSeconds} s`;
   const freshFailureDetail: Record<FreshLaunchFailure, string> = { 'launch-refused': 'launch refused', 'no-agent': notReadyDetail, 'not-ready-blocked': notReadyDetail, 'not-ready-timeout': notReadyDetail, 'delivery-failed': 'the note could not be delivered' };
+  // keep stock recovery distinct from a pane that accepted input
   const runFresh = async (plan: RunPlan, text: string, attachments: PromptAttachment[], name?: string): Promise<RunOutcome> => {
     const outcome = await launchFresh({
       launch: plan.launch,
@@ -4164,7 +4175,8 @@ Tokens used: ${goal.tokensUsed}`;
       ...(name === undefined ? {} : { prepare: async (agent: Agent) => await nameAgentConversation(agent.id, name) !== 'stuck' }),
       deliver: agent => submitConfirmed(agent.id, text, attachments)
     });
-    if (outcome.status === 'launched') return outcome;
+    // preserve the tagged outcome before applying ordinary launch failure copy
+    if (outcome.status === 'launched' || outcome.recoveryAgentId !== undefined) return outcome;
     return { status: 'failed', reason: outcome.reason, detail: outcome.detail ?? freshFailureDetail[outcome.reason], ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) };
   };
   const runOnce = async (input: { text: string; attachments: PromptAttachment[]; kind: AgentKind | undefined; model?: ModelSetting; target: ScheduleTarget; previousAgentId?: string; unattended?: boolean; conversationName?: string }): Promise<RunOutcome> => {
@@ -4233,10 +4245,12 @@ Tokens used: ${goal.tokensUsed}`;
   });
   // map a non-launched Run outcome to the launch routes' HTTP contract, so Launch and run keeps
   // its 409 / 504 / 502 responses now that it runs through the shared primitive
-  const runFailureReply = (outcome: Extract<RunOutcome, { status: 'failed' | 'skipped' }>): { code: number; error: string } => {
+  const runFailureReply = (outcome: Extract<RunOutcome, { status: 'failed' | 'skipped' }>): { code: number; error: string; agentId?: string } => {
     if (outcome.status === 'skipped') return { code: 409, error: outcome.detail };
+    // expose the exact recovery identity in the shared launch error response
+    if (outcome.recoveryAgentId !== undefined) return { code: 409, error: outcome.detail, agentId: outcome.recoveryAgentId };
     switch (outcome.reason) {
-      case 'launch-refused': return { code: 409, error: 'Could not start the worktree agent.' };
+      case 'launch-refused': return { code: 409, error: outcome.detail === 'omx_hook_trust_required' ? outcome.detail : 'Could not start the worktree agent.' };
       case 'no-agent': return { code: 504, error: `The worktree session started, but the agent did not become ready within ${launchReadyTimeoutSeconds} seconds.` };
       case 'not-ready-blocked': return { code: 409, error: `The agent started but is not ready: ${outcome.detail}.` };
       case 'not-ready-timeout': return { code: 504, error: `The agent started but did not become ready within ${launchReadyTimeoutSeconds} seconds.` };
@@ -4325,9 +4339,14 @@ Tokens used: ${goal.tokensUsed}`;
         // a managed launch is only the *start* of a Run: record it `running` with the watch anchors and
         // let the reconciler close the pane and write the terminal outcome. An attended Run now records
         // the immediate `launched`/`skipped`/`failed` outcome and leaves its pane open.
-        lastRun = unattended && outcome.status === 'launched'
-          ? { at, status: 'running', startedAt: new Date().toISOString(), sawWorking: false, ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) }
-          : { at, status: outcome.status, ...(outcome.status === 'launched' || outcome.status === 'delivered' ? {} : { detail: outcome.detail }), ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) };
+        // persist recovery without giving the next run a reusable pane id
+        if (outcome.status === 'failed' && outcome.recoveryAgentId !== undefined) {
+          lastRun = { at, status: 'failed', detail: outcome.detail, recoveryAgentId: outcome.recoveryAgentId };
+        } else {
+          lastRun = unattended && outcome.status === 'launched'
+            ? { at, status: 'running', startedAt: new Date().toISOString(), sawWorking: false, ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) }
+            : { at, status: outcome.status, ...(outcome.status === 'launched' || outcome.status === 'delivered' ? {} : { detail: outcome.detail }), ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) };
+        }
       } catch (error) {
         // an unexpected dependency failure is still an outcome the operator should see, not a lost run
         console.warn(`[schedule] run errored for ${flightKey}:`, error);
@@ -4519,6 +4538,8 @@ Tokens used: ${goal.tokensUsed}`;
     return agentId === undefined ? reply.code(503).send({ error: 'Unable to start the update advisor.' }) : reply.code(201).send({ agentId, targetSha });
   });
   type IdleRestartResult = { status: 'restarted'; worktreeId: string; agentId: string } | { status: 'skipped'|'failed'; worktreeId: string; reason: 'unavailable'|'not-idle'|'launch-failed'|'timed-out'; error: string; agentId?: string };
+  // only trust refusals before the source closes may be replayed
+  const afterSourceClose = (error: string): string => error === 'omx_hook_trust_required' ? 'native_admission_changed' : error;
   const activeAccountBusy = 'The active Codex account is changing or an agent restart is in progress. Try again shortly.';
   // unrelated restarts do not need an active-auth reservation
   const releaseUnmanagedRestart = () => {};
@@ -4613,7 +4634,7 @@ Tokens used: ${goal.tokensUsed}`;
       if (!('agent' in launched)) {
         await dashboardUpdates.refresh().catch(() => undefined);
         return launched.failure === 'refused'
-          ? { status: 'failed', worktreeId, reason: 'launch-failed', error: launched.error ?? 'The agent closed, but it could not be resumed.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) }
+          ? { status: 'failed', worktreeId, reason: 'launch-failed', error: afterSourceClose(launched.error ?? 'The agent closed, but it could not be resumed.'), ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) }
           : { status: 'failed', worktreeId, reason: 'timed-out', error: `The agent closed and resumed, but Codex did not become ready within ${launchReadyTimeoutSeconds} seconds.` };
       }
       await prompts.handOver(id, launched.agent.id).catch(() => undefined);
@@ -4627,8 +4648,9 @@ Tokens used: ${goal.tokensUsed}`;
   // the tmux Transport's Conversation switch: restart the idle Agent resuming the Conversation
   const switchByRestart = async (agentId: string, to: ConversationTarget): Promise<SwitchOutcome> => {
     const result = await restartIdleConfiguredAgent(agentId, to.worktreeId, prompts.mutationVersion(agentId), to.chosenAt, to.id, to.kind);
+    // return the replacement as active only after it starts successfully
     if (result.status === 'restarted') return { status: 'switched', agentId: result.agentId };
-    return { status: result.reason === 'unavailable' ? 'unavailable' : result.reason === 'not-idle' ? 'busy' : result.reason === 'timed-out' ? 'timed-out' : 'failed', error: result.error };
+    return { status: result.reason === 'unavailable' ? 'unavailable' : result.reason === 'not-idle' ? 'busy' : result.reason === 'timed-out' ? 'timed-out' : 'failed', error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }) };
   };
   // restart one idle scratch agent without falling back to a sibling's history
   const restartIdleScratchAgent = async (id: string, placeId: string, reply: FastifyReply, choice: Record<string, unknown> = {}) => {
@@ -4681,7 +4703,13 @@ Tokens used: ${goal.tokensUsed}`;
         if (history === undefined || await history.locate(conversationId, place.home, structuredAgents.conversationEnvironment(agent.kind)) === undefined) return reply.code(409).send({ error: 'This scratch conversation is not available to the structured agent.' });
         await requireNativeLaunchReady(manual);
         if (!await prompts.close(id, { ...target, conversation: conversationId })) return reply.code(409).send({ error: 'The scratch agent changed before restart.' });
-        const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) });
+        const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) }).catch(async error => {
+          // publish the closed source before propagating a replacement failure
+          await dashboardUpdates.refresh().catch(() => undefined);
+          // a second admission refusal came after the original pane closed
+          if (error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') throw new NativeStructuredLaunchError('native_admission_changed');
+          throw error;
+        });
         if (replacement === undefined) return reply.code(409).send({ error: 'The source closed but its structured replacement was refused. Check the native runtime and hook trust before retrying.' });
         await prompts.handOver(id, replacement).catch(() => undefined);
         await dashboardUpdates.refresh().catch(() => undefined);
@@ -4970,6 +4998,7 @@ Tokens used: ${goal.tokensUsed}`;
     // avoid an ambiguous destructive handoff
     if (open.length > 1) return reply.code(409).send({ error: 'Close duplicate worktree agents before switching chats.' });
     let activeAgent: Agent | undefined = open[0];
+    let sourceClosed = false;
     // only a child-creating native handoff requires current installed admission; live switches do not
     const nativeReplacement = (resumeKind === 'codex' || resumeKind === 'omx') && (activeAgent === undefined || withoutProcess(activeAgent) && !(activeAgent.kind === resumeKind && activeAgent.structured?.lifecycle === 'exited'));
     const replacementChoice = nativeReplacement ? await prepareManual({ type: 'worktree', id: worktree.id }, { kind: resumeKind }) : undefined;
@@ -4983,6 +5012,7 @@ Tokens used: ${goal.tokensUsed}`;
         return reply.code(201).send({ agentId: activeAgent.id });
       }
       if (!await prompts.close(activeAgent.id)) return reply.code(409).send({ error: 'The worktree agent could not be closed.' });
+      sourceClosed = true;
       activeAgent = undefined;
     }
     // a structured Agent of the row's kind switches in place, between Turns, keeping its queue
@@ -4999,13 +5029,17 @@ Tokens used: ${goal.tokensUsed}`;
       const result = await transport.switchConversation(activeAgent.id, { kind: resumeKind, id: conversationId, worktreeId: worktree.id, chosenAt });
       if (result.status === 'switched') return reply.code(201).send({ agentId: result.agentId });
       // distinguish stale targets and slow restarts from active work
-      return reply.code(result.status === 'unavailable' ? 404 : result.status === 'timed-out' ? 504 : 409).send({ error: result.error });
+      return reply.code(result.status === 'unavailable' ? 404 : result.status === 'timed-out' ? 504 : 409).send({ error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }) });
     }
     const before = new Set(current.agents.map(agent => agent.id));
     // launch an inactive worktree directly into the Conversation, through its own Adapter
     const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => launch.resumeConversation(worktree.id, conversationId, resumeKind, replacementChoice?.choice));
     if (!('agent' in launched)) {
-      if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not resume the conversation.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
+      // never replay the switch if the request already closed its source
+      if (launched.failure === 'refused') {
+        const error = launched.error ?? 'Could not resume the conversation.';
+        return reply.code(409).send({ error: sourceClosed ? afterSourceClose(error) : error, ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
+      }
       // surface slow or failed resume handoffs
       return reply.code(504).send({ error: `The conversation started, but the agent did not become ready within ${launchReadyTimeoutSeconds} seconds.` });
     }
@@ -5101,8 +5135,8 @@ Tokens used: ${goal.tokensUsed}`;
       const deletedNote = await consumeSentNote(saveKey, sent);
       return reply.code(201).send({ agentId: outcome.agentId, ...(deletedNote === undefined ? {} : { deletedNote }) });
     }
-    const failure = runFailureReply(outcome);
-    return reply.code(failure.code).send({ error: failure.error });
+    const { code, ...failure } = runFailureReply(outcome);
+    return reply.code(code).send(failure);
   });
   // launch an agent in place in a non-git `directory` Project (it has no Worktrees). The
   // launch joins the Project's Place, so the new Agent is matched back by its Place.

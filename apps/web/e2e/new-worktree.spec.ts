@@ -66,11 +66,17 @@ async function openNewWorktree(page: import('@playwright/test').Page) {
 type NativeKind = 'codex' | 'omx';
 
 // mount one native project whose server admits the created checkout during the ordinary mutation
-async function mountNativeNewWorktree(page: import('@playwright/test').Page, kind: NativeKind) {
+async function mountNativeNewWorktree(page: import('@playwright/test').Page, kind: NativeKind, trustRequired = false) {
   const requests: string[] = [];
   const creates: unknown[] = [];
+  const launches: unknown[] = [];
+  let trusted = false;
+  const worktreeId = 'repo:/repo/wts/feature-native';
+  const checkout = { id: worktreeId, projectId: 'repo', label: 'Repo · native', path: '/repo/wts/feature-native', main: false, detached: false, locked: false, available: true, pinned: true, order: 1, branch: 'feature/native' };
+  const hookTarget = { type: 'worktree', id: worktreeId };
   const capability = { launchable: true, program: '/bin/codex', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false };
-  const nativeProject = { ...dashboard.projects[0]!, launch: { kind, origin: 'project' }, worktrees: dashboard.projects[0]!.worktrees };
+  const nativeProject = { ...dashboard.projects[0]!, launch: { kind, origin: 'project' } };
+  // publish the committed checkout independently of launch success
   await page.route('**/api/**', route => {
     const request = route.request();
     const path = new URL(request.url()).pathname;
@@ -78,7 +84,7 @@ async function mountNativeNewWorktree(page: import('@playwright/test').Page, kin
     // serve auth
     if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     // serve native project
-    if (path === '/api/dashboard') return route.fulfill({ json: { ...dashboard, adapters: { [kind]: { ...capability, transport: 'structured', transports: { structured: capability } } }, projects: [nativeProject, ...dashboard.projects.slice(1)] } });
+    if (path === '/api/dashboard') return route.fulfill({ json: { ...dashboard, generation: creates.length + 1, adapters: { [kind]: { ...capability, transport: 'structured', transports: { structured: capability } } }, projects: [{ ...nativeProject, worktrees: creates.length > 0 && trustRequired ? [...nativeProject.worktrees, checkout] : nativeProject.worktrees }, ...dashboard.projects.slice(1)] } });
     // disable push
     if (path === '/api/push/public-key') return route.fulfill({ json: {} });
     // serve branch source
@@ -87,17 +93,36 @@ async function mountNativeNewWorktree(page: import('@playwright/test').Page, kin
     if (path === '/api/projects/repo/switch-prs') return route.fulfill({ json: switchPrs });
     // serve native options
     if (path === '/api/launch/options') return route.fulfill({ json: { kinds: [{ kind, optionsRevision: 'native-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable' }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported' } }] } });
+    // support the lightweight pulse read without minting a review
+    if (path === '/api/launch/hooks/status') return route.fulfill({ json: { untrusted: trusted ? 0 : 1 } });
+    // review only the already created worktree
+    if (path === '/api/launch/hooks/review') {
+      expect(request.postDataJSON()).toEqual({ target: hookTarget, kind });
+      return route.fulfill({ json: { reviewId: 'checkout-review', profile: '/profile', hooks: [{ id: 'startup', event: 'SessionStart', source: 'user', sourcePath: '/profile/hooks.json', handler: 'command', trustStatus: trusted ? 'trusted' : 'untrusted', selectable: !trusted }] } });
+    }
+    // verify one explicit confirmation for the same checkout
+    if (path === '/api/launch/hooks/trust') {
+      expect(request.postDataJSON()).toEqual({ target: hookTarget, kind, reviewId: 'checkout-review', selectedIds: ['startup'], confirmed: true });
+      trusted = true;
+      return route.fulfill({ json: { trusted: 1 } });
+    }
+    // only the unfinished agent launch may run again
+    if (path === `/api/worktrees/${encodeURIComponent(worktreeId)}/launch` && request.method() === 'POST') {
+      launches.push(request.postDataJSON());
+      expect(trusted).toBe(true);
+      return route.fulfill({ status: 201, json: { agentId: `${kind}-agent` } });
+    }
     // capture direct creation
     if (path === '/api/projects/repo/worktrees' && request.method() === 'POST') {
       creates.push(request.postDataJSON());
-      return route.fulfill({ status: 201, json: { worktreeId: 'repo:/repo/wts/feature-native', agentId: `${kind}-agent` } });
+      return route.fulfill({ status: 201, json: { worktreeId, ...(trustRequired ? { launchError: 'omx_hook_trust_required' } : { agentId: `${kind}-agent` }) } });
     }
     // keep background reads inert
     if (request.method() === 'GET') return route.fulfill({ json: {} });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
   await page.goto('/');
-  return { creates, requests };
+  return { creates, requests, launches };
 }
 
 // structured defaults launch in the created checkout without a validation handoff
@@ -112,6 +137,33 @@ for (const kind of ['codex', 'omx'] as const) {
     await expect(dialog).toHaveCount(0);
     expect(fixture.requests.some(request => request.includes('/api/launch/native-compatibility/'))).toBe(false);
     await expect(page.getByRole('dialog', { name: /Compatibility validation|Worktree created/u })).toHaveCount(0);
+  });
+}
+
+// trust may continue one launch but can never replay the committed worktree creation
+for (const continueLaunch of [true, false]) {
+  test(`committed worktree trust review ${continueLaunch ? 'continues only the launch' : 'keeps the checkout on close'}`, async ({ page }) => {
+    const fixture = await mountNativeNewWorktree(page, 'omx', true);
+    const dialog = await openNewWorktree(page);
+    await dialog.getByLabel('Branch name').fill('feature/native');
+    await dialog.getByRole('button', { name: 'Choose agent' }).click();
+    await page.getByRole('menuitem', { name: 'Launch OMX', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Create worktree' }).click();
+    const review = page.getByRole('alertdialog', { name: 'Review OMX hooks', exact: true });
+    await expect(review.getByRole('button', { name: 'Trust 1', exact: true })).toBeEnabled();
+    expect(fixture.creates).toEqual([{ mode: 'new', branch: 'feature/native', base: 'main', open: 'agent', choice: { kind: 'omx', model: { mode: 'native-default' }, optionsRevision: 'native-rev' } }]);
+    expect(fixture.launches).toEqual([]);
+    await review.getByRole('button', { name: continueLaunch ? 'Trust 1' : 'Close', exact: true }).click();
+    await expect(review).toHaveCount(0);
+    // validate original launch semantics without the revision bound to creation
+    if (continueLaunch) await expect.poll(() => fixture.launches).toEqual([{ kind: 'omx', model: { mode: 'native-default' } }]);
+    else {
+      await expect(page.getByRole('tab', { name: 'Repo · native — Agent closed' })).toHaveAttribute('aria-selected', 'true');
+      await expect(page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Launch agent', exact: true })).toBeEnabled();
+      expect(fixture.launches).toEqual([]);
+    }
+    expect(fixture.creates).toHaveLength(1);
+    await expect(page.getByText('omx_hook_trust_required', { exact: true })).toHaveCount(0);
   });
 }
 
