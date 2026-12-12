@@ -62,7 +62,7 @@ export interface StockOmxRuntimeProvider {
   admit(place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined>;
   release(proof: NativeQuestionProcessCompatibility): void;
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
-  attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
   ready(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxHolderControl | undefined>;
   recover(holder: HolderRef, workspace: string): Promise<StockOmxStartupRecovery | undefined>;
   recoverIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined>;

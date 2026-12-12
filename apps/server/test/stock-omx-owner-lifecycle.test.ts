@@ -180,6 +180,42 @@ function fixture() {
 }
 
 describe('stock OMX owner lifecycle', () => {
+  // an expired controller cannot open or adopt a socket after another retry starts
+  it.each(['before', 'liveness', 'hello'] as const)('cancels same holder attach during %s', async phase => {
+    const fx = fixture();
+    const lifecycle = new StockOmxOwnerLifecycleService({
+      windows: fx.windows, store: fx.store, evidence: fx.evidence, capture: fx.capture, specFor: spec,
+      connect: fx.connect, retireCreator: fx.retireCreator, retireOwner: fx.retireOwner
+    });
+    const holder = { ...fx.baseHolder, pid: wrapper.pid, startTime: wrapper.startTime, read: 7 };
+    const controller = new AbortController();
+    let release!: () => void;
+    // keep one asynchronous boundary open past cancellation
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    // delay tagged liveness without opening a data socket
+    if (phase === 'liveness') fx.holderRunning.mockImplementation(async () => { await gate; return true; });
+    // model a channel returned after its caller cancelled recovery
+    if (phase === 'hello') fx.connect.mockImplementation(async () => { await gate; return fx.connected; });
+    // pre aborted operations must not reach even liveness discovery
+    if (phase === 'before') controller.abort();
+    const pending = lifecycle.attach(holder, controller.signal);
+    try {
+      // ensure cancellation crosses the selected pending boundary
+      if (phase !== 'before') await vi.waitFor(() => expect(phase === 'hello' ? fx.connect : fx.holderRunning).toHaveBeenCalledOnce());
+      controller.abort();
+    } finally {
+      release();
+    }
+    await expect(pending).resolves.toBeUndefined();
+    // a late socket is detached without retiring the native holder
+    if (phase === 'hello') {
+      expect(fx.connect).toHaveBeenCalledWith(holder.socket, { from: 7, signal: controller.signal });
+      expect(fx.line.close).toHaveBeenCalledOnce();
+    } else expect(fx.connect).not.toHaveBeenCalled();
+    expect(fx.closeHolder).not.toHaveBeenCalled();
+    expect(fx.retireOwner).not.toHaveBeenCalled();
+  });
+
   it('opens, reattaches and retains only an exact committed graceful retirement proof', async () => {
     const fx = fixture();
     const lifecycle = new StockOmxOwnerLifecycleService({

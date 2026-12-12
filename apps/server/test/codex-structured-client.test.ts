@@ -3,7 +3,7 @@ import { CodexLineClient, CodexRpcRequestError, StockOmxSandboxProbeRpcError, na
 import type { LineChannel } from '../src/transports/structured.js';
 
 // exercise both protocol directions without using an account or a real model
-function fixture(diagnoseStockSandboxProbe = false) {
+function fixture(diagnoseStockSandboxProbe = false, replayingHolder?: () => boolean) {
   const request = vi.fn<(value: CodexServerRequest) => void>();
   const notification = vi.fn();
   const failed = vi.fn();
@@ -16,7 +16,7 @@ function fixture(diagnoseStockSandboxProbe = false) {
     onClose: listener => { disconnected = listener; },
     close: () => {}
   };
-  const client = new CodexLineClient(channel, { request, notification, failed, ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
+  const client = new CodexLineClient(channel, { request, notification, failed, ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}), ...(replayingHolder === undefined ? {} : { replayingHolder }) });
   return { client, channel, request, notification, failed, sent, receive: (value: unknown) => receive(JSON.stringify(value)), disconnect: () => disconnected(), raw: (line: string) => receive(line) };
 }
 
@@ -150,6 +150,45 @@ describe('Codex structured protocol feasibility client', () => {
     await otherRejected;
     expect(f.request).not.toHaveBeenCalled();
     expect(f.failed).toHaveBeenCalledOnce();
+  });
+
+  const oldClientId = 'rac-33149b57-40b1-4fb2-9a93-e3b488d814c9-1';
+  const largeReplay = 'x'.repeat(5 * 1024 * 1024);
+
+  // retained history can be discarded without consuming the current request
+  it.each([
+    ['thread snapshot', { thread: { id: 'thread-a', turns: [], padding: largeReplay } }],
+    ['turn page', { data: [largeReplay] }]
+  ])('ignores an oversized prior-client %s while replaying', async (_label, result) => {
+    const f = fixture(false, () => true);
+    const pending = f.client.request('thread/resume');
+    const id = JSON.parse(f.sent[0]!).id;
+    f.receive({ id: oldClientId, result });
+    f.receive({ id, result: { thread: { id: 'thread-a' } } });
+    await expect(pending).resolves.toEqual({ thread: { id: 'thread-a' } });
+    expect(f.failed).not.toHaveBeenCalled();
+    expect(f.request).not.toHaveBeenCalled();
+    expect(f.notification).not.toHaveBeenCalled();
+  });
+
+  // the prior-client class grants no wider large frame budget
+  it.each(['fresh client', 'foreign id', 'malformed history', 'error', 'callback', 'current non-history', 'unknown current id'])('rejects oversized %s during recovery', async scenario => {
+    const f = fixture(false, scenario === 'fresh client' ? undefined : () => true);
+    const pending = f.client.request('model/list');
+    const rejected = expect(pending).rejects.toThrow(/protocol could not be reconciled/);
+    const currentId = JSON.parse(f.sent[0]!).id as string;
+    const result = { thread: { id: 'thread-a', turns: [], padding: largeReplay } };
+    const frame = scenario === 'foreign id' ? { id: 'unrelated-1', result }
+      : scenario === 'malformed history' ? { id: oldClientId, result: { padding: largeReplay } }
+      : scenario === 'error' ? { id: oldClientId, error: { code: -32601, message: largeReplay } }
+      : scenario === 'callback' ? { ...native, id: oldClientId, params: { ...params, padding: largeReplay } }
+      : scenario === 'current non-history' ? { id: currentId, result }
+      : scenario === 'unknown current id' ? { id: currentId.replace(/-1$/u, '-2'), result }
+      : { id: oldClientId, result };
+    f.receive(frame);
+    await rejected;
+    expect(f.failed).toHaveBeenCalledOnce();
+    expect(f.request).not.toHaveBeenCalled();
   });
 
   // preserve an absolute transport bound even for a matched history request

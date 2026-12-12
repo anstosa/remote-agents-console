@@ -314,6 +314,72 @@ describe('a bridged structured holder', () => {
     expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'live', holder, conversationId: 'thread', processGeneration: 2, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' });
   });
 
+  // stalled transport recovery releases admission without replacing or answering the holder
+  it.each(['liveness', 'attach', 'reconcile'] as const)('bounds stalled native reconnect %s and permits a fresh retry', async phase => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-timeout-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const record = { id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', reason: 'disconnected', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    let release!: () => void;
+    // retain a transport operation beyond the recovery deadline
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let block = false;
+    const close = vi.fn();
+    const start = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const holderRunning = vi.fn(async () => {
+      // a late absence result cannot settle a timed out recovery
+      if (block && phase === 'liveness') { await gate; return false; }
+      return true;
+    });
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      const stalled = block;
+      // simulate a provider returning a connection after its attempt expired
+      if (stalled && phase === 'attach') await gate;
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', activePrompt: false, items: [] });
+      // only this provisional client is closed on timeout
+      return { holder, connection: { close, reconcileNative: async () => {
+        // a native handshake is transport work rather than a question deadline
+        if (stalled && phase === 'reconcile') await gate;
+        return true;
+      } } as never };
+    });
+    const agents = new StructuredAgents({ start, stop, attach, holderRunning, stderr: async () => undefined }, { file, reconnectTimeoutMs: 20 });
+    await agents.reattach();
+    block = true;
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+    const pending = agents.reconnectHolder('native', key);
+    let watchdog: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const result = await Promise.race([
+        pending,
+        // make a missing deadline fail without leaving the suite hung
+        new Promise<string>(resolve => { watchdog = setTimeout(() => resolve('stuck'), 200); })
+      ]);
+      expect(result).toBe(false);
+      expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+      block = false;
+      const retryKey = (await agents.agent('native'))!.recoveryProcessKey!;
+      await expect(agents.reconnectHolder('native', retryKey)).resolves.toBe(true);
+      // a late first attempt cannot displace the already recovered connection
+      release();
+      await new Promise(resolve => setImmediate(resolve));
+      expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'live' } });
+      expect(close).toHaveBeenCalledTimes(phase === 'liveness' ? 0 : 1);
+      expect(start).not.toHaveBeenCalled();
+      expect(stop).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ holder, conversationId: 'thread', processGeneration: 2 });
+    } finally {
+      clearTimeout(watchdog);
+      block = false;
+      release();
+      await pending;
+    }
+  });
+
   // a changed holder identity cannot borrow the persisted process authority
   it('rejects a replacement holder returned during native reconnect', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-changed-'));

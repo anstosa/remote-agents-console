@@ -1182,6 +1182,65 @@ describe('structured Codex agent client', () => {
     expect(f.events).toContainEqual({ type: 'exited' });
   });
 
+  // missing native responses must not leave automatic reattach busy indefinitely
+  it.each(['thread resume', 'optional verification', 'answer journal'])('detaches on stalled reattach %s without publishing late events', async phase => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+      const reattachTimeoutMs = 100;
+      let finish!: () => void;
+      const paused = new Promise<void>(resolve => { finish = resolve; });
+      // retain control of the pending verification beyond the transport deadline
+      const verifyReattachedCapabilities = vi.fn(async () => { await paused; return { modelList: true }; });
+      // model a journal read that outlives the transport deadline
+      const onNativeResume = vi.fn(async () => { await paused; return 'none' as const; });
+      const f = fixture({
+        reattachTimeoutMs,
+        ...(phase === 'optional verification' ? { verifyReattachedCapabilities } : {}),
+        ...(phase === 'answer journal' ? { onNativeResume } : {})
+      }, context);
+      const ready = f.connection.reconcileNative?.('thread-a');
+      // reach the intended phase before advancing the deadline
+      if (phase !== 'thread resume') f.respond('thread/resume', threadResult());
+      await settle();
+      expect(verifyReattachedCapabilities).toHaveBeenCalledTimes(phase === 'optional verification' ? 1 : 0);
+      expect(onNativeResume).toHaveBeenCalledTimes(phase === 'answer journal' ? 1 : 0);
+
+      await vi.advanceTimersByTimeAsync(reattachTimeoutMs);
+      expect(f.events.filter(event => event.type === 'exited')).toEqual([{ type: 'exited' }]);
+      expect(f.closed()).toBe(1);
+      await expect(ready).resolves.toBe(false);
+      const before = [...f.events];
+      const sent = [...f.sent];
+      finish();
+      f.respond('thread/resume', threadResult());
+      await settle();
+      expect(f.events).toEqual(before);
+      expect(f.sent).toEqual(sent);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // the transport deadline never expires a restored operator question
+  it('retains a reconciled question past the reattach deadline', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+      const f = fixture({ reattachTimeoutMs: 100 }, context, [{ id: 97, method: 'item/tool/requestUserInput', params: nativeParams }]);
+      f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+      expect(f.events.some(event => event.type === 'question-closed' || event.type === 'exited')).toBe(false);
+      expect(f.sent.every(message => message.method !== undefined)).toBe(true);
+      expect(f.closed()).toBe(0);
+      f.connection.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('invalidates an exact terminal reattach boundary when no lifecycle timestamp was replayed', async () => {
     const turns = [{ id: 'turn-terminal', status: 'completed', items: [] }];
     const context: ClientContext = { cwd: '/repo', attached: { dropped: 2 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
@@ -1803,6 +1862,195 @@ describe('structured Codex agent client', () => {
     expect(f.events).not.toContainEqual({ type: 'question-closed', id });
   });
 
+  // retain live successor input without granting authority before prior resolution is durable
+  it.each(['recorded', 'failed', 'detached'] as const)('holds the next live question while resolution is %s', async outcome => {
+    let resolve!: () => void;
+    let reject!: (error: Error) => void;
+    // control the preceding journal write independently of native delivery
+    const journal = new Promise<void>((yes, no) => { resolve = yes; reject = no; });
+    const onNativeLoss = vi.fn(async () => {});
+    const authorizeNativeAnswer = vi.fn<NonNullable<CodexAgentClientOptions['authorizeNativeAnswer']>>(async (_identity, _answers, submit) => { submit(); return true; });
+    const f = fixture({ onNativeResolution: () => journal, onNativeLoss, authorizeNativeAnswer });
+    await startFresh(f);
+    const first = { id: 101, method: 'item/tool/requestUserInput', params: nativeParams };
+    const next = { id: 102, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: 'item-next' } };
+    const firstId = codexQuestionId(first as never)!;
+    const nextId = codexQuestionId(next as never)!;
+    f.incoming(first);
+    f.incoming({ method: 'serverRequest/resolved', params: { requestId: first.id, threadId: 'thread-a' } });
+    f.incoming(next);
+    try {
+      await settle();
+      expect(f.closed()).toBe(0);
+      expect(f.events.filter(event => event.type === 'question').map(event => event.question.id)).toEqual([firstId]);
+      await expect(f.connection.answerNative?.(nextId, { color: 'Green', note: 'explicit' }, true)).resolves.toBe(false);
+      expect(authorizeNativeAnswer).not.toHaveBeenCalled();
+      // detaching must fence an otherwise successful late journal completion
+      if (outcome === 'detached') f.connection.close();
+      // a failed durable write must not expose its successor
+      if (outcome === 'failed') reject(new Error('journal unavailable')); else resolve();
+      await settle();
+      // only durable success may restore the next explicit input control
+      if (outcome === 'recorded') {
+        expect(f.events).toContainEqual({ type: 'question-closed', id: firstId });
+        expect(f.events.filter(event => event.type === 'question').map(event => event.question.id)).toEqual([firstId, nextId]);
+        expect(f.closed()).toBe(0);
+      } else {
+        expect(f.events.filter(event => event.type === 'question').map(event => event.question.id)).toEqual([firstId]);
+        await expect(f.connection.answerNative?.(nextId, { color: 'Green', note: 'explicit' }, true)).resolves.toBe(false);
+        expect(f.closed()).toBe(1);
+      }
+      expect(f.sent.some(message => message.id === first.id || message.id === next.id)).toBe(false);
+      expect(authorizeNativeAnswer).not.toHaveBeenCalled();
+      // the restored successor still requires a complete explicit operator answer
+      if (outcome === 'recorded') {
+        await expect(f.connection.answerNative?.(nextId, { color: 'Green', note: 'explicit' }, true)).resolves.toBe(true);
+        expect(f.sent.filter(message => message.id === next.id)).toEqual([{ id: next.id, result: { answers: { color: { answers: ['Green'] }, note: { answers: ['explicit'] } } } }]);
+      }
+    } finally {
+      resolve();
+      f.connection.close();
+      await settle();
+    }
+  });
+
+  // failed resolution must keep both old and successor answer authority fenced during loss recording
+  it('keeps failed resolution input ineligible while loss persistence is pending', async () => {
+    let reject!: (error: Error) => void;
+    let release!: () => void;
+    // separate the failed resolution write from its slower ambiguity receipt
+    const journal = new Promise<void>((_resolve, fail) => { reject = fail; });
+    // retain loss recording long enough to probe stale answer authority
+    const loss = new Promise<void>(resolve => { release = resolve; });
+    const onNativeLoss = vi.fn(async () => await loss);
+    const authorizeNativeAnswer = vi.fn(async () => false);
+    const f = fixture({ onNativeResolution: () => journal, onNativeLoss, authorizeNativeAnswer });
+    await startFresh(f);
+    const first = { kind: 'request' as const, id: 151, method: 'item/tool/requestUserInput', params: nativeParams };
+    const next = { kind: 'request' as const, id: 152, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: 'item-next' } };
+    f.incoming(first);
+    f.incoming({ method: 'serverRequest/resolved', params: { requestId: first.id, threadId: 'thread-a' } });
+    f.incoming(next);
+    try {
+      reject(new Error('journal unavailable'));
+      await settle();
+      expect(onNativeLoss).toHaveBeenCalledOnce();
+      expect(f.closed()).toBe(0);
+      // neither the resolved display nor its hidden successor may consult answer authority
+      for (const request of [first, next]) await expect(f.connection.answerNative?.(codexQuestionId(request)!, { color: 'Green', note: 'explicit' }, true)).resolves.toBe(false);
+      expect(authorizeNativeAnswer).not.toHaveBeenCalled();
+      expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+      expect(f.sent.every(message => message.method !== undefined)).toBe(true);
+    } finally {
+      release();
+      await settle();
+      f.connection.close();
+    }
+    expect(f.events).toContainEqual({ type: 'exited' });
+  });
+
+  // a reused rpc id does not transfer the retained successor index back to its predecessor
+  it('preserves the successor lookup when a resolved native request id is reused', async () => {
+    let release!: () => void;
+    // hold the predecessor while its id is reused for a different native item
+    const journal = new Promise<void>(resolve => { release = resolve; });
+    const onNativeResolution = vi.fn<NonNullable<CodexAgentClientOptions['onNativeResolution']>>(async identity => {
+      // only the old item blocks durable progress
+      if (identity.itemId === 'item-a') await journal;
+    });
+    const onNativeResolutionRequest = vi.fn(async () => true);
+    const f = fixture({ onNativeResolution, onNativeResolutionRequest });
+    await startFresh(f);
+    const first = { kind: 'request' as const, id: 171, method: 'item/tool/requestUserInput', params: nativeParams };
+    const next = { kind: 'request' as const, id: 171, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: 'item-next' } };
+    f.incoming(first);
+    f.incoming({ method: 'serverRequest/resolved', params: { requestId: first.id, threadId: 'thread-a' } });
+    f.incoming(next);
+    try {
+      await settle();
+      expect(f.closed()).toBe(0);
+      release();
+      await settle();
+      expect(f.events.filter(event => event.type === 'question').map(event => event.question.id)).toEqual([codexQuestionId(first), codexQuestionId(next)]);
+      f.incoming({ method: 'serverRequest/resolved', params: { requestId: next.id, threadId: 'thread-a' } });
+      await settle();
+      expect(onNativeResolution.mock.calls.map(([identity]) => identity.itemId)).toEqual(['item-a', 'item-next']);
+      expect(onNativeResolutionRequest).not.toHaveBeenCalled();
+      expect(f.events).toContainEqual({ type: 'question-closed', id: codexQuestionId(next) });
+      expect(f.closed()).toBe(0);
+      expect(f.sent.every(message => message.method !== undefined)).toBe(true);
+    } finally {
+      release();
+      f.connection.close();
+      await settle();
+    }
+  });
+
+  // wire ordered resolutions retain one successor without exposing intermediate resolved input
+  it('serializes live resolutions before publishing the final pending question', async () => {
+    let release!: () => void;
+    // delay only the first callback to reveal reordering of later journal writes
+    const journal = new Promise<void>(resolve => { release = resolve; });
+    const onNativeResolution = vi.fn<NonNullable<CodexAgentClientOptions['onNativeResolution']>>(async identity => {
+      // every later resolution must wait for the first durable frontier
+      if (identity.requestId === 201) await journal;
+    });
+    const f = fixture({ onNativeResolution });
+    await startFresh(f);
+    // emit each native resolution immediately before the next legitimate question
+    for (const id of [201, 202, 203]) {
+      f.incoming({ id, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: `item-${id}` } });
+      // the final callback remains genuinely pending for explicit operator input
+      if (id !== 203) f.incoming({ method: 'serverRequest/resolved', params: { requestId: id, threadId: 'thread-a' } });
+    }
+    try {
+      await settle();
+      expect(f.closed()).toBe(0);
+      expect(onNativeResolution.mock.calls.map(([identity]) => identity.requestId)).toEqual([201]);
+      expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+      release();
+      await settle();
+      expect(onNativeResolution.mock.calls.map(([identity]) => identity.requestId)).toEqual([201, 202]);
+      expect(f.events.filter(event => event.type === 'question').map(event => event.question.id)).toEqual([
+        codexQuestionId({ kind: 'request', id: 201, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: 'item-201' } }),
+        codexQuestionId({ kind: 'request', id: 203, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: 'item-203' } })
+      ]);
+      expect(f.sent.every(message => message.method !== undefined)).toBe(true);
+      expect(f.closed()).toBe(0);
+    } finally {
+      release();
+      f.connection.close();
+      await settle();
+    }
+  });
+
+  // a stalled journal cannot retain an unbounded live callback backlog
+  it('detaches when live resolution work exceeds the bounded callback budget', async () => {
+    let release!: () => void;
+    // hold the first write while later native callbacks arrive in wire order
+    const journal = new Promise<void>(resolve => { release = resolve; });
+    const onNativeResolution = vi.fn(async () => await journal);
+    const f = fixture({ onNativeResolution });
+    await startFresh(f);
+    try {
+      // one active callback and its predecessors share the existing rpc scale budget
+      for (let id = 301; id <= 333; id += 1) {
+        f.incoming({ id, method: 'item/tool/requestUserInput', params: { ...nativeParams, itemId: `item-${id}` } });
+        f.incoming({ method: 'serverRequest/resolved', params: { requestId: id, threadId: 'thread-a' } });
+        // let the first durable callback begin before the next request arrives
+        if (id === 301) await settle();
+      }
+      expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      expect(f.closed()).toBe(1);
+      expect(f.sent.every(message => message.method !== undefined)).toBe(true);
+    } finally {
+      release();
+      f.connection.close();
+      await settle();
+    }
+  });
+
   it('fails the connection without closing the question when durable resolution recording fails', async () => {
     const onNativeLoss = vi.fn(async () => {});
     const f = fixture({ onNativeResolution: async () => { throw new Error('disk failed'); }, onNativeLoss });
@@ -1888,6 +2136,102 @@ describe('structured Codex agent client', () => {
     expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
     expect(f.sent.some(message => message.method === 'initialize')).toBe(false);
     expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a' });
+  });
+
+  // retries replay the same old client response until the holder cursor advances
+  it('recovers stock OMX through repeated oversized stale history replay', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 2000, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const stale = {
+      id: 'rac-33149b57-40b1-4fb2-9a93-e3b488d814c9-1',
+      result: threadResult('older-thread', { type: 'idle' }, [{ id: 'old-turn', status: 'completed', items: [{ id: 'old-tool', type: 'commandExecution', aggregatedOutput: 'x'.repeat(5 * 1024 * 1024) }] }])
+    };
+    const reattach = vi.fn(async () => true);
+    const options: CodexAgentClientOptions = { stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach } };
+    // each connection must independently prove the current thread
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const f = fixture(options, context, [stale]);
+      await settle();
+      expect(f.sent.map(message => message.method)).toEqual(['thread/resume']);
+      expect(f.request('thread/resume').id).not.toBe(stale.id);
+      f.respond('thread/resume', threadResult());
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      expect(f.events.filter(event => event.type === 'history')).toEqual([{ type: 'history', conversationId: 'thread-a', items: [] }]);
+      // the replay allowance expires once the existing thread is reconciled
+      f.incoming(stale);
+      expect(f.events).toContainEqual({ type: 'exited' });
+    }
+    expect(reattach.mock.calls).toEqual([['thread-a'], ['thread-a']]);
+  });
+
+  // an exact historical resolution removes its callback before the next replay frame
+  it.each(['idle snapshot', 'later pending question'])('reconciles a resolved question before publishing %s', async scenario => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0, conversation: 'thread-a' }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const hasPending = scenario === 'later pending question';
+    let finishResolution!: () => void;
+    const journal = new Promise<void>(resolve => { finishResolution = resolve; });
+    const onNativeResolution = vi.fn(() => journal);
+    const onNativeResume = vi.fn(async () => hasPending ? 'unanswered' as const : 'none' as const);
+    const old = { id: 97, method: 'item/tool/requestUserInput', params: nativeParams };
+    const resolved = { method: 'serverRequest/resolved', params: { requestId: 97, threadId: 'thread-a' } };
+    const pending = { id: 98, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'turn-b', itemId: 'item-b' } };
+    const f = fixture({ onNativeResolution, onNativeResume }, context, [old, resolved, ...(hasPending ? [pending] : [])]);
+    f.respond('thread/resume', hasPending
+      ? threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-b', status: 'inProgress', items: [] }])
+      : threadResult());
+    await settle();
+    expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: old.id, threadId: 'thread-a', turnId: 'turn-a' }));
+    expect(onNativeResume).not.toHaveBeenCalled();
+    expect(f.events.some(event => event.type === 'exited' || event.type === 'history' || event.type === 'question')).toBe(false);
+
+    finishResolution();
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', hasPending ? expect.objectContaining({ requestId: pending.id, turnId: 'turn-b' }) : undefined, []);
+    expect(f.events.filter(event => event.type === 'question')).toEqual(hasPending ? [expect.objectContaining({
+      question: expect.objectContaining({ id: codexQuestionId(pending as never) })
+    })] : []);
+    expect(f.sent.filter(message => message.method === 'thread/resume')).toHaveLength(1);
+    expect(f.sent.every(message => message.method !== undefined && !message.method.startsWith('turn/'))).toBe(true);
+  });
+
+  // a failed journal check cannot turn historical input into usable history
+  it('refuses reattach when the exact replay resolution cannot be persisted', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0, conversation: 'thread-a' }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const onNativeResume = vi.fn(async () => 'none' as const);
+    const onNativeLoss = vi.fn(async () => {});
+    // reject only the durable write for the exact replayed resolution
+    const onNativeResolution = async (): Promise<void> => { throw new Error('journal write failed'); };
+    const f = fixture({ onNativeResolution, onNativeLoss, onNativeResume }, context, [
+      { id: 97, method: 'item/tool/requestUserInput', params: nativeParams },
+      { method: 'serverRequest/resolved', params: { requestId: 97, threadId: 'thread-a' } }
+    ]);
+    f.respond('thread/resume', threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(f.events).toContainEqual({ type: 'exited' });
+    expect(f.events.some(event => event.type === 'history' || event.type === 'question' || event.type === 'question-closed')).toBe(false);
+    expect(onNativeResume).not.toHaveBeenCalled();
+    expect(onNativeLoss).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: 97 }), 'resolution-callback-failed');
+    expect(f.sent.map(message => message.method)).toEqual(['thread/resume']);
+  });
+
+  // a later request needs its own exact native snapshot and journal check
+  it('does not publish a different question that arrives during resume reconciliation', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0, conversation: 'thread-a' }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    let finishResume!: () => void;
+    const resumed = new Promise<void>(resolve => { finishResume = resolve; });
+    // hold the journal check for the original pending request
+    const onNativeResume = vi.fn(async () => { await resumed; return 'unanswered' as const; });
+    const f = fixture({ onNativeResume }, context, [{ id: 97, method: 'item/tool/requestUserInput', params: nativeParams }]);
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await settle();
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', expect.objectContaining({ requestId: 97 }), []);
+
+    f.incoming({ method: 'serverRequest/resolved', params: { requestId: 97, threadId: 'thread-a' } });
+    f.incoming({ id: 98, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'turn-b', itemId: 'item-b' } });
+    finishResume();
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(f.events).toContainEqual({ type: 'exited' });
+    expect(f.events.some(event => event.type === 'history' || event.type === 'question')).toBe(false);
+    expect(f.sent.map(message => message.method)).toEqual(['thread/resume']);
   });
 
   // an exact request without a durable answer operation is restored unchanged

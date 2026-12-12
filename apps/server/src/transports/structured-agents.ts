@@ -114,7 +114,7 @@ export interface StructuredProcesses {
    * read (`holder.read`), running in `cwd` on the Conversation the console last knew, with the
    * console's tools it may use; undefined when the process is gone.
    */
-  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; tools?: ConsoleTools }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; tools?: ConsoleTools; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
   /** Read the exact tagged holder's liveness without connecting to its protocol. */
   holderRunning?(holder: HolderRef): Promise<boolean>;
   /** The current bridged sandbox/runtime generation, or undefined when it cannot be proven. */
@@ -298,23 +298,27 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }), ...(tools === undefined || byToken ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
     },
     // restore profile-bound history after reconnecting
-    async attach(holder, kind, emit, { cwd, conversation, version, role, tools }) {
+    async attach(holder, kind, emit, { cwd, conversation, version, role, tools, signal }) {
+      // expired recovery cannot contact a holder or construct a protocol client
+      if (signal?.aborted === true) return undefined;
       // stock owner records are never interpreted by the old patched or plain paths
       if (holder.stockOmx !== undefined) {
         if (kind !== 'omx' || role !== undefined || native?.stockOmx === undefined) return undefined;
-        return await native.stockOmx.attach(holder, emit, { cwd, ...(conversation === undefined ? {} : { conversation }), ...(version === undefined ? {} : { version }) });
+        return await native.stockOmx.attach(holder, emit, { cwd, ...(conversation === undefined ? {} : { conversation }), ...(version === undefined ? {} : { version }), ...(signal === undefined ? {} : { signal }) });
       }
       const adapter = structuredAdapterFor(kind);
       // a holder that is gone, or not this Agent's any more, is never reached
-      if (adapter === undefined || !await windows.holderRunning(holder)) return undefined;
-      const connected = await connectHolder(holder.socket, { from: holder.read ?? 0, attempts: 3 });
+      if (adapter === undefined || !await windows.holderRunning(holder) || signal?.aborted) return undefined;
+      const connected = await connectHolder(holder.socket, { from: holder.read ?? 0, attempts: 3, ...(signal === undefined ? {} : { signal }) });
       // current installed changes do not invalidate a proven already-running child
       if (kind === 'codex' || kind === 'omx') {
         const proof = holder.nativeProof;
-        if (native === undefined || proof === undefined || proof.kind !== kind || !await native.compatibility.verifyLiveProof(proof) || connected === undefined || connected.hello.pid !== holder.pid || connected.hello.startTime === undefined || connected.hello.startTime !== holder.startTime || conversation === undefined || role !== undefined) { connected?.channel.close(); return undefined; }
+        if (native === undefined || proof === undefined || proof.kind !== kind || !await native.compatibility.verifyLiveProof(proof) || signal?.aborted || connected === undefined || connected.hello.pid !== holder.pid || connected.hello.startTime === undefined || connected.hello.startTime !== holder.startTime || conversation === undefined || role !== undefined) { connected?.channel.close(); return undefined; }
         const binding = bindNativeAnswerJournal(native.journal, proof, { pid: connected.hello.pid, startTime: connected.hello.startTime });
         return clientOver({ ...adapter, client: createCodexAgentClient({ ...binding, ...(native.verifyReattachedCapabilities === undefined ? {} : { verifyReattachedCapabilities: (version, request) => native.verifyReattachedCapabilities!(proof, connected.hello, version, cwd, request) }) }) }, holder, connected, emit, { cwd, env: environment(kind), attached: { dropped: connected.hello.dropped, conversation }, nativeCodex: { kind, resume: conversation, ...(version === undefined ? {} : { runtimeVersion: version }) } });
       }
+      // cancellation must also fence non native protocol construction
+      if (signal?.aborted) { connected?.channel.close(); return undefined; }
       return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined || adapter.toolsByToken === true ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
     },
     sandboxGeneration: async kind => await windows.holderGeneration?.(kind),
@@ -630,7 +634,7 @@ export class StructuredAgents {
    * `allowedModels` is the approval boundary for a kind's models (`adapters.<kind>.allowedModels`),
    * in the operator's order: the first is the default, and none means the kind's own default.
    */
-  constructor(private readonly processes: StructuredProcesses, private readonly options: { file?: string; reportTimeoutMs?: number; allowedModels?: (kind: AgentKind) => readonly AllowedModel[] | undefined; attachmentStaging?: AttachmentStagingWorkspace; maintenance?: StructuredMaintenanceGate } = {}) {
+  constructor(private readonly processes: StructuredProcesses, private readonly options: { file?: string; reportTimeoutMs?: number; reconnectTimeoutMs?: number; allowedModels?: (kind: AgentKind) => readonly AllowedModel[] | undefined; attachmentStaging?: AttachmentStagingWorkspace; maintenance?: StructuredMaintenanceGate } = {}) {
     this.file = options.file ?? join(serverCheckout(), '.data/structured-agents.json');
   }
 
@@ -834,12 +838,24 @@ export class StructuredAgents {
     let attached: StructuredProcess | undefined;
     let lost = false;
     let committed = false;
+    let expired = false;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // bound transport recovery only without expiring any operator question
+    const deadline = new Promise<undefined>(resolve => {
+      // abandon this provisional attempt rather than stopping its native holder
+      timer = setTimeout(() => { expired = true; controller.abort(); resolve(undefined); }, this.options.reconnectTimeoutMs ?? 30_000);
+    });
+    // share one budget across liveness checks and the native handshake
+    const withinDeadline = async <T>(operation: Promise<T>): Promise<T | undefined> => await Promise.race([operation, deadline]);
     const events: StructuredEvent[] = [];
     const next = this.idle();
     Object.assign(next, { generation: attempt, busy: true, resyncing: true, guarded: true, revision: live.revision, replySourceGeneration: live.replySourceGeneration + 1, noticeCount: live.noticeCount, notices: [...live.notices] });
     // keep provisional events private until the exact thread and replay are proved
     const receive = (event: StructuredEvent): void => {
       if (committed) { this.observe(record, next, attempt, event); return; }
+      // late provider replay has no authority after this attempt expires
+      if (expired) return;
       // a terminal or oversized replay cannot authorize a recovered connection
       if (event.type === 'exited' || events.length >= maxReconnectEvents) { lost = true; return; }
       events.push(event);
@@ -854,10 +870,10 @@ export class StructuredAgents {
       return allowed === undefined || model?.type === 'model' && allowed.some(entry => entry.model === model.current.model);
     };
     // freeze the exact persisted owner before each asynchronous boundary
-    const stillSelected = (): boolean => this.live.get(id) === live && live.generation === attempt && record.holder === holder && record.conversationId === conversation && record.processGeneration === processGeneration && record.lifecycle === previousLifecycle;
+    const stillSelected = (): boolean => !expired && this.live.get(id) === live && live.generation === attempt && record.holder === holder && record.conversationId === conversation && record.processGeneration === processGeneration && record.lifecycle === previousLifecycle;
     // newly verified holder absence permits the ordinary Exited state, not an automatic replacement
     const checkRunning = async (): Promise<boolean> => {
-      const running = await this.processes.holderRunning?.(holder).catch(() => undefined);
+      const running = await withinDeadline(Promise.resolve(this.processes.holderRunning?.(holder)).catch(() => undefined));
       if (!stillSelected()) return false;
       // restore Resume only after exact tagged absence, never on a transport error
       if (running === false) {
@@ -874,11 +890,17 @@ export class StructuredAgents {
     try {
       // only a proved running tagged holder may be contacted
       if (!await checkRunning()) return false;
-      attached = await this.processes.attach(holder, record.kind, receive, { cwd: record.home, conversation, ...(record.version === undefined ? {} : { version: record.version }) }).catch(() => undefined);
+      attached = await withinDeadline(this.processes.attach(holder, record.kind, receive, { cwd: record.home, conversation, signal: controller.signal, ...(record.version === undefined ? {} : { version: record.version }) }).then(result => {
+        // a late provider result must release only its own provisional connection
+        if (expired) { result?.connection.close(); return undefined; }
+        return result;
+      }).catch(() => undefined));
       // the attach boundary independently checks the persisted native proof and child hello
-      if (attached === undefined || !this.sameNativeHolder(holder, attached.holder) || !stillSelected() || await attached.connection.reconcileNative?.(conversation).catch(() => false) !== true || !stillSelected() || !replayReady()) return false;
+      if (attached === undefined || !this.sameNativeHolder(holder, attached.holder) || !stillSelected() || await withinDeadline(Promise.resolve(attached.connection.reconcileNative?.(conversation)).catch(() => false)) !== true || !stillSelected() || !replayReady()) return false;
       // recheck tagged liveness after the native handshake, before making replay visible
       if (!await checkRunning() || !replayReady()) return false;
+      // durable adoption is not transport work and must complete atomically
+      clearTimeout(timer);
       // preserve the old durable holder receipt and generation, not a replacement identity
       Object.assign(next, { connection: attached.connection, cursor: attached.cursor, raw: attached.raw, replyRuntimeGeneration: attached.replyRuntimeGeneration });
       this.live.set(id, next);
@@ -912,8 +934,10 @@ export class StructuredAgents {
       // an intervening transport loss cannot become a successful reconnect
       return this.live.get(id) === next && next.generation === attempt && next.connection === attached.connection && record.lifecycle === 'live';
     } finally {
+      clearTimeout(timer);
+      expired = true;
       // unsuccessful recovery detaches only this provisional client, never its child
-      if (!committed) { attached?.connection.close(); live.busy = false; this.changed(live); }
+      if (!committed) { controller.abort(); attached?.connection.close(); live.busy = false; this.changed(live); }
     }
     });
   }
