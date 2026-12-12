@@ -591,6 +591,13 @@ describe('a structured Agent over HTTP', () => {
     const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
     fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: true, skillsTypedInput: typedInput, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: false, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false } });
     try {
+      // autocomplete publishes the exact native skill names without dropping plugin namespaces
+      fake.emit({ type: 'conversation', id: 'native-skill-catalog' });
+      const listed = await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers });
+      const skills = listed.json().commands.filter((command: { value: string }) => command.value.startsWith('$'));
+      expect(skills.map((command: { value: string }) => command.value)).toEqual(catalog ?? []);
+      // typed support determines availability without hiding discoverable names
+      expect(skills.every((command: { unavailable?: string }) => (command.unavailable === undefined) === typedInput)).toBe(true);
       const response = await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [] } });
       expect(response.statusCode, response.body).toBe(204);
       // typed invocation uses the exact enabled selection or unique stock alias
@@ -598,7 +605,9 @@ describe('a structured Agent over HTTP', () => {
         expect(invokeSkill).not.toHaveBeenCalled();
         expect(fake.delivered).toEqual([prompt]);
       } else {
-        expect(invokeSkill).toHaveBeenCalledExactlyOnceWith(...expected, undefined);
+        // an inferred omx alias is revalidated with the original short name at invocation
+        const alias = kind === 'omx' && prompt.trim().split(/\s/u)[0] !== `$${expected[0]}` ? prompt.trim().split(/\s/u)[0]!.slice(1) : undefined;
+        expect(invokeSkill).toHaveBeenCalledExactlyOnceWith(...expected, undefined, alias);
         expect(fake.delivered).toEqual([]);
       }
     } finally { await app.close(); }
@@ -617,7 +626,8 @@ describe('a structured Agent over HTTP', () => {
     try {
       const catalog = await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers });
       expect(catalog.statusCode).toBe(200);
-      expect(catalog.json().commands).toHaveLength(63);
+      // the historical literals plus explicit aliases, deferred names and supported forms
+      expect(catalog.json().commands).toHaveLength(87);
       expect(catalog.json().commands.find((row: { value: string }) => row.value === '/ide')).toMatchObject({ unavailable: 'Not proved for this native connection.' });
       expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/native-topology`, headers })).statusCode).toBe(409);
       expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/native-shared-scope`, headers })).statusCode).toBe(409);
@@ -644,6 +654,10 @@ describe('a structured Agent over HTTP', () => {
       expect(fake.compactions).toEqual([{}]);
       expect((await send('/new')).statusCode).toBe(204);
       expect(fake.operations).toContain('new');
+      // clear shares the new-conversation operator route and never becomes model text
+      expect((await send('/clear extra')).statusCode).toBe(400);
+      expect((await send('/clear')).statusCode).toBe(204);
+      expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(2);
       // restoring a previous selection is still a new selection epoch
       fake.emit({ type: 'conversation', id: 'original' });
       expect((await send('/compact', selection)).statusCode).toBe(409);
@@ -652,6 +666,63 @@ describe('a structured Agent over HTTP', () => {
       // Init is an explicit fixed scaffold request, never the literal slash control
       expect((await send('/init')).statusCode).toBe(204);
       expect(fake.delivered).toEqual([expect.stringContaining('Do not overwrite or modify an existing AGENTS.md')]);
+    } finally { await app.close(); }
+  });
+
+  // aliases and multiword forms keep their exact advertised owner and selection
+  it.each(['codex', 'omx'] as const)('routes %s scoped command forms and aliases with exact selection metadata', async kind => {
+    // diagnostics never start a model turn or mutate a profile
+    const readNative = vi.fn<NonNullable<StructuredConnection['readNative']>>(async name => ({ kind: name, lines: [`Observed ${name}`] }));
+    const fake = fakeAgent({ nativeReadViews: { readNative,
+      // a verified read catalog may explicitly withhold all staging support
+      collaborationModes: async () => ({ presets: [], collaborationMode: 'unsupported' as const, recap: 'unsupported' as const })
+    } });
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: true, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: true, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: true, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, backgroundTerminalStopPreview: true, collaborationModeList: true, turnStartCollaborationMode: false } });
+    // read the current exact catalogue without synthesizing action tokens
+    const catalog = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers })).json().commands as Array<{ value: string; canonicalValue?: string; unavailable?: string; actionRevision?: string; descriptor: { actionId: string; actionKind: string; confirmation: string } }>;
+    // carry only the server-issued selection metadata for this advertised row
+    const send = (prompt: string, row?: Awaited<ReturnType<typeof catalog>>[number]) => app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [], ...(row === undefined ? {} : { nativeAction: { actionId: row.descriptor.actionId, actionRevision: row.actionRevision } }) } });
+    try {
+      const rows = await catalog();
+      const cwd = rows.find(row => row.value === '/cwd');
+      const config = rows.find(row => row.value === '/config status');
+      const goal = rows.find(row => row.value === '/goal status');
+      expect(cwd).toMatchObject({ canonicalValue: '/pwd', descriptor: { actionKind: 'read' }, actionRevision: expect.any(String) });
+      expect(config).toMatchObject({ descriptor: { actionKind: 'read' }, actionRevision: expect.any(String) });
+      expect(goal?.unavailable).toBeUndefined();
+      expect(rows.find(row => row.value === '/goal')?.unavailable).toBeDefined();
+      expect((await send('/cwd', cwd)).statusCode).toBe(204);
+      expect((await send('/cwd extra', cwd)).statusCode).toBe(400);
+      expect((await send('/config\t status', config)).statusCode).toBe(204);
+      expect(readNative).toHaveBeenLastCalledWith('config');
+      expect((await send('/goal status', goal)).statusCode).toBe(204);
+      // a truthful status read does not require or claim the ability to change mode
+      const planStatus = rows.find(row => row.value === '/plan status');
+      expect(planStatus?.unavailable).toBeUndefined();
+      expect((await send('/plan status', planStatus)).statusCode).toBe(204);
+      expect((await send('/plan on')).statusCode).toBe(409);
+      const transcript = (await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json();
+      expect(transcript.items.some((item: { text?: string }) => item.text?.includes('Native collaboration contract: unsupported'))).toBe(true);
+      // a token for a neighboring form cannot authorize a different operation
+      expect((await send('/goal clear', goal)).statusCode).toBe(409);
+      expect((await send('/pwd', cwd)).statusCode).toBe(409);
+      // browser-only controls never become direct server mutations
+      for (const value of ['/pet', '/clean', '/hooks trust']) {
+        expect((await send(value, rows.find(row => row.value === value))).statusCode).toBe(409);
+      }
+      // newly known unsupported names must not reach ordinary model input
+      for (const value of ['/rc', '/remote', '/dot']) {
+        expect((await send(value)).statusCode).toBe(409);
+      }
+      fake.emit({ type: 'conversation', id: 'replacement' });
+      expect((await send('/cwd', cwd)).statusCode).toBe(409);
+      expect(fake.delivered).toEqual([]);
+      expect(fake.operations).toEqual([]);
     } finally { await app.close(); }
   });
 
@@ -685,7 +756,7 @@ describe('a structured Agent over HTTP', () => {
       expect((await send('/import apply')).statusCode).toBe(400);
       expect((await get('/transcript')).json().items).toEqual(expect.arrayContaining(names.map(name => expect.objectContaining({ kind: 'notice', text: `Observed ${name}` }))));
       const row = (await get('/commands')).json().commands.find((entry: { value: string }) => entry.value === '/hooks');
-      expect((await send('/hooks trust')).statusCode).toBe(400);
+      expect((await send('/hooks trust')).statusCode).toBe(409);
       expect((await send('/plugins install')).statusCode).toBe(400);
       // reject malformed metadata and retain the selected conversation after a failed read
       malformed = true;
@@ -713,10 +784,20 @@ describe('a structured Agent over HTTP', () => {
     fake.emit({ type: 'conversation', id: 'original' });
     fake.emit({ type: 'capabilities', capabilities: { modelList: false, skillsList: false, skillsTypedInput: false, threadSetName: false, threadCompactStart: false, threadGoalGet: false, threadGoalSet: false, threadGoalClear: false, threadFork: false, turnStartModel: false, turnStartServiceTier: false, turnSteer: false, nativeWarningsRead: false, nativeDebugConfigRead: true, nativeMcpRead: false, nativePluginsRead: false, nativeUsageRead: false, nativeHooksRead: false, nativeAppsRead: false, nativeChildrenRead: false, nativeFeatureRead: false, stockConfigSummaryStage: true } });
     const path = `/api/agents/${id}`;
-    const send = (prompt: string) => app.inject({ method: 'POST', url: path + '/prompt', headers, payload: { prompt, attachments: [] } });
+    // submit only the currently advertised optional form selection
+    const send = (prompt: string, nativeAction?: unknown) => app.inject({ method: 'POST', url: path + '/prompt', headers, payload: { prompt, attachments: [], ...(nativeAction === undefined ? {} : { nativeAction }) } });
     try {
-      expect((await send('/config summary none')).statusCode).toBe(204);
+      const row = (await app.inject({ method: 'GET', url: path + '/commands', headers })).json().commands.find((entry: { value: string }) => entry.value === '/config summary none');
+      expect(row).toMatchObject({ descriptor: { actionKind: 'mutation' }, actionRevision: expect.any(String) });
+      expect((await send(' /config \t summary \t none ', { actionId: row.descriptor.actionId, actionRevision: row.actionRevision })).statusCode).toBe(204);
       expect(setReasoningSummary).toHaveBeenCalledExactlyOnceWith('none');
+      // every parser-accepted separator must bind the exact three-token form
+      for (const prompt of ['/config\nsummary\nnone', '/config\u00a0summary\u00a0none']) {
+        // a staged preference invalidates the previous exact selection token
+        const current = (await app.inject({ method: 'GET', url: path + '/commands', headers })).json().commands.find((entry: { value: string }) => entry.value === '/config summary none');
+        expect((await send(prompt, { actionId: current.descriptor.actionId, actionRevision: current.actionRevision })).statusCode).toBe(204);
+      }
+      expect(setReasoningSummary.mock.calls).toEqual([['none'], ['none'], ['none']]);
       expect((await dashboardAgent(id)).structured).toMatchObject({ pendingReasoningSummary: 'none' });
       expect((await dashboardAgent(id)).structured.observedReasoningSummary).toBeUndefined();
       expect((await send('/config summary arbitrary')).statusCode).toBe(400);

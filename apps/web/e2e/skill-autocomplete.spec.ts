@@ -36,3 +36,56 @@ test('includes repo-local skills in prompt autocomplete', async ({ page }) => {
   await option.click();
   await expect(prompt).toHaveValue('$push');
 });
+
+// native omx plugin workflows remain discoverable by their short names
+test('shows and selects OMX workflows in native autocomplete without submitting', async ({ page }) => {
+  const submitted: unknown[] = [];
+  // publish the same typed prompt descriptors as the native command endpoint
+  const commands = ['autopilot', 'deep-interview', 'ralplan'].map(name => ({
+    value: `$oh-my-codex:${name}`,
+    description: `Run OMX ${name}`,
+    descriptor: { rowId: `skill:$oh-my-codex:${name}`, actionId: `native:skill:$oh-my-codex:${name}`, actionKind: 'prompt', effectScope: 'conversation', authority: 'operator', precondition: 'idle', confirmation: 'none' }
+  }));
+  const conflict = { value: '$commit', unavailable: 'Multiple enabled skills share this name.', descriptor: { rowId: 'skill:$commit', actionId: 'native:skill:$commit', actionKind: 'unavailable', effectScope: 'conversation', authority: 'none', precondition: 'unavailable', confirmation: 'none' } };
+  // isolate browser rendering from host authentication and existing conversations
+  await page.route('**/api/**', async route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // record any accidental model submission
+    if (path.endsWith('/prompt') && request.method() === 'POST') {
+      submitted.push(request.postDataJSON());
+      return route.fulfill({ status: 204 });
+    }
+    // expose one authenticated test browser
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+    // select an idle native omx conversation with typed skill support
+    if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, projects: [], agents: [{
+      id: 'omx-1', transport: 'structured', panel: 'transcript', kind: 'omx', home: '/workspace', title: '', attention: 'finished', conversationId: 'thread-1',
+      structured: { lifecycle: 'live', revision: 1, nativeActionCatalogRevision: 'catalog-1', nativeCapabilities: { skillsList: true, skillsTypedInput: true } }
+    }] } });
+    // supply only independently selected plugin commands
+    if (path === '/api/agents/omx-1/commands') return route.fulfill({ json: { commands: [...commands, conflict] } });
+    // keep the idle transcript empty
+    if (path.endsWith('/transcript')) return route.fulfill({ json: { items: [] } });
+    // retain an empty queue and prompt history
+    if (path.endsWith('/queued-prompts') || path.endsWith('/prompt-history') || path.endsWith('/saved-prompts')) return route.fulfill({ json: { prompts: [] } });
+    // unrelated panels remain unavailable
+    return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+  });
+  await page.goto('/');
+  const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  await prompt.fill('$');
+  await expect(page.getByRole('listbox', { name: '$ commands' }).getByRole('option')).toHaveCount(4);
+  await expect(page.getByRole('option', { name: '$commit Multiple enabled skills share this name.', exact: true })).toBeDisabled();
+  // substring search includes the plugin leaf rather than requiring its namespace
+  for (const name of ['autopilot', 'deep-interview', 'ralplan']) {
+    await prompt.fill(`$${name}`);
+    const option = page.getByRole('option', { name: `$oh-my-codex:${name} Run OMX ${name}`, exact: true });
+    await expect(option).toBeVisible();
+    await expect(option).toBeEnabled();
+  }
+  await prompt.press('Enter');
+  await expect(prompt).toHaveValue('$oh-my-codex:ralplan');
+  await expect(page.getByRole('listbox', { name: '$ commands' })).toHaveCount(0);
+  expect(submitted).toEqual([]);
+});

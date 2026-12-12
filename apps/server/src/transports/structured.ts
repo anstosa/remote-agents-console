@@ -403,8 +403,8 @@ export interface StructuredConnection {
   stockOmxForkBoundary?(): Promise<Readonly<{ sourceThreadId: string; lastTurnId: string }> | undefined>;
   /** The commands the Agent's process offers at its prompt, as typed there; absent when its protocol cannot list them. */
   commands?(): Promise<PromptCommand[]>;
-  /** Start a Turn with one exact enabled skill selected from the current native catalog. */
-  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>): Promise<PromptDisposition>;
+  /** Revalidate an inferred short OMX alias against the same freshly selected skill. */
+  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>, requestedAlias?: string): Promise<PromptDisposition>;
   /** Redirect the working Agent with `prompt` (an idle one starts a Turn with it); false when refused. */
   steer(prompt: string): Promise<boolean>;
   /**

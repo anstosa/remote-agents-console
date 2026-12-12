@@ -34,7 +34,7 @@ import { TmuxCommandRegistry } from './tmux/command-registry.js';
 import { TmuxAdapter } from './tmux/adapter.js';
 import { maxPromptAttachmentBytes, PromptService, promptScope, type PromptAttachment } from './prompts/service.js';
 import { launchTmuxAgent, TmuxTransport } from './transports/tmux.js';
-import { consoleTokenPrefix, holderProcesses, StructuredAgents } from './transports/structured-agents.js';
+import { consoleTokenPrefix, holderProcesses, StructuredAgents, type StructuredConversationResetReceipt } from './transports/structured-agents.js';
 import type { NativeCodexComposition } from './transports/native-codex-runtime.js';
 import { buildProductionNativeRuntime } from './transports/production-native-runtime.js';
 import { NativeQuestionAdmissionError } from './agent-compatibility/service.js';
@@ -3237,12 +3237,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const catalog = [...nativeCommandCatalog(caps, revision), ...tiers];
       // direct shell escapes would bypass the native thread's permission boundary
       if (command.name === '!') return reply.code(409).send({ error: 'Native shell escapes are unavailable; no shell command will be submitted to the model.' });
-      const availability = catalog.find(row => row.value === command.name);
+      // select an advertised form before its base without rewriting ordinary prompt prose
+      const formValue = command.name + (command.args === '' ? '' : ` ${command.args.replace(/\s+/gu, ' ')}`);
+      const availability = catalog.find(row => row.value === formValue) ?? catalog.find(row => row.value === command.name);
       if (availability === undefined) return reply.code(409).send({ error: 'This native operator command is not proved for the current connection.' });
       if (availability.unavailable !== undefined) return reply.code(409).send({ error: availability.unavailable });
       // stale or foreign descriptors cannot select a different action
       if (data.nativeAction !== undefined && !nativeActionMatches(availability, data.nativeAction)) return reply.code(409).send({ error: 'The native action is stale or does not match; refresh its command catalog.' });
-      const { name, args } = command;
+      // aliases share canonical owners but cannot carry arguments that change their effect
+      if (availability.canonicalValue !== undefined && command.args !== '') return reply.code(400).send({ error: 'This command alias takes no arguments.' });
+      const name = availability.canonicalValue ?? command.name;
+      const args = availability.value.includes(' ') ? availability.value.slice(command.name.length).trim() : command.args;
+      // selecting hook review never grants trust or performs a direct server effect
+      if (availability.value === '/hooks trust') return reply.code(409).send({ error: 'Use the native browser hook-review control; trust requires separate explicit confirmation.' });
       // stock turn-start supports this presentation-only preference without writing shared configuration
       if (name === '/config' && args.startsWith('summary ')) {
         const value = args.slice('summary '.length);
@@ -3292,7 +3299,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       } else if (name === '/help' && args === '') output = catalog.map(row => `${row.value} — ${row.unavailable ?? row.description ?? 'Available'}`).join('\n');
       else if (name === '/pwd' && args === '') output = structured.home;
       else if (name === '/status' && args === '') output = [`Workspace: ${structured.home}`, `Conversation: ${structured.conversationId ?? 'unknown'}`, `Model: ${structured.structured.model?.id ?? 'unknown'}`, `Effort: ${structured.structured.model?.effort ?? 'default'}`, `Lifecycle: ${structured.attention}`, `Context tokens: ${structuredAgents.contextTokens(id) ?? 'unknown'}`].join('\n');
-      else if (name === '/skills' && args === '') output = (await structuredAgents.commands(id) ?? []).map(row => `${row.name} — ${row.description ?? 'Enabled skill'}`).join('\n') || 'No enabled native skills were reported.';
+      // skill conflicts remain visible without being described as enabled
+      else if (name === '/skills' && args === '') output = (await structuredAgents.commands(id) ?? []).map(row => `${row.name} — ${row.unavailable ?? row.description ?? 'Enabled skill'}`).join('\n') || 'No enabled native skills were reported.';
       else if (name === '/new' || name === '/clear') {
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
         outcome = await prompts.withExternalActivity(id, () => structuredAgents.newConversation(id, revision), result => result === 'ok');
@@ -3312,7 +3320,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         // stage only a unique native Plan or Default preset, or read exact observed state
         if (args !== '' && args !== 'on' && args !== 'off' && args !== 'status') return reply.code(400).send({ error: 'Use /plan [on|off|status].' });
         const modes = await structuredAgents.nativeCollaborationModes(id);
-        if (modes === undefined || modes.revision !== revision || (modes.catalog.collaborationMode !== 'stable' && modes.catalog.collaborationMode !== 'experimental') || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'Native collaboration modes are not proved for this exact selection.' });
+        if (modes === undefined || modes.revision !== revision || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'Native collaboration modes are not proved for this exact selection.' });
         // distinguish an exact observed stock event from a stable current or settled readback
         if (args === 'status') {
           const eventOnly = modes.current?.status === 'available' && modes.current.source === 'settings-event';
@@ -3324,6 +3332,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
           ].join('\n');
         }
         else {
+          // status remains readable when the verified catalog does not support staging
+          if (modes.catalog.collaborationMode !== 'stable' && modes.catalog.collaborationMode !== 'experimental') return reply.code(409).send({ error: 'Native collaboration mode changes are not proved for this exact selection.' });
           // an omitted argument preserves the established Plan-on command behavior
           const mode = args === 'off' ? 'default' as const : 'plan' as const;
           const matches = modes.catalog.presets.filter(preset => preset.mode === mode);
@@ -4121,14 +4131,20 @@ Tokens used: ${goal.tokensUsed}`;
     const beforeConversation = prior.conversationId;
     const beforeProcess = prior.recoveryProcessKey;
     const resetAt = Date.now();
-    const reset = await prompts.withExternalActivity(agentId, async () => await structuredAgents.newConversation(agentId), result => result === 'ok');
+    let receipt: StructuredConversationResetReceipt | undefined;
+    // capture the reset owner's exact receipt before releasing its idle selection lock
+    const reset = await prompts.withExternalActivity(agentId, async () => await structuredAgents.newConversation(agentId, undefined, settled => { receipt = settled; }), result => result === 'ok');
     // a refused or raced reset leaves the Note undelivered
     if (reset !== 'ok') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
     const current = await structuredAgents.agent(agentId);
     const changedConversation = current?.conversationId !== undefined && current.conversationId !== beforeConversation;
     const sameProcess = beforeProcess !== undefined && current?.recoveryProcessKey === beforeProcess;
-    // require a new Conversation on the same exact process before delivery
-    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
+    const replacedOwner = prior.kind === 'omx' && current?.kind === 'omx' && receipt?.mode === 'stock-owner-replacement'
+      && receipt.agentId === agentId && current.id === agentId
+      && receipt.before.conversationId === beforeConversation && receipt.before.processKey === beforeProcess
+      && receipt.after.conversationId === current.conversationId && receipt.after.processKey === current.recoveryProcessKey;
+    // only a proved exact stock replacement may relax the ordinary same-process fence
+    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess && !replacedOwner) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
     if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId };
     return { status: 'launched', agentId };
   };

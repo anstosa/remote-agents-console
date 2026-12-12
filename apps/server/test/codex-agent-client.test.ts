@@ -426,6 +426,41 @@ describe('structured Codex agent client', () => {
     await expect(f.connection.previewBackgroundTerminalStop?.({ all: true, terminals: [{ itemId: 'item-a', processId: 'process-a' }] })).resolves.toBeUndefined();
   });
 
+  // an advertised setter needs an observed prior mode before it can offer compare-and-set
+  it('publishes scoped memory reads without authorizing a setter until the prior mode is known', async () => {
+    const f = fixture();
+    await startFresh(f);
+    const scoped = {
+      threadId: 'thread-a', scope: 'selectedLocalProfilePipeline', pipeline: 'v2', summaryStatus: 'available', summary: 'remembered',
+      capabilities: { scopedSummaryRead: 'stable', futureGenerationModeSet: 'stable', globalReset: 'unsupported' },
+    };
+    f.respond('thread/memory/state/read', { ...scoped, futureGenerationMode: null });
+    await settle();
+    expect(f.connection.capabilities?.()).toMatchObject({ threadMemoryStateRead: true, threadMemoryModeSet: false });
+
+    // refresh the exact selected state without issuing any writes
+    const refresh = async (state: unknown) => {
+      const memory = f.connection.memoryState?.();
+      await settle();
+      const stock = f.request('thread/memory/read');
+      f.incoming({ id: stock.id, error: { code: -32601, message: 'method unavailable in fixture' } });
+      await settle();
+      f.respond('thread/memory/state/read', state);
+      return await memory;
+    };
+
+    expect(await refresh({ ...scoped, futureGenerationMode: 'enabled' })).toMatchObject({ summary: 'remembered', futureGenerationMode: 'enabled', futureGenerationModeSet: 'stable' });
+    expect(f.connection.capabilities?.()).toMatchObject({ threadMemoryStateRead: true, threadMemoryModeSet: true });
+
+    const refreshed = await refresh(scoped);
+    expect(refreshed).toMatchObject({ summary: 'remembered', futureGenerationModeSet: 'stable' });
+    expect(refreshed).not.toHaveProperty('futureGenerationMode');
+    expect(f.connection.capabilities?.()).toMatchObject({ threadMemoryStateRead: true, threadMemoryModeSet: false });
+    expect(f.events.filter(event => event.type === 'capabilities').at(-1)).toMatchObject({ capabilities: { threadMemoryStateRead: true, threadMemoryModeSet: false } });
+    await expect(f.connection.setMemoryMode?.('enabled', 'disabled')).resolves.toBeUndefined();
+    expect(f.sent.some(message => message.method === 'thread/memoryMode/set')).toBe(false);
+  });
+
   it('does not fall through after denied or malformed stock reads', async () => {
     const f = fixture();
     await startFresh(f, threadResult(), true);
@@ -1214,6 +1249,84 @@ describe('structured Codex agent client', () => {
     expect(f.request('turn/start').params).toMatchObject({ input: [{ type: 'skill', name: 'repo-skill', path: '/repo/.codex/skills/repo-skill/SKILL.md' }, { type: 'text', text: 'use this' }] });
     f.respond('turn/start', { turn: { id: 'turn-skill', status: 'inProgress', items: [] } });
     await expect(invoked).resolves.toBe('started');
+  });
+
+  // duplicate backup names must not hide uniquely addressed plugin commands
+  it.each([false, true])('retains unique OMX skills beside ambiguous backup names (reversed=%s)', async reversed => {
+    const f = fixture({ schema: { skillsList: true, skillsTypedInput: true } });
+    await startFresh(f);
+    const unique = { name: 'oh-my-codex:ralplan', description: 'Plan with consensus', enabled: true, path: '/plugins/omx/skills/ralplan/SKILL.md' };
+    const skills = [
+      { name: 'commit', enabled: true, path: '/skills/commit/SKILL.md' },
+      unique,
+      { name: 'commit', enabled: true, path: '/skills/commit.backup/SKILL.md' },
+      { name: 'commit', enabled: true, path: '/skills/commit.older/SKILL.md' },
+      { name: unique.name, enabled: false, path: '/disabled/ralplan/SKILL.md' }
+    ];
+    const response = { data: [{ cwd: '/repo', errors: [], skills: reversed ? skills.toReversed() : skills }] };
+    const listed = f.connection.commands?.();
+    await settle();
+    f.respond('skills/list', response);
+    await expect(listed).resolves.toEqual([
+      { name: '$commit', unavailable: 'Multiple enabled skills share this name.' },
+      { name: '$oh-my-codex:ralplan', description: unique.description }
+    ]);
+
+    const ambiguous = f.connection.invokeSkill?.('commit', 'do not pick a backup');
+    await settle();
+    f.respond('skills/list', response);
+    await expect(ambiguous).resolves.toBe('refused');
+    expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+
+    const selected = f.connection.invokeSkill?.(unique.name, '$ralplan preserve hook routing');
+    await settle();
+    f.respond('skills/list', response);
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ input: [
+      { type: 'skill', name: unique.name, path: unique.path },
+      { type: 'text', text: '$ralplan preserve hook routing' }
+    ] });
+    f.respond('turn/start', { turn: { id: 'turn-skill', status: 'inProgress', items: [] } });
+    await expect(selected).resolves.toBe('started');
+  });
+
+  // a competitor appearing between autocomplete and invocation must invalidate a short alias
+  it.each(['ralplan', 'other:ralplan', undefined])('rechecks the original OMX alias against fresh %s collisions', async rival => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ schema: { skillsList: true, skillsTypedInput: true } }, context);
+    f.respond('thread/resume', threadResult());
+    await settle();
+    const plugin = { name: 'oh-my-codex:ralplan', enabled: true, path: '/plugins/omx/ralplan/SKILL.md' };
+    const listed = f.connection.commands?.();
+    await settle();
+    f.respond('skills/list', { data: [{ cwd: '/repo', errors: [], skills: [plugin] }] });
+    await expect(listed).resolves.toEqual([{ name: '$oh-my-codex:ralplan' }]);
+
+    const skills = rival === undefined ? [plugin] : [plugin,
+      { name: rival, enabled: true, path: '/skills/ralplan/SKILL.md' },
+      { name: rival, enabled: true, path: '/skills/ralplan.backup/SKILL.md' }
+    ];
+    const response = { data: [{ cwd: '/repo', errors: [], skills }] };
+    const invoked = f.connection.invokeSkill?.(plugin.name, '$ralplan preserve hook routing', undefined, 'ralplan');
+    await settle();
+    f.respond('skills/list', response);
+    await settle();
+    // fresh conflicts refuse the alias while exact qualified selection stays available
+    if (rival !== undefined) {
+      await expect(invoked).resolves.toBe('refused');
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      const exact = f.connection.invokeSkill?.(plugin.name, `$${plugin.name}`);
+      await settle();
+      f.respond('skills/list', response);
+      await settle();
+      expect(f.request('turn/start').params).toMatchObject({ input: [{ type: 'skill', name: plugin.name, path: plugin.path }, { type: 'text', text: `$${plugin.name}` }] });
+      f.respond('turn/start', { turn: { id: 'turn-exact', status: 'inProgress', items: [] } });
+      await expect(exact).resolves.toBe('started');
+    } else {
+      expect(f.request('turn/start').params).toMatchObject({ input: [{ type: 'skill', name: plugin.name, path: plugin.path }, { type: 'text', text: '$ralplan preserve hook routing' }] });
+      f.respond('turn/start', { turn: { id: 'turn-alias', status: 'inProgress', items: [] } });
+      await expect(invoked).resolves.toBe('started');
+    }
   });
 
   it('blocks a fresh launch when effective native input drifted disabled', async () => {

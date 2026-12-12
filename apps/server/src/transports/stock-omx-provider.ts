@@ -88,6 +88,12 @@ function control(record: StockOmxConversationRecord): StockOmxHolderControl {
     reservationId: record.reservationId, generation: record.generation, ...(record.owner === null ? {} : { owner: record.owner }) };
 }
 
+// fresh startup cannot have produced an already retired owner for the same agent
+function hasStartupAgentEvidence(record: StockOmxConversationRecord, agentId: string, operation: StockOmxStartupIntent['operation']): boolean {
+  return (operation === 'resume' || record.phase !== 'committed' || record.retirement == null)
+    && (record.preparedAgentId === agentId || record.launchAttempt?.agentId === agentId);
+}
+
 // bind one retained RAC holder to the same durable contained launch selected by the root
 function exactAttempt(holder: HolderRef, record: StockOmxConversationRecord, required: boolean): boolean {
   const holderAttempt = holder.stockOmxAttempt;
@@ -444,10 +450,9 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       || intent.operation === 'resume' && record.operation === 'cold-resume' && record.threadId === intent.conversation
         && (record.launchAttempt === undefined || record.launchAttempt.agentId === agentId)
     ));
-    // latest was not resolved if the provider never began, and no candidate may be guessed
-    if (intent.operation === 'pending-latest') return snapshot.records.some(record => record.preparedAgentId === agentId || record.launchAttempt?.agentId === agentId) ? undefined : { state: 'no-effect' };
+    // latest cannot have a preparation until its intent is resolved
     if (owned.length === 0) {
-      return snapshot.records.some(record => record.preparedAgentId === agentId || record.launchAttempt?.agentId === agentId)
+      return snapshot.records.some(record => hasStartupAgentEvidence(record, agentId, intent.operation))
         ? undefined : { state: 'no-effect' };
     }
     if (owned.length !== 1) return undefined;
@@ -474,19 +479,17 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   async closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' }> | undefined> {
     if (!workspace.startsWith('/') || intent.schema !== 'rac-stock-omx-startup-intent/v1') return undefined;
     let snapshot = await this.deps.store.snapshot();
-    const agentEvidence = (): boolean => snapshot.records.some(record => record.preparedAgentId === agentId
-      || record.abandonedAgentId === agentId || record.launchAttempt?.agentId === agentId);
+    // abandoned New allocations are terminal but never mask another unresolved root
+    const agentEvidence = snapshot.records.some(record => hasStartupAgentEvidence(record, agentId, intent.operation)
+      || intent.operation !== 'new' && record.abandonedAgentId === agentId);
     // an unresolved latest lookup cannot have created a provider root under this RAC identity
-    if (intent.operation === 'pending-latest') return agentEvidence() ? undefined : { state: 'no-effect' };
+    if (intent.operation === 'pending-latest') return agentEvidence ? undefined : { state: 'no-effect' };
     const candidates = snapshot.records.filter(record => record.phase === 'prepared' && record.owner === null && (
       intent.operation === 'new' && record.operation === 'new' && record.threadId === null && record.preparedAgentId === agentId
       || intent.operation === 'resume' && record.operation === 'cold-resume' && record.threadId === intent.conversation
     ));
-    if (candidates.length === 0) {
-      // a prior exact New abandonment is already terminal for this RAC identity
-      if (intent.operation === 'new' && snapshot.records.some(record => record.operation === 'new' && record.abandonedAgentId === agentId)) return { state: 'no-effect' };
-      return agentEvidence() ? undefined : { state: 'no-effect' };
-    }
+    // without an exact preparation no effect requires absence of unresolved evidence
+    if (candidates.length === 0) return agentEvidence ? undefined : { state: 'no-effect' };
     if (candidates.length !== 1) return undefined;
     let prepared = candidates[0]!;
     // an unclaimed cold Resume remains available for a later explicit Resume without RAC adopting it

@@ -426,6 +426,58 @@ test('stock provider Close abandons only its exact unclaimed New allocation', as
     expect(abandoned.preparedAgentId).toBeUndefined();
     await expect(provider.closeIntent('exact-rac-agent', root, intent)).resolves.toEqual({ state: 'no-effect' });
     await expect(provider.closeIntent('foreign-rac-agent', root, intent)).resolves.toEqual({ state: 'no-effect' });
+    // historical abandonment cannot stand in for a newer committed owner
+    const next = await store.prepareNew({ expectedRevision: (await store.snapshot()).revision, agentId: 'exact-rac-agent' });
+    await store.commitPrepared({ reservationId: next.record.reservationId,
+      expectedGeneration: next.record.generation, expectedRevision: next.revision, owner });
+    await expect(provider.closeIntent('exact-rac-agent', root, intent)).resolves.toBeUndefined();
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// clear reuses the agent identity but not the retired owner or its conversation
+test('stock provider excludes retired history from fresh startup recovery', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-provider-fresh-intent-')));
+  const base = join(root, 'store');
+  const agentId = 'exact-rac-agent';
+  const schema = 'rac-stock-omx-startup-intent/v1' as const;
+  const fresh = { schema, operation: 'new' as const };
+  const latest = { schema, operation: 'pending-latest' as const };
+  const resume = { schema, operation: 'resume' as const, conversation: threadId };
+  try {
+    await mkdir(base, { mode: 0o700 });
+    const store = await StockOmxConversationStore.create(base, 2);
+    const prepared = await store.prepareNew({ expectedRevision: 0, agentId });
+    const committed = await store.commitPrepared({ reservationId: prepared.record.reservationId,
+      expectedGeneration: prepared.record.generation, expectedRevision: prepared.revision, owner });
+    const provider = new StockOmxProvider({ store } as unknown as StockOmxProviderDependencies);
+    // an unresolved committed owner is never proof of no effect
+    for (const intent of [fresh, latest]) {
+      await expect(provider.recoverIntent(agentId, root, intent)).resolves.toBeUndefined();
+      await expect(provider.closeIntent(agentId, root, intent)).resolves.toBeUndefined();
+    }
+
+    const retired = await store.recordRetirement({ threadId, expectedGeneration: committed.record.generation,
+      expectedRevision: committed.revision, retirement: { schema: 'rac-stock-omx-retirement-proof/v1', proofId: 'retirement-exact',
+        threadId, rootId: committed.record.rootId, recordGeneration: committed.record.generation,
+        ownerId: owner.ownerId, wrapper: owner.wrapper, child: owner.child,
+        basis: 'verified-process-exit', retiredAt: new Date(0).toISOString() } });
+    // a fresh startup before root allocation can recover without disturbing history
+    expect((await store.snapshot()).records).toEqual([retired.record]);
+    for (const intent of [fresh, latest]) {
+      await expect(provider.recoverIntent(agentId, root, intent), `${intent.operation} recovery`).resolves.toEqual({ state: 'no-effect' });
+      await expect(provider.closeIntent(agentId, root, intent), `${intent.operation} close`).resolves.toEqual({ state: 'no-effect' });
+    }
+    await expect(provider.recoverIntent(agentId, root, resume)).resolves.toBeUndefined();
+    await expect(provider.closeIntent(agentId, root, resume)).resolves.toBeUndefined();
+
+    await store.prepareNew({ expectedRevision: retired.revision, agentId });
+    await expect(provider.recoverIntent(agentId, root, fresh)).resolves.toEqual({ state: 'retryable-preparation' });
+    await expect(provider.recoverIntent(agentId, root, latest)).resolves.toBeUndefined();
+    await expect(provider.closeIntent(agentId, root, latest)).resolves.toBeUndefined();
+    await expect(provider.closeIntent(agentId, root, fresh)).resolves.toEqual({ state: 'settled-preparation' });
+    expect((await store.snapshot()).records.find(record => record.threadId === threadId)).toEqual(retired.record);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
