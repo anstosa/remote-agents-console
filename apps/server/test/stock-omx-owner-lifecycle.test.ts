@@ -388,6 +388,7 @@ describe('stock OMX owner lifecycle', () => {
     await expect(lifecycle.retired(committed)).resolves.toBeUndefined();
   });
 
+  // retain the real cleanup method receiver for both holderless and staged retirement
   it('archives a terminal started attempt only after closing its exact staged holder', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-recovery-holder-')));
     await chmod(root, 0o700);
@@ -410,10 +411,15 @@ describe('stock OMX owner lifecycle', () => {
       const observed = { attempt, gate: 'started', holderRoute, prepared: { monitor: process, namespaceInit: { ...process, pid: 902 }, gate: {} },
         monitorState: 'absent', namespaceInitState: 'absent' } as unknown as StockOmxLaunchAttemptSnapshot;
       const closeHolder = vi.fn(async () => {});
-      const closeStockOmxAttemptRoute = vi.fn(async () => true);
+      // class-based window cleanup depends on its original receiver
+      const closeStockOmxAttemptRoute = vi.fn(async function(this: HolderWindows) {
+        expect(this).toBe(windows);
+        return true;
+      });
       const fx = fixture();
+      const windows = { ...fx.windows, closeHolder, closeStockOmxAttemptRoute } as HolderWindows;
       const lifecycle = new StockOmxOwnerLifecycleService({
-        windows: { ...fx.windows, closeHolder, closeStockOmxAttemptRoute } as HolderWindows, store: fx.store, evidence: fx.evidence,
+        windows, store: fx.store, evidence: fx.evidence,
         capture: { ...fx.capture, inspectAttempt: vi.fn(async () => observed) }, specFor: spec,
       });
       const pending = { ...record({ phase: 'prepared', operation: 'new', owner: null, generation: 2 }),

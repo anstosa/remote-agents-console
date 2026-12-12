@@ -1117,6 +1117,20 @@ async function exactDirectory(path: string, uid: number): Promise<StockOmxFileId
   return fileIdentity(metadata);
 }
 
+// screen metadata workspaces without granting authority for a later launch
+export async function captureStockOmxWorkspaceEligibility(workspace: string): Promise<{ eligible: boolean }> {
+  const uid = process.getuid?.();
+  // require an absolute selector under the actual host identity
+  if (uid === undefined || typeof workspace !== 'string' || !isAbsolute(workspace)) return { eligible: false };
+  try {
+    await exactDirectory(workspace, uid);
+    return { eligible: true };
+  } catch {
+    // expose no workspace path or filesystem details
+    return { eligible: false };
+  }
+}
+
 // capture pre-activation host owner evidence
 export async function captureStockOmxOwnerBaseline(input: Readonly<{
   stateRoot: string;

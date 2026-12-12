@@ -57,6 +57,14 @@ export class StockOmxHostCapture {
     this.socket = join(directory, 'default');
   }
 
+  // check workspace eligibility in the holder namespace before reserving a probe
+  async workspaceEligible(workspace: string): Promise<boolean> {
+    const value = await this.invoke('captureStockOmxWorkspaceEligibility', [workspace]);
+    // accept only the fixed boolean result from the verified helper
+    if (Object.keys(value).length !== 1 || typeof value.eligible !== 'boolean') throw new Error('Stock OMX host workspace response is invalid');
+    return value.eligible;
+  }
+
   // inspect only the exact generated root and already-proved child births
   async baseline(scope: StockOmxHostCaptureScope): Promise<StockOmxOwnerHostBaseline> {
     const value = await this.invoke('captureStockOmxOwnerBaseline', [{
@@ -127,7 +135,7 @@ export class StockOmxHostCapture {
   }
 
   // these fixed compiled operations are the entire host capture surface
-  private async invoke(method: 'captureStockOmxOwnerBaseline' | 'captureStockOmxOwnerObservation' | 'captureStockOmxRetainedOwnerObservation' | 'captureStockOmxVerifiedProcessExitReceipt' | 'captureStockOmxLaunchAttemptSnapshot' | 'retireStockOmxStartedLaunchAttempt', inputs: readonly unknown[]): Promise<Record<string, unknown>> {
+  private async invoke(method: 'captureStockOmxWorkspaceEligibility' | 'captureStockOmxOwnerBaseline' | 'captureStockOmxOwnerObservation' | 'captureStockOmxRetainedOwnerObservation' | 'captureStockOmxVerifiedProcessExitReceipt' | 'captureStockOmxLaunchAttemptSnapshot' | 'retireStockOmxStartedLaunchAttempt', inputs: readonly unknown[]): Promise<Record<string, unknown>> {
     const runtime = hostHolderRuntime(this.environment, undefined, hostCaptureModules);
     // recheck the exact compiled verifier and holder closure before every observation
     if (runtime?.fingerprint !== this.runtime.fingerprint || runtime.node !== this.runtime.node || runtime.modules !== this.runtime.modules) throw new Error('Stock OMX host capture runtime changed');

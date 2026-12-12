@@ -194,12 +194,13 @@ export function nativeStockOmxProcessSpec(
     '-c', 'sandbox_mode="danger-full-access"'
   ];
   const contextual = withCodexResponseUrlContext('omx', options.responseOrigin, {
-    args: withStockOmxBootstrapStopper(wrapperArgs, stopper.declaration),
+    args: wrapperArgs,
     env: { ...base.env, OMX_ROOT: root, OMX_STATE_ROOT: root },
   });
   return {
     ...base,
-    args: contextual.args,
+    // keep the stopper's native trust slot stable across workspaces with different url preferences
+    args: withStockOmxBootstrapStopper(contextual.args, stopper.declaration),
     env: contextual.env ?? {},
     ...(options.responseOrigin === undefined ? {} : { responseOrigin: options.responseOrigin }),
     stockOmx: {
@@ -210,7 +211,7 @@ export function nativeStockOmxProcessSpec(
       bootstrapStopper: {
         eventName: 'sessionStart',
         source: 'sessionFlags',
-        sessionFlagGroupOrder: options.responseOrigin === undefined ? 0 : 1,
+        sessionFlagGroupOrder: 0,
         matcher: 'startup|resume|clear',
         command: stopper.command,
         async: false,

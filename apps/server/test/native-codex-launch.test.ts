@@ -120,6 +120,16 @@ describe('native Codex process launch', () => {
     expect(nativeCodexProcessSpec(configured, 'omx').args).not.toContain('/usr/bin/omx');
   });
 
+  // preserve native trust identities when a workspace adds response url guidance
+  it('keeps the bootstrap stopper in group zero before response url guidance', () => {
+    const options = { omxRoot: '/private/rac/omx/conversation-1', hostCheckout: '/home/ubuntu/remoteagents' };
+    const tunneled = nativeStockOmxProcessSpec(configured, { ...options, responseOrigin: 'https://workspace.example.test' });
+    const assignment = tunneled.args.find(argument => argument.startsWith('hooks.SessionStart='))!;
+
+    expect(tunneled.stockOmx.bootstrapStopper.sessionFlagGroupOrder).toBe(0);
+    expect(assignment.indexOf('stock-omx-bootstrap-stop.py')).toBeLessThan(assignment.indexOf('RAC_RESPONSE_URL_INSTRUCTIONS'));
+  });
+
   // application hooks extend an existing event array and remain subject to native trust
   it('preserves same-layer SessionStart handlers without coupling compatibility to the private root', () => {
     const withExisting = {

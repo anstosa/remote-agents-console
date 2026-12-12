@@ -232,13 +232,14 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
     if (release === undefined) return undefined;
     try {
       const gate = await validateStockOmxLaunchAttempt(attempt);
+      // retain the window service receiver when recovering its exact pane route
       const cleanupRoute = async (snapshot: StockOmxLaunchAttemptSnapshot): Promise<boolean> => {
         const route = snapshot.holderRoute;
         // attempts interrupted before route publication own no durable pane cleanup coordinate
         if (route === undefined) return true;
-        const close = this.dependencies.windows.closeStockOmxAttemptRoute;
+        const windows = this.dependencies.windows;
         // a retained route cannot be discarded when its exact tagged pane cannot be addressed
-        return close !== undefined && await close(attempt, route);
+        return windows.closeStockOmxAttemptRoute !== undefined && await windows.closeStockOmxAttemptRoute(attempt, route);
       };
       // no model or writer can pass a durably revoked pre-start gate
       if (gate === 'armed') {
