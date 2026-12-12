@@ -3,6 +3,8 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
 import type { Agent } from '../src/domain/models.js';
@@ -41,6 +43,41 @@ const run = (noteId: string, worktreeId = 'wt-main', kind = 'codex') =>
   ({ method: 'POST' as const, url: `/api/worktrees/${worktreeId}/notes/${noteId}/run`, headers: mutate, payload: { kind } });
 
 describe('POST /api/worktrees/:id/notes/:noteId/run', () => {
+  // preserve a reviewable refusal without delivering or consuming the note
+  it('returns a hook trust conflict before delivering the note', async () => {
+    const { notes, queued, noteId } = await stores();
+    const launch = { ...launchFake(), launch: async () => { throw new NativeQuestionAdmissionError('omx_hook_trust_required'); } };
+    const tmux = recordingTmux();
+    const discovery = appearingDiscovery({ worktree, agent: codexAgent(), socket: testSocket });
+    const server = await runApp({ notes, queued, tmux, launch, discovery, autoDeleteSentNotes: true });
+    try {
+      const response = await server.inject(run(noteId, worktree.id, 'omx'));
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: 'omx_hook_trust_required' });
+      expect(tmux.pasted).toEqual([]);
+      await expect(notes.resolve('proj', noteId)).resolves.toMatchObject({ note: { id: noteId } });
+    } finally {
+      await server.close();
+    }
+  });
+
+  // preserve the exact failed attempt without consuming or delivering the note
+  it('returns an ambiguous stock OMX launch recovery identity', async () => {
+    const { notes, queued, noteId } = await stores();
+    const launch = { ...launchFake(), launch: async () => { /* retain a staged attempt */ throw new NativeStructuredLaunchError('omx_stock_launch_recovery_required', 'retained-1'); } };
+    const tmux = recordingTmux();
+    const discovery = appearingDiscovery({ worktree, agent: codexAgent(), socket: testSocket });
+    const server = await runApp({ notes, queued, tmux, launch, discovery, autoDeleteSentNotes: true });
+    try {
+      const response = await server.inject(run(noteId, worktree.id, 'omx'));
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: 'omx_stock_launch_recovery_required', agentId: 'retained-1' });
+      expect(tmux.pasted).toEqual([]);
+      expect(tmux.closed).toEqual([]);
+      await expect(notes.resolve('proj', noteId)).resolves.toMatchObject({ note: { id: noteId, text: 'Draft the weekly report' } });
+    } finally { await server.close(); }
+  });
+
   // launch attachment-only notes through the normal staged prompt path
   it('launches and runs an attachment-only note with its staged file', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-note-run-attachments-')); dirs.push(root);

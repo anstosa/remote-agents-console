@@ -719,10 +719,10 @@ export class StructuredAgents {
     let discardedNoEffect = false;
     try {
       started = await this.start(record, live, { id: record.id, kind, place, ...(resume === undefined ? {} : { resume }), ...(latest === true ? { continue: true as const } : {}), ...(entry === undefined && model === undefined ? {} : { model: { model: entry?.model ?? model!.model, ...(effort === undefined ? {} : { effort }) } }) });
-      // a typed pre-holder refusal may be discarded only with independent no-effect proof
+      // discard eligible stage refusals only after independent no-effect proof
       const intent = record.stockOmxIntent;
       if (started === undefined && stockStartupFence !== undefined && intent !== undefined && record.holder === undefined
-          && (live.refusal === 'omx_stock_resume_unowned' || live.refusal === 'omx_stock_launch_config_required')) {
+          && (live.refusal === 'omx_hook_trust_required' || live.refusal === 'omx_stock_resume_unowned' || live.refusal === 'omx_stock_launch_config_required')) {
         const generation = live.generation;
         const lifecycle = record.lifecycle;
         const processGeneration = record.processGeneration;
@@ -752,8 +752,9 @@ export class StructuredAgents {
     }
     // clean up the refused launch before returning its safe reason
     if (started === undefined) {
+      const retainedStockAttempt = !discardedNoEffect && (record.holder?.stockOmx !== undefined || record.stockOmxIntent !== undefined);
       // a durably staged stock attempt remains visible until exact startup recovery settles it
-      if (!discardedNoEffect && (record.holder?.stockOmx !== undefined || record.stockOmxIntent !== undefined)) {
+      if (retainedStockAttempt) {
         record.lifecycle = 'failed';
         record.reason = 'Its staged stock OMX launch requires recovery.';
         await this.save();
@@ -762,8 +763,12 @@ export class StructuredAgents {
         this.live.delete(record.id);
       }
       this.changed();
-      // the refusal is scoped to this launch attempt
-      if (live.refusal === 'omx_hook_trust_required') throw new NativeQuestionAdmissionError(live.refusal);
+      // replayable trust refusal requires that no staged attempt remains
+      if (live.refusal === 'omx_hook_trust_required') {
+        // hand unresolved staging to exact recovery instead of opening a duplicate launch
+        if (retainedStockAttempt) throw new NativeStructuredLaunchError('omx_stock_launch_recovery_required', record.id);
+        throw new NativeQuestionAdmissionError(live.refusal);
+      }
       if (isNativeLaunchRefusal(live.refusal)) throw new NativeStructuredLaunchError(live.refusal);
     }
     return started === true ? record.id : undefined;
@@ -1267,15 +1272,16 @@ export class StructuredAgents {
         ...(model === undefined ? {} : { model }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }) }, commandId);
       // one that did not start, or did not report in, stays Exited, so it can be resumed again
       if (started === undefined || (record.lifecycle as AgentLifecycle) === 'failed') {
+        const refusal = live.refusal === 'omx_hook_trust_required' ? 'native_admission_changed' : live.refusal;
         record.lifecycle = 'exited';
-        record.reason ??= live.refusal === 'omx_hook_trust_required' || isNativeLaunchRefusal(live.refusal) ? live.refusal : 'It could not be started again.';
+        record.reason ??= isNativeLaunchRefusal(refusal) ? refusal : 'It could not be started again.';
         const marker = record.lifecycleCommand;
         // clear a known no-effect marker for a later command
         if (marker !== undefined && marker.commandId === commandId && marker.effectGeneration === undefined) delete record.lifecycleCommand;
         await this.save();
         this.changed(live);
-        // retain the exited record before exposing a trust refusal
-        if (live.refusal === 'omx_hook_trust_required') throw new NativeQuestionAdmissionError(live.refusal);
+        // the original holder may already be retired so do not offer transparent replay
+        if (live.refusal === 'omx_hook_trust_required') throw new NativeStructuredLaunchError('native_admission_changed');
         return false;
       }
       return started;

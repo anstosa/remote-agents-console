@@ -51,6 +51,17 @@ describe('native hook trust review', () => {
     await expect(service.commit('session:one:target:workspace', 'omx', context, review.reviewId, [review.hooks[0]!.id], authorize)).rejects.toMatchObject({ code: 'hook_trust_stale_review', statusCode: 409 });
   });
 
+  // include modified and nonselectable untrusted hooks without consuming confirmation
+  it('reports hook status without superseding the exact pending review', async () => {
+    const host = evidence();
+    const service = new NativeHookTrustService(host);
+    const review = await service.preview('session:one:target:workspace', 'omx', context);
+
+    await expect(service.status('omx', context)).resolves.toEqual({ untrusted: 2 });
+    expect(host.applied).not.toHaveBeenCalled();
+    await expect(service.commit('session:one:target:workspace', 'omx', context, review.reviewId, [review.hooks[0]!.id], () => true)).resolves.toEqual({ trusted: 1 });
+  });
+
   it('rejects foreign scopes, changed contexts and nonselectable rows without dispatching a write', async () => {
     const host = evidence();
     const service = new NativeHookTrustService(host);
@@ -107,6 +118,7 @@ describe('native hook trust review', () => {
     const service = new NativeHookTrustService(evidence(invalid));
 
     await expect(service.preview('session:one:target:workspace', 'omx', context)).rejects.toMatchObject({ code: 'hook_trust_unavailable', statusCode: 503 });
+    await expect(service.status('omx', context)).rejects.toMatchObject({ code: 'hook_trust_unavailable', statusCode: 503 });
   });
 
   // display every literal line of a reviewed command without truncating its native content

@@ -53,6 +53,15 @@ async function promptDirectory(): Promise<string> {
 }
 
 describe('interactive Review runner', () => {
+  // inject the shared launch outcome through a supported interactive adapter
+  it('does not close a retained stock OMX recovery record', async () => {
+    const world = fakeHost({ attention: [] });
+    const host: InteractiveReviewHost = { ...world.host, launch: async () => ({ failure: 'refused', error: 'omx_stock_launch_recovery_required', agentId: 'retained-1' }) };
+    await expect(new InteractiveReviewRunner(host, { promptDirectory: '/tmp/runs' }).run(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'generation_failed' });
+    expect(world.calls).toEqual([]);
+    expect(world.submitted).toEqual([]);
+  });
+
   it('launches a marked read-only Agent, delivers the prompt with the reply instruction, and closes the pane on success', async () => {
     const world = fakeHost({ attention: ['finished', 'working', 'finished'], replies: ['Here it is:\n```json\n{"ok":true}\n```'] });
     const started: string[] = [];

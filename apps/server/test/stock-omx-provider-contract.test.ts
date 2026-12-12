@@ -10,6 +10,8 @@ import type { StockOmxLaunchAttempt } from '../src/transports/stock-omx-launch-a
 import type { StockOmxOwnerReceipt } from '../src/transports/stock-omx-owner.js';
 import { StockOmxProvider, stockOmxOwnerReceiptDigest, type StockOmxProviderDependencies } from '../src/transports/stock-omx-provider.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { launchTmuxAgent } from '../src/transports/tmux.js';
 import type { StructuredConnection } from '../src/transports/structured.js';
 
 const rootId = 'root-019b0053-f4c5-4e19-8000-000000000001';
@@ -218,6 +220,39 @@ test.each([true, false])('unowned OMX Resume reports the exact refusal and only 
     expect(JSON.parse(await readFile(file, 'utf8'))).toHaveLength(proved ? 0 : 1);
   } finally {
     release();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// expose a replayable trust challenge only after the staged identity is proved absent
+test.each([true, false])('stock launch requires exact no-effect proof before hook trust replay (proved=%s)', async proved => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-trust-resume-')));
+  const file = join(root, 'agents.json');
+  // observe the identity without making a provider allocation
+  const recoverStockOmxIntent = vi.fn(async (_id: string, _workspace: string) => proved ? { state: 'no-effect' as const } : undefined);
+  const agents = new StructuredAgents({
+    stockOmxStartup: true,
+    // refuse before a holder returns
+    start: async () => { throw new NativeQuestionAdmissionError('omx_hook_trust_required'); },
+    recoverStockOmxIntent,
+    attach: async () => undefined, stderr: async () => undefined, stop: async () => {},
+  }, { file });
+  try {
+    const wait = vi.fn(async () => undefined);
+    const launched = await launchTmuxAgent(wait, new Set(), () => true, async () => await agents.launch(adhocScratchPlace(root), 'omx') !== undefined);
+    const entries = JSON.parse(await readFile(file, 'utf8'));
+    expect(recoverStockOmxIntent).toHaveBeenCalledExactlyOnceWith(expect.any(String), root, { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' });
+    expect(wait).not.toHaveBeenCalled();
+    // a retained startup is only visible through its original record
+    if (proved) {
+      expect(launched).toEqual({ failure: 'refused', error: 'omx_hook_trust_required' });
+      expect(entries).toEqual([]);
+    } else {
+      const id = recoverStockOmxIntent.mock.calls[0]![0];
+      expect(launched).toEqual({ failure: 'refused', error: 'omx_stock_launch_recovery_required', agentId: id });
+      expect(entries).toMatchObject([{ id, lifecycle: 'failed', stockOmxIntent: { operation: 'new' } }]);
+    }
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

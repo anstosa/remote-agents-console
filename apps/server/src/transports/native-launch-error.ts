@@ -8,6 +8,7 @@ export const nativeLaunchRefusals = [
   'omx_workflow_launch_unproved',
   'omx_stock_resume_unowned',
   'omx_stock_launch_config_required',
+  'omx_stock_launch_recovery_required',
   'native_admission_store_unavailable',
   'native_admission_probe_unavailable',
   'native_admission_refused',
@@ -27,5 +28,6 @@ export function isNativeLaunchRefusal(value: unknown): value is NativeLaunchRefu
 
 /** Carry a reviewed stage code across the console's launch boundary. */
 export class NativeStructuredLaunchError extends Error {
-  constructor(readonly reason: NativeLaunchRefusal) { super(reason); }
+  // retain only a known recoverable record identity alongside the refusal
+  constructor(readonly reason: NativeLaunchRefusal, readonly agentId?: string) { super(reason); }
 }

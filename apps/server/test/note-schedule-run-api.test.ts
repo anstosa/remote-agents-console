@@ -12,6 +12,7 @@ import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { testSocket } from './helpers/discovery-stubs.js';
 import { appearingDiscovery, launchFake, recordingTmux, reuseWorld, zeroPollDelay } from './helpers/run.js';
 import { StructuredAgents } from '../src/transports/structured-agents.js';
+import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -26,15 +27,16 @@ const worktree = testWorktree({ id: 'wt-main', projectId: 'proj', label: 'Proj Â
 const codexPane = { id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/repo', worktreeId: 'wt-main', title: 'Ready', kind: 'codex' as const };
 const claudePane = { ...codexPane, kind: 'claude' as const };
 
-// seed a note keyed under the project with a Schedule (and optionally a remembered agent id)
-async function scheduledNote(schedule: Partial<Schedule> & { target: ScheduleTarget }, previousAgentId?: string, text = 'Draft the weekly report'): Promise<{ notes: WorktreeNoteService; queued: QueuedPromptService; noteId: string }> {
+// seed a scheduled note and expose its file for fresh-service reads
+async function scheduledNote(schedule: Partial<Schedule> & { target: ScheduleTarget }, previousAgentId?: string, text = 'Draft the weekly report'): Promise<{ notes: WorktreeNoteService; queued: QueuedPromptService; noteId: string; file: string }> {
   const root = await mkdtemp(join(tmpdir(), 'rac-schedule-run-')); dirs.push(root);
-  const notes = new WorktreeNoteService(join(root, 'notes.json'));
+  const file = join(root, 'notes.json');
+  const notes = new WorktreeNoteService(file);
   const created = await notes.create('proj');
   if (text) await notes.update('proj', created!.id, text);
   await notes.setSchedule('proj', created!.id, { cron: '0 9 * * *', kind: 'codex', enabled: true, updatedAt: new Date().toISOString(), ...schedule });
   if (previousAgentId !== undefined) await notes.recordLastRun('proj', created!.id, { at: new Date(0).toISOString(), status: 'launched', agentId: previousAgentId });
-  return { notes, queued: new QueuedPromptService(join(root, 'queue.json')), noteId: created!.id };
+  return { notes, queued: new QueuedPromptService(join(root, 'queue.json')), noteId: created!.id, file };
 }
 
 const defaultProjects = [testProject({ id: 'proj' })];
@@ -57,6 +59,31 @@ const staticDiscovery = (agent: Agent) => ({
 });
 
 describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
+  // a persisted recovery identity is not a pane the next run can reset
+  it('records an ambiguous OMX launch without reusing its retained identity', async () => {
+    const { notes, queued, noteId, file } = await scheduledNote({ kind: 'omx', target: { worktreeId: 'wt-main' } });
+    const launch = { ...launchFake(), launch: vi.fn(async () => { /* retain a staged attempt */ throw new NativeStructuredLaunchError('omx_stock_launch_recovery_required', 'retained-1'); }) };
+    const tmux = recordingTmux();
+    const discovery = appearingDiscovery({ worktree, agent: { ...codexPane, attention: 'finished' }, socket: testSocket });
+    const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-scheduled-recovery.json' });
+    const lookUp = vi.spyOn(structuredAgents, 'agent').mockResolvedValue(undefined);
+    const server = await runApp({ notes, queued, tmux, launch, discovery, structuredAgents });
+    try {
+      const response = await server.inject(runNow(noteId));
+      expect(response.statusCode).toBe(200);
+      const lastRun = response.json().schedule.lastRun;
+      expect(lastRun).toEqual({ at: expect.any(String), status: 'failed', detail: 'omx_stock_launch_recovery_required', recoveryAgentId: 'retained-1' });
+      await expect(new WorktreeNoteService(file).resolve('proj', noteId)).resolves.toMatchObject({ note: { schedule: { lastRun } } });
+
+      const next = await server.inject(runNow(noteId));
+      expect(next.statusCode).toBe(200);
+      expect(launch.launch).toHaveBeenCalledTimes(2);
+      expect(lookUp).not.toHaveBeenCalledWith('retained-1');
+      expect(tmux.pasted).toEqual([]);
+      expect(tmux.closed).toEqual([]);
+    } finally { await server.close(); }
+  });
+
   it('reuses the remembered Codex pane: resets it, then submits the note only after it settles', async () => {
     const idle: Agent = { ...codexPane, attention: 'finished' };
     const working: Agent = { ...codexPane, attention: 'working', title: 'â ‹ Working' };

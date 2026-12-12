@@ -1484,6 +1484,62 @@ describe('configured worktree deactivation', () => {
     } finally { await restartApp.close(); await rm(directory, { recursive: true, force: true }); }
   }, 15_000);
 
+  // a second hook admission after retirement is not a replayable restart
+  it('preserves the source on precheck trust refusal and fences post-close trust drift', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-restart-hook-trust-'));
+    const worktree = testWorktree({ id: 'cora', path: '/worktrees/cora' });
+    const first = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: worktree.path, title: 'Ready', worktreeId: worktree.id });
+    const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
+    let ready = false;
+    let sourceClosed = false;
+    // model the first admission separately from replacement startup
+    const nativeCodexRuntime = nativeReadinessFixture(async kind => ready
+      ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' }
+      : { state: 'unavailable', reason: 'omx_hook_trust_required' });
+    // remove the original from fresh discovery after exact close
+    const close = vi.fn(async () => { sourceClosed = true; return true; });
+    // fail the replacement after the source is gone
+    const resume = vi.fn(async () => {
+      expect(sourceClosed).toBe(true);
+      throw new NativeQuestionAdmissionError('omx_hook_trust_required');
+    });
+    const omx = { program: '/bin/false', args: [], env: {}, launchable: true };
+    const app = await buildApp({ ...config, adapters: { ...launchAdapters, omx } }, {
+      auth: await testAuthService(),
+      discovery: {
+        worktreesNow: () => [worktree],
+        // admit only this exact restart target
+        target: async () => sourceClosed ? undefined : { agent: first, socket },
+        // do not synthesize a replacement after second admission fails
+        dashboard: async () => ({ generation: 1, places: [], projects: [], agents: sourceClosed ? [] : [first] })
+      } as never,
+      launch: { resume } as never,
+      tmux: { close } as never,
+      queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')),
+      nativeCodexRuntime,
+    });
+    try {
+      const headers = await authenticatedHeaders(app);
+      // send the same restart choice at both admission boundaries
+      const restart = () => app.inject({ method: 'POST', url: '/api/agents/agent-1/restart', headers, payload: { kind: 'omx' } });
+      const before = await restart();
+      expect(before.statusCode).toBe(409);
+      expect(before.json()).toEqual({ error: 'omx_hook_trust_required' });
+      expect(close).not.toHaveBeenCalled();
+      expect(resume).not.toHaveBeenCalled();
+
+      ready = true;
+      const after = await restart();
+      expect(after.statusCode).toBe(409);
+      expect(after.json()).toEqual({ error: 'native_admission_changed' });
+      expect(close).toHaveBeenCalledOnce();
+      expect(resume).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   // legacy migration requires stronger process-bound proof than an ordinary restart
   it.each([false, true])("restarts one of two Agents at a Worktree into its own conversation, never the sibling's latest (manual-only=%s)", async manualOnly => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-restart-sibling-'));

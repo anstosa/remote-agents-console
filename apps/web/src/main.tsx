@@ -1,4 +1,5 @@
 import { HookTrustDialog } from './hook-trust-dialog.js';
+import { HookTrustActionProvider, useHookTrustRequest } from './hook-trust-actions.js';
 import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
 import { cloneElement, Component, createContext, type Dispatch, lazy, type ReactElement, type ReactNode, type SetStateAction, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
@@ -3555,6 +3556,7 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   // Place id is its Worktree id), keyed as the Workspace's notes are
   const notesPlaceId = placeId ?? worktreeId;
   const notesViewId = notesPlaceId ?? `agent:${id}`;
+  const requestWithHookTrust = useHookTrustRequest(request);
   const [value, setValue] = usePromptDraft(id);
   const [vimMode, setVimMode] = useState<ComposerVimMode>();
   const [vimDelete, setVimDelete] = useState(false);
@@ -4031,7 +4033,9 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
       const nativeAction = exactCommand?.value.startsWith('/') === true && exactCommand.unavailable === undefined && exactCommand.actionRevision !== undefined && exactCommand.descriptor !== undefined && (exactCommand.descriptor.actionKind === 'read' || exactCommand.descriptor.actionKind === 'mutation')
         ? { actionId: exactCommand.descriptor.actionId, actionRevision: exactCommand.actionRevision }
         : undefined;
-      const response = await request(`/api/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: submittedValue, attachments: payload, ...(nativeAction === undefined ? {} : { nativeAction }) }) });
+      const response = await requestWithHookTrust({ type: 'agent', id }, `/api/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: submittedValue, attachments: payload, ...(nativeAction === undefined ? {} : { nativeAction }) }) });
+      // closing review returns the draft without claiming a queue failure
+      if (response === undefined) return restoreSubmission();
       if (!response.ok) {
         restoreSubmission();
         setAttachmentError(onLocalOperatorCommand !== undefined && /^[!/]/u.test(submittedValue.trimStart()) ? await launchError(response) : submittedAttachments.length > 0 ? 'Unable to queue the prompt with these attachments.' : 'Unable to queue the prompt.');
@@ -4629,8 +4633,10 @@ function persistenceResourceBase(worktreeId?: string, agentId?: string): string 
 // keep search and conversation actions in one immediately opening flyout
 // provider recency and resume authority remain on the existing scoped endpoints
 // `newInPlace` offers New conversation for an Agent that starts one in place (a structured Agent)
-function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?: { directory?: string; onNavigateWorktree?: (worktreeId: string) => void; onOperationFeedback?: (feedback: Omit<OperationFeedback, 'id'>) => void; newInPlace?: boolean }) {
+function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?: { directory?: string; onNavigateWorktree?: (worktreeId: string) => void; onOperationFeedback?: OperationFeedbackPublisher; newInPlace?: boolean }) {
   const adapters = useContext(AdaptersContext);
+  const requestWithHookTrust = useHookTrustRequest(request);
+  const operationFeedback = useContext(OperationFeedbackContext);
   const [conversations, setConversations] = useState<ListedConversation[]>();
   // list authority is separate from recoverable mutation errors
   const [validatedListContext, setValidatedListContext] = useState<string>();
@@ -4784,11 +4790,19 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
     pendingWorktreeLaunches.set(target, { operationKey, ...(!crossWorktree && agentId !== undefined ? { sourceAgentId: agentId } : {}) });
     setResumingKey(`${conversation.kind}:${conversation.id}`);
     setError('');
-    resume?.onOperationFeedback?.({ tone: 'pending', message: `Resuming ${conversation.name}…`, detail: 'Reconnecting the conversation and waiting for the agent to become ready.', worktreeId: target });
+    const feedbackId = resume?.onOperationFeedback?.({ tone: 'pending', message: `Resuming ${conversation.name}…`, detail: 'Reconnecting the conversation and waiting for the agent to become ready.', worktreeId: target });
     // move to the Conversation's home Worktree before the switch runs there
     if (crossWorktree) { resume?.onNavigateWorktree?.(target); setMenuOpen(false); }
     try {
-      const response = await request(`/api/worktrees/${encodeURIComponent(target)}/conversations/switch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: conversation.kind, id: conversation.id }) });
+      const response = await requestWithHookTrust({ type: 'worktree', id: target }, `/api/worktrees/${encodeURIComponent(target)}/conversations/switch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ kind: conversation.kind, id: conversation.id }) });
+      // a cancelled review has no replacement to discover
+      if (response === undefined) {
+        pendingWorktreeLaunches.delete(target);
+        setPendingOperation(operationKey, false);
+        // retire only this switch's pending notice
+        if (feedbackId !== undefined) operationFeedback?.dismiss(feedbackId);
+        return;
+      }
       const payload: unknown = response.ok ? await response.json() : undefined;
       const nextAgentId = payload !== null && typeof payload === 'object' ? (payload as { agentId?: unknown }).agentId : undefined;
       // require the replacement identity
@@ -4869,7 +4883,9 @@ function useWorktreeConversations(worktreeId?: string, agentId?: string, resume?
     setStartingNew(true);
     setError('');
     try {
-      const response = await request(`/api/agents/${encodeURIComponent(agentId)}/conversations/new`, { method: 'POST' });
+      const response = await requestWithHookTrust({ type: 'agent', id: agentId }, `/api/agents/${encodeURIComponent(agentId)}/conversations/new`, { method: 'POST' });
+      // keep the conversation picker open when review is cancelled
+      if (response === undefined) return;
       if (!response.ok) throw new Error(await launchError(response));
       setMenuOpen(false);
     } catch (reason) {
@@ -8267,7 +8283,7 @@ const minimizeWorkspacePanel = (workspaceKey: string, panelKey: string, minimize
 // and git expansion. The tab's card holds it, so it outlives a switch between the Agents there;
 // the agent panel's composer drives the same browser and Terminals, and the Workspace renders it.
 // `onCloseReview`, given while the guided review's panel is open here, minimizes it.
-function useWorkspace(place: WorkspacePlace, { agentId, agentPanelAvailable = agentId !== undefined, newConversationInPlace, noteOptions: notes, onNavigateWorktree, onOperationFeedback, onCloseReview, onAddToPrompt }: { agentId?: string; agentPanelAvailable?: boolean; newConversationInPlace?: boolean; noteOptions: WorkspaceNotesOptions; onNavigateWorktree?: (worktreeId: string) => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; onCloseReview?: () => void; onAddToPrompt?: (text: string) => void }) {
+function useWorkspace(place: WorkspacePlace, { agentId, agentPanelAvailable = agentId !== undefined, newConversationInPlace, noteOptions: notes, onNavigateWorktree, onOperationFeedback, onCloseReview, onAddToPrompt }: { agentId?: string; agentPanelAvailable?: boolean; newConversationInPlace?: boolean; noteOptions: WorkspaceNotesOptions; onNavigateWorktree?: (worktreeId: string) => void; onOperationFeedback: OperationFeedbackPublisher; onCloseReview?: () => void; onAddToPrompt?: (text: string) => void }) {
   const key = place.id === undefined ? `agent-${agentId ?? 'pending'}` : placeItemKey(place.id);
   // runs after the panels' own effects have reclaimed their kept terminals
   useEffect(() => showKeptWorkspace(key), [key]);
@@ -9334,6 +9350,7 @@ function nativeTranscriptStatusPreference(): NativeTranscriptStatusVisibility {
 function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, workspace, promptHistory, historyOpen, onHistoryOpenChange, latestAssistantMessage, onMetadata, onAddToPrompt, onOpenFile, onOpenUrl, onReview, onDeleted, onPromptFocus, onOperationFeedback }: { agent: Agent; agents: readonly Agent[]; onSelectAgent: (agentId: string) => void; active: boolean; displayLabel: string; workspace: WorkspaceState; promptHistory: ReturnType<typeof usePromptHistory>; historyOpen: boolean; onHistoryOpenChange: (open: boolean) => void; latestAssistantMessage?: string; onMetadata: (agentId: string, message: string | undefined, overflows: boolean) => void; onAddToPrompt?: (text: string) => void; onOpenFile: (path: string) => void; onOpenUrl: (url: string) => boolean; onReview: (target: ReviewTarget) => void; onDeleted: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: OperationFeedbackPublisher }) {
   const mounted = useRef(true);
   const operationFeedback = useContext(OperationFeedbackContext);
+  const requestWithHookTrust = useHookTrustRequest(request);
   const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [restarting, setRestarting] = useState(false);
@@ -9447,7 +9464,9 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     const initialFeedbackId = onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: scratchPlaceId === undefined ? 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.' : 'Waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
     try {
       // keep default restarts parseable through chunked tunnel transports
-      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/restart`, choice === undefined ? emptyJsonMutation('POST') : launchRequestInit(choice));
+      const response = await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/restart`, choice === undefined ? emptyJsonMutation('POST') : launchRequestInit(choice));
+      // unwind pending feedback without reporting a failed restart
+      if (response === undefined) return operationFeedback?.dismiss(initialFeedbackId);
       // surface failed restarts after refreshing the closed agent; the errors are global because
       // an unpinned Worktree's tab closes with its last agent, taking a tab-scoped message with it
       if (!response.ok) {
@@ -9515,11 +9534,13 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     setClearing(true);
     const label = displayLabel;
     const structured = agent.structured !== undefined;
-    onOperationFeedback({ tone: 'pending', message: `Clearing ${label}…`, detail: structured ? 'Starting a new conversation.' : 'Sending /clear to reset the current Codex conversation.', worktreeId: agent.worktreeId });
+    const feedbackId = onOperationFeedback({ tone: 'pending', message: `Clearing ${label}…`, detail: structured ? 'Starting a new conversation.' : 'Sending /clear to reset the current Codex conversation.', worktreeId: agent.worktreeId });
     try {
       const response = structured
-        ? await request(`/api/agents/${encodeURIComponent(agent.id)}/conversations/new`, { method: 'POST' })
+        ? await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/conversations/new`, { method: 'POST' })
         : await request(`/api/agents/${encodeURIComponent(agent.id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: '/clear', attachments: [] }) });
+      // leave the current conversation unchanged on close
+      if (response === undefined) return operationFeedback?.dismiss(feedbackId);
       // surface failed clears
       if (!response.ok) return onOperationFeedback({ tone: 'error', message: `${label} could not clear`, detail: await launchError(response), worktreeId: agent.worktreeId });
       await promptHistory.refresh();
@@ -9582,7 +9603,9 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const restartConductor = async () => {
     setRestarting(true);
     try {
-      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/restart`, emptyJsonMutation('POST'));
+      const response = await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/restart`, emptyJsonMutation('POST'));
+      // cancellation is not a restart error
+      if (response === undefined) return;
       if (!response.ok) onOperationFeedback({ tone: 'error', message: 'The Conductor could not restart', detail: await launchError(response) });
     } catch { onOperationFeedback({ tone: 'error', message: 'The Conductor could not restart', detail: 'The console could not be reached.' }); }
     finally { if (mounted.current) setRestarting(false); }
@@ -10125,6 +10148,7 @@ function DisconnectedNativeHolder({ agent, onOpenHolder, onOperationFeedback }: 
 // What an Exited Agent shows in place of its composer: its process's stderr tail, read from its
 // holder window, and Resume (on its Conversation, keeping its queue), Open holder window and Close
 function ExitedAgent({ agent, onOpenHolder, onClose, onOperationFeedback }: { agent: Agent; onOpenHolder: () => void; onClose?: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {
+  const requestWithHookTrust = useHookTrustRequest(request);
   const [stderr, setStderr] = useState<string>();
   const [resuming, setResuming] = useState(false);
   const revision = agent.structured?.revision;
@@ -10139,7 +10163,9 @@ function ExitedAgent({ agent, onOpenHolder, onClose, onOperationFeedback }: { ag
     if (resuming) return;
     setResuming(true);
     try {
-      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/resume`, emptyJsonMutation('POST'));
+      const response = await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/resume`, emptyJsonMutation('POST'));
+      // keep the exited agent available after cancellation
+      if (response === undefined) return;
       if (!response.ok) onOperationFeedback({ tone: 'error', message: 'The agent could not resume', detail: await launchError(response), worktreeId: agent.worktreeId });
     } catch { onOperationFeedback({ tone: 'error', message: 'The agent could not resume', detail: 'The console could not be reached.', worktreeId: agent.worktreeId }); }
     finally { setResuming(false); }
@@ -10628,6 +10654,7 @@ const nativeLaunchErrorCopy: Readonly<Record<string, string>> = {
   host_bridge_build_mismatch: 'The host server build does not match the deployed container. Rebuild the host server and the console from the same checkout.',
   omx_hook_trust_required: 'The required OMX hooks are not trusted. Choose Review OMX hooks in the launch menu to inspect and explicitly trust the current handlers for this profile.',
   omx_workflow_launch_unproved: 'The current direct app-server does not prove a genuine OMX-owned workflow launch. Plain Codex remains available; existing OMX holders have not been replaced.',
+  omx_stock_launch_recovery_required: 'The interrupted OMX launch needs recovery. Inspect the retained agent before starting another launch.',
   omx_stock_resume_unowned: 'This conversation has no verified stock OMX ownership. Choose New to create a genuine OMX conversation, or use plain Codex to resume the existing history.',
   omx_stock_launch_config_required: 'The contained stock OMX launch needs an explicit absolute CODEX_HOME and no legacy adapter setup command. Review the OMX adapter configuration before retrying.',
   native_admission_changed: 'The installed native context changed during launch. Retry only after the installation is stable.',
@@ -10660,7 +10687,9 @@ const inactiveWorktreePresentation = (label: string, kind: AgentKind | undefined
 };
 
 // render an inactive worktree
-function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, transient = false, reviewCapability, review, onReview, onCloseReview, onLaunched, onOperationFeedback, onNewWorktree, onNavigateWorktree, onOpenWorktreeStack, onOpenGithub, onTogglePin, onRemove, removeDisabledReason, schedulePrefill }: { worktree: Worktree; tabBar: ReactNode; renderNotifications: (content: ReactNode) => ReactNode; cleanupControl?: CleanupMenuState; transient?: boolean; reviewCapability?: ReviewTourCapability; review?: ReviewButtonState; onReview: (target: ReviewTarget) => void; onCloseReview: (worktreeId: string) => void; onLaunched: (agentId: string, worktree: Worktree, operationKey: string) => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; onNewWorktree?: (initial: NewWorktreeSelection) => void; onNavigateWorktree: (worktreeId: string) => void; onOpenWorktreeStack: (worktreeId: string) => void; onOpenGithub: OpenWorktree; onTogglePin: () => void; onRemove?: () => void; removeDisabledReason?: string; schedulePrefill?: SchedulePrefill }) {
+function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, transient = false, reviewCapability, review, onReview, onCloseReview, onLaunched, onOperationFeedback, onNewWorktree, onNavigateWorktree, onOpenWorktreeStack, onOpenGithub, onTogglePin, onRemove, removeDisabledReason, schedulePrefill }: { worktree: Worktree; tabBar: ReactNode; renderNotifications: (content: ReactNode) => ReactNode; cleanupControl?: CleanupMenuState; transient?: boolean; reviewCapability?: ReviewTourCapability; review?: ReviewButtonState; onReview: (target: ReviewTarget) => void; onCloseReview: (worktreeId: string) => void; onLaunched: (agentId: string, worktree: Worktree, operationKey: string) => void; onOperationFeedback: OperationFeedbackPublisher; onNewWorktree?: (initial: NewWorktreeSelection) => void; onNavigateWorktree: (worktreeId: string) => void; onOpenWorktreeStack: (worktreeId: string) => void; onOpenGithub: OpenWorktree; onTogglePin: () => void; onRemove?: () => void; removeDisabledReason?: string; schedulePrefill?: SchedulePrefill }) {
+  const requestWithHookTrust = useHookTrustRequest(request);
+  const operationFeedback = useContext(OperationFeedbackContext);
   const launchKey = launchOperationKey(worktree.id);
   const restartKey = restartOperationKey(worktree.id);
   const launching = usePendingOperation(launchKey);
@@ -10705,9 +10734,11 @@ function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, t
     pendingWorktreeLaunches.set(worktree.id, { operationKey, ...(kind === undefined ? {} : { kind }) });
     let handedOff = false;
     setError('');
-    onOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: worktreeLaunchPendingDetail(kind), worktreeId: worktree.id });
+    const feedbackId = onOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: worktreeLaunchPendingDetail(kind), worktreeId: worktree.id });
     try {
-      const response = await request(`/api/worktrees/${encodeURIComponent(worktree.id)}/launch`, choice === undefined ? { method: 'POST' } : launchRequestInit(choice));
+      const response = await requestWithHookTrust({ type: 'worktree', id: worktree.id }, `/api/worktrees/${encodeURIComponent(worktree.id)}/launch`, choice === undefined ? { method: 'POST' } : launchRequestInit(choice));
+      // cancel without presenting a launch error
+      if (response === undefined) return operationFeedback?.dismiss(feedbackId);
       // surface failed starts
       if (!response.ok) {
         const message = await launchError(response);
@@ -10746,9 +10777,14 @@ function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, t
     pendingWorktreeLaunches.set(worktree.id, { operationKey, ...(worktree.launch?.kind === undefined ? {} : { kind: worktree.launch.kind }) });
     let handedOff = false;
     setError('');
-    onOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: 'Launching an agent to run the note.', worktreeId: worktree.id });
+    const feedbackId = onOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: 'Launching an agent to run the note.', worktreeId: worktree.id });
     try {
-      const response = await request(`/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${encodeURIComponent(noteId)}/run`, { method: 'POST' });
+      const response = await requestWithHookTrust({ type: 'worktree', id: worktree.id }, `/api/worktrees/${encodeURIComponent(worktree.id)}/notes/${encodeURIComponent(noteId)}/run`, { method: 'POST' });
+      // closing trust review leaves the saved note untouched
+      if (response === undefined) {
+        operationFeedback?.dismiss(feedbackId);
+        return false;
+      }
       // surface a refused launch or a pane that never became ready
       if (!response.ok) {
         const message = await launchError(response);
@@ -10851,20 +10887,27 @@ function PlaceShellsAndPin({ place, noun = 'folder', onTogglePin }: { place: { l
 // render an agentless directory project or scratch place
 // beside an idle placeholder, and the toolbar with its folder pin in the ⋮ and, unless the Place is an
 // ad-hoc Scratch folder the console cannot launch into, a Launch button
-function PlaceCard({ place, tabBar, cleanupControl, transient = false, launchDisabled, launch, onLaunched, onTogglePin, onOperationFeedback, schedulePrefill }: { place: Place; tabBar: ReactNode; cleanupControl?: CleanupMenuState; transient?: boolean; launchDisabled: boolean; launch?: PlaceLaunch; onLaunched: (agentId: string, place: Pick<Place, 'id' | 'label'>, operationKey: string) => void; onTogglePin: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; schedulePrefill?: SchedulePrefill }) {
+function PlaceCard({ place, tabBar, cleanupControl, transient = false, launchDisabled, launch, onLaunched, onTogglePin, onOperationFeedback, schedulePrefill }: { place: Place; tabBar: ReactNode; cleanupControl?: CleanupMenuState; transient?: boolean; launchDisabled: boolean; launch?: PlaceLaunch; onLaunched: (agentId: string, place: Pick<Place, 'id' | 'label'>, operationKey: string) => void; onTogglePin: () => void; onOperationFeedback: OperationFeedbackPublisher; schedulePrefill?: SchedulePrefill }) {
+  const requestWithHookTrust = useHookTrustRequest(request);
+  const operationFeedback = useContext(OperationFeedbackContext);
   const [running, setRunning] = useState(false);
   // launch a fresh agent at this Place and run one note on it, then hand the new agent off so
   // the tab switches to it (the Place's notes Run route launches as a Launch here would)
   const launchAndRun = async (noteId: string): Promise<NoteLaunchRunResult | false> => {
     const operationKey = launchOperationKey(place.id);
     // serialize note launches with workspace shutdown
-    if (running || !beginPendingOperation(operationKey, placeItemKey(place.id))) return false;
+    if (launch === undefined || running || !beginPendingOperation(operationKey, placeItemKey(place.id))) return false;
     pendingWorktreeLaunches.set(place.id, { operationKey });
     let handedOff = false;
     setRunning(true);
-    onOperationFeedback({ tone: 'pending', message: `Starting ${place.label}…`, detail: 'Launching an agent to run the note.' });
+    const feedbackId = onOperationFeedback({ tone: 'pending', message: `Starting ${place.label}…`, detail: 'Launching an agent to run the note.' });
     try {
-      const response = await request(`/api/worktrees/${encodeURIComponent(place.id)}/notes/${encodeURIComponent(noteId)}/run`, { method: 'POST' });
+      const response = await requestWithHookTrust(launch.target, `/api/worktrees/${encodeURIComponent(place.id)}/notes/${encodeURIComponent(noteId)}/run`, { method: 'POST' });
+      // closing trust review leaves the saved note untouched
+      if (response === undefined) {
+        operationFeedback?.dismiss(feedbackId);
+        return false;
+      }
       if (!response.ok) {
         onOperationFeedback({ tone: 'error', message: `${place.label} could not run the note`, detail: await launchError(response) });
         return false;
@@ -10921,13 +10964,13 @@ function PendingSessionCard({ launch, tabBar, cleanupControl, retrying, onRetry,
       state = { label: 'Connecting', tone: 'starting' };
       break;
     case 'failed':
-      heading = 'Agent did not start';
+      heading = launch.error === undefined ? 'Launch cancelled' : 'Agent did not start';
       detail = launch.error ?? 'Retry the launch when you are ready.';
-      state = { label: 'Failed', tone: 'failed' };
+      state = launch.error === undefined ? { label: 'Off', tone: 'off' } : { label: 'Failed', tone: 'failed' };
       break;
   }
-  const loading = <PanelNotice role="status" busy={processing} ariaLabel={processing ? `Starting ${launch.label}` : `${launch.label} launch failed`} heading={heading} detail={detail} />;
-  const discard: PanelAction | undefined = launch.phase === 'failed' ? { key: 'discard', label: 'Discard failed launch', className: 'agent-discard', icon: <PanelIcon path={actionIconPaths.trash} />, onSelect: onDiscard } : undefined;
+  const loading = <PanelNotice role="status" busy={processing} ariaLabel={processing ? `Starting ${launch.label}` : `${launch.label} launch ${launch.error === undefined ? 'cancelled' : 'failed'}`} heading={heading} detail={detail} />;
+  const discard: PanelAction | undefined = launch.phase === 'failed' ? { key: 'discard', label: launch.error === undefined ? 'Discard cancelled launch' : 'Discard failed launch', className: 'agent-discard', icon: <PanelIcon path={actionIconPaths.trash} />, onSelect: onDiscard } : undefined;
   // only a failed start offers Launch, which retries without replacing the prepared draft
   const retryTarget: LaunchSelectionTarget = launch.scope === 'scratch' ? { type: 'scratch' } : { type: 'project', id: launch.projectId };
   const retry: ToolbarLaunch | undefined = launch.phase === 'failed' ? { label: launch.label, resolution: launch.resolution, target: retryTarget, disabled: retrying, start: onRetry } : undefined;
@@ -11191,7 +11234,7 @@ const githubNewWorktree = (open: ((initial: NewWorktreeSelection) => void) | und
 type WorktreeCreated = { worktreeId: string; agentId?: string; launchError?: string; setupError?: string; fetchError?: string; moved?: true; targetResolved?: boolean; finalizationErrors?: { stage: string; message: string }[] };
 // what follows a creation: the pull request it checked out (its GitHub panel opens on it, and
 // `review` starts a Review tour), or the Issue draft its composer opens with
-type WorktreeFollowUp = { pullRequest?: number; repository?: string; review?: boolean; draft?: string };
+type WorktreeFollowUp = { pullRequest?: number; repository?: string; review?: boolean; draft?: string; launchChoice?: LaunchChoice };
 // an Issue's Worktree starts with its title, link and description in the composer
 const issueDraft = (issue: { number: number; title: string; url: string }, body?: string) => `Issue #${issue.number}: ${issue.title}\n${issue.url}${body?.trim() ? `\n\n${body.trim()}` : ''}`;
 
@@ -11513,7 +11556,7 @@ function NewWorktreeDialog({ project, request, initial, initialRecovery, onRecov
       saveWorktreeOpen(project.id, openChoice.value);
       // a correlated committed response resolves this known operation
       if (operationId !== undefined) rememberInterrupted(undefined);
-      onCreated(payload, opened, follow);
+      onCreated(payload, opened, { ...follow, ...manualChoice.choice === undefined ? {} : { launchChoice: manualChoice.choice } });
     } finally { submitting.current = false; setPending(false); }
   };
   const noExisting = existingOptions !== undefined && existingOptions.length === 0;
@@ -11668,6 +11711,7 @@ function DashboardTabSlot({ host }: { host: HTMLElement }) {
 }
 
 function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdateError, fullscreenBlocked }: { onUnauthorized: () => void; onInactive: () => void; updateError?: string; onDismissUpdateError: () => void; fullscreenBlocked: boolean }) {
+  const requestWithHookTrust = useHookTrustRequest(request);
   const serverInfo = useContext(ServerContext) ?? fallbackServerInfo();
   const clientSettings = useContext(ClientSettingsContext);
   const davo = clientSettings?.davo ?? legacyDavoSettings;
@@ -12839,7 +12883,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     if (launch?.phase !== 'failed') return;
     const hasDraft = Boolean(getPromptDraft(launch.draftId)) || promptAttachments.has(launch.draftId);
     // confirm before losing prepared text or files
-    if (hasDraft && !window.confirm('Discard this failed launch and its prepared prompt and attachments?')) return;
+    if (hasDraft && !window.confirm('Discard this launch and its prepared prompt and attachments?')) return;
     // release any remaining confirmation timer
     if (launch.confirmationTimer !== undefined) window.clearTimeout(launch.confirmationTimer);
     promptAttachments.delete(launch.draftId);
@@ -12938,10 +12982,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     closeLauncher();
     setCreatingAgent(true);
     updatePendingSessionLaunches(current => current.map(candidate => candidate.id === launch.id ? { ...candidate, phase: 'launching', choice: selectedChoice, kind: selectedChoice?.kind ?? candidate.resolution?.kind, sandboxed: selectedChoice?.sandboxed, agentId: undefined, error: undefined, confirmationTimer: undefined } : candidate));
-    showOperationFeedback({ tone: 'pending', message: `Starting ${launch.label}…`, detail: launch.scope === 'scratch' ? 'Creating a new temporary session and waiting for it to become ready.' : 'Creating a new session in the project directory and waiting for it to become ready.' });
+    const feedbackId = showOperationFeedback({ tone: 'pending', message: `Starting ${launch.label}…`, detail: launch.scope === 'scratch' ? 'Creating a new temporary session and waiting for it to become ready.' : 'Creating a new session in the project directory and waiting for it to become ready.' });
     try {
       const endpoint = launch.scope === 'scratch' ? '/api/agents/launch' : `/api/projects/${encodeURIComponent(launch.projectId)}/launch`;
-      const response = await request(endpoint, selectedChoice === undefined ? { method: 'POST' } : launchRequestInit(selectedChoice));
+      const target: LaunchSelectionTarget = launch.scope === 'scratch' ? { type: 'scratch' } : { type: 'project', id: launch.projectId };
+      const response = await requestWithHookTrust(target, endpoint, selectedChoice === undefined ? { method: 'POST' } : launchRequestInit(selectedChoice));
+      // keep the same draft retryable without an error when the operator closes review
+      if (response === undefined) {
+        dismissOperationFeedback(feedbackId);
+        updatePendingSessionLaunches(current => current.map(candidate => candidate.id === launch.id ? { ...candidate, phase: 'failed' } : candidate));
+        return;
+      }
       // preserve the prepared draft after a rejected start
       if (!response.ok) {
         const message = await launchError(response);
@@ -13007,15 +13058,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // Launch another Agent at a Place that already has one, from its toolbar. It joins the Place's
   // session; the running Agents stay in view until the server reports it discovered, and then the
   // switcher shows it (the tab too, unless the operator has moved on).
-  const launchAnother = async ({ key, label, endpoint, worktreeId }: { key: string; label: string; endpoint: string; worktreeId?: string }, choice?: LaunchChoice) => {
+  const launchAnother = async ({ key, label, endpoint, target, worktreeId }: { key: string; label: string; endpoint: string; target: LaunchSelectionTarget; worktreeId?: string }, choice?: LaunchChoice) => {
     const operationKey = `launch-another:${key}`;
     // keep launch and workspace shutdown mutually exclusive
     if (launchingAnotherAt !== undefined || !beginPendingOperation(operationKey, key)) return;
     let handedOff = false;
     setLaunchingAnotherAt(key);
-    showOperationFeedback({ tone: 'pending', message: `Starting another agent at ${label}…`, detail: 'The running agents stay open while the new one starts.', worktreeId });
+    const feedbackId = showOperationFeedback({ tone: 'pending', message: `Starting another agent at ${label}…`, detail: 'The running agents stay open while the new one starts.', worktreeId });
     try {
-      const response = await request(endpoint, choice === undefined ? { method: 'POST' } : launchRequestInit(choice));
+      const response = await requestWithHookTrust(target, endpoint, choice === undefined ? { method: 'POST' } : launchRequestInit(choice));
+      // closing review does not affect already running agents
+      if (response === undefined) return dismissOperationFeedback(feedbackId);
       if (!response.ok) return showOperationFeedback({ tone: 'error', message: `${label} could not start another agent`, detail: await launchError(response), worktreeId });
       const payload = await response.json() as { agentId?: unknown };
       if (typeof payload.agentId !== 'string') return showOperationFeedback({ tone: 'error', message: `${label} could not open the new agent`, detail: 'The agent started but could not be opened.', worktreeId });
@@ -13037,7 +13090,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
   };
   // start from the launcher
-  const launchWorktree = async (worktree: Worktree, choice?: LaunchChoice): Promise<boolean> => {
+  const launchWorktree = async (worktree: Worktree, choice?: LaunchChoice, reviewHooksFirst = false): Promise<boolean> => {
     const key = launchOperationKey(worktree.id);
     // prevent duplicate worktree launches
     if (!beginPendingOperation(key, placeItemKey(worktree.id))) return false;
@@ -13047,9 +13100,14 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     closeLauncher();
     setActivateWorktreeId(worktree.id);
     setLaunchErrorMessage('');
-    showOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: worktreeLaunchPendingDetail(kind), worktreeId: worktree.id });
+    const feedbackId = showOperationFeedback({ tone: 'pending', message: `Starting ${worktree.label}…`, detail: worktreeLaunchPendingDetail(kind), worktreeId: worktree.id });
     try {
-      const response = await request(`/api/worktrees/${encodeURIComponent(worktree.id)}/launch`, choice === undefined ? { method: 'POST' } : launchRequestInit(choice));
+      const response = await requestWithHookTrust({ type: 'worktree', id: worktree.id }, `/api/worktrees/${encodeURIComponent(worktree.id)}/launch`, choice === undefined ? { method: 'POST' } : launchRequestInit(choice), reviewHooksFirst);
+      // cancel without presenting a launch error
+      if (response === undefined) {
+        dismissOperationFeedback(feedbackId);
+        return false;
+      }
       // surface failed starts
       if (!response.ok) {
         const message = await launchError(response);
@@ -13223,6 +13281,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // a review needs no Agent, so it opens the Worktree's tab to show it
     else if (finalized && (opened.value === 'review' || follow.review === true)) openPlace(result.worktreeId);
     else setActivateWorktreeId(result.worktreeId);
+    // resume only the refused launch, never the already committed worktree operation
+    if (opened.value === 'agent' && result.agentId === undefined && result.setupError === undefined && result.launchError === 'omx_hook_trust_required'
+      && (result.moved !== true || result.finalizationErrors?.every(entry => entry.stage === 'agent' && entry.message === result.launchError) === true)) {
+      const worktree = dashboardSnapshot.current === undefined ? undefined : allWorktrees(dashboardSnapshot.current).find(candidate => candidate.id === result.worktreeId && candidate.available);
+      // require the exact created target before launching into it
+      if (worktree === undefined) return showOperationFeedback({ tone: 'error', message: 'Worktree is not available', detail: 'Refresh to locate the created worktree before launching an agent.' });
+      // revalidate the original semantics against the new target rather than reusing a project revision
+      const { optionsRevision: _priorRevision, ...choice } = follow.launchChoice ?? { kind: 'omx' as const };
+      await launchWorktree(worktree, choice, true);
+      return;
+    }
     if (finalized && opened.value === 'review') setReviewStart({ worktreeId: result.worktreeId, scope: 'pr' });
     if (finalized && follow.review === true) launchReview({ worktreeId: result.worktreeId, scope: 'pr', includeTests: false, includeDocs: false });
     // movement success remains truthful even when setup or launch failed
@@ -13350,7 +13419,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const activeLaunchResolution = activeWorktree !== undefined ? activeWorktree.launch : activePlaceLaunch?.resolution;
   const activeLaunchTarget = activeWorktree !== undefined ? { type: 'worktree', id: activeWorktree.id } as const : activePlaceLaunch?.target;
   const activeLaunch: ToolbarLaunch | undefined = item === undefined || activeLaunchEndpoint === undefined || activeLaunchTarget === undefined ? undefined
-    : { label: item.label, resolution: activeLaunchResolution, target: activeLaunchTarget, disabled: creatingAgent || launchingAnotherAt !== undefined || activeWorktree?.available === false, pending: launchingAnotherAt === item.key, start: choice => void launchAnother({ key: item.key, label: item.label, endpoint: activeLaunchEndpoint, worktreeId: activeWorktree?.id }, choice) };
+    : { label: item.label, resolution: activeLaunchResolution, target: activeLaunchTarget, disabled: creatingAgent || launchingAnotherAt !== undefined || activeWorktree?.available === false, pending: launchingAnotherAt === item.key, start: choice => void launchAnother({ key: item.key, label: item.label, endpoint: activeLaunchEndpoint, target: activeLaunchTarget, worktreeId: activeWorktree?.id }, choice) };
   // the Project owning the active tab's Worktree, so an idle tab gates Remove on manageability
   const activeProject = data.projects.find(project => project.id === (item?.worktree?.projectId ?? agent?.projectId));
   // the Schedule pre-fill and the note pane's Adapter/target picker rows for a note pane: the
@@ -13505,7 +13574,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // a + row's control while an Agent runs at its Place: Open selects it, and a kind from the menu
   // launches another beside it through `endpoint`, held back as the toolbar's launch-another is
   const openAgentSplit = (place: { id: string; label: string; consoleShells?: number }, agent: Agent, resolution: LaunchResolution | undefined, target: LaunchSelectionTarget, endpoint: string, { worktreeId, unavailable = false }: { worktreeId?: string; unavailable?: boolean } = {}): ReactNode =>
-    <LaunchSplitButton label={place.label} resolution={resolution} target={target} compact placeActions alwaysShowMenu primary={{ label: 'Open', ariaLabel: `Open ${place.label}`, onSelect: () => { closeLauncher(); selectTarget({ worktreeId: place.id, agentId: agent.id }); } }} entries={placeEntries(place)} launchDisabled={creatingAgent || launchingAnotherAt !== undefined || unavailable} onLaunch={choice => { closeLauncher(); navigateToWorktree(place.id); void launchAnother({ key: placeItemKey(place.id), label: place.label, endpoint, worktreeId }, choice); }} />;
+    <LaunchSplitButton label={place.label} resolution={resolution} target={target} compact placeActions alwaysShowMenu primary={{ label: 'Open', ariaLabel: `Open ${place.label}`, onSelect: () => { closeLauncher(); selectTarget({ worktreeId: place.id, agentId: agent.id }); } }} entries={placeEntries(place)} launchDisabled={creatingAgent || launchingAnotherAt !== undefined || unavailable} onLaunch={choice => { closeLauncher(); navigateToWorktree(place.id); void launchAnother({ key: placeItemKey(place.id), label: place.label, endpoint, target, worktreeId }, choice); }} />;
   // a directory-Project or Scratch row's control: Open while an Agent runs at its Place, else Launch
   const launcherPlaceSplit = (label: string, place: Place | undefined, resolution: LaunchResolution | undefined, target: LaunchSelectionTarget, endpoint: string, launch: (choice?: LaunchChoice) => void): ReactNode => {
     const running = place === undefined ? undefined : data.agents.find(agent => agentPlaceId(agent) === place.id);
@@ -14605,7 +14674,7 @@ function App() {
   const screen = state === 'checking'
       ? <LoadingScreen />
       : state === 'ready'
-        ? <NoteFeedbackProvider><DashboardView onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></NoteFeedbackProvider>
+        ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
         : (state === 'inactive' || state === 'naming') && sessionInfo !== undefined
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;

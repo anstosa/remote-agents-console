@@ -16,6 +16,7 @@ export type ScheduleRunStatus = typeof scheduleRunStatuses[number];
  * `agentId` is the pane the Run used or created — and the *sole* handle a Schedule keeps to its own
  * pane, so "one pane per Schedule" and every reuse decision key on it. A skip or failure that carries
  * an `agentId` keeps the pane reusable; one that drops it makes the next Run launch fresh.
+ * `recoveryAgentId` instead names a retained failed launch that is not a reusable pane.
  *
  * An *unattended* (scheduler-fired) Run is a managed lifecycle: it launches fresh, records `running`
  * with `startedAt` and `sawWorking: false`, and the scheduler's reconcile pass watches its pane —
@@ -24,7 +25,7 @@ export type ScheduleRunStatus = typeof scheduleRunStatuses[number];
  * or `failed`) and closing the pane. `launched` remains the terminal success of an *attended* Run now,
  * whose pane is left open.
  */
-export type ScheduleLastRun = { at: string; status: ScheduleRunStatus; detail?: string; agentId?: string; startedAt?: string; sawWorking?: boolean };
+export type ScheduleLastRun = { at: string; status: ScheduleRunStatus; detail?: string; agentId?: string; recoveryAgentId?: string; startedAt?: string; sawWorking?: boolean };
 
 /**
  * A standing instruction on a Note: when to run it (a 5-field, host-local cron
@@ -59,6 +60,7 @@ export const validScheduleTarget = (value: unknown): value is ScheduleTarget => 
   return false;
 };
 
+// validate a saved outcome before offering its pane for reuse
 const validLastRun = (value: unknown): value is ScheduleLastRun => {
   if (value === null || typeof value !== 'object') return false;
   const run = value as Record<string, unknown>;
@@ -66,6 +68,8 @@ const validLastRun = (value: unknown): value is ScheduleLastRun => {
   if (typeof run.status !== 'string' || !(scheduleRunStatuses as readonly string[]).includes(run.status)) return false;
   if (run.detail !== undefined && (typeof run.detail !== 'string' || run.detail.length > 400)) return false;
   if (run.agentId !== undefined && (typeof run.agentId !== 'string' || run.agentId.length > 200)) return false;
+  // recovery records must name a failed run with no reusable pane
+  if (run.recoveryAgentId !== undefined && (typeof run.recoveryAgentId !== 'string' || run.recoveryAgentId.length === 0 || run.recoveryAgentId.length > 200 || run.status !== 'failed' || run.agentId !== undefined)) return false;
   if (run.startedAt !== undefined && (typeof run.startedAt !== 'string' || Number.isNaN(Date.parse(run.startedAt)))) return false;
   if (run.sawWorking !== undefined && typeof run.sawWorking !== 'boolean') return false;
   return true;

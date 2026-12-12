@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { adhocScratchPlace } from '../src/places/places.js';
+import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { StructuredAgents, type StructuredLaunch, type StructuredRecord, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 import type { StockOmxHolderControl } from '../src/transports/stock-omx-provider-contract.js';
@@ -91,12 +92,15 @@ async function fixture() {
   // retire successfully unless the scenario injects uncertainty
   const stop = vi.fn(async () => {});
   let fail = false;
+  let hookTrustDrift = false;
   const processes: StructuredProcesses = {
     stockOmxStartup: true, admitNative, releaseNative, stop,
     // retain each startup intent before emitting the new owner's selected thread
     start: async (launch, receive) => {
       launches.push(launch);
       persisted.push(JSON.parse(await readFile(file, 'utf8'))[0]);
+      // fail the second admission after retirement
+      if (hookTrustDrift) throw new NativeQuestionAdmissionError('omx_hook_trust_required');
       // failed preparation must leave the fresh intent retryable
       if (fail) return undefined;
       emit = receive;
@@ -144,6 +148,8 @@ async function fixture() {
     writable: async (value: boolean) => await chmod(root, value ? 0o700 : 0o500),
     // force a replacement preparation failure
     failStart: () => { fail = true; },
+    // make only the replacement's admission fail
+    failHookTrust: () => { hookTrustDrift = true; },
     // publish native activity while replacement admission is pending
     emit: (event: StructuredEvent) => emit(event),
     // inspect the durable selected owner
@@ -386,6 +392,23 @@ test('stock OMX clear leaves the original owner untouched when admission fails',
     expect(f.stop).not.toHaveBeenCalled();
     expect(f.connection.close).not.toHaveBeenCalled();
     expect(await f.read()).toMatchObject({ conversationId: original, lifecycle: 'live' });
+  } finally { await f.cleanup(); }
+});
+
+// only a refusal before retirement can transparently replay a Clear
+test('stock OMX clear reports post-retirement hook drift without replaying the old clear', async () => {
+  const f = await fixture();
+  try {
+    f.admitNative.mockRejectedValueOnce(new NativeQuestionAdmissionError('omx_hook_trust_required'));
+    await expect(f.agents.newConversation(f.id)).rejects.toMatchObject({ reason: 'omx_hook_trust_required' });
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(await f.read()).toMatchObject({ conversationId: original, lifecycle: 'live' });
+
+    f.failHookTrust();
+    await expect(f.agents.newConversation(f.id)).rejects.toMatchObject({ reason: 'native_admission_changed' });
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(await f.read()).toMatchObject({ lifecycle: 'exited', stockOmxIntent: { operation: 'new' } });
+    expect((await f.read()).conversationId).toBeUndefined();
   } finally { await f.cleanup(); }
 });
 

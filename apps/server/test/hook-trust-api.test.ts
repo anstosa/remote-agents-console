@@ -23,6 +23,8 @@ async function fixture(available = true, stock: 'absent' | 'unavailable' | 'read
     reviewId: 'review-opaque', profile: '/account/omx-codex',
     hooks: [{ id: 'hook-opaque', event: 'sessionStart', source: 'plugin', sourcePath: '/account/hooks.json', handler: 'command', command: 'reviewed-command', trustStatus: 'modified', selectable: true }]
   };
+  // return a count without issuing review ids
+  const status = vi.fn(async (_kind: NativeQuestionKind, _context: NativeQuestionLaunchContext) => ({ untrusted: 1 }));
   const preview = vi.fn(async (_scope: string, _kind: NativeQuestionKind, _context: NativeQuestionLaunchContext) => review);
   const commit = vi.fn(async (_scope: string, _kind: NativeQuestionKind, _context: NativeQuestionLaunchContext, _reviewId: string, _ids: string[], authorize: () => boolean) => {
     // model the actual checked write boundary
@@ -31,16 +33,17 @@ async function fixture(available = true, stock: 'absent' | 'unavailable' | 'read
   });
   // a stock provider must not route trust through the direct metadata profile
   const stockContext = vi.fn((cwd: string) => ({ cwd, interactionMode: 'default' as const, profile: 'a'.repeat(64) }));
+  const stockStatus = vi.fn(status.getMockImplementation()!);
   const stockPreview = vi.fn(preview.getMockImplementation()!);
   const stockCommit = vi.fn(commit.getMockImplementation()!);
   const app = await buildApp(config, {
     auth: await testAuthService(),
     control,
-    nativeCodexRuntime: { ...nativeReadinessFixture(), ...(available ? { hookTrust: { preview, commit } as never } : {}), ...(stock === 'absent' ? {} : { stockOmx: { launchContext: stockContext } as never }), ...(stock === 'ready' ? { stockOmxHookTrust: { preview: stockPreview, commit: stockCommit } as never } : {}) },
+    nativeCodexRuntime: { ...nativeReadinessFixture(), ...(available ? { hookTrust: { status, preview, commit } as never } : {}), ...(stock === 'absent' ? {} : { stockOmx: { launchContext: stockContext } as never }), ...(stock === 'ready' ? { stockOmxHookTrust: { status: stockStatus, preview: stockPreview, commit: stockCommit } as never } : {}) },
     discovery: { worktreesNow: () => worktrees, projectsNow: () => [project], dashboard: async () => ({ agents: [] }), useStructuredAgents: () => undefined } as never,
     dashboardUpdates: { setLoader: () => undefined, refresh: async () => undefined, close: () => undefined } as never
   });
-  return { app, control, preview, commit, review, worktrees, stockContext, stockPreview, stockCommit };
+  return { app, control, status, preview, commit, review, worktrees, stockContext, stockStatus, stockPreview, stockCommit };
 }
 
 const target = { type: 'worktree', id: 'a' };
@@ -49,20 +52,54 @@ const trustBody = { ...reviewBody, reviewId: 'review-opaque', selectedIds: ['hoo
 
 describe('native hook review API', () => {
   // restrict even command metadata to the active authenticated browser
-  it('requires origin, csrf and control for both review and trust', async () => {
-    const { app, preview, commit } = await fixture();
+  it('requires origin, csrf and control for status, review and trust', async () => {
+    const { app, status, preview, commit } = await fixture();
     try {
       const headers = await authenticatedHeaders(app);
       const second = await authenticatedHeaders(app);
-      // neither endpoint can be called by an unauthenticated or displaced browser
-      for (const [url, payload] of [['/api/launch/hooks/review', reviewBody], ['/api/launch/hooks/trust', trustBody]] as const) {
+      // no hook endpoint can be called by an unauthenticated or displaced browser
+      for (const [url, payload] of [['/api/launch/hooks/status', reviewBody], ['/api/launch/hooks/review', reviewBody], ['/api/launch/hooks/trust', trustBody]] as const) {
         expect((await app.inject({ method: 'POST', url, payload, headers: { host: headers.host, origin: headers.origin } })).statusCode).toBe(401);
         expect((await app.inject({ method: 'POST', url, payload, headers: { ...headers, origin: 'https://other.example.com' } })).statusCode).toBe(403);
         expect((await app.inject({ method: 'POST', url, payload, headers: { ...headers, 'x-csrf-token': 'invalid' } })).statusCode).toBe(403);
         expect((await app.inject({ method: 'POST', url, payload, headers: second })).statusCode).toBe(423);
       }
+      expect(status).not.toHaveBeenCalled();
       expect(preview).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
+    } finally { await app.close(); }
+  });
+
+  // expose only the count in the same exact profile as a manual review
+  it('reads status in the resolved target without a review or trust write', async () => {
+    const { app, status, preview, commit } = await fixture();
+    try {
+      const headers = await authenticatedHeaders(app);
+      const result = await app.inject({ method: 'POST', url: '/api/launch/hooks/status', payload: reviewBody, headers });
+      expect(result.statusCode).toBe(200);
+      expect(result.headers['cache-control']).toBe('no-store');
+      expect(result.json()).toEqual({ untrusted: 1 });
+      expect(preview).not.toHaveBeenCalled();
+      expect(commit).not.toHaveBeenCalled();
+      const review = await app.inject({ method: 'POST', url: '/api/launch/hooks/review', payload: reviewBody, headers });
+      expect(review.statusCode).toBe(200);
+      expect(status.mock.calls).toEqual([preview.mock.calls[0]!.slice(1)]);
+    } finally { await app.close(); }
+  });
+
+  // do not disclose a native status read after the caller loses control
+  it('discards status when the controller changes during inspection', async () => {
+    const { app, control, status } = await fixture();
+    try {
+      const headers = await authenticatedHeaders(app);
+      // simulate a takeover while the status observation is in flight
+      status.mockImplementationOnce(async () => {
+        await control.take('displaced-controller');
+        return { untrusted: 1 };
+      });
+      const result = await app.inject({ method: 'POST', url: '/api/launch/hooks/status', payload: reviewBody, headers });
+      expect(result.statusCode).toBe(423);
+      expect(result.json()).not.toHaveProperty('untrusted');
     } finally { await app.close(); }
   });
 
@@ -93,15 +130,18 @@ describe('native hook review API', () => {
 
   // do not accept native arguments, hashes or implicit consent
   it('refuses malformed, missing and unconfirmed selections before the service', async () => {
-    const { app, preview, commit } = await fixture();
+    const { app, status, preview, commit } = await fixture();
     try {
       const headers = await authenticatedHeaders(app);
+      // reject unknown kinds, targets or parameters before either native read
       for (const payload of [{ ...reviewBody, kind: 'pi' }, { ...reviewBody, target: { type: 'worktree', id: 'missing' } }, { ...reviewBody, cwd: '/other' }]) {
+        expect((await app.inject({ method: 'POST', url: '/api/launch/hooks/status', payload, headers })).statusCode).toBeGreaterThanOrEqual(400);
         expect((await app.inject({ method: 'POST', url: '/api/launch/hooks/review', payload, headers })).statusCode).toBeGreaterThanOrEqual(400);
       }
       for (const payload of [{ ...trustBody, confirmed: false }, { ...trustBody, confirmed: undefined }, { ...trustBody, selectedIds: [] }, { ...trustBody, selectedIds: ['x', 'x'] }, { ...trustBody, selectedIds: [{}] }, { ...trustBody, currentHash: 'anything' }]) {
         expect((await app.inject({ method: 'POST', url: '/api/launch/hooks/trust', payload, headers })).statusCode).toBe(400);
       }
+      expect(status).not.toHaveBeenCalled();
       expect(preview).not.toHaveBeenCalled();
       expect(commit).not.toHaveBeenCalled();
     } finally { await app.close(); }
@@ -134,12 +174,16 @@ describe('native hook review API', () => {
     const ready = await fixture(true, 'ready');
     try {
       const headers = await authenticatedHeaders(ready.app);
+      const status = await ready.app.inject({ method: 'POST', url: '/api/launch/hooks/status', payload: reviewBody, headers });
+      expect(status.statusCode).toBe(200);
+      expect(ready.stockStatus).toHaveBeenCalledWith('omx', { cwd: '/repo/a', interactionMode: 'default', profile: 'a'.repeat(64) });
       const review = await ready.app.inject({ method: 'POST', url: '/api/launch/hooks/review', payload: reviewBody, headers });
       expect(review.statusCode).toBe(200);
       expect(ready.stockPreview).toHaveBeenCalledWith(expect.any(String), 'omx', { cwd: '/repo/a', interactionMode: 'default', profile: 'a'.repeat(64) });
       const committed = await ready.app.inject({ method: 'POST', url: '/api/launch/hooks/trust', payload: trustBody, headers });
       expect(committed.statusCode).toBe(200);
       expect(ready.stockCommit).toHaveBeenCalledOnce();
+      expect(ready.status).not.toHaveBeenCalled();
       expect(ready.preview).not.toHaveBeenCalled();
       expect(ready.commit).not.toHaveBeenCalled();
     } finally { await ready.app.close(); }

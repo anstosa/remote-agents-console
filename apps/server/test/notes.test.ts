@@ -246,6 +246,21 @@ describe('worktree notes', () => {
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
 
+  // recovery metadata may name only a failed run with no reusable pane
+  it('rejects malformed or conflicting scheduled recovery identities', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-recovery-schedule-notes-'));
+    try {
+      const service = new WorktreeNoteService(join(directory, 'notes.json'));
+      const note = await service.create('cora');
+      const daily = { cron: '0 9 * * *', kind: 'omx', target: { worktreeId: 'wt-main' }, enabled: true, updatedAt: '2026-09-06T09:00:00-07:00' } as const;
+      const lastRun = { at: '2026-09-06T16:00:00.000Z', status: 'failed', detail: 'omx_stock_launch_recovery_required', recoveryAgentId: 'retained-1' } as const;
+      // reject an empty or oversized id and any mixed recovery and pane state
+      for (const invalid of [{ recoveryAgentId: '' }, { recoveryAgentId: 'x'.repeat(201) }, { agentId: 'agent-1' }, { status: 'running' as const }]) {
+        await expect(service.setSchedule('cora', note!.id, { ...daily, lastRun: { ...lastRun, ...invalid } })).resolves.toBeUndefined();
+      }
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it('rejects a structurally invalid Schedule and an unknown note', async () => {
     const service = new WorktreeNoteService(join(tmpdir(), `rac-schedule-bad-${Date.now()}.json`));
     const note = await service.create('cora');

@@ -1,4 +1,4 @@
-import { expect, test, type Page, type Route } from '@playwright/test';
+import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 
 // build the configured transport capability
 const adapter = (program: string, extra: Record<string, unknown> = {}, transport: 'tmux' | 'structured' = 'tmux') => {
@@ -74,55 +74,212 @@ test('mobile lists the last-used adapter first without a text badge', async ({ p
   await page.screenshot({ path: testInfo.outputPath('last-used-first-mobile.png'), fullPage: true });
 });
 
-test('reviews and trusts selected native hooks without launching an agent', async ({ page }) => {
+// model review metadata without exposing it in the status response
+const hookRow = (id: string, event: string, trustStatus: 'untrusted' | 'modified' | 'trusted') => ({
+  id, event, source: 'plugin', sourcePath: '/plugins/omx/hooks.json', handler: 'command',
+  trustStatus, selectable: trustStatus !== 'trusted', command: 'node hook.js', pluginId: 'oh-my-codex',
+});
+// compare hook and launch geometry without weakening viewport coverage
+async function expectMatchingHookAction(hookButton: Locator, actionButton: Locator) {
+  const hookBounds = await hookButton.boundingBox();
+  const actionBounds = await actionButton.boundingBox();
+  expect(hookBounds).not.toBeNull();
+  expect(actionBounds).not.toBeNull();
+  expect(hookBounds!.width).toBeCloseTo(actionBounds!.width, 1);
+  expect(hookBounds!.x + hookBounds!.width).toBeCloseTo(actionBounds!.x + actionBounds!.width, 1);
+  const actionRadius = await actionButton.evaluate(element => getComputedStyle(element).borderRadius);
+  await expect(hookButton).toHaveCSS('border-radius', actionRadius);
+}
+
+const omxHookTarget = { target: { type: 'worktree', id: 'cora' }, kind: 'omx' };
+
+// trust review is explicit even when all eligible rows start checked
+test('pulses launch controls and reviews selected hooks without launching an agent', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const posts = await mount(page, { generation: 1, adapters: { codex, omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] });
-  const hookRequests: Array<{ path: string; body: Record<string, unknown> }> = [];
+  const hookRequests: LaunchPost[] = [];
+  let committed = false;
   let releaseTrust = () => {};
   const trustGate = new Promise<void>(resolve => { releaseTrust = resolve; });
   await page.route('**/api/launch/hooks/**', async route => {
     const path = new URL(route.request().url()).pathname;
-    const body = route.request().postDataJSON() as Record<string, unknown>;
+    const body = route.request().postDataJSON() as typeof omxHookTarget;
+    // only the exact workspace's OMX status should produce attention
+    if (path.endsWith('/status')) return route.fulfill({ json: { untrusted: body.kind === 'omx' && body.target.type === 'worktree' && body.target.id === 'cora' && !committed ? 1 : 0 } });
     hookRequests.push({ path, body });
-    // return one selectable change and one already trusted hook
-    if (path.endsWith('/review')) return route.fulfill({ json: { reviewId: 'review-1', profile: '/profiles/current', hooks: [
-      { id: 'hook-new', event: 'SessionStart', source: 'plugin', sourcePath: '/plugins/omx/hooks/session-start.js', handler: 'command', trustStatus: 'modified', selectable: true, matcher: 'startup', command: 'node session-start.js', pluginId: 'oh-my-codex' },
-      { id: 'hook-trusted', event: 'Stop', source: 'user', sourcePath: '/profiles/current/hooks/stop.js', handler: 'command', trustStatus: 'trusted', selectable: false, command: 'node stop.js' },
+    // intentionally return the trusted row first from the backend
+    if (path.endsWith('/review')) return route.fulfill({ json: { reviewId: committed ? 'review-2' : 'review-1', profile: '/profiles/current', hooks: [
+      hookRow('hook-trusted', 'Stop', 'trusted'),
+      hookRow('hook-new', 'SessionStart', committed ? 'trusted' : 'modified'),
     ] } });
     await trustGate;
+    committed = true;
     return route.fulfill({ json: { trusted: 1 } });
   });
-  await toolbar(page).getByRole('button', { name: 'Launch agent', exact: true }).click();
+  // let the registered status mock observe the persisted launcher on mount
+  await page.reload();
+  const primary = toolbar(page).getByRole('button', { name: 'Launch agent', exact: true });
+  await expect(primary).toHaveCSS('animation-name', 'hook-trust-pulse');
+  await primary.click();
   const menu = page.getByRole('menu', { name: 'Choose agent' });
-  await expect(menu.getByRole('menuitem', { name: 'Review Codex hooks' })).toBeVisible();
-  await menu.getByRole('menuitem', { name: 'Review OMX hooks' }).click();
+  await expect(menu.getByRole('menuitem', { name: 'Review Codex hooks' })).not.toHaveCSS('animation-name', 'hook-trust-pulse');
+  const hookButton = menu.getByRole('menuitem', { name: 'Review OMX hooks' });
+  const launchButton = menu.getByRole('menuitem', { name: 'Launch OMX', exact: true });
+  await expect(hookButton).toHaveCSS('animation-name', 'hook-trust-pulse');
+  await expect(launchButton).toHaveCSS('animation-name', 'hook-trust-pulse');
+  await hookButton.click();
   const dialog = page.getByRole('alertdialog', { name: 'Review OMX hooks' });
-  await expect(dialog).toContainText('/profiles/current');
-  await expect(dialog).toContainText("Trusted lifecycle handlers may execute with the selected Codex profile's permissions");
-  await expect(dialog).toContainText('does not restart existing agents');
-  await expect(dialog).toContainText('/plugins/omx/hooks/session-start.js');
-  await expect(dialog).toContainText('node session-start.js');
-  await expect(dialog).toContainText('trusted · not selectable');
-  await expect(dialog.getByRole('checkbox')).not.toBeChecked();
-  await expect(dialog.getByRole('button', { name: 'Trust 0 selected' })).toBeDisabled();
-  const checkbox = dialog.getByRole('checkbox');
-  await checkbox.check();
-  await dialog.getByRole('button', { name: 'Trust 1 selected' }).click();
-  await expect(checkbox).toBeDisabled();
+  await expect(dialog.locator('.hook-trust-row-heading strong')).toHaveText(['SessionStart', 'Stop']);
+  await expect(dialog.locator('.hook-trust-row-untrusted')).toHaveCount(1);
+  await expect(dialog.locator('.hook-trust-row-trusted')).toHaveCount(1);
+  await expect(dialog).toContainText('/plugins/omx/hooks.json');
+  await expect(dialog).not.toContainText(/\/profiles\/current|node hook\.js|selected|lifecycle handlers/iu);
+  await expect(dialog.locator('pre')).toHaveCount(0);
+  const selectable = dialog.getByRole('checkbox', { name: /SessionStart/u });
+  const trusted = dialog.getByRole('checkbox', { name: /Stop/u });
+  await expect(selectable).toBeChecked();
+  await expect(selectable).toBeEnabled();
+  await expect(trusted).toBeChecked();
+  await expect(trusted).toBeDisabled();
+  const close = dialog.getByRole('button', { name: 'Close', exact: true });
+  await expect(close).toBeEnabled();
+  await selectable.uncheck();
+  await expect(dialog.getByRole('button', { name: 'Trust', exact: true })).toBeDisabled();
+  await selectable.check();
+  await dialog.getByRole('button', { name: 'Trust 1', exact: true }).click();
+  await expect(selectable).toBeDisabled();
+  await expect(close).toBeDisabled();
   releaseTrust();
-  await expect(dialog).toContainText('1 hook was trusted');
+  await expect(dialog.locator('.hook-trust-row-trusted')).toHaveCount(2);
+  await expect(dialog.getByRole('button', { name: 'Trust', exact: true })).toBeDisabled();
   expect(posts).toEqual([]);
   expect(hookRequests).toEqual([
-    { path: '/api/launch/hooks/review', body: { target: { type: 'worktree', id: 'cora' }, kind: 'omx' } },
-    { path: '/api/launch/hooks/trust', body: { target: { type: 'worktree', id: 'cora' }, kind: 'omx', reviewId: 'review-1', selectedIds: ['hook-new'], confirmed: true } },
+    { path: '/api/launch/hooks/review', body: omxHookTarget },
+    { path: '/api/launch/hooks/trust', body: { ...omxHookTarget, reviewId: 'review-1', selectedIds: ['hook-new'], confirmed: true } },
+    { path: '/api/launch/hooks/review', body: omxHookTarget },
   ]);
   const bounds = await dialog.boundingBox();
   expect(bounds).not.toBeNull();
   expect(bounds!.x).toBeGreaterThanOrEqual(0);
   expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(390);
-  await dialog.getByRole('button', { name: 'Done' }).click();
+  await close.click();
   await expect(dialog).toHaveCount(0);
   await expect(menu).toBeVisible();
+  await expect(hookButton).not.toHaveCSS('animation-name', 'hook-trust-pulse');
+  await expect(launchButton).not.toHaveCSS('animation-name', 'hook-trust-pulse');
+});
+
+// retry only the same captured action and only after verified trust
+test('pauses a blocked launch for trust and retries it only after full readback', async ({ page }) => {
+  await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] });
+  const launches: LaunchPost[] = [];
+  const trustedIds = new Set<string>();
+  let reviewCount = 0;
+  await page.route('**/api/worktrees/cora/launch', route => {
+    const request = route.request();
+    launches.push({ path: new URL(request.url()).pathname, body: request.postDataJSON() });
+    // require both hooks before the launch can succeed
+    return trustedIds.size < 2
+      ? route.fulfill({ status: 409, json: { error: 'omx_hook_trust_required' } })
+      : route.fulfill({ status: 201, json: { agentId: 'agent-launched' } });
+  });
+  await page.route('**/api/launch/hooks/**', route => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    // background status is observational
+    if (path.endsWith('/status')) return route.fulfill({ json: { untrusted: 3 - trustedIds.size } });
+    expect(request.postDataJSON()).toMatchObject(omxHookTarget);
+    // return a fresh inventory after each exact trust receipt
+    if (path.endsWith('/review')) {
+      reviewCount += 1;
+      return route.fulfill({ json: { reviewId: `review-${reviewCount}`, profile: '/profiles/current', hooks: [
+        hookRow('hook-start', 'SessionStart', trustedIds.has('hook-start') ? 'trusted' : 'untrusted'),
+        hookRow('hook-stop', 'Stop', trustedIds.has('hook-stop') ? 'trusted' : 'untrusted'),
+        // keep an unrelated disabled hook visible but unable to hold up the retry
+        { ...hookRow('hook-disabled', 'PreCompact', 'untrusted'), selectable: false },
+      ] } });
+    }
+    const { selectedIds, confirmed, reviewId } = request.postDataJSON();
+    expect(confirmed).toBe(true);
+    expect(reviewId).toBe(`review-${reviewCount}`);
+    // model persistence for an exact selection only
+    for (const id of selectedIds as string[]) trustedIds.add(id);
+    return route.fulfill({ json: { trusted: selectedIds.length } });
+  });
+
+  const launch = toolbar(page).getByRole('button', { name: 'Launch OMX', exact: true });
+  await launch.click();
+  const dialog = page.getByRole('alertdialog', { name: 'Review OMX hooks' });
+  await expect(dialog.getByRole('button', { name: 'Trust 2', exact: true })).toBeEnabled();
+  await expect(dialog.getByRole('checkbox', { name: /PreCompact/u })).toBeDisabled();
+  await expect(page.getByText('Cora could not start', { exact: false })).toHaveCount(0);
+  await dialog.getByRole('checkbox', { name: /Stop/u }).uncheck();
+  await dialog.getByRole('button', { name: 'Trust 1', exact: true }).click();
+  await expect(dialog.locator('.hook-trust-row-trusted')).toContainText('SessionStart');
+  await expect(dialog.getByRole('checkbox', { name: /Stop/u })).toBeChecked();
+  expect(launches).toHaveLength(1);
+  await dialog.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(launches).toHaveLength(1);
+
+  await launch.click();
+  await dialog.getByRole('button', { name: 'Trust 1', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect.poll(() => launches).toEqual(Array.from({ length: 3 }, () => ({ path: '/api/worktrees/cora/launch', body: { kind: 'omx', sandboxed: false } })));
+});
+
+// a refusal arriving behind manual review must not make either modal inert
+test('waits for the open hook review and resumes if it already trusted the profile', async ({ page }) => {
+  const resolution = { kind: 'omx', origin: 'worktree' };
+  await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree(resolution), pinnedWorktree(resolution, { id: 'owen', label: 'Owen', path: '/worktrees/owen', order: 2 })] }] });
+  let releaseRefusal: () => void = () => {};
+  const refusalGate = new Promise<void>(resolve => { releaseRefusal = resolve; });
+  let launchCount = 0;
+  let trusted = false;
+  const reviews: string[] = [];
+  await page.route('**/api/worktrees/cora/launch', async route => {
+    launchCount += 1;
+    // delay the first refusal until the other worktree is reviewing the same profile
+    if (launchCount === 1) {
+      await refusalGate;
+      return route.fulfill({ status: 409, json: { error: 'omx_hook_trust_required' } });
+    }
+    expect(trusted).toBe(true);
+    return route.fulfill({ status: 201, json: { agentId: 'agent-launched' } });
+  });
+  await page.route('**/api/launch/hooks/**', route => {
+    const path = new URL(route.request().url()).pathname;
+    // status does not create a review session
+    if (path.endsWith('/status')) return route.fulfill({ json: { untrusted: trusted ? 0 : 1 } });
+    const { target } = route.request().postDataJSON() as typeof omxHookTarget;
+    // record which target is allowed to mount a review
+    if (path.endsWith('/review')) {
+      reviews.push(target.id);
+      return route.fulfill({ json: { profile: '/profiles/shared', reviewId: 'shared-review', hooks: [hookRow('hook-start', 'SessionStart', trusted ? 'trusted' : 'untrusted')] } });
+    }
+    expect(target.id).toBe('owen');
+    trusted = true;
+    return route.fulfill({ json: { trusted: 1 } });
+  });
+
+  await toolbar(page).getByRole('button', { name: 'Launch OMX', exact: true }).click();
+  await expect.poll(() => launchCount).toBe(1);
+  await page.getByRole('tab', { name: /Owen/u }).click();
+  await toolbar(page).getByRole('button', { name: 'Choose agent', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Review OMX hooks', exact: true }).click();
+  const review = page.getByRole('alertdialog', { name: 'Review OMX hooks', exact: true });
+  await expect(review.getByRole('button', { name: 'Trust 1', exact: true })).toBeEnabled();
+  const refusal = page.waitForResponse(response => response.url().endsWith('/api/worktrees/cora/launch') && response.status() === 409);
+  releaseRefusal();
+  await refusal;
+  await review.getByRole('button', { name: 'Trust 1', exact: true }).click();
+  await expect(review.locator('.hook-trust-row-trusted')).toHaveCount(1);
+  expect(reviews).toEqual(['owen', 'owen']);
+  expect(launchCount).toBe(1);
+  await review.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect.poll(() => launchCount).toBe(2);
+  expect(reviews).toEqual(['owen', 'owen', 'cora']);
+  await expect(review).toHaveCount(0);
 });
 
 test('requires a fresh hook review after a stale trust commit', async ({ page }) => {
@@ -130,24 +287,26 @@ test('requires a fresh hook review after a stale trust commit', async ({ page })
   let reviewCount = 0;
   await page.route('**/api/launch/hooks/**', async route => {
     const path = new URL(route.request().url()).pathname;
+    // status is independent from opaque review issuance
+    if (path.endsWith('/status')) return route.fulfill({ json: { untrusted: 1 } });
     // return a new opaque review on every refresh
     if (path.endsWith('/review')) {
       reviewCount += 1;
-      return route.fulfill({ json: { reviewId: `review-${reviewCount}`, profile: '/profiles/current', hooks: [{ id: `hook-${reviewCount}`, event: 'SessionStart', source: 'plugin', sourcePath: '/plugins/omx/hooks/session-start.js', handler: 'command', trustStatus: 'untrusted', selectable: true, command: 'node session-start.js', pluginId: 'oh-my-codex' }] } });
+      return route.fulfill({ json: { reviewId: `review-${reviewCount}`, profile: '/profiles/current', hooks: [hookRow(`hook-${reviewCount}`, 'SessionStart', 'untrusted')] } });
     }
     return route.fulfill({ status: 409, json: { error: 'hook_trust_stale_review' } });
   });
   await toolbar(page).getByRole('button', { name: 'Choose agent', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Review Codex hooks' }).click();
   const dialog = page.getByRole('alertdialog', { name: 'Review Codex hooks' });
-  await dialog.getByRole('checkbox').check();
-  await dialog.getByRole('button', { name: 'Trust 1 selected' }).click();
+  await dialog.getByRole('button', { name: 'Trust 1', exact: true }).click();
   await expect(dialog).toContainText('The hook configuration changed');
   await expect(dialog.getByRole('checkbox')).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Trust', exact: true })).toBeDisabled();
   await dialog.getByRole('button', { name: 'Refresh review' }).click();
   await expect.poll(() => reviewCount).toBe(2);
-  await expect(dialog.getByRole('checkbox')).not.toBeChecked();
-  await expect(dialog.getByRole('button', { name: 'Trust 0 selected' })).toBeDisabled();
+  await expect(dialog.getByRole('checkbox')).toBeChecked();
+  await expect(dialog.getByRole('button', { name: 'Trust 1', exact: true })).toBeEnabled();
 });
 
 test('launches the resolved kind in one click and lists every configured kind in the menu', async ({ page }) => {
@@ -1182,6 +1341,8 @@ for (const width of [1280, 390, 208]) {
     await summary.locator('.launch-agent-details').click();
     await summary.click({ position: { x: Math.max(1, headerBounds!.width - 2), y: Math.max(1, headerBounds!.height - 2) } });
     expect(posts).toEqual([]);
+    // keep hook review and launch geometry identical across viewport sizes
+    await expectMatchingHookAction(card.getByRole('menuitem', { name: 'Review Codex hooks', exact: true }), launchAction);
     await page.screenshot({ path: testInfo.outputPath(`launch-card-${width}.png`), fullPage: true });
     await launchAction.click();
     await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'codex', model: { mode: 'model', id: 'gpt-a' }, optionsRevision: 'rail-rev' } }]);
@@ -1208,6 +1369,8 @@ test('restart-as card ends with an explicit Restart action at 208px', async ({ p
   const restart = card.getByRole('menuitem', { name: 'Restart Codex', exact: true });
   await expect(restart).toHaveAttribute('title', 'Restart Codex');
   await expect(restart).toHaveClass(/launch-card-launch/u);
+  // restart menus retain the same matched hook action geometry
+  await expectMatchingHookAction(card.getByRole('menuitem', { name: 'Review Codex hooks', exact: true }), restart);
   const security = card.getByRole('button', { name: 'Codex security' });
   await security.click();
   const dialog = menu.getByRole('dialog', { name: 'Codex security' });

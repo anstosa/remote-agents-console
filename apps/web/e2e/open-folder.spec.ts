@@ -96,6 +96,40 @@ test('Enter in the path field opens the folder with an agent and switches to its
   await expect(page.getByRole('tab', { name: /^repo — /u, selected: true })).toBeVisible();
 });
 
+// trust a folder's native hooks before retrying its original open request
+test('opens the same folder after required hook trust', async ({ page }) => {
+  const { opens } = await stubConsole(page);
+  const path = '/home/ubuntu/repo/src';
+  const reviewBody = { kind: 'omx', target: { type: 'folder', path } };
+  const attempts: unknown[] = [];
+  let trusted = false;
+  await page.route('**/api/folders/open', route => {
+    attempts.push(route.request().postDataJSON());
+    // keep actual folder discovery on the existing success route
+    return trusted ? route.fallback() : route.fulfill({ status: 409, json: { error: 'omx_hook_trust_required' } });
+  });
+  await page.route('**/api/launch/hooks/review', route => {
+    expect(route.request().postDataJSON()).toEqual(reviewBody);
+    return route.fulfill({ json: { reviewId: 'folder-hooks', profile: '/profiles/native', hooks: [{ id: 'start', event: 'SessionStart', source: 'user', sourcePath: '/profiles/native/hooks.json', handler: 'command', trustStatus: trusted ? 'trusted' : 'untrusted', selectable: !trusted }] } });
+  });
+  await page.route('**/api/launch/hooks/trust', route => {
+    expect(route.request().postDataJSON()).toEqual({ ...reviewBody, reviewId: 'folder-hooks', selectedIds: ['start'], confirmed: true });
+    trusted = true;
+    return route.fulfill({ json: { trusted: 1 } });
+  });
+  await page.goto('/');
+  const locations = await openOtherLocations(page);
+  const field = locations.getByRole('textbox', { name: 'Folder path' });
+  await field.fill(path);
+  await field.press('Enter');
+  const review = page.getByRole('alertdialog', { name: 'Review OMX hooks', exact: true });
+  await review.getByRole('button', { name: 'Trust 1', exact: true }).click();
+  await expect(locations).toHaveCount(0);
+  expect(attempts).toEqual([{ path, action: 'agent' }, { path, action: 'agent' }]);
+  expect(opens).toEqual([{ path, action: 'agent' }]);
+  await expect(page.getByRole('tab', { name: /^repo — /u, selected: true })).toBeVisible();
+});
+
 test('a refused path shows its reason under the field and keeps the modal open', async ({ page }) => {
   await stubConsole(page, { openStatus: 400, openError: 'not a directory' });
   await page.goto('/');
