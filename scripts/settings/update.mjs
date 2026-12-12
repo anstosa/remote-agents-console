@@ -4,7 +4,6 @@ import { readJsonFile, safeError } from "./fs.mjs";
 import { validateDescriptor } from "./contracts.mjs";
 import { currentSourceManifest, loadDesiredDescriptor, processOperation } from "./operations.mjs";
 import { assertInheritedMutationLock } from "./lock.mjs";
-import { prepareHostPiRuntime } from "./pi-update.mjs";
 
 const [controlRoot, operationId, mode] = process.argv.slice(2);
 if (!controlRoot || !/^[A-Za-z0-9_-]{20,64}$/.test(operationId ?? "")) {
@@ -25,7 +24,7 @@ if (effectiveDescriptor.hostCheckout !== descriptor.hostCheckout) {
 if (mode === "--verify-only") {
   process.exit(0);
 }
-await prepareHostPiRuntime(effectiveDescriptor);
+// shared image preparation also proves host helpers before the replacement boundary
 const sources = currentSourceManifest(descriptor);
 // allow more time for the reviewed image build without widening rollback limits
 await processOperation(descriptor, {

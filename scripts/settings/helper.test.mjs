@@ -416,14 +416,46 @@ test("RAC settings apply forces replacement for unchanged Compose service inputs
   const current = fixture();
   const descriptor = { ...current.descriptor, kind: "compose", compose: { projectDirectory: current.root, projectName: "test", files: [resolve(current.root, "compose.yaml")], envFiles: [], profiles: [] } };
   const calls = [];
-  await applyTargets(descriptor, ["rac"], { runner: async (command, args) => { calls.push({ command, args }); return { code: 0, stdout: Buffer.from(args.includes("ps") ? "a".repeat(64) : ""), stderr: Buffer.alloc(0) }; } });
-  assert.equal(calls.length, 3);
+  // render a container-only model without claiming a host bridge
+  const runner = async (command, args) => {
+    calls.push({ command, args });
+    return { code: 0, stdout: Buffer.from(args.includes("config") ? JSON.stringify({ services: { "remote-agent-console": {} } }) : args.includes("ps") ? "a".repeat(64) : ""), stderr: Buffer.alloc(0) };
+  };
+  await applyTargets(descriptor, ["rac"], { runner });
+  assert.equal(calls.length, 5);
   assert.equal(calls[0].command, "docker");
-  assert.equal(calls[0].args.includes("build"), true);
-  assert.equal(calls[0].args.at(-1), "remote-agent-console");
-  assert.equal(calls[1].args.includes("--no-build"), true);
-  assert.equal(calls[1].args.includes("--force-recreate"), true);
+  assert.equal(calls[0].args.includes("--ignore-buildable"), true);
+  assert.equal(calls[0].args.includes("--include-deps"), true);
+  assert.equal(calls[1].args.includes("build"), true);
   assert.equal(calls[1].args.at(-1), "remote-agent-console");
+  assert.equal(calls[3].args.includes("--no-build"), true);
+  assert.equal(calls[3].args.includes("--force-recreate"), true);
+  assert.equal(calls[3].args.at(-1), "remote-agent-console");
+});
+
+// settings replacements share the native rebuild preflight rather than bypassing it
+test("RAC settings apply refuses failed host preparation before its restart boundary", async () => {
+  // cover a build failure and a byte mismatch independently
+  for (const stage of ["build", "preflight"]) {
+    const current = fixture();
+    const descriptor = { ...current.descriptor, kind: "compose", compose: { projectDirectory: current.root, projectName: "test", files: [resolve(current.root, "compose.yaml")], envFiles: [], profiles: [] } };
+    const calls = [];
+    let crossed = false;
+    // use only the authorized checkout and fail the selected preparation stage
+    const runner = async (command, args) => {
+      calls.push({ command, args });
+      // preserve the rendered host proof separately from process outcomes
+      if (args.includes("config")) return { code: 0, stdout: Buffer.from(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux", RAC_HOST_REPOSITORY: current.root } } } })), stderr: Buffer.alloc(0) };
+      return { code: stage === "build" ? command === "pnpm" && args.includes("build") ? 1 : 0 : args.includes("run") ? 1 : 0, stdout: Buffer.alloc(0), stderr: Buffer.alloc(0) };
+    };
+    await assert.rejects(() => applyTargets(descriptor, ["rac"], {
+      runner,
+      // record the exact point at which replacement would become authorized
+      beforeRacRestart: () => { crossed = true; }
+    }), { code: stage === "build" ? "host-server-build-failed" : "host-runtime-preflight-failed" });
+    assert.equal(crossed, false);
+    assert.equal(calls.some(({ args }) => args.includes("up")), false);
+  }
 });
 
 test("native RAC apply pins the selected checkout and fixed entrypoint", async () => {

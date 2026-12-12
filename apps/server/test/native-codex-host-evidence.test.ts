@@ -5,7 +5,9 @@ import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions } from '../src/agent-compatibility/contracts.js';
+import { createNativeQuestionInstalledContext } from '../src/agent-compatibility/manifest.js';
 import { NativeQuestionCompatibilityService } from '../src/agent-compatibility/service.js';
+import * as hostRuntime from '../src/adapters/host-runtime.js';
 import { NativeCodexManifestDiscovery } from '../src/adapters/native-codex-manifest.js';
 import { NativeCodexHostEvidence, NativeCodexHostEvidenceError, TmuxNativeCodexHostInspector, type NativeCodexArtifactEvidence, type NativeCodexHostInspector, type NativeCodexMetadataClient } from '../src/adapters/native-codex-host-evidence.js';
 import { run } from '../src/tmux/command.js';
@@ -144,6 +146,56 @@ function source(kind: 'codex' | 'omx', methods: string[], holder = windows(), ho
 }
 
 describe('native Codex host evidence', () => {
+  // only the executed holder needs a matching host copy
+  it('accepts server-only host drift but refuses a stale executable holder', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-evidence-bridge-'));
+    const local = join(root, 'local');
+    const host = join(root, 'apps/server/dist');
+    const options = { inspector: inspector() };
+    const verifyRuntime = hostRuntime.hostHolderRuntime;
+    // run the real comparison with isolated fixture paths
+    const bridge = vi.spyOn(hostRuntime, 'hostHolderRuntime').mockImplementation((_env, _sources, files) => verifyRuntime({
+      RAC_HOST_TMUX_DIR: '/host-tmux', RAC_HOST_NODE_BIN: '/host/bin/node', RAC_HOST_REPOSITORY: root
+    }, { modules: local }, files));
+    try {
+      await mkdir(join(local, 'transports'), { recursive: true });
+      await mkdir(join(host, 'transports'), { recursive: true });
+      await writeFile(join(local, 'transports/holder.js'), '// holder\n');
+      await writeFile(join(host, 'transports/holder.js'), '// holder\n');
+      await writeFile(join(local, 'transports/structured-agents.js'), '// deployed server\n');
+      await writeFile(join(host, 'transports/structured-agents.js'), '// rebuilt host\n');
+
+      expect(new NativeCodexHostEvidence(windows().value, configs, options).bridgeIdentity).toMatch(/^[a-f0-9]{64}$/u);
+
+      await writeFile(join(host, 'transports/holder.js'), '// stale holder\n');
+      // enforce the exact-byte guard for the host entrypoint
+      expect(() => new NativeCodexHostEvidence(windows().value, configs, options)).toThrow(/build mismatch: transports\/holder\.js/u);
+    } finally {
+      bridge.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // server-side module changes still invalidate prospective native admission
+  it.each([
+    ['adapters/host-runtime', 'hostBridge'],
+    ['adapters/native-omx-hooks', 'effectiveFeatureSurface'],
+    ['transports/native-launch-error', 'adapterLaunch']
+  ] as const)('binds local %s bytes to the installed generation', async (module, dimension) => {
+    const fixture = source('codex', []);
+    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'codex'));
+    const discovery = new NativeCodexManifestDiscovery({ evidence: fixture.evidence, identityKey: Buffer.alloc(32, 1), hostBridgeIdentity: runtime.fingerprint });
+    const original = createNativeQuestionInstalledContext(await discovery.discover('codex', context));
+    // alter only the selected local module
+    fixture.readModule.mockImplementation(async path => Buffer.from(`module:${path}${path === module ? ':changed' : ''}`));
+    const changed = createNativeQuestionInstalledContext(await discovery.discover('codex', context));
+
+    expect(changed.manifest.dependencies[dimension]).not.toBe(original.manifest.dependencies[dimension]);
+    expect(changed.manifest.dependencies).toEqual({ ...original.manifest.dependencies, [dimension]: changed.manifest.dependencies[dimension] });
+    expect(changed.installedGeneration).not.toBe(original.installedGeneration);
+    expect(changed.contextClass).toBe(original.contextClass);
+  });
+
   // a contained provider's metadata child receives the same explicit host environment as its actual child
   it('does not incorporate ambient shell variables into stock contained admission metadata', async () => {
     const fixture = source('omx', [], windows(), 'trusted', {}, true);

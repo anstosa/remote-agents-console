@@ -7,7 +7,7 @@
     "config:check": "pnpm --filter @rac/server config:check",
     "config:migrate": "pnpm --filter @rac/server config:migrate",
     "build": "pnpm -r build",
-    "deploy:local": "pnpm --filter @rac/server build && docker compose up -d --build && docker compose ps",
+    "deploy:local": "docker compose pull --policy missing --ignore-buildable && docker compose build remote-agent-console && pnpm --filter @rac/server build && docker compose run --rm --no-deps -T --pull never --entrypoint node remote-agent-console /app/server/dist/commands/host-runtime-check.js && docker compose up -d --no-build --wait --pull never && docker compose ps",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @rac/server test",

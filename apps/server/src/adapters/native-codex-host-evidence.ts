@@ -712,7 +712,8 @@ function selectedOmx(hooksValue: unknown, skillsValue: unknown, stockMetadata: b
   return { hooks, skills, hookPaths, skillPaths, roots, version };
 }
 
-const verifiedModuleFiles = [
+// read these admission manifest inputs from the console build
+const manifestModuleFiles = [
   'transports/holder.js',
   'transports/structured.js',
   'transports/structured-agents.js',
@@ -771,7 +772,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
 
   // bind discovery to the same holder runtime and adapter configuration as normal launches
   constructor(private readonly windows: HolderWindows, private readonly configs: AdapterConfigs, options: NativeCodexHostEvidenceOptions = {}) {
-    const runtime = options.runtime ?? hostHolderRuntime(process.env, undefined, verifiedModuleFiles);
+    // prove the host entrypoint without comparing unused host copies of server modules
+    const runtime = options.runtime ?? hostHolderRuntime();
     // no container-local fallback can satisfy host discovery
     if (runtime === undefined) throw new Error('native Codex host evidence bridge unavailable');
     this.runtime = runtime;
@@ -1312,8 +1314,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   // hash only the reviewed modules that own native question behavior
   private async moduleEvidence(): Promise<Record<string, NativeManifestEvidencePart>> {
     const result: Record<string, NativeManifestEvidencePart> = {};
-    // do not substitute a whole RAC build fingerprint for owning modules
-    for (const file of verifiedModuleFiles) {
+    // hash local owning modules rather than the host's server build
+    for (const file of manifestModuleFiles) {
       const relative = file.replace(/\.js$/u, '');
       const bytes = await this.readModule(relative);
       result[file] = { label: `module-${file}`, bytes: bytes.length, contentSha256: createHash('sha256').update(bytes).digest('hex') };
@@ -1378,14 +1380,14 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     dependency.appServerProtocol = [metadataPart('initialize-protocol', process.stockOmx === undefined ? initialized : stableInitializeProtocol(initialized)), modules['transports/codex.js']!];
     dependency.appServerSchema = [metadataPart('config-schema', configEvidence), metadataPart('mandatory-feature-schema', mandatoryFeature), modules['transports/codex.js']!];
     // unrelated skill enumeration is not part of the native question protocol; only the maintained OMX skill is
-    dependency.effectiveFeatureSurface = [metadataPart('mandatory-projection', mandatoryFeature), metadataPart('selected-omx-hooks', selected?.hooks ?? []), metadataPart('selected-omx-skill', selected?.skills ?? [])];
+    dependency.effectiveFeatureSurface = [metadataPart('mandatory-projection', mandatoryFeature), metadataPart('selected-omx-hooks', selected?.hooks ?? []), metadataPart('selected-omx-skill', selected?.skills ?? []), modules['adapters/native-omx-hooks.js']!];
     dependency.holderProtocol = [...artifactParts('host-holder', holder), modules['transports/holder.js']!, modules['transports/structured.js']!];
     dependency.structuredClient = [modules['transports/codex.js']!, modules['transports/codex-agent.js']!, modules['transports/stock-omx-observation.js']!, modules['transports/structured.js']!, modules['transports/structured-agents.js']!, modules['adapters/codex-structured.js']!];
     dependency.requestIdentity = [modules['transports/codex.js']!, modules['transports/native-answer-binding.js']!];
     dependency.answerJournal = [modules['transports/native-answer-journal.js']!, modules['transports/native-answer-binding.js']!];
-    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, ...(process.stockOmx === undefined ? [] : hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram))];
+    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, modules['transports/native-launch-error.js']!, ...(process.stockOmx === undefined ? [] : hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram))];
     dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/codex-preflight.js']!];
-    dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, ...artifactParts('host-holder', holder)];
+    dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/host-runtime.js']!, ...artifactParts('host-holder', holder)];
     dependency.childEnvironmentSanitizationPolicy = [metadataPart('detached-environment-names', nativeCodexDetachedVariables), modules['adapters/native-codex-launch.js']!, { label: 'outside-tmux-proof', value: process.outsideTmux ? 'true' : 'false' }];
     // dimension additions must be implemented explicitly rather than silently fabricated
     if (Object.keys(dependency).length !== nativeQuestionDependencyDimensions.length - 2) throw new Error('native dependency evidence incomplete');

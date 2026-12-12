@@ -243,8 +243,64 @@ test("compose server rebuild builds before a fixed no-dependency replacement", a
     assert.deepEqual(phases, ["building", "restarting"]);
     assert.deepEqual(calls, [
       { command: "docker", args: [...prefix, "build", "remote-agent-console"] },
-      { command: "docker", args: [...prefix, "up", "-d", "--no-build", "--wait", "--force-recreate", "--no-deps", "remote-agent-console"] }
+      { command: "docker", args: [...prefix, "up", "-d", "--no-build", "--pull", "never", "--wait", "--force-recreate", "--no-deps", "remote-agent-console"] }
     ]);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// bridged native deployments must prove the candidate before crossing the restart boundary
+test("omx-only rebuild prepares and verifies host helpers before replacement", async () => {
+  const fixture = composeFixture();
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_TMUX_DIR = "/host-tmux";
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_REPOSITORY = fixture.root;
+  writeFileSync(fixture.descriptor.sources.app.path, '{"adapters":{"omx":{}}}\n', { mode: 0o600 });
+  const calls = [];
+  writeBoot(fixture.descriptor, OLD_BOOT);
+  // attest only the actual replacement command
+  const action = async (command, args) => {
+    calls.push({ command, args });
+    // a one-off preflight never starts the console service
+    if (args.includes("up")) {
+      fixture.containerId = FRESH_CONTAINER;
+      writeBoot(fixture.descriptor, FRESH_BOOT);
+    }
+    return commandSuccess();
+  };
+  try {
+    await processOperation(fixture.descriptor, powerRequest("server-rebuild", "native_helpers_rebuild_001"), proofOptions({
+      runner: (...args) => validatedRunner(fixture, action, ...args)
+    }));
+    assert.deepEqual(calls.map(({ command, args }) => command === "pnpm" ? args[0] : args.includes("run") ? "preflight" : args.includes("build") ? "image" : "replace"), ["image", "install", "--filter", "preflight", "replace"]);
+    const check = calls[3].args;
+    assert.equal(check.includes("--rm"), true);
+    assert.equal(check.includes("--no-deps"), true);
+    assert.equal(check.at(-1), "/app/server/dist/commands/host-runtime-check.js");
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// a mismatched candidate must leave the current container and replay boundary untouched
+test("host helper preflight failure refuses rebuild replacement", async () => {
+  const fixture = composeFixture();
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_TMUX_DIR = "/host-tmux";
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_REPOSITORY = fixture.root;
+  const request = powerRequest("server-rebuild", "native_helpers_failure_001");
+  const calls = [];
+  // fail only the disposable candidate proof
+  const action = async (_command, args) => {
+    calls.push(args);
+    return { ...commandSuccess(), code: args.includes("run") ? 1 : 0 };
+  };
+  try {
+    await assert.rejects(() => processOperation(fixture.descriptor, request, {
+      runner: (...args) => validatedRunner(fixture, action, ...args)
+    }), { code: "host-runtime-preflight-failed" });
+    assert.equal(calls.some(args => args.includes("run")), true);
+    assert.equal(calls.some(args => args.includes("up")), false);
+    assert.equal(existsSync(resolve(fixture.descriptor.controlRoot, "journal", `${request.id}.json`)), false);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }
@@ -267,6 +323,29 @@ test("compose server rebuild refuses dependency drift before replacement", async
     assert.equal(calls.length, 1);
     assert.equal(calls[0].includes("build"), true);
     assert.equal(existsSync(resolve(fixture.descriptor.controlRoot, "journal", `${request.id}.json`)), false);
+  } finally {
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+});
+
+// recheck deployment authority after the host compiler before exposing mounts to a candidate
+test("bridged rebuild rejects preparation-time graph edits before one-off verification", async () => {
+  const fixture = composeFixture();
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_TMUX_DIR = "/host-tmux";
+  fixture.model.services["remote-agent-console"].environment.RAC_HOST_REPOSITORY = fixture.root;
+  const calls = [];
+  // emulate a manual compose edit while the host build is in flight
+  const action = async (command, args) => {
+    calls.push(args);
+    // the image remains built but its mounting authority is now obsolete
+    if (command === "pnpm" && args.includes("build")) writeFileSync(fixture.compose, "services: {}\n# changed during host build\n", { mode: 0o600 });
+    return commandSuccess();
+  };
+  try {
+    await assert.rejects(() => processOperation(fixture.descriptor, powerRequest("server-rebuild", "native_helpers_drift_001"), {
+      runner: (...args) => validatedRunner(fixture, action, ...args)
+    }), { code: "compose-dependency-conflict" });
+    assert.equal(calls.some(args => args.includes("run") || args.includes("up")), false);
   } finally {
     rmSync(fixture.root, { recursive: true, force: true });
   }

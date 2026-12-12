@@ -43,6 +43,7 @@ import { processCloudflareRequest } from "./cloudflare.mjs";
 import { projectMountsChanged, synchronizeProjectMounts } from "./project-mounts.mjs";
 import { stopAgents } from "./agent-stop.mjs";
 import { collectRecoveryResources } from "./recovery-resources.mjs";
+import { prepareHostRuntimeImage } from "./host-runtime.mjs";
 
 // retain helper-only effective source proof data
 const EFFECTIVE_SOURCES = Symbol("effectiveSources");
@@ -177,6 +178,13 @@ async function operateServerAttempt(descriptor, request, options, context) {
     }), "server-rebuild-failed");
     // reject dependency edits made while the image was building
     verifyComposeDependencies(composeValidation.dependencySnapshot, descriptor);
+    await prepareHostRuntimeImage(descriptor, {
+      ...options,
+      // disposable containers must use the same authorized deployment inputs
+      verifyDeploymentInputs: () => verifyComposeDependencies(composeValidation.dependencySnapshot, descriptor)
+    });
+    // preparation cannot authorize later compose or environment edits
+    verifyComposeDependencies(composeValidation.dependencySnapshot, descriptor);
   }
   const beforeContainer = descriptor.kind === "compose" ? await readPowerContainer(descriptor, runner) : undefined;
   const prepared = powerJournalRecord(descriptor, request, allowedGenerations, beforeContainer);
@@ -199,7 +207,7 @@ async function operateServerAttempt(descriptor, request, options, context) {
   } else {
     const action = request.kind === "server-restart"
       ? [...prefix, "restart", "--no-deps", "remote-agent-console"]
-      : [...prefix, "up", "-d", "--no-build", "--wait", "--force-recreate", "--no-deps", "remote-agent-console"];
+      : [...prefix, "up", "-d", "--no-build", "--pull", "never", "--wait", "--force-recreate", "--no-deps", "remote-agent-console"];
     await requireSuccess(await runner("docker", action, {
       cwd: descriptor.compose.projectDirectory,
       maxBytes: MAX_SOURCE_BYTES,
@@ -890,10 +898,14 @@ async function restartRequest(descriptor, request, { forwardComposeBuildTimeoutM
           runner: watchdogRunner(deploymentOptions.runner ?? runBounded, forwardSignal),
           signal: forwardSignal,
           proofClock: watchdog.clock,
-          beforeRacRestart: () => {
-            // reject edits made while the image was being prepared
+          // preflight has host mounts too and must not consume unvalidated edits
+          verifyDeploymentInputs: () => {
+            // keep source and compose authority distinct from the actual restart boundary
             if (composeValidation) verifyComposeDependencies(composeValidation.dependencySnapshot, desiredDescriptor);
             verifyRequestedHashes(desiredDescriptor, request.sources ?? []);
+          },
+          beforeRacRestart: () => {
+            guardedOptions.verifyDeploymentInputs();
             const boundaryBoot = readOptionalJson(resolve(descriptor.controlRoot, "boot.json"));
             const starting = { recoveryDeadline: watchdog.start(), state: "restarting" };
             // require durable progress before allowing the mutating command
@@ -1048,15 +1060,22 @@ export async function applyTargets(descriptor, targets, options = {}) {
   if (descriptor.kind === "compose") {
     const prefix = composePrefix(descriptor.compose);
     if (targets.includes("rac")) {
+      // fetch only missing dependency images before pinning replacement to the local candidate
+      await requireSuccess(await runner("docker", [...prefix, "pull", "--policy", "missing", "--ignore-buildable", "--include-deps", "remote-agent-console"], {
+        cwd: descriptor.compose.projectDirectory,
+        maxBytes: MAX_SOURCE_BYTES,
+        timeoutMs: options.applyTimeoutMs ?? 10 * 60_000
+      }), "apply-failed");
       // prepare the image while the current service remains available
       await requireSuccess(await runner("docker", [...prefix, "build", "remote-agent-console"], {
         cwd: descriptor.compose.projectDirectory,
         maxBytes: MAX_SOURCE_BYTES,
         timeoutMs: options.applyTimeoutMs ?? options.buildTimeoutMs ?? 10 * 60_000
       }), "apply-failed");
+      await prepareHostRuntimeImage(descriptor, options);
       // bind-mounted config changes still require an actual replacement boot
       options.beforeRacRestart?.();
-      await requireSuccess(await runner("docker", [...prefix, "up", "-d", "--no-build", "--wait", "--force-recreate", "remote-agent-console"], {
+      await requireSuccess(await runner("docker", [...prefix, "up", "-d", "--no-build", "--pull", "never", "--wait", "--force-recreate", "remote-agent-console"], {
         cwd: descriptor.compose.projectDirectory,
         maxBytes: MAX_SOURCE_BYTES,
         timeoutMs: options.applyTimeoutMs ?? 10 * 60_000
@@ -1683,11 +1702,19 @@ async function recoverEffectiveTarget(descriptor, target, expectedSources, optio
     const targetProofs = await applyTargets(baseline, [target], {
       ...recoveryOptions,
       // recovery builds must not widen the validated replacement graph either
-      ...(recoverySources === undefined ? {} : { beforeRacRestart: () => {
-        verifyComposeDependencies(composeValidation.dependencySnapshot, baseline);
-        verifyRequestedHashes(baseline, recoverySources);
-        recoveryOptions.beforeRacRestart?.();
-      } })
+      ...(recoverySources === undefined ? {} : {
+        // recovery preflight must use the validated restored sources rather than desired state
+        verifyDeploymentInputs: () => {
+          verifyComposeDependencies(composeValidation.dependencySnapshot, baseline);
+          verifyRequestedHashes(baseline, recoverySources);
+        },
+        // retain the independent final replacement boundary check
+        beforeRacRestart: () => {
+          verifyComposeDependencies(composeValidation.dependencySnapshot, baseline);
+          verifyRequestedHashes(baseline, recoverySources);
+          recoveryOptions.beforeRacRestart?.();
+        }
+      })
     });
     // prove Cloudflare recovery consumed the encrypted baseline bytes
     if (target === "cloudflared") {

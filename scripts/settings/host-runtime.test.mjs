@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { resolve } from "node:path";
+import { delimiter, dirname, resolve } from "node:path";
 import test, { afterEach } from "node:test";
 import { MAX_COMMAND_BYTES, MAX_SOURCE_BYTES } from "./constants.mjs";
 import { validateDescriptor } from "./contracts.mjs";
 import { safeError } from "./fs.mjs";
 import { loadDesiredDescriptor } from "./operations.mjs";
-import { prepareHostPiRuntime } from "./pi-update.mjs";
+import { prepareHostRuntime, prepareHostRuntimeImage } from "./host-runtime.mjs";
 
 const PREPARE_TIMEOUT_MS = 10 * 60_000;
 const temporaryRoots = [];
@@ -19,19 +19,15 @@ afterEach(() => {
 });
 
 // create one minimal preparation descriptor
-function fixture(application = { adapters: { pi: {} } }, kind = "compose") {
+function fixture() {
   const root = mkdtempSync(resolve(tmpdir(), "rac-pi-update-"));
   temporaryRoots.push(root);
   chmodSync(root, 0o700);
-  const app = resolve(root, "app.json");
-  writeFileSync(app, `${JSON.stringify(application)}\n`, { mode: 0o600 });
   return {
     root,
-    app,
     descriptor: {
-      kind,
+      kind: "compose",
       hostCheckout: root,
-      sources: { app: { path: app } },
       compose: {
         projectDirectory: root,
         projectName: "rac-test",
@@ -49,10 +45,18 @@ function success(stdout = "") {
   return { code: 0, stdout: Buffer.from(stdout), stderr: Buffer.alloc(0) };
 }
 
-// skip native installations before reading app or Compose state
-test("native installations skip host Pi preparation", async () => {
+// return the rendered bridge rooted at the checkout under test
+function bridgedModel(root, extra = {}) {
+  return JSON.stringify({ services: { "remote-agent-console": { environment: {
+    RAC_HOST_TMUX_DIR: "/host-tmux",
+    RAC_HOST_REPOSITORY: root
+  } } }, ...extra });
+}
+
+// skip native installations before reading compose state
+test("native installations skip host runtime preparation", async () => {
   const calls = [];
-  const result = await prepareHostPiRuntime({ kind: "systemd", sources: { app: { path: "/missing" } } }, {
+  const result = await prepareHostRuntime({ kind: "systemd", sources: { app: { path: "/missing" } } }, {
     // reject any unexpected subprocess
     runner: async (...args) => {
       calls.push(args);
@@ -63,29 +67,11 @@ test("native installations skip host Pi preparation", async () => {
   assert.deepEqual(calls, []);
 });
 
-// skip absent and malformed Pi adapter entries
-test("unconfigured Pi installations skip host preparation", async () => {
-  // cover every value that is not a configured object
-  for (const application of [{}, { adapters: {} }, { adapters: { pi: null } }, { adapters: { pi: [] } }]) {
-    const current = fixture(application);
-    let calls = 0;
-    const result = await prepareHostPiRuntime(current.descriptor, {
-      // count forbidden render calls
-      runner: async () => {
-        calls += 1;
-        return success();
-      }
-    });
-    assert.deepEqual(result, { prepared: false, reason: "pi-disabled" });
-    assert.equal(calls, 0);
-  }
-});
-
-// skip Pi when the rendered Compose model has no host socket bridge
-test("container-only Pi skips dependency preparation", async () => {
+// skip preparation when the rendered compose model has no host socket bridge
+test("container-only deployment skips dependency preparation", async () => {
   const current = fixture();
   const calls = [];
-  const result = await prepareHostPiRuntime(current.descriptor, {
+  const result = await prepareHostRuntime(current.descriptor, {
     // return one object-shaped container environment
     runner: async (command, args, options) => {
       calls.push({ command, args, options });
@@ -99,16 +85,87 @@ test("container-only Pi skips dependency preparation", async () => {
   assert.deepEqual(calls[0].options, { cwd: current.root, maxBytes: MAX_COMMAND_BYTES, timeoutMs: 30_000 });
 });
 
-// install and build the exact bridged checkout in order
-test("bridged Pi installs dependencies before building the server", async () => {
+// present but invalid bridge selectors must not masquerade as container-only deployments
+test("blank or relative host sockets fail before host preparation", async () => {
+  const current = fixture();
+  // runtime bridge selectors must be absolute nonblank paths
+  for (const socket of ["", "   ", "relative/socket"]) {
+    const calls = [];
+    await assert.rejects(() => prepareHostRuntime(current.descriptor, {
+      // report only the malformed rendered selector
+      runner: async (command) => {
+        calls.push(command);
+        return success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: socket, RAC_HOST_REPOSITORY: current.root } } } }));
+      }
+    }), { code: "host-bridge-proof-failed" });
+    assert.deepEqual(calls, ["docker"]);
+  }
+});
+
+// compose escapes literal dollar characters in rendered environment values
+test("host checkout comparison decodes rendered dollars without changing the selected checkout", async () => {
+  const current = fixture();
+  current.descriptor.hostCheckout = resolve(current.root, "with$dollar");
+  const calls = [];
+  await prepareHostRuntime(current.descriptor, {
+    // keep the escaped render separate from the actual host command cwd
+    runner: async (command, _args, options) => {
+      calls.push({ command, cwd: options.cwd });
+      return command === "docker" ? success(bridgedModel(current.descriptor.hostCheckout.replaceAll("$", "$$"))) : success();
+    }
+  });
+  assert.deepEqual(calls.slice(1).map(({ cwd }) => cwd), [current.descriptor.hostCheckout, current.descriptor.hostCheckout]);
+});
+
+// candidate proof must not use inputs edited during host preparation
+test("deployment input drift prevents a disposable preflight from starting", async () => {
   const current = fixture();
   const calls = [];
-  const result = await prepareHostPiRuntime(current.descriptor, {
+  let checks = 0;
+  await assert.rejects(() => prepareHostRuntimeImage(current.descriptor, {
+    // the source proof changes only after the host build
+    verifyDeploymentInputs: () => {
+      checks += 1;
+      // refuse the second authority check immediately before compose run
+      if (checks === 2) throw safeError("compose-dependency-conflict");
+    },
+    // emulate successful image preparation without running any real command
+    runner: async (command, args) => {
+      calls.push(args);
+      return command === "docker" ? success(bridgedModel(current.root)) : success();
+    }
+  }), { code: "compose-dependency-conflict" });
+  assert.equal(calls.some(args => args.includes("run")), false);
+  assert.equal(checks, 2);
+});
+
+// do not write to the host checkout without proof of the bridge's selected path
+test("bridged deployments reject a missing or different host checkout", async () => {
+  const current = fixture();
+  // cover an absent, relative, and other absolute repository
+  for (const repository of [undefined, "relative/path", resolve(current.root, "other")]) {
+    const commands = [];
+    await assert.rejects(() => prepareHostRuntime(current.descriptor, {
+      // supply only the rendered graph
+      runner: async (command) => {
+        commands.push(command);
+        return success(bridgedModel(repository));
+      }
+    }), { code: "host-bridge-checkout-mismatch" });
+    assert.deepEqual(commands, ["docker"]);
+  }
+});
+
+// install and build the exact bridged checkout in order
+test("bridged compose installs dependencies before building the server", async () => {
+  const current = fixture();
+  const calls = [];
+  const result = await prepareHostRuntime(current.descriptor, {
     // record the fixed command sequence
     runner: async (command, args, options) => {
       calls.push({ command, args, options });
       return command === "docker"
-        ? success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux" } } } }))
+        ? success(bridgedModel(current.root))
         : success();
     }
   });
@@ -126,10 +183,72 @@ test("bridged Pi installs dependencies before building the server", async () => 
     ["pnpm", ["install", "--frozen-lockfile"]],
     ["pnpm", ["--filter", "@rac/server", "build"]]
   ]);
-  assert.deepEqual(calls.slice(1).map(({ options }) => options), [
+  assert.deepEqual(calls.slice(1).map(({ options: { env: _env, ...bounded } }) => bounded), [
     { cwd: current.root, maxBytes: MAX_SOURCE_BYTES, timeoutMs: PREPARE_TIMEOUT_MS },
     { cwd: current.root, maxBytes: MAX_SOURCE_BYTES, timeoutMs: PREPARE_TIMEOUT_MS }
   ]);
+  // inspect only the public executable selector rather than private environment values
+  for (const { options } of calls.slice(1)) assert.equal(options.env.PATH.split(delimiter)[0], dirname(process.execPath));
+});
+
+// the installed helper runs by absolute node path with a restricted manager environment
+test("host preparation finds sibling package tools under a systemd-style path", async () => {
+  const current = fixture();
+  const previous = process.env.PATH;
+  process.env.PATH = "/usr/bin:/bin";
+  try {
+    await prepareHostRuntime(current.descriptor, {
+      // verify both dependency and build processes retain the trusted node directory
+      runner: async (command, _args, options) => {
+        // model rendering still runs through the original docker selector
+        if (command === "docker") return success(bridgedModel(current.root));
+        assert.equal(options.env.PATH, `${dirname(process.execPath)}${delimiter}/usr/bin:/bin`);
+        return success();
+      }
+    });
+  } finally {
+    // preserve the caller's original environment even on assertion failure
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
+});
+
+// absent manager paths must not introduce a writable current-directory tool selector
+test("host preparation omits an empty path component when PATH is unset", async () => {
+  const current = fixture();
+  const previous = process.env.PATH;
+  delete process.env.PATH;
+  try {
+    await prepareHostRuntime(current.descriptor, {
+      // inspect only the fixed executable search path
+      runner: async (command, _args, options) => {
+        // compose rendering precedes host process selection
+        if (command === "docker") return success(bridgedModel(current.root));
+        assert.equal(options.env.PATH, dirname(process.execPath));
+        return success();
+      }
+    });
+  } finally {
+    // preserve the originally absent environment value as well
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+  }
+});
+
+// keep every stage cancellable by the owning deployment
+test("host runtime preparation forwards the deployment abort signal", async () => {
+  const current = fixture();
+  const signal = new AbortController().signal;
+  const signals = [];
+  await prepareHostRuntime(current.descriptor, {
+    signal,
+    // capture the signal on all bounded calls
+    runner: async (command, _args, options) => {
+      signals.push(options.signal);
+      return command === "docker" ? success(bridgedModel(current.root)) : success();
+    }
+  });
+  assert.deepEqual(signals, [signal, signal, signal]);
 });
 
 // fail closed when Compose cannot prove an object-shaped environment
@@ -140,20 +259,21 @@ test("malformed or failed Compose rendering fails closed", async () => {
     success(JSON.stringify({ services: [] })),
     success(JSON.stringify({ services: {} })),
     success(JSON.stringify({ services: { "remote-agent-console": { environment: [] } } })),
+    success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: 3 } } } })),
     { code: 1, stdout: Buffer.from("private"), stderr: Buffer.from("secret") }
   ];
   // reject each unproven rendered model
   for (const rendered of cases) {
     const current = fixture();
     let calls = 0;
-    await assert.rejects(() => prepareHostPiRuntime(current.descriptor, {
+    await assert.rejects(() => prepareHostRuntime(current.descriptor, {
       // expose only the selected test result
       runner: async () => {
         calls += 1;
         return rendered;
       }
     }), (error) => {
-      assert.equal(error.code, "pi-host-bridge-proof-failed");
+      assert.equal(error.code, "host-bridge-proof-failed");
       assert.deepEqual(Object.keys(error), ["code"]);
       return true;
     });
@@ -164,11 +284,11 @@ test("malformed or failed Compose rendering fails closed", async () => {
 // rendered Compose graphs share the authoritative deployment reader limit
 test("rendered Compose graphs above the source-file limit still prepare safely", async () => {
   const current = fixture();
-  const model = JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux" } } }, metadata: "x".repeat(MAX_SOURCE_BYTES + 1) });
+  const model = bridgedModel(current.root, { metadata: "x".repeat(MAX_SOURCE_BYTES + 1) });
   assert.ok(Buffer.byteLength(model) > MAX_SOURCE_BYTES);
   assert.ok(Buffer.byteLength(model) < MAX_COMMAND_BYTES);
   let renders = 0;
-  const result = await prepareHostPiRuntime(current.descriptor, {
+  const result = await prepareHostRuntime(current.descriptor, {
     // prove the effective render receives the same bounded capacity as deployment
     runner: async (command, _args, options) => {
       // supply a valid graph without running Docker or installing dependencies
@@ -190,7 +310,7 @@ test("Compose render limits stop before host preparation", async () => {
   for (const code of ["command-output-too-large", "command-timeout"]) {
     const current = fixture();
     let calls = 0;
-    await assert.rejects(() => prepareHostPiRuntime(current.descriptor, {
+    await assert.rejects(() => prepareHostRuntime(current.descriptor, {
       // reject the initial rendered model command
       runner: async () => {
         calls += 1;
@@ -207,13 +327,13 @@ test("install failure prevents the server build", async () => {
   for (const failure of [success(), safeError("command-timeout")]) {
     const current = fixture();
     const calls = [];
-    await assert.rejects(() => prepareHostPiRuntime(current.descriptor, {
+    await assert.rejects(() => prepareHostRuntime(current.descriptor, {
       // fail only the dependency installation
       runner: async (command, args) => {
         calls.push([command, args]);
         // allow the bridge proof
         if (command === "docker") {
-          return success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux" } } } }));
+          return success(bridgedModel(current.root));
         }
         // emulate a bounded timeout
         if (failure instanceof Error) {
@@ -221,7 +341,7 @@ test("install failure prevents the server build", async () => {
         }
         return { ...failure, code: 1 };
       }
-    }), failure instanceof Error ? { code: "command-timeout" } : { code: "pi-host-dependency-install-failed" });
+    }), failure instanceof Error ? { code: "command-timeout" } : { code: "host-dependency-install-failed" });
     assert.equal(calls.length, 2);
   }
 });
@@ -230,17 +350,17 @@ test("install failure prevents the server build", async () => {
 test("server build failure is reported safely", async () => {
   const current = fixture();
   const calls = [];
-  await assert.rejects(() => prepareHostPiRuntime(current.descriptor, {
+  await assert.rejects(() => prepareHostRuntime(current.descriptor, {
     // fail only the final build command
     runner: async (command, args) => {
       calls.push([command, args]);
       // allow the bridge proof
       if (command === "docker") {
-        return success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux" } } } }));
+        return success(bridgedModel(current.root));
       }
       return { ...success(), code: calls.length === 3 ? 1 : 0 };
     }
-  }), { code: "pi-host-server-build-failed" });
+  }), { code: "host-server-build-failed" });
   assert.equal(calls.length, 3);
 });
 
@@ -261,13 +381,13 @@ test("desired descriptor selection prepares the validated pending graph", async 
   assert.equal(selected.generation, 2);
   assert.equal(selected.sources.app.path, desiredApp);
   const calls = [];
-  const result = await prepareHostPiRuntime(selected, {
-    // prove that the desired Pi graph reaches host preparation
+  const result = await prepareHostRuntime(selected, {
+    // prove that the desired compose graph reaches host preparation
     runner: async (command, args) => {
       calls.push([command, args]);
       // return the required rendered bridge proof
       if (command === "docker") {
-        return success(JSON.stringify({ services: { "remote-agent-console": { environment: { RAC_HOST_TMUX_DIR: "/host-tmux" } } } }));
+        return success(bridgedModel(current.root));
       }
       return success();
     }

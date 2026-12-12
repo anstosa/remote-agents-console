@@ -128,18 +128,21 @@ that have no recorded sandbox generation.
 
 On the target host, install the checkout's pinned dependencies and build the
 server before rebuilding Compose. This also applies to managed native Codex
-and OMX: their host helper closure must match the container's compiled modules
-byte for byte. A stale or missing host build fails new native launches closed
+and OMX: helpers actually executed on the host must match the container's compiled
+modules byte for byte. Server-only modules are hashed in admission manifests but
+do not require matching unused host copies. A stale or missing host helper fails new native launches closed
 with `host_bridge_build_mismatch`; it is not a reason to bypass the proof or
 close a surviving holder. For a local rebuild from an already installed
-checkout, use `pnpm deploy:local` (host build, Compose rebuild, service status).
+checkout, use `pnpm deploy:local`. It builds the candidate image first, builds the
+host helpers, then runs a disposable read-only helper check using the candidate
+image and this host's Compose configuration before replacing the console. A
+failed check stops replacement; plain Restart continues to use the existing image.
 
 For a fresh checkout:
 
 ```bash
 pnpm install --frozen-lockfile
-pnpm --filter @rac/server build
-docker compose up -d --build
+pnpm deploy:local
 ```
 
 The host needs Node.js 22.19 or newer, `bubblewrap`, `socat`, and `ripgrep`. In the ignored
@@ -155,9 +158,14 @@ Its update icon opens a confirmation explaining that Pi is bundled in RAC.
 its matching dependencies and the lockfile, then validate compatibility;
 **Cancel** makes no change. Submitting does not install a global Pi, pull an
 upstream RAC release or deploy the local change. Deployment remains a separate
-action. For a configured host-bridged Pi, console Git updates install the frozen
-host dependencies and build the server helpers before rebuilding Compose. If
-preparation fails, the existing console is not replaced.
+action. Console Git updates, Rebuild, and settings-driven replacements prepare
+every host-bridged deployment, including Codex/OMX-only installations. They verify
+the authorized host checkout, install frozen dependencies, build the helpers,
+and check their bytes against the candidate image before replacement. Failed
+TypeScript builds do not emit partial helpers. If preparation or verification
+fails, the existing console is not replaced. Host helpers still live in shared
+`apps/server/dist`: a successful build can change them before a later failure;
+this preflight does not provide atomic rollback of those files.
 
 A blank or omitted `adapters.pi.env.HOME` inherits the host account's home
 from the host tmux environment, so Pi's shell and sandbox protect that user's
@@ -381,10 +389,10 @@ Deploy by updating and building inside the target checkout:
 
 ```bash
 ssh target-host \
-  'cd /path/to/remoteagents && git pull --ff-only && docker compose up -d --build && docker compose ps'
+  'cd /path/to/remoteagents && git pull --ff-only && pnpm install --frozen-lockfile && pnpm deploy:local'
 ```
 
-Add `--profile tunnel` to both Compose commands when that host uses the tunnel.
+Set `COMPOSE_PROFILES=tunnel` when that host uses the tunnel.
 Do not synchronize a source tree, Docker image, generated web assets, or local
 configuration between hosts. Each host pulls the same revision and builds with
 its own ignored configuration.

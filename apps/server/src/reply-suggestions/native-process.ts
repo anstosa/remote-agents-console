@@ -76,10 +76,11 @@ type NativeWorkerProcessRunnerOptions = {
   workerFile?: string;
 };
 
-const hostWorkerFiles = [
+// share only the emitted worker dependency closure with candidate deployment checks
+export const nativeReplyWorkerModules = [
   'reply-suggestions/native-worker.js', 'reply-suggestions/native-policy.js', 'reply-suggestions/native-scope.js',
-  'reply-suggestions/native-process.js', 'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'reply-suggestions/diagnostics.js',
-  'adapters/codex-processes.js', 'adapters/omx-processes.js', 'adapters/program-names.js'
+  'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
+  'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js'
 ] as const;
 
 // quote trusted paths for the host shell
@@ -122,12 +123,12 @@ export class NativeWorkerProcessRunner implements NativeProcessRunner {
   routeGeneration(): string | undefined {
     try {
       const modules = fileURLToPath(new URL('../', import.meta.url));
-      const host = hostHolderRuntime(this.environment, { modules }, hostWorkerFiles);
+      const host = hostHolderRuntime(this.environment, { modules }, nativeReplyWorkerModules);
       // host runtime already hashes the byte-identical deployed closure
       if (host !== undefined) return this.hostGeneration(host.fingerprint);
       const generation = createHash('sha256').update(nativePolicyGeneration);
       // local runtime hashes the same bounded helper closure
-      for (const file of hostWorkerFiles) generation.update(file).update(readFileSync(join(modules, file)));
+      for (const file of nativeReplyWorkerModules) generation.update(file).update(readFileSync(join(modules, file)));
       return generation.digest('hex');
     } catch {
       return undefined;
@@ -158,7 +159,7 @@ export class NativeWorkerProcessRunner implements NativeProcessRunner {
     // reject oversized private payloads before process launch
     const payload = `${JSON.stringify(request)}\n`;
     if (Buffer.byteLength(payload) > nativeRequestBytes || signal.aborted || this.routeGeneration() !== expectedGeneration) return undefined;
-    const host = hostHolderRuntime(this.environment, { modules: fileURLToPath(new URL('../', import.meta.url)) }, hostWorkerFiles);
+    const host = hostHolderRuntime(this.environment, { modules: fileURLToPath(new URL('../', import.meta.url)) }, nativeReplyWorkerModules);
     // a changed deployed closure cannot cross the launch boundary
     if (host !== undefined && this.hostGeneration(host.fingerprint) !== expectedGeneration) return undefined;
     return host === undefined ? await this.local(payload, signal) : await this.host(payload, signal, host);
