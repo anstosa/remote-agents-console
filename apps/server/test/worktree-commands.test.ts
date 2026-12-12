@@ -292,13 +292,18 @@ describe('worktree stack commands', () => {
       return { code: 0, stdout: `@${windows}\n` };
     };
     const service = new WorktreeCommandService(projectConfig, { worktreesNow: () => [cora] } as never, fake, checkoutRoot);
-    const cache = (service as unknown as { statusCache: Map<string, unknown> }).statusCache;
+    const { statusCache, statusRefreshes } = service as unknown as {
+      statusCache: Map<string, unknown>;
+      statusRefreshes: Map<string, Promise<void>>;
+    };
 
-    // three full refreshes (the cache expired between each)
+    // expire the cache between three refreshes only after each probe finishes cleanup
     for (let round = 1; round <= 3; round += 1) {
-      cache.clear();
+      statusCache.clear();
       await service.running(cora);
-      await vi.waitFor(async () => { expect(windows).toBe(round); expect(await service.running(cora)).toBe(true); });
+      await statusRefreshes.get(cora.id);
+      expect(windows).toBe(round);
+      await expect(service.running(cora)).resolves.toBe(true);
     }
     // one holder session for all of them, and no session was ever closed
     expect(sessions).toEqual(['rac-stack-probes']);

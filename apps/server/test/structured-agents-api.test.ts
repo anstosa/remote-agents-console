@@ -2540,6 +2540,8 @@ describe('a structured Agent across a console restart', () => {
     const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
     const next = fakeAgent({ dropped: 40 });
     const restarted = await restart(next);
+    // diagnostics and replay notices are available only after reattachment has settled
+    await restarted.reattached;
     // until its state says otherwise it may be working, so no Run takes it to have finished
     expect(await restarted.dashboardAgent(id)).toMatchObject({ attention: 'working' });
     next.emit({ type: 'history', items: [{ id: 'h0', kind: 'message', role: 'user', text: 'Reply slowly' }] });
@@ -2592,6 +2594,8 @@ describe('a structured Agent across a console restart', () => {
     const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
     const gone = fakeAgent({ gone: true });
     const restarted = await restart(gone);
+    // diagnostics and replay notices are available only after reattachment has settled
+    await restarted.reattached;
     expect(await restarted.dashboardAgent(id)).toMatchObject({ structured: { lifecycle: 'exited' } });
     expect((await restarted.app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers: restarted.headers })).json()).toMatchObject({ stderr: 'pi: could not load its extension' });
     expect(gone.launches).toEqual([]);
@@ -2607,6 +2611,8 @@ describe('a structured Agent across a console restart', () => {
 
     const next = fakeAgent();
     const restarted = await restart(next);
+    // diagnostics and replay notices are available only after reattachment has settled
+    await restarted.reattached;
     expect(next.attaches).toEqual([]);
     expect(await restarted.dashboardAgent(id)).toMatchObject({ structured: { lifecycle: 'exited' } });
     expect((await restarted.app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers: restarted.headers })).json()).toMatchObject({ stderr: 'pi: could not load its extension' });
@@ -2751,7 +2757,11 @@ describe('an Exited structured Agent', () => {
     await vi.waitFor(async () => expect(await dashboardAgent(id)).toMatchObject({ structured: { lifecycle: 'live' } }));
     expect(fake.launches.at(-1)).toMatchObject({ id, resume: conversation });
     await dashboardAgent(id);
-    expect(fake.delivered).toEqual(['First', 'Second']);
+    // keep normal dashboard-driven queue observation running until delivery settles
+    await vi.waitFor(async () => {
+      await dashboardAgent(id);
+      expect(fake.delivered).toEqual(['First', 'Second']);
+    });
     expect((await queued()).map((queued: { text: string }) => queued.text)).toEqual(['Third', 'Fourth']);
     await app.close();
   });
