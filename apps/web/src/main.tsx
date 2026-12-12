@@ -412,13 +412,29 @@ type CodexAccountLoginStatus = { status: 'pending'|'succeeded'|'failed'; account
 // The prompt box's `$skill`/`/slash` catalog is served per Agent by the server
 // from the addressed Agent's Adapter (ADR 0002); the web no longer hard-codes it.
 type PromptCommandDescriptor = { rowId: string; actionId: string; actionKind: 'read' | 'mutation' | 'browser' | 'prompt' | 'unavailable' | 'excluded'; effectScope: string; authority: string; precondition: string; confirmation: string };
-type PromptCommand = { value: string; description?: string; unavailable?: string; descriptor?: PromptCommandDescriptor; actionRevision?: string };
+type PromptCommand = { value: string; canonicalValue?: string; description?: string; unavailable?: string; descriptor?: PromptCommandDescriptor; actionRevision?: string };
 type NativeActionRef = Readonly<{ actionId: string; actionRevision: string }>;
-type CommandToken = { start: number; end: number; prefix: '$'|'/'; query: string };
-const validCommandValue = /^[$/][^\s]+$/u;
+type CommandToken = { start: number; end: number; prefix: '$'|'/'; query: string; form?: true };
+const validCommandValue = /^(?:[$/][^\s]+|\/[a-z][a-z0-9-]*(?: [a-z0-9-]+)+)$/u;
 const browserLocalPromptCommands = new Set(['/copy', '/export', '/keymap', '/vim', '/config', '/theme', '/resume', '/diff', '/mention', '/agent', '/agents', '/raw', '/presets', '/quit', '/exit', '/statusline', '/voice', '/title', '/pets', '/review', '/worktree', '/ps', '/hooks trust']);
-// recognize only exact browser controls without swallowing command arguments
-const isBrowserLocalPromptCommand = (value: string): boolean => browserLocalPromptCommands.has(value);
+// resolve only fixed browser controls from their exact current rows
+function browserPromptCommand(value: string, row: PromptCommand | undefined): string | undefined {
+  const available = row !== undefined && row.unavailable === undefined && row.actionRevision !== undefined;
+  const descriptor = row?.descriptor;
+  // stop and its alias open review without committing anything
+  if (value === '/stop' || value === '/clean') {
+    return available && (value === '/stop' || row?.canonicalValue === '/stop') && descriptor?.actionKind === 'mutation'
+      && descriptor.authority === 'operator-confirmation' && descriptor.confirmation === 'explicit' && descriptor.precondition === 'idle' ? '/stop' : undefined;
+  }
+  // a pet alias cannot redirect to arbitrary browser effects
+  if (value === '/pet') return available && row?.canonicalValue === '/pets' && descriptor?.actionKind === 'browser'
+    && descriptor.authority === 'operator' && descriptor.confirmation === 'none' && descriptor.precondition === 'browser' ? '/pets' : undefined;
+  // preserve the reviewed hook shortcut unless its exact row refuses it
+  if (value === '/hooks trust' && row?.unavailable !== undefined) return undefined;
+  return browserLocalPromptCommands.has(value) ? value : undefined;
+}
+// match the server's command separators without rewriting the draft or prompt
+const commandForm = (value: string): string => value.replace(/\s+/gu, ' ');
 // retain only a complete server-owned command descriptor
 const promptCommandDescriptor = (value: unknown): PromptCommandDescriptor | undefined => {
   // reject partial metadata so it can never authorize a submit
@@ -428,16 +444,34 @@ const promptCommandDescriptor = (value: unknown): PromptCommandDescriptor | unde
   if (typeof descriptor.rowId !== 'string' || typeof descriptor.actionId !== 'string' || !['read', 'mutation', 'browser', 'prompt', 'unavailable', 'excluded'].includes(descriptor.actionKind ?? '') || typeof descriptor.effectScope !== 'string' || typeof descriptor.authority !== 'string' || typeof descriptor.precondition !== 'string' || typeof descriptor.confirmation !== 'string') return undefined;
   return descriptor as PromptCommandDescriptor;
 };
+// find the active skill token or slash command form
 const commandTokenAt = (value: string, cursor: number): CommandToken | undefined => {
   const before = value.slice(0, cursor);
+  const after = value.slice(cursor);
   const match = /(?:^|\s)([$/])([^\s]*)$/u.exec(before);
-  if (!match) return undefined;
-  const prefix = match[1];
-  if (prefix !== '$' && prefix !== '/') return undefined;
-  const token = `${prefix}${match[2]}`;
-  const suffix = /^\S*/u.exec(value.slice(cursor))?.[0] ?? '';
-  return { start: cursor - token.length, end: cursor + suffix.length, prefix, query: `${match[2]}${suffix}` };
+  const prefix = match?.[1];
+  // retain standalone skill and slash matching
+  if (prefix === '$' || prefix === '/') {
+    const token = `${prefix}${match![2]}`;
+    const suffix = /^\S*/u.exec(after)?.[0] ?? '';
+    return { start: cursor - token.length, end: cursor + suffix.length, prefix, query: `${token.slice(1)}${suffix}` };
+  }
+  const form = /(?:^|\s)(\/[a-z][a-z0-9-]*[ \t]+(?:[a-z0-9-]+[ \t]+)*[a-z0-9-]*)$/iu.exec(before)?.[1];
+  // never span prose punctuation or another line
+  if (form === undefined) return undefined;
+  const trailing = /[ \t]+$/u.exec(form)?.[0].length ?? 0;
+  const suffix = /^[a-z0-9-]*/iu.exec(after)?.[0].length ?? 0;
+  // keep the whole separator when a draft suffix follows it
+  const end = trailing === 0 ? cursor + suffix : after !== '' ? cursor - trailing : cursor;
+  return { start: cursor - form.length, end, prefix: '/', query: commandForm(form.slice(1)), form: true };
 };
+
+// argument completion matches a full prefix while one-token search stays fuzzy
+function commandMatches(command: PromptCommand, token: CommandToken): boolean {
+  const value = command.value.toLowerCase();
+  const query = token.query.toLowerCase();
+  return token.form === true ? value.startsWith(`/${query}`) : value.startsWith(token.prefix) && value.split(' ', 1)[0]!.slice(1).includes(query);
+}
 
 // Attention is resolved server-side (ADR 0001/0002); the web reads it and never regexes a title.
 // present latest-message questions without changing composer readiness
@@ -3542,9 +3576,11 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   // both carousel selection and sibling expansion hide mounted composers synchronously
   const panelVisible = promptInputMode && (panelExpansion === undefined || !panelExpansion.anyExpanded || panelExpansion.expanded) && composerInView;
   const replySuggestions = useReplySuggestions(id, replySuggestionKey, replyRequestSignature !== undefined && settledReplyRequest === replyRequestSignature && panelVisible);
-  const [commandToken, setCommandToken] = useState<CommandToken>();
+  const [draftCommandToken, setCommandToken] = useState<CommandToken>();
   const [activeCommand, setActiveCommand] = useState(0);
-  const [promptCommands, setPromptCommands] = useState<PromptCommand[]>([]);
+  const [promptCommandCatalog, setPromptCommandCatalog] = useState<{ id: string; revision?: string; commands: PromptCommand[] }>();
+  // a catalog from another selection cannot authorize browser aliases
+  const promptCommands = ready && promptCommandCatalog?.id === id && promptCommandCatalog.revision === commandRevision ? promptCommandCatalog.commands : [];
   const pendingKey = `prompt:${id}`;
   const pending = usePendingOperation(pendingKey);
   const [attachments, setAttachments] = usePromptAttachments(id);
@@ -3606,24 +3642,27 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   }, [value]);
   const focusPromptAtEnd = useRef(false);
   const { anchorRef: queuedPromptAnchorRef, flyoutRef: queuedPromptFlyoutRef, style: queuedPromptFlyoutStyle } = useViewportFlyout<HTMLDivElement>(queuedPromptsOpen, { matchContainerWidth: '.agent-panel' });
+  const commandOptions = draftCommandToken === undefined ? [] : promptCommands.filter(command => commandMatches(command, draftCommandToken));
+  // ordinary text after a slash does not keep a form picker open
+  const commandToken = draftCommandToken?.form === true && commandOptions.length === 0 ? undefined : draftCommandToken;
   const { anchorRef: commandAnchorRef, flyoutRef: commandFlyoutRef, style: commandFlyoutStyle } = useViewportFlyout<HTMLDivElement>(commandToken !== undefined, { placement: 'above', matchAnchorWidth: true });
-  const commandOptions = commandToken === undefined ? [] : promptCommands.filter(command => command.value.startsWith(commandToken.prefix) && command.value.slice(1).toLocaleLowerCase().includes(commandToken.query.toLocaleLowerCase()));
   useEffect(() => { historyIndex.current = undefined; historyDraft.current = ''; }, [id]);
   // load commands only after the agent exists
   useEffect(() => {
     let cancelled = false;
-    setPromptCommands([]);
+    setPromptCommandCatalog(undefined);
     // keep startup composers local
     if (!ready) return;
     void request(`/api/agents/${encodeURIComponent(id)}/commands`).then(response => response.ok ? response.json() : undefined).then((payload: unknown) => {
       if (cancelled || payload === null || typeof payload !== 'object' || !Array.isArray((payload as { commands?: unknown }).commands)) return;
       const catalog = (payload as { commands: unknown[] }).commands.flatMap(command => {
         if (command === null || typeof command !== 'object') return [];
-        const { value, description, unavailable, descriptor: descriptorValue, actionRevision } = command as { value?: unknown; description?: unknown; unavailable?: unknown; descriptor?: unknown; actionRevision?: unknown };
+        const { value, canonicalValue, description, unavailable, descriptor: descriptorValue, actionRevision } = command as { value?: unknown; canonicalValue?: unknown; description?: unknown; unavailable?: unknown; descriptor?: unknown; actionRevision?: unknown };
         const descriptor = promptCommandDescriptor(descriptorValue);
-        return typeof value === 'string' && validCommandValue.test(value) ? [{ value, ...(typeof description === 'string' ? { description } : {}), ...(typeof unavailable === 'string' ? { unavailable } : {}), ...(descriptor === undefined ? {} : { descriptor }), ...(typeof actionRevision === 'string' ? { actionRevision } : {}) }] : [];
+        // only descriptor-backed slash entries may span words
+        return typeof value === 'string' && validCommandValue.test(value) && (!value.includes(' ') || descriptor !== undefined) ? [{ value, ...(typeof canonicalValue === 'string' ? { canonicalValue } : {}), ...(typeof description === 'string' ? { description } : {}), ...(typeof unavailable === 'string' ? { unavailable } : {}), ...(descriptor === undefined ? {} : { descriptor }), ...(typeof actionRevision === 'string' ? { actionRevision } : {}) }] : [];
       });
-      setPromptCommands(catalog);
+      setPromptCommandCatalog({ id, revision: commandRevision, commands: catalog });
     }).catch(() => {});
     return () => { cancelled = true; };
   }, [id, ready, commandRevision]);
@@ -3934,12 +3973,15 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const submit = async (suggestion?: string) => {
     const submittedValue = suggestion ?? value;
     const submittedAttachments = suggestion === undefined ? attachments : [];
-    const submittedCommandName = /^\/[a-z][a-z0-9-]*/u.exec(submittedValue.trim())?.[0];
-    const exactCommand = submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedCommandName) : undefined;
-    // stop is browser-owned only when the current exact native row requires explicit confirmation
-    const nativeStop = submittedValue.trim() === '/stop' && exactCommand !== undefined && exactCommand.unavailable === undefined && exactCommand.actionRevision !== undefined
-      && exactCommand.descriptor?.actionKind === 'mutation' && exactCommand.descriptor.authority === 'operator-confirmation'
-      && exactCommand.descriptor.confirmation === 'explicit' && exactCommand.descriptor.precondition === 'idle';
+    // mirror server separator parsing only for row selection
+    const parsedCommand = /^(\/[a-z][a-z0-9-]*)(?:\s+([\s\S]*))?$/u.exec(submittedValue.trim());
+    const submittedCommandName = parsedCommand?.[1];
+    const submittedArgs = parsedCommand?.[2]?.trim();
+    const submittedForm = submittedArgs ? `${submittedCommandName} ${commandForm(submittedArgs)}` : submittedCommandName;
+    // bind exact advertised forms before root rows with server-validated arguments
+    const formRow = submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedForm) : undefined;
+    const exactCommand = formRow ?? (submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedCommandName) : undefined);
+    const localCommand = submittedAttachments.length === 0 && submittedForm !== undefined ? browserPromptCommand(submittedForm, formRow) : undefined;
     // preserve startup and manual-only drafts on enter
     if (!ready || submissionDisabled || pending || (!submittedValue && submittedAttachments.length === 0)) return;
     stopVoice();
@@ -3964,28 +4006,29 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
     }
     setAttachmentError(undefined);
     try {
-      // browser-local copy/export never reaches an agent or its prompt queue
-      if (onLocalOperatorCommand !== undefined && (isBrowserLocalPromptCommand(submittedValue.trim()) || nativeStop) && submittedAttachments.length === 0) {
+      // browser-owned controls never reach an agent or its prompt queue
+      if (onLocalOperatorCommand !== undefined && localCommand !== undefined) {
         // keep draft editing inside the currently mounted composer
-        if (submittedValue.trim() === '/vim') { toggleVim(); return; }
+        if (localCommand === '/vim') { toggleVim(); return; }
         // dictation starts only from this explicit submitted browser gesture
-        if (submittedValue.trim() === '/voice') {
+        if (localCommand === '/voice') {
           // recognition must start from the cleared composer, not the consumed command draft
           promptValue.current = '';
           if (!startVoice()) { restoreSubmission(); setAttachmentError('Browser dictation is unavailable for this prompt.'); }
           return;
         }
         // release this prompt reservation before the synchronous shutdown reservation
-        if (submittedValue.trim() === '/quit' || submittedValue.trim() === '/exit') {
+        if (localCommand === '/quit' || localCommand === '/exit') {
           setPendingOperation(pendingKey, false);
           ownsSubmission = false;
         }
-        if (!await onLocalOperatorCommand(submittedValue.trim())) { restoreSubmission(); setAttachmentError('The local transcript action could not be completed.'); }
+        // restore the exact draft if its browser owner refuses the operation
+        if (!await onLocalOperatorCommand(localCommand)) { restoreSubmission(); setAttachmentError('The local transcript action could not be completed.'); }
         return;
       }
       const payload = await Promise.all(submittedAttachments.map(encodeAttachment));
       // bind only current server-owned slash actions, never browser controls or typed prompts
-      const nativeAction = exactCommand?.value.startsWith('/') === true && exactCommand.actionRevision !== undefined && exactCommand.descriptor !== undefined && (exactCommand.descriptor.actionKind === 'read' || exactCommand.descriptor.actionKind === 'mutation')
+      const nativeAction = exactCommand?.value.startsWith('/') === true && exactCommand.unavailable === undefined && exactCommand.actionRevision !== undefined && exactCommand.descriptor !== undefined && (exactCommand.descriptor.actionKind === 'read' || exactCommand.descriptor.actionKind === 'mutation')
         ? { actionId: exactCommand.descriptor.actionId, actionRevision: exactCommand.actionRevision }
         : undefined;
       const response = await request(`/api/agents/${encodeURIComponent(id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: submittedValue, attachments: payload, ...(nativeAction === undefined ? {} : { nativeAction }) }) });
@@ -4200,12 +4243,33 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const attachFiles = () => attachmentInput.current?.click();
   // keep file intake one step above lifecycle controls
   const attachmentButton = <button className="attachment-button icon-button" type="button" disabled={attachmentInputDisabled} aria-label="Attach files" title="Attach files" onClick={attachFiles}><MoreMenuIcon name="attachment" /></button>;
+  // complete only the live caret span without submitting the draft
   const selectCommand = (command: PromptCommand) => {
-    if (commandToken === undefined || command.unavailable !== undefined) return;
-    const next = `${value.slice(0, commandToken.start)}${command.value}${value.slice(commandToken.end)}`;
-    const cursor = commandToken.start + command.value.length;
+    const input = promptInput.current;
+    const token = input?.value === value && input.selectionStart === input.selectionEnd ? commandTokenAt(value, input.selectionStart) : undefined;
+    // never apply a stale suggestion to a moved caret or edited draft
+    if (token === undefined || commandToken?.start !== token.start || command.unavailable !== undefined || !commandMatches(command, token)) return;
+    let end = token.end;
+    const words = command.value.split(' ');
+    // only multiword forms can claim arguments after the active token
+    if (words.length > 1) {
+      const activeWords = value.slice(token.start, end).trimEnd().split(/[ \t]+/u).length;
+      // absorb existing matching argument prefixes on the same line
+      for (const word of words.slice(activeWords)) {
+        const next = /^[ \t]+([a-z0-9-]+)(?=\s|$)/iu.exec(value.slice(end));
+        // stop before unrelated prose and its separators
+        if (next === null || !word.toLowerCase().startsWith(next[1]!.toLowerCase())) break;
+        end += next[0].length;
+      }
+    }
+    const existing = value.slice(token.start, end);
+    // keep the original separators when reselecting an already complete form
+    const replacement = commandForm(existing) === command.value ? existing : command.value;
+    const next = `${value.slice(0, token.start)}${replacement}${value.slice(end)}`;
+    const cursor = token.start + replacement.length;
     setValue(next);
     setCommandToken(undefined);
+    // return focus at the end of the inserted form
     window.requestAnimationFrame(() => { promptInput.current?.focus(); promptInput.current?.setSelectionRange(cursor, cursor); });
   };
   // insert text at the active selection

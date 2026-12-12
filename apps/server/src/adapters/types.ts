@@ -65,7 +65,7 @@ export type QuestionField = { kind: 'choice'; choices: string[]; descriptions?: 
 // (Claude's `Type something.` input), identity otherwise; targetPaneId is the pane that draws the
 // question when it is not the Agent's own (OMX's renderer)
 export type QuestionPane = { rows?: number[]; selectedIndex?: number; targetPaneId?: string };
-export type PromptCommand = { name: string; description?: string };
+export type PromptCommand = { name: string; description?: string; unavailable?: string };
 
 export type LaunchMode = 'fresh' | 'continue' | 'resume';
 /**

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { codexCommands } from '../adapters/codex-tui.js';
 import type { NativeAgentCapabilities } from '../transports/structured.js';
-import { nativeCommandCatalog, nativeOperatorCommand } from './native-actions.js';
+import { nativeBaselineCommandCatalog, nativeOperatorCommand } from './native-actions.js';
 import type { NativeCommandDescriptor, NativeCommandRow } from './native-actions.js';
 
 export const NATIVE_PARITY_BASELINE = Object.freeze({
@@ -376,8 +376,8 @@ function literalActualCandidate(kind: NativeParityKind, value: string, dispositi
   };
 }
 
-/** snapshot the one registry under the reviewed proof capabilities */
-export const NATIVE_PARITY_CATALOG = Object.freeze(nativeCommandCatalog(parityProofCapabilities, `parity:${NATIVE_PARITY_BASELINE.revision}`));
+// snapshot the historical command baseline separately from current autocomplete forms and aliases
+export const NATIVE_PARITY_CATALOG = Object.freeze(nativeBaselineCommandCatalog(parityProofCapabilities, `parity:${NATIVE_PARITY_BASELINE.revision}`));
 
 /** Build the per-kind literal evidence from the one command registry. */
 export function createNativeParityLiteralEvidence(catalog: readonly NativeCommandRow[] = NATIVE_PARITY_CATALOG): NativeParityLiteralEvidence[] {

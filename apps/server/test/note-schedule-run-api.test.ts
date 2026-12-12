@@ -92,17 +92,20 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
     } finally { await server.close(); }
   }, 15_000);
 
-  // reset only the remembered exact structured Agent and confirm its new Conversation before delivery
-  it('reuses the remembered structured Codex agent without consulting a pane composer', async () => {
-    const before = { ...codexPane, pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false } } as Agent;
-    const after = { ...before, conversationId: 'conversation-new', structured: { ...before.structured!, revision: 2 } } as Agent;
+  // retain in-process resets and exact stock owner replacements without consulting a pane
+  it.each(['codex', 'omx'] as const)('reuses the remembered structured %s agent without consulting a pane composer', async kind => {
+    const before = { ...codexPane, kind, pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false } } as Agent;
+    const after = { ...before, conversationId: 'conversation-new', recoveryProcessKey: kind === 'omx' ? 'process-two' : before.recoveryProcessKey, structured: { ...before.structured!, revision: 2 } } as Agent;
     let current = before;
     const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-scheduled-structured.json' });
     vi.spyOn(structuredAgents, 'agent').mockImplementation(async id => id === before.id ? current : undefined);
-    const reset = vi.spyOn(structuredAgents, 'newConversation').mockImplementation(async id => {
+    const reset = vi.spyOn(structuredAgents, 'newConversation').mockImplementation(async (id, _revision, settled) => {
       // switch only the selected Agent fixture
       if (id !== before.id) return 'unavailable';
       current = after;
+      settled?.({ agentId: id, mode: kind === 'omx' ? 'stock-owner-replacement' : 'in-process',
+        before: { conversationId: before.conversationId!, processKey: before.recoveryProcessKey! },
+        after: { conversationId: after.conversationId!, processKey: after.recoveryProcessKey! } });
       return 'ok';
     });
     const discovery = {
@@ -110,7 +113,7 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
       dashboard: async (): Promise<Dashboard> => ({ generation: 1, places: [], adapters: {}, agents: [current], projects: [] }),
       target: async () => undefined
     };
-    const { notes, queued, noteId } = await scheduledNote({ target: { worktreeId: 'wt-main' } }, before.id);
+    const { notes, queued, noteId } = await scheduledNote({ kind, target: { worktreeId: 'wt-main' } }, before.id);
     const prompts = new PromptService(discovery as never, recordingTmux() as never, undefined, queued);
     const submitted = vi.spyOn(prompts, 'submit').mockResolvedValue(true);
     const server = await runApp({ notes, queued, discovery, prompts, structuredAgents, launch: launchFake() });
@@ -119,8 +122,45 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
       expect(response.statusCode).toBe(200);
       expect(response.json().schedule.lastRun).toMatchObject({ status: 'launched', agentId: before.id });
       expect(reset).toHaveBeenCalledOnce();
-      expect(reset).toHaveBeenCalledWith(before.id);
+      expect(reset).toHaveBeenCalledWith(before.id, undefined, expect.any(Function));
       expect(submitted).toHaveBeenCalledWith(before.id, 'Draft the weekly report', [], expect.any(Number));
+    } finally { await server.close(); }
+  });
+
+  // a reset receipt never permits an unrelated process change or a missing owner proof
+  it.each(['missing', 'raced'] as const)('refuses scheduled OMX reuse with a %s replacement receipt', async scenario => {
+    const before = { ...codexPane, kind: 'omx', pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false } } as Agent;
+    const after = { ...before, conversationId: 'conversation-new', recoveryProcessKey: 'process-two' } as Agent;
+    let current = before;
+    const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-scheduled-omx.json' });
+    // expose the current selected owner independently of the reset result
+    vi.spyOn(structuredAgents, 'agent').mockImplementation(async id => id === before.id ? current : undefined);
+    // only the raced scenario supplies an otherwise exact replacement receipt
+    vi.spyOn(structuredAgents, 'newConversation').mockImplementation(async (_id, _revision, settled) => {
+      current = after;
+      // simulate a different process replacing the receipt's owner before delivery
+      if (scenario === 'raced') settled?.({ agentId: before.id, mode: 'stock-owner-replacement',
+        before: { conversationId: before.conversationId!, processKey: before.recoveryProcessKey! },
+        after: { conversationId: after.conversationId!, processKey: 'process-receipt' } });
+      return 'ok';
+    });
+    const discovery = {
+      // retain the normal schedule target resolution
+      invalidateWorktrees: () => {}, projectsNow: () => defaultProjects, worktreesNow: () => [worktree], worktrees: async () => [worktree],
+      // publish only the selected structured agent
+      dashboard: async (): Promise<Dashboard> => ({ generation: 1, places: [], adapters: {}, agents: [current], projects: [] }),
+      // never consult a terminal pane for a structured reset
+      target: async () => undefined
+    };
+    const { notes, queued, noteId } = await scheduledNote({ kind: 'omx', target: { worktreeId: 'wt-main' } }, before.id);
+    const prompts = new PromptService(discovery as never, recordingTmux() as never, undefined, queued);
+    const submitted = vi.spyOn(prompts, 'submit').mockResolvedValue(true);
+    const server = await runApp({ notes, queued, discovery, prompts, structuredAgents, launch: launchFake() });
+    try {
+      const response = await server.inject(runNow(noteId));
+      expect(response.statusCode).toBe(200);
+      expect(response.json().schedule.lastRun).toMatchObject({ status: 'failed', detail: 'reset did not settle', agentId: before.id });
+      expect(submitted).not.toHaveBeenCalled();
     } finally { await server.close(); }
   });
 

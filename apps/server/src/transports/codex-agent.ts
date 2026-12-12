@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { PromptCommand } from '../adapters/types.js';
 import { hasNativeOmxWorkflowHookFloor } from '../adapters/native-omx-hooks.js';
+import { nativeSkillSelection } from './native-skill-selection.js';
 import { readStockConfigControl } from '../commands/stock-config-controls.js';
 import { stockManagementReadRequest, stockManagementReadResult, stockManagementEffectBlocker } from '../commands/stock-management-controls.js';
 import { CodexLineClient, CodexRpcRequestError, nativeCodexAnswers, nativeCodexApproval, nativeCodexApprovalDecision, nativeCodexInteractiveRequest, type CodexRpcId, type CodexRpcNotification, type CodexServerRequest, type NativeCodexAnswers, type NativeCodexInteractiveRequest } from './codex.js';
@@ -145,7 +146,8 @@ type CompactWaiter = {
   resolve: (settled: boolean) => void;
 };
 
-type CatalogSkill = { name: string; path: string; description?: string };
+type CatalogSkill = { name: string; path: string; description?: string; unavailable?: never }
+  | { name: string; unavailable: string; path?: never; description?: never };
 type PendingCollaborationMode = { name: string; mode: 'plan' | 'default'; value: Json };
 type PendingCollaborationObservation = { conversationId: string; turnId: string; mode: 'plan' | 'default'; selectionEpoch: number; afterSequence: number };
 type PendingBackgroundTerminalStop = Readonly<{
@@ -1255,7 +1257,7 @@ function goalMutation(value: AgentGoalUpdate): AgentGoalUpdate | undefined {
   return value;
 }
 
-// select one unambiguous enabled skill catalog for the exact current cwd
+// retain uniquely addressed enabled skills for the exact current cwd
 function catalogSkills(value: unknown, cwd: string): CatalogSkill[] | undefined {
   const response = isObject(value) ? value : undefined;
   // malformed or oversized catalog discovery disables only skill-dependent rows
@@ -1265,17 +1267,24 @@ function catalogSkills(value: unknown, cwd: string): CatalogSkill[] | undefined 
   if (entries.length !== 1 || !Array.isArray(entries[0]!.skills) || !Array.isArray(entries[0]!.errors) || entries[0]!.errors.length > 0 || entries[0]!.skills.length > maxCommands) return undefined;
   const found: CatalogSkill[] = [];
   const names = new Set<string>();
+  const ambiguous = new Set<string>();
   // validate every enabled row before exposing any typed selection
   for (const raw of entries[0]!.skills) {
     const skill = isObject(raw) ? raw : undefined;
     // disabled rows have no invocation authority
     if (skill?.enabled === false) continue;
     // incomplete enabled rows invalidate the dependent overlay
-    if (skill?.enabled !== true || typeof skill.name !== 'string' || !safeToken.test(skill.name) || typeof skill.path !== 'string' || skill.path.length === 0 || skill.path.length > 4096 || names.has(skill.name)) return undefined;
+    if (skill?.enabled !== true || typeof skill.name !== 'string' || !safeToken.test(skill.name) || typeof skill.path !== 'string' || skill.path.length === 0 || skill.path.length > 4096) return undefined;
+    // colliding names cannot select a path but do not invalidate unrelated skills
+    if (names.has(skill.name)) {
+      ambiguous.add(skill.name);
+      continue;
+    }
     names.add(skill.name);
     found.push({ name: skill.name, path: skill.path, ...(typeof skill.description === 'string' && skill.description.trim() !== '' ? { description: oneLine(skill.description) } : {}) });
   }
-  return found;
+  // retain conflicts for alias checks without exposing a representative path or description
+  return found.map(skill => ambiguous.has(skill.name) ? { name: skill.name, unavailable: 'Multiple enabled skills share this name.' } : skill);
 }
 
 // read one bounded runtime version from initialize metadata when the server supplies it
@@ -2165,6 +2174,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       emit({ type: 'capabilities', capabilities: capabilitySnapshot(schema) });
     };
 
+    // advertise memory writes only when a stable setter has an observed comparison value
+    const publishMemoryCapabilities = (memory: NativeThreadMemoryState): void => {
+      publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: memory.futureGenerationModeSet === 'stable' && memory.futureGenerationMode !== undefined });
+    };
+
     // begin bounded read-only discovery without delaying startup on an older server
     const beginNativeContractDiscovery = (): void => {
       const selectedThreadId = threadId;
@@ -2214,9 +2228,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }).catch(() => undefined);
 
       void selectedMemoryState((method, params) => rpc.request(method, params), selectedThreadId).then(memory => {
-        // mutation support is derived only from the actual scoped state response
+        // only the actual scoped response can establish memory availability
         if (!current() || memory === undefined) return;
-        publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: memory.futureGenerationModeSet === 'stable' });
+        publishMemoryCapabilities(memory);
       }).catch(() => undefined);
 
       void rpc.request('thread/topology/read', { threadId: selectedThreadId }).then(value => {
@@ -2602,14 +2616,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       return [];
     };
 
-    // list enabled typed skills only when their exact native catalog is proved
+    // list proved skills and retain conflicts without invocation authority
     const commands = async (): Promise<PromptCommand[]> => {
       // no schema proof means no advertised prompt commands
       if (!schema.skillsList || !await ready()) return [];
       const skills = catalogSkills(await rpc.request('skills/list', { cwds: [context.cwd], forceReload: false }), context.cwd);
       // malformed optional catalog data disables only contextual skills
       if (skills === undefined) return [];
-      return skills.map(skill => ({ name: `$${skill.name}`, ...(skill.description === undefined ? {} : { description: skill.description }) })).sort((left, right) => left.name.localeCompare(right.name));
+      return skills.map(skill => ({ name: `$${skill.name}`, ...(skill.description === undefined ? {} : { description: skill.description }), ...(skill.unavailable === undefined ? {} : { unavailable: skill.unavailable }) })).sort((left, right) => left.name.localeCompare(right.name));
     };
 
     // start one native turn without promoting its pending model before observation
@@ -2992,7 +3006,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           const memory = await selectedMemoryState((method, params) => rpc.request(method, params), selectedThreadId);
           // stale or malformed memory cannot become operator-visible state
           if (memory === undefined || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
-          publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: memory.futureGenerationModeSet === 'stable' });
+          publishMemoryCapabilities(memory);
           return memory;
         } catch {
           // read refusal changes no memory capability claim
@@ -3012,7 +3026,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           const state = nativeCodexMemoryState(await rpc.request('thread/memory/state/read', { threadId: selectedThreadId }), selectedThreadId);
           // exact resulting mode must be observed on the unchanged selected thread
           if (state?.futureGenerationMode !== mode || threadId !== selectedThreadId || selectionEpoch !== epoch || selecting) return undefined;
-          publishContractCapabilities({ threadMemoryStateRead: true, threadMemoryModeSet: state.futureGenerationModeSet === 'stable' });
+          publishMemoryCapabilities(state);
           return receipt;
         } catch {
           // CAS refusal leaves current memory selection unchanged
@@ -3364,14 +3378,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       },
       commands,
       // invoke one exact enabled skill by its catalog path
-      async invokeSkill(name, prompt, correlation) {
+      async invokeSkill(name, prompt, correlation, requestedAlias) {
         // typed input requires both catalog and input-shape proof
         if (!schema.skillsList || !schema.skillsTypedInput || !safeToken.test(name) || !await ready() || !idle()) return 'refused';
         try {
           const skills = catalogSkills(await rpc.request('skills/list', { cwds: [context.cwd], forceReload: false }), context.cwd);
           const selected = skills?.find(skill => skill.name === name);
           // absent or ambiguous catalog selection never falls back to plain text
-          if (selected === undefined) return 'refused';
+          if (selected === undefined || selected.unavailable !== undefined) return 'refused';
+          // recheck only an original short omx alias against this fresh full inventory
+          if (requestedAlias !== undefined && (nativeContext?.kind !== 'omx' || !safeToken.test(requestedAlias)
+              || requestedAlias.includes(':') || requestedAlias === name
+              || nativeSkillSelection('omx', `$${requestedAlias}`, skills!.map(skill => ({ name: `$${skill.name}`, unavailable: skill.unavailable }))) !== `$${name}`)) return 'refused';
           const input: Json[] = [{ type: 'skill', name: selected.name, path: selected.path }];
           // retain optional accompanying prose as a separate typed block
           if (prompt !== undefined && prompt !== '') input.push({ type: 'text', text: prompt, text_elements: [] });

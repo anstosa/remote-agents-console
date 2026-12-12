@@ -1,6 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { readFile } from 'node:fs/promises';
+import { open, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { gte, valid } from 'semver';
 import { structuredAdapterFor } from '../adapters/registry.js';
@@ -20,6 +20,7 @@ import { connectHolder, type AgentUsage, type AgentGoal, type AgentGoalUpdate, t
 import { agentPanel, type InterruptOutcome, type QuestionAnswer, type TurnEvent } from './transport.js';
 import { validPrompt } from '../prompts/validation.js';
 import { nativeOperatorCommand, nativeServiceTierCatalog, type NativeCommandRow } from '../commands/native-actions.js';
+import { nativeSkillSelection } from './native-skill-selection.js';
 import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles, type AttachmentStagingWorkspace } from '../prompts/attachments.js';
 import type { StructuredTurnTransport } from '../prompts/service.js';
 import type { PromptLabel } from '../prompts/queue.js';
@@ -68,7 +69,9 @@ export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; 
  */
 /** Durable RAC-request-to-native-turn correlation, scoped to one holder generation. */
 type CalendarActivity = { activityId: string; clientUserMessageId: string; conversationId: string; processGeneration: number; turnId?: string };
-export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: HolderRef; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
+export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: HolderRef; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
+/** Exact selected-owner evidence emitted only by a successful conversation reset. */
+export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-process' | 'stock-owner-replacement'; before: { conversationId: string; processKey: string }; after: { conversationId: string; processKey: string } };
 /**
  * What a launch starts: one process of `kind` at `place`, for the Agent `id`, on a new
  * Conversation (on `model` when Allowed models are configured) or resuming the Conversation `resume`,
@@ -502,6 +505,7 @@ export const structuredTurnMarkPrefix = 'rac-structured-turn:';
 const sandboxGenerationPattern = /^[0-9a-f]{64}$/u;
 // a model the record may keep: one a launch may name as `--model`/`--effort` values
 const storableModel = (model: unknown): model is ModelSetting => typeof model === 'object' && model !== null && typeof (model as ModelSetting).model === 'string' && /^[^\s-][^\s]{0,239}$/u.test((model as ModelSetting).model) && ((model as ModelSetting).effort === undefined || typeof (model as ModelSetting).effort === 'string' && /^[A-Za-z0-9._-]{1,32}$/u.test((model as ModelSetting).effort!));
+// validate durable routing before any recovery can contact a retained native holder
 const isStoredRecord = (value: unknown): value is StructuredRecord => {
   const record = value as Partial<StructuredRecord> | null;
   const holder = record?.holder;
@@ -559,6 +563,13 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     && intent.schema === 'rac-stock-omx-startup-intent/v1'
     && ((intent.operation === 'new' || intent.operation === 'pending-latest') && intent.conversation === undefined
       || intent.operation === 'resume' && typeof intent.conversation === 'string' && nativeConversationIdPattern.test(intent.conversation));
+  const clear = record?.stockOmxClear;
+  // a pending clear selects only the exact retained committed owner and generation
+  const validStockClear = clear === undefined || clear !== null && typeof clear === 'object' && record?.kind === 'omx'
+    && holder?.stockOmx?.owner !== undefined && clear.conversationId === record.conversationId
+    && nativeConversationIdPattern.test(clear.conversationId) && Number.isSafeInteger(clear.processGeneration)
+    && clear.processGeneration >= 0 && clear.processGeneration === (record.processGeneration ?? 0)
+    && holder.stockOmx.owner.threadId === clear.conversationId && record.stockOmxIntent === undefined;
   return typeof record === 'object' && record !== null && typeof record.id === 'string' && typeof record.kind === 'string' && typeof record.placeId === 'string' && typeof record.home === 'string'
     && validOrigin
     && nonNegativeInt(record.processGeneration)
@@ -577,6 +588,7 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     && validStockEndpoint
     && validStockAttempt
     && validStockIntent
+    && validStockClear
     && validModel
     && (holder === undefined || typeof holder.agentId === 'string' && typeof holder.socket === 'string' && typeof holder.pane === 'string' && validTmuxSocket && validHost && validSandboxGeneration && validStartTime && (holder.host !== true || typeof tmuxSocket === 'string') && nonNegativeInt(holder.read) && (holder.pid === undefined || nonNegativeInt(holder.pid) && holder.pid > 1));
 };
@@ -593,18 +605,6 @@ const loosening = new Set(['permissions:bypassPermissions', 'bypass:dangerous', 
 function restorableSecurity(kind: AgentKind, security: NativeLaunchSecurity): NativeLaunchSecurity {
   const { controls } = nativeSecurityManifest(kind, { filesystem: true, approvals: true, bypass: true, permissions: true });
   return Object.fromEntries(Object.entries(security).filter(([control, option]) => !loosening.has(`${control}:${option}`) && controls.find(candidate => candidate.id === control)?.options.some(candidate => candidate.id === option) === true));
-}
-
-// prefer exact skill names and resolve only unique stock omx aliases
-function nativeSkillSelection(kind: AgentKind, name: string, catalog: readonly PromptCommand[]): string | undefined {
-  // preserve the native exact-name selection for every codex-family agent
-  if (catalog.some(command => command.name === name)) return name;
-  // never infer another namespace or change ordinary codex dispatch
-  if (kind !== 'omx' || name.includes(':')) return undefined;
-  const leaf = name.slice(1);
-  const matches = catalog.filter(command => command.name.endsWith(`:${leaf}`));
-  // any competing leaf keeps the original prompt as text
-  return matches.length === 1 && matches[0]!.name === `$oh-my-codex:${leaf}` ? matches[0]!.name : undefined;
 }
 
 /**
@@ -915,6 +915,8 @@ export class StructuredAgents {
 
   // identify the exact native holder receipt eligible for reconnect-only recovery
   private nativeHolderReceipt(record: StructuredRecord): HolderRef | undefined {
+    // a requested clear must not reconnect its source as the selected conversation
+    if (record.stockOmxClear !== undefined) return undefined;
     const holder = record.holder;
     // a stock reconnect is eligible only with a committed exact selected owner
     if (holder?.stockOmx !== undefined && (holder.stockOmxHolder === undefined || record.conversationId === undefined || !validStockOmxHolderControl(holder.stockOmx, holder, record.conversationId))) return undefined;
@@ -954,6 +956,8 @@ export class StructuredAgents {
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || live.busy || live.working || record.lifecycle === 'starting') return false;
       this.live.set(id, live);
+      // an interrupted clear may only retire its exact source and retry a fresh owner
+      if (record.stockOmxClear !== undefined && (requireConversation || !await this.finishStockOmxClear(record, live))) return false;
       return await this.relaunch(record, live, record.conversationId, { requireConversation }) === true;
     });
   }
@@ -1049,27 +1053,133 @@ export class StructuredAgents {
     return (await this.load()).find(record => record.access === hash);
   }
 
+  // reconcile failed publication without assuming that rejection means rename had no effect
+  private async refuseStockOmxClear(record: StructuredRecord, live: Live, marker: NonNullable<StructuredRecord['stockOmxClear']>): Promise<void> {
+    // queue readback behind prior publications and keep later saves behind its finalized state
+    const decision = this.mutation.then(async () => {
+      try {
+        const stored: unknown = JSON.parse(await readFile(this.file, 'utf8'));
+        const candidates = Array.isArray(stored) ? stored.filter(candidate => candidate?.id === record.id) : [];
+        const source = candidates.length === 1 ? candidates[0] : undefined;
+        // only exact marker-free durable readback permits the original connection to remain usable
+        if (source?.stockOmxClear === undefined && source?.id === record.id && source.kind === record.kind
+            && source.home === record.home && source.conversationId === marker.conversationId
+            && (source.processGeneration ?? 0) === marker.processGeneration && isDeepStrictEqual(source.holder, record.holder)) {
+          const directory = await open(dirname(this.file), 'r');
+          // establish the marker-free directory entry before exposing the source as usable
+          try { await directory.sync(); } finally { await directory.close(); }
+          delete record.stockOmxClear;
+          return;
+        }
+      } catch { /* ambiguous publication remains fenced below */ }
+      record.stockOmxClear = marker;
+      record.lifecycle = 'failed';
+      record.reason = 'Its stock OMX clear intent could not be reconciled with durable storage.';
+      record.turnState = 'unknown';
+      record.turnUncertain = true;
+      delete record.access;
+      delete live.access;
+      live.generation += 1;
+      live.connection?.close();
+      live.connection = undefined;
+      live.working = false;
+      live.turn = undefined;
+      live.questions = [];
+      live.resyncing = true;
+      this.endScripts(live);
+      this.changed(live);
+    });
+    // retain the same failure-isolated queue contract as ordinary record publication
+    this.mutation = decision.catch(error => { console.error('[structured] clear reconciliation failed:', error instanceof Error ? error.message : error); });
+    await decision;
+  }
+
+  // settle only a durably selected clear through the existing exact provider retirement
+  private async finishStockOmxClear(record: StructuredRecord, live: Live): Promise<boolean> {
+    const marker = record.stockOmxClear;
+    const holder = record.holder;
+    // persisted routing never substitutes for the provider's independently verified stop
+    if (marker === undefined || holder?.stockOmx?.owner?.threadId !== marker.conversationId
+        || record.conversationId !== marker.conversationId || (record.processGeneration ?? 0) !== marker.processGeneration) return false;
+    const wasBusy = live.busy;
+    live.busy = true;
+    const generation = live.generation += 1;
+    live.connection?.close();
+    live.connection = undefined;
+    this.endScripts(live);
+    // every awaited phase must retain this exact source and controller generation
+    const selected = (): boolean => this.live.get(record.id) === live && live.generation === generation
+      && record.stockOmxClear === marker && record.holder === holder
+      && record.conversationId === marker.conversationId && (record.processGeneration ?? 0) === marker.processGeneration;
+    try {
+      // retries must establish a fully synced marker even after an ambiguous earlier publication
+      if (!await this.save()) {
+        record.lifecycle = 'failed';
+        record.reason = 'Its pending stock OMX clear could not be persisted before retirement.';
+        this.changed(live);
+        return false;
+      }
+      // a durable retry cannot retire an owner replaced while its marker was syncing
+      if (!selected()) return false;
+      try { await this.processes.stop(holder, record); }
+      catch {
+        // retain the marker even if retirement is uncertain so restart cannot resume the old thread
+        await this.classifyNativeConnectionLoss(record, live, generation);
+        return false;
+      }
+      // a provider receipt for a changed selection cannot advance this clear
+      if (!selected()) return false;
+      delete record.holder;
+      delete record.conversationId;
+      delete record.stockOmxClear;
+      record.stockOmxIntent = { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' };
+      record.lifecycle = 'exited';
+      record.reason = 'Its stock OMX owner was cleared and a fresh start can be retried.';
+      delete live.nativeHolderReconnect;
+      live.resyncing = false;
+      // retain phase one on failure so both this controller and a new one retry retirement exactly
+      if (!await this.save()) {
+        record.holder = holder;
+        record.conversationId = marker.conversationId;
+        record.stockOmxClear = marker;
+        delete record.stockOmxIntent;
+        record.lifecycle = 'failed';
+        record.reason = 'Its retired stock OMX clear could not be persisted.';
+        this.changed(live);
+        return false;
+      }
+      this.changed(live);
+      return true;
+    } finally { live.busy = wasBusy; }
+  }
+
   // start the Agent's process again under a new holder, on `conversationId` when its kind's store
   // still has it (a Conversation never saved starts afresh; one the caller `located` is taken as
   // found), on `model` when given; the old holder window goes first
-  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean } = {}): Promise<boolean | undefined> {
+  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false, freshConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean } = {}): Promise<boolean | undefined> {
     // a possibly surviving disconnected holder must not be stopped by resume or prompt delivery
     if (live.nativeHolderReconnect === true) return false;
+    // only explicit interrupted-clear recovery can resolve its retained source holder
+    if (record.stockOmxClear !== undefined) return false;
+    // a deliberate reset cannot also select or require an existing conversation
+    if (freshConversation && (conversationId !== undefined || requireConversation)) return false;
+    const sourceRevision = freshConversation ? this.nativeRevision(record, live) : undefined;
+    const sourceHolder = record.holder;
     live.busy = true;
     let nativeAdmission: NativeQuestionProcessCompatibility | undefined;
     try {
       const place = await this.place(record.placeId);
       if (place === undefined) return false;
       const history = structuredAdapterFor(record.kind)?.conversations;
-      const selectedConversation = conversationId ?? (record.kind === 'omx' && this.processes.stockOmxStartup === true
+      const selectedConversation = conversationId ?? (!freshConversation && record.kind === 'omx' && this.processes.stockOmxStartup === true
         && record.stockOmxIntent?.operation === 'resume' ? record.stockOmxIntent.conversation : undefined);
       // an exact restart requires a valid history identity before looking for it
       if (requireConversation && (selectedConversation === undefined || history?.validId(selectedConversation) !== true)) return false;
       const resume = selectedConversation === undefined || !located && await history?.locate(selectedConversation, record.home, this.conversationEnvironment(record.kind)) === undefined ? undefined : selectedConversation;
       // exact restarts must not turn missing history into a fresh session or end newer work
       if (requireConversation && (resume === undefined || record.conversationId !== resume || live.working || live.questions.length > 0 || live.compacting || live.resyncing)) return false;
-      // a stock retry never changes a selected conversation into a new native thread
-      if (record.kind === 'omx' && this.processes.stockOmxStartup === true
+      // only an explicit new-conversation request may retire a selected stock thread
+      if (!freshConversation && record.kind === 'omx' && this.processes.stockOmxStartup === true
           && (record.stockOmxIntent?.operation === 'resume' && resume !== record.stockOmxIntent.conversation
             || record.stockOmxIntent?.operation === 'new' && conversationId !== undefined
             || record.stockOmxIntent?.operation === 'pending-latest' && conversationId !== undefined
@@ -1085,27 +1195,71 @@ export class StructuredAgents {
         return undefined;
       }) : undefined;
       if (nativeKind && nativeAdmission === undefined) return false;
-      // the old process's last events (its exit) are not this Agent's any more
-      live.generation += 1;
-      live.connection?.close();
-      this.endScripts(live);
-      if (record.holder !== undefined) await this.processes.stop(record.holder, record);
+      // native events during admission may invalidate the idle owner selected for clear
+      if (freshConversation && (sourceRevision === undefined || this.live.get(record.id) !== live
+          || record.holder !== sourceHolder || this.nativeRevision(record, live) !== sourceRevision
+          || live.working || live.questions.length > 0 || live.compacting || live.resyncing)) return false;
+      // clear intent must survive a controller crash before the owner can be touched
+      if (freshConversation) {
+        // this transition cannot name an uncommitted or unselected native owner
+        if (sourceHolder?.stockOmx?.owner === undefined || record.conversationId === undefined) return false;
+        const marker = { conversationId: record.conversationId, processGeneration: record.processGeneration ?? 0 };
+        record.stockOmxClear = marker;
+        // a refused first phase leaves the original process and connection usable
+        if (!await this.save()) { await this.refuseStockOmxClear(record, live, marker); return false; }
+        // persistence yields too, so recheck the selected idle owner before retirement
+        if (this.live.get(record.id) !== live || record.holder !== sourceHolder || record.stockOmxClear !== marker
+            || this.nativeRevision(record, live) !== sourceRevision || live.working || live.questions.length > 0 || live.compacting || live.resyncing) {
+          delete record.stockOmxClear;
+          // failed rollback may still leave the retirement marker published
+          if (!await this.save()) await this.refuseStockOmxClear(record, live, marker);
+          return false;
+        }
+        // retirement and the fresh ownerless state must both be durable before startup
+        if (!await this.finishStockOmxClear(record, live)) return false;
+      } else {
+        // the old process's last events are not this agent's after an ordinary relaunch
+        live.generation += 1;
+        live.connection?.close();
+        this.endScripts(live);
+        // ordinary restart retains its existing retirement error contract
+        if (record.holder !== undefined) await this.processes.stop(record.holder, record);
+      }
       record.holder = undefined;
       record.lifecycle = 'starting';
       delete record.reason;
-      const retryLatestStock = record.kind === 'omx' && this.processes.stockOmxStartup === true
+      // a failed fresh startup must not retry the retired conversation or display its notices
+      if (freshConversation) {
+        delete record.conversationId;
+        live.notices = [];
+        live.transcript = [];
+        live.observedAt.clear();
+        resetPreview(live);
+        live.conversationName = undefined;
+        live.historyConversationId = undefined;
+        live.historyGeneration = undefined;
+        live.previewAnswer = undefined;
+        live.replySourceGeneration += 1;
+      }
+      const retryLatestStock = !freshConversation && record.kind === 'omx' && this.processes.stockOmxStartup === true
         && record.stockOmxIntent?.operation === 'pending-latest' && resume === undefined;
+      Object.assign(live, { working: false, questions: [], steers: [], guarded: false, connection: undefined, stderr: undefined, background: undefined });
+      live.status.clear();
       // retain the exact retry identity before another provider preparation can begin
-      if (record.kind === 'omx' && this.processes.stockOmxStartup === true) {
+      if (!freshConversation && record.kind === 'omx' && this.processes.stockOmxStartup === true) {
         record.stockOmxIntent = retryLatestStock
           ? record.stockOmxIntent
           : resume === undefined
             ? { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' }
             : { schema: 'rac-stock-omx-startup-intent/v1', operation: 'resume', conversation: resume };
-        if (!await this.save()) return false;
+        // failed intent persistence cannot authorize a replacement or strand a starting agent
+        if (!await this.save()) {
+          record.lifecycle = 'exited';
+          record.reason = 'Its stock OMX startup intent could not be persisted.';
+          this.changed(live);
+          return false;
+        }
       }
-      Object.assign(live, { working: false, questions: [], steers: [], guarded: false, connection: undefined, stderr: undefined, background: undefined });
-      live.status.clear();
       // a Conductor's fresh Conversation starts on its configured model, and a kind whose resume
       // does not restore its model goes on with the Agent's
       const started = await this.start(record, live, { id: record.id, kind: record.kind, place,
@@ -1331,6 +1485,11 @@ export class StructuredAgents {
       // only a live process this console reattaches to keeps its console token, and an ordinary
       // Agent's only while Agents may use the console's tools
       if (record.role !== 'conductor' && this.agentTools === undefined) delete record.access;
+      // an interrupted clear never reattaches or resumes its cleared source conversation
+      if (record.stockOmxClear !== undefined) {
+        await this.finishStockOmxClear(record, live);
+        return;
+      }
       const stagedStock = record.holder?.stockOmxAttempt !== undefined
         && (record.lifecycle === 'starting' || record.lifecycle === 'failed' && record.holder.stockOmx?.owner === undefined);
       const pendingStock = record.holder === undefined && record.stockOmxIntent !== undefined
@@ -1643,8 +1802,9 @@ export class StructuredAgents {
       const skill = codexFamily(record.kind) && live.nativeCapabilities?.skillsTypedInput === true ? /^(\$[^\s]+)(?:\s+([\s\S]*))?$/u.exec(prompt.trim()) : null;
       // typed dispatch requires a selection from the actual enabled native catalog
       const selected = skill !== null && connection.invokeSkill !== undefined ? nativeSkillSelection(record.kind, skill[1]!, await connection.commands?.().catch(() => []) ?? []) : undefined;
+      const requestedAlias = selected !== undefined && record.kind === 'omx' && selected !== skill![1] ? skill![1].slice(1) : undefined;
       // omx prompt hooks read text blocks rather than typed skills
-      const delivery = selected !== undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation) : await connection.deliver(prompt, correlation);
+      const delivery = selected !== undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias) : await connection.deliver(prompt, correlation);
       // retain uncertain starts until exact settlement; a definitive busy result did not start
       if (delivery !== 'started' && activity !== undefined && record.calendarActivity === activity && activity.turnId === undefined) {
         // a busy attempt can retry the same queued activity, whereas refusal is ambiguous
@@ -1873,13 +2033,28 @@ export class StructuredAgents {
     return this.nativeRevision(record, this.live.get(id));
   }
 
-  /** Start a new Conversation in place while the Agent is idle; it keeps the model and Effort. */
-  async newConversation(id: string, expectedRevision?: string): Promise<'ok' | StructuredRefusal> {
+  /** Reset the idle selected owner and optionally report its exact before/after identity. */
+  async newConversation(id: string, expectedRevision?: string, settled?: (receipt: StructuredConversationResetReceipt) => void): Promise<'ok' | StructuredRefusal> {
     return await this.whileIdle(id, async ({ record, live, connection }) => {
+      const before = this.projectAgent(record);
+      const stockOwner = record.holder?.stockOmx !== undefined;
       // stock OMX uses one conversation per wrapper; New allocates a distinct owner root
-      if (record.holder?.stockOmx !== undefined) return await this.relaunch(record, live, undefined, { ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
-      if (!await connection.newConversation()) return false;
-      await this.holdToAllowedModels(record, live);
+      if (stockOwner) {
+        // a receipt requires the same admitted replacement to have reached its live state
+        if (await this.relaunch(record, live, undefined, { freshConversation: true, ...(live.model === undefined ? {} : { model: live.model }) }) !== true || record.lifecycle !== 'live') return false;
+      } else {
+        // in-process adapters retain their existing reset and model enforcement contract
+        if (!await connection.newConversation()) return false;
+        await this.holdToAllowedModels(record, live);
+      }
+      const after = this.projectAgent(record);
+      // publish only a changed conversation on the exact successfully selected process
+      if (record.lifecycle === 'live' && before.conversationId !== undefined && after.conversationId !== undefined
+          && before.conversationId !== after.conversationId && before.recoveryProcessKey !== undefined && after.recoveryProcessKey !== undefined) {
+        settled?.({ agentId: id, mode: stockOwner ? 'stock-owner-replacement' : 'in-process',
+          before: { conversationId: before.conversationId, processKey: before.recoveryProcessKey },
+          after: { conversationId: after.conversationId, processKey: after.recoveryProcessKey } });
+      }
       return record.lifecycle === 'live';
     }, expectedRevision);
   }
