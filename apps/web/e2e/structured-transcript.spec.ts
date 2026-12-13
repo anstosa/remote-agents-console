@@ -442,7 +442,8 @@ test.describe('structured response link long press', () => {
     // preserve the link destination after dismissing a held-link menu
     test(`response link activation works after a no-click release (${activation})`, async ({ page }) => {
       const link = await mockResponseLink(page);
-      await page.route('http://127.0.0.1:8787/**', route => route.fulfill({ contentType: 'text/html', body: 'Link destination' }));
+      // initial popup requests are owned by the browser context rather than the opener page
+      await page.context().route('http://127.0.0.1:8787/**', route => route.fulfill({ contentType: 'text/html', body: 'Link destination' }));
       await link.dispatchEvent('pointerdown', { pointerType: 'touch', pointerId: 1, isPrimary: true, button: 0, clientX: 100, clientY: 100 });
       await expect(page.getByRole('menu', { name: 'Agent actions' })).toBeVisible();
       await link.dispatchEvent('pointerup', { pointerType: 'touch', pointerId: 1, isPrimary: true, button: 0 });
@@ -455,6 +456,8 @@ test.describe('structured response link long press', () => {
       else { await link.focus(); await link.press('Enter'); }
       const popup = await popupPromise;
       await expect(popup).toHaveURL(responseLinkUrl);
+      // prove the popup used the controlled destination rather than a live local service
+      await expect(popup.locator('body')).toHaveText('Link destination');
       await popup.close();
     });
   }
