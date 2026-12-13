@@ -3883,24 +3883,41 @@ Tokens used: ${goal.tokensUsed}`;
     return reply.code(204).send();
   });
   // distinguish a refused close from a missing structured agent
-  const closeStructured = async (id: string, reply: FastifyReply) => {
+  const closeStructured = async (id: string, reply: FastifyReply, data: Record<string, unknown>) => {
+    const recoveryProcessKey = data.recoveryProcessKey;
+    // only a server-issued opaque recovery identity can authorize disconnected shutdown
+    if (recoveryProcessKey !== undefined && (typeof recoveryProcessKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(recoveryProcessKey))) return reply.code(400).send({ error: 'invalid recovery process key' });
     const agent = await structuredAgents.agent(id);
     // do not switch transports if the selected structured agent disappears
     if (agent === undefined) return reply.code(404).send({ error: 'target unavailable' });
     // the conductor only turns off when its configuration is removed
     if (agent.structured?.role === 'conductor') return reply.code(409).send({ error: 'The Conductor turns off when its configuration is removed.' });
     // preserve queue settlement through the normal prompt close path
-    if (await prompts.close(id)) return reply.code(204).send();
+    if (await prompts.close(id, undefined, recoveryProcessKey === undefined ? {} : { recoveryProcessKey })) return reply.code(204).send();
     // a concurrent close can remove the agent while this request is refused
     if (!await structuredAgents.has(id)) return reply.code(404).send({ error: 'target unavailable' });
     return reply.code(409).send({ error: 'The agent is still present, but could not be safely closed. Try closing it again.' });
   };
-  app.delete('/api/agents/:id', async (request, reply) => { controlled(request, true); const id = (request.params as { id: string }).id; if (await structuredAgents.has(id)) return await closeStructured(id, reply); const target = await discovery.target(id); if (!target || discovery.worktreesNow().some(worktree => worktreeMatchesWorkspace(worktree, target.agent.home)) || !await prompts.close(id)) return reply.code(404).send({ error: 'target unavailable' }); return reply.code(204).send(); });
+  // scratch shutdown preserves a disconnected precondition rather than switching transport
+  app.delete('/api/agents/:id', async (request, reply) => {
+    controlled(request, true);
+    const id = (request.params as { id: string }).id;
+    // structured ownership and the exact recovery key are checked again at the close fence
+    if (await structuredAgents.has(id)) return await closeStructured(id, reply, body(request));
+    // a stale recovery identity cannot authorize deleting a rediscovered terminal
+    if (body(request).recoveryProcessKey !== undefined) return reply.code(409).send({ error: 'the disconnected holder changed' });
+    const target = await discovery.target(id);
+    // configured terminal agents use only their separate deactivate route
+    if (!target || discovery.worktreesNow().some(worktree => worktreeMatchesWorkspace(worktree, target.agent.home)) || !await prompts.close(id)) return reply.code(404).send({ error: 'target unavailable' });
+    return reply.code(204).send();
+  });
   // permanently close one idle configured agent
   app.post('/api/agents/:id/deactivate', async (request, reply) => {
     controlled(request, true);
     const id = (request.params as { id: string }).id;
-    if (await structuredAgents.has(id)) return await closeStructured(id, reply);
+    if (await structuredAgents.has(id)) return await closeStructured(id, reply, body(request));
+    // a vanished structured recovery target never becomes a terminal shutdown
+    if (body(request).recoveryProcessKey !== undefined) return reply.code(409).send({ error: 'the disconnected holder changed' });
     const target = await discovery.target(id);
     const worktree = target === undefined ? undefined : configuredWorktreeForWorkspace(discovery.worktreesNow(), target.agent.home);
     // preserve active configured agents

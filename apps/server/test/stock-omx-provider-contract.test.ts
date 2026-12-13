@@ -1,12 +1,12 @@
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { adhocScratchPlace } from '../src/places/places.js';
 import { StructuredAgents, type HolderRef, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import { validStockOmxHolderControl, type StockOmxHolderControl } from '../src/transports/stock-omx-provider-contract.js';
-import { StockOmxConversationStore } from '../src/transports/stock-omx-conversation-store.js';
-import type { StockOmxLaunchAttempt } from '../src/transports/stock-omx-launch-attempt.js';
+import { StockOmxConversationSnapshotChanged, StockOmxConversationStore, StockOmxConversationWriteConflict, type StockOmxConversationRecord } from '../src/transports/stock-omx-conversation-store.js';
+import { inspectStockOmxLaunchAttempt, reserveStockOmxLaunchAttempt, revokeStockOmxLaunchAttempt, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from '../src/transports/stock-omx-launch-attempt.js';
 import type { StockOmxOwnerReceipt } from '../src/transports/stock-omx-owner.js';
 import { StockOmxProvider, stockOmxOwnerReceiptDigest, type StockOmxProviderDependencies } from '../src/transports/stock-omx-provider.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
@@ -177,7 +177,11 @@ test.each([false, true])('stock OMX report requires independently committed root
   }
 });
 
-test.each(['committed', 'settled-preparation', 'ambiguous'] as const)('stock OMX restart recovers only its exact staged startup (%s)', async outcome => {
+// legacy exited records still require exact staged recovery rather than an in-memory owner cache
+test.each([
+  ['failed', 'committed'], ['failed', 'settled-preparation'], ['failed', 'ambiguous'],
+  ['exited', 'settled-preparation'],
+] as const)('stock OMX restart recovers only its exact staged startup from %s (%s)', async (lifecycle, outcome) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-startup-recovery-')));
   const file = join(root, 'agents.json');
   const connection: StructuredConnection = { deliver: async () => 'refused', newConversation: async () => false,
@@ -212,15 +216,18 @@ test.each(['committed', 'settled-preparation', 'ambiguous'] as const)('stock OMX
     await first.saved();
     const failed = JSON.parse(await readFile(file, 'utf8'));
     expect(failed[0]).toMatchObject({ lifecycle: 'failed', holder: { stockOmxAttempt: staged!.stockOmxAttempt } });
+    await writeFile(file, JSON.stringify([{ ...failed[0], lifecycle }]), { mode: 0o600 });
     const committed = { ...staged!.stockOmx!, generation: staged!.stockOmx!.generation + 1, owner };
     const attach = vi.fn(async (holder: HolderRef) => ({ connection, holder }));
+    const stop = vi.fn(async () => {});
+    const closeStockOmxIntent = vi.fn(async () => ({ state: 'settled-preparation' as const }));
     const second = new StructuredAgents({
       stockOmxStartup: true,
       start: async () => undefined,
       recoverStockOmx: async holder => outcome === 'committed'
         ? { state: 'committed', holder: { ...holder, stockOmx: committed }, conversation: threadId }
         : outcome === 'settled-preparation' ? { state: 'settled-preparation' } : undefined,
-      attach, stderr: async () => undefined, stop: async () => {},
+      attach, stderr: async () => undefined, stop, closeStockOmxIntent,
     }, { file });
     await second.reattach();
     await second.saved();
@@ -233,6 +240,11 @@ test.each(['committed', 'settled-preparation', 'ambiguous'] as const)('stock OMX
       expect(recovered).toMatchObject({ lifecycle: 'exited' });
       expect(recovered.holder).toBeUndefined();
       expect(recovered.conversationId).toBeUndefined();
+      // close archives the settled preparation without retrying a holder that no longer exists
+      expect(await second.close(recovered.id)).toBe(true);
+      expect(closeStockOmxIntent).toHaveBeenCalledExactlyOnceWith(recovered.id, root, recovered.stockOmxIntent);
+      expect(stop).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual([]);
     } else {
       expect(attach).not.toHaveBeenCalled();
       expect(recovered).toMatchObject({ lifecycle: 'failed', holder: { stockOmxAttempt: staged!.stockOmxAttempt } });
@@ -240,6 +252,200 @@ test.each(['committed', 'settled-preparation', 'ambiguous'] as const)('stock OMX
     }
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+// overlap both kinds of boot recovery at one real store's write fence
+test.each([[8, 0], [0, 2], [8, 2]])('stock provider archives %i staged and %i holderless preparations together', async (stagedCount, intentCount) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-concurrent-preparation-')));
+  const base = join(root, 'stock-omx-conversations');
+  const attempts = join(root, 'stock-omx-launch-attempts');
+  const holders = join(root, 'holders');
+  try {
+    await Promise.all([base, attempts, holders].map(path => mkdir(path, { mode: 0o700 })));
+    const count = stagedCount + intentCount;
+    const store = await StockOmxConversationStore.create(base, count);
+    // prepare one independently owned, unstarted attempt per record
+    const staged = async (agentId: string): Promise<HolderRef> => {
+      const prepared = await store.prepareNew({ expectedRevision: (await store.snapshot()).revision, agentId });
+      const attempt = await reserveStockOmxLaunchAttempt(attempts, {
+        agentId, holderDirectory: holders, stateRoot: join(prepared.record.rootPath, '.omx', 'state'),
+      });
+      const { record } = await store.claimPrepared({ reservationId: prepared.record.reservationId, claimId: attempt.claimId,
+        expectedGeneration: prepared.record.generation, expectedRevision: prepared.revision, attempt });
+      await revokeStockOmxLaunchAttempt(attempt);
+      return {
+        agentId, socket: join(holders, `${agentId}.sock`), pane: '%fixture', tmuxSocket: '/fixture-tmux', host: true,
+        pid: wrapper.pid, startTime: wrapper.startTime, stockOmxHolder: attempt.endpoint, stockOmxAttempt: attempt,
+        nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64),
+          processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString() },
+        stockOmx: { schema: 'rac-stock-omx-holder/v1', rootId: record.rootId, rootPath: record.rootPath,
+          reservationId: record.reservationId, generation: record.generation },
+      };
+    };
+    const pending: HolderRef[] = [];
+    // keep setup writes sequential so only the recovery phase contends
+    for (let index = 0; index < count; index += 1) pending.push(await staged(`agent-${index}`));
+    let release!: () => void;
+    const allObserved = new Promise<void>(resolve => { release = resolve; });
+    let observations = 0;
+    // make every initial host observation overlap before any settlement may begin
+    const recoverPrepared = vi.fn(async ({ launchAttempt }: Pick<StockOmxConversationRecord, 'launchAttempt'>) => {
+      const observed = await inspectStockOmxLaunchAttempt(launchAttempt!);
+      // release the cohort only when every exact attempt has host evidence
+      if (++observations === count) release();
+      await allObserved;
+      return observed;
+    });
+    const settle = vi.spyOn(store, 'settlePreparedAttempt');
+    const provider = new StockOmxProvider({
+      store, containedLaunches: true, compatibility: { verifyLiveProof: async () => true }, lifecycle: { recoverPrepared },
+    } as unknown as StockOmxProviderDependencies);
+    const intent = { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' } as const;
+    // launch staged and holderless recoveries without awaiting an individual operation
+    const recovered = await Promise.allSettled(pending.map((holder, index) => index < stagedCount
+      ? provider.recover(holder, root) : provider.recoverIntent(holder.agentId, root, intent)));
+    expect(recovered).toEqual([
+      ...Array.from({ length: stagedCount }, () => ({ status: 'fulfilled', value: { state: 'settled-preparation' } })),
+      ...Array.from({ length: intentCount }, () => ({ status: 'fulfilled', value: { state: 'retryable-preparation' } })),
+    ]);
+    expect(recoverPrepared).toHaveBeenCalledTimes(count);
+    expect(settle.mock.calls.map(([input]) => input.expectedRevision)).toEqual(
+      Array.from({ length: count }, (_, index) => count * 2 + index),
+    );
+    const snapshot = await store.snapshot();
+    expect(snapshot.revision).toBe(3 * count);
+    const { records } = snapshot;
+    // assert one archived receipt and one generation advance per exact attempt
+    expect(records).toEqual(pending.map(holder => expect.objectContaining({
+      reservationId: holder.stockOmx?.reservationId, generation: holder.stockOmx!.generation + 1,
+      retiredPreparations: [{ attempt: holder.stockOmxAttempt, basis: 'revoked-before-start' }],
+    })));
+    expect(records.every(record => record.claimedBy === undefined && record.launchAttempt === undefined)).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// renewed recovery authority stays with the original exact preparation
+test.each([
+  'evidence-changed', 'local-write', 'writer-lock', 'revision-changed', 'claim-changed', 'permanent-refusal',
+  'same-error-text', 'retry-exhausted', 'initial-inode-change', 'post-host-inode-change', 'invalid-snapshot',
+  'intent-revision-changed', 'intent-claim-changed',
+] as const)('stock provider fences an exact settlement retry (%s)', async outcome => {
+  const stockOmx = provisional('/private');
+  const attempt = retainedAttempt('/private', 'agent-1', join(stockOmx.rootPath, '.omx', 'state'));
+  const holder: HolderRef = {
+    agentId: attempt.agentId, socket: '/private/data.sock', pane: '%fixture', host: true, stockOmx,
+    stockOmxAttempt: attempt, stockOmxHolder: attempt.endpoint, pid: wrapper.pid, startTime: wrapper.startTime,
+    nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64),
+      processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString() },
+  };
+  const original: StockOmxConversationRecord = {
+    ...stockOmx, schema: 'rac-stock-omx-conversation/v1', rootIdentity: { device: '1', inode: '2', uid: 1000 },
+    phase: 'prepared', operation: 'new', threadId: null, owner: null, forkSource: null, archivedOwners: [],
+    preparedAgentId: attempt.agentId, claimedBy: attempt.claimId, launchAttempt: attempt,
+  };
+  let record = original;
+  const startup: StockOmxLaunchAttemptSnapshot = { gate: 'started', attempt, monitorState: 'absent', namespaceInitState: 'absent' };
+  const refreshed: StockOmxLaunchAttemptSnapshot = { ...startup, monitorState: 'reused' };
+  // return new host observations on subsequent recovery attempts
+  const recoverPrepared = vi.fn(async () => refreshed).mockResolvedValueOnce(startup);
+  const claimChanged = outcome === 'claim-changed' || outcome === 'intent-claim-changed';
+  const conflictReason = outcome === 'evidence-changed' ? 'attempt-evidence' : outcome === 'local-write' ? 'local-write'
+    : outcome === 'writer-lock' ? 'writer-lock' : 'revision';
+  const conflict = new StockOmxConversationWriteConflict(conflictReason);
+  const error = outcome === 'permanent-refusal' ? new Error('stock OMX prepared attempt retirement is unresolved')
+    : outcome === 'same-error-text' ? new Error(conflict.message) : conflict;
+  let writes = 0;
+  let revision = 1;
+  let snapshotReplaced = false;
+  // surface an atomic snapshot inode replacement at each recovery read boundary
+  const snapshot = vi.fn(async () => {
+    // an invalid file with the same diagnostic is not an inode replacement
+    if (outcome === 'invalid-snapshot') throw new Error('stock OMX conversation store file changed');
+    // the second case races the read after host evidence, not a later unrelated write
+    if (!snapshotReplaced && (outcome === 'initial-inode-change' || outcome === 'post-host-inode-change' && recoverPrepared.mock.calls.length > 0)) {
+      snapshotReplaced = true;
+      revision += 1;
+      throw new StockOmxConversationSnapshotChanged();
+    }
+    return { revision, records: [record] };
+  });
+  // persist one successful cas after any configured contention
+  const settlePreparedAttempt = vi.fn(async ({ expectedRevision, expectedGeneration, claimId, observed }: Parameters<StockOmxConversationStore['settlePreparedAttempt']>[0]) => {
+    expect(expectedRevision).toBe(revision);
+    expect(expectedGeneration).toBe(record.generation);
+    expect(claimId).toBe(record.claimedBy);
+    // simulate a concurrent claimant without transferring this holder's authority
+    if (claimChanged) {
+      const replacement = { ...attempt, claimId: 'claim-019b0053-f4c5-4e19-8000-000000000012' };
+      record = { ...original, generation: original.generation + 1, claimedBy: replacement.claimId, launchAttempt: replacement };
+    }
+    revision += 1;
+    // publication wins once after a transient refusal, not after an exhausted budget
+    if (!snapshotReplaced && (++writes === 1 || outcome === 'retry-exhausted')) throw error;
+    const { claimedBy: _claim, launchAttempt: _attempt, ...remaining } = record;
+    record = { ...remaining, generation: remaining.generation + 1, retiredPreparations: [{ attempt: observed.attempt, basis: 'contained-exit' }] };
+    return { revision, record };
+  });
+  const provider = new StockOmxProvider({
+    store: { snapshot, settlePreparedAttempt },
+    containedLaunches: true, compatibility: { verifyLiveProof: async () => true }, lifecycle: { recoverPrepared },
+  } as unknown as StockOmxProviderDependencies);
+  const holderless = outcome.startsWith('intent-');
+  const recovered = holderless
+    ? provider.recoverIntent(attempt.agentId, '/workspace', { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' })
+    : provider.recover(holder, '/workspace');
+
+  // a shifted claim cannot receive another retirement call
+  if (claimChanged) {
+    await expect(recovered).resolves.toBeUndefined();
+    expect(recoverPrepared).toHaveBeenCalledOnce();
+    expect(settlePreparedAttempt).toHaveBeenCalledOnce();
+  // the same diagnostic without inode-replacement evidence remains terminal
+  } else if (outcome === 'invalid-snapshot') {
+    await expect(recovered).rejects.toThrow('stock OMX conversation store file changed');
+    expect(snapshot).toHaveBeenCalledOnce();
+    expect(recoverPrepared).not.toHaveBeenCalled();
+    expect(settlePreparedAttempt).not.toHaveBeenCalled();
+  // generic errors cannot buy retries and the typed conflict budget is finite
+  } else if (outcome === 'permanent-refusal' || outcome === 'same-error-text' || outcome === 'retry-exhausted') {
+    await expect(recovered).rejects.toBe(error);
+    expect(recoverPrepared).toHaveBeenCalledTimes(outcome === 'retry-exhausted' ? 4 : 1);
+  } else {
+    await expect(recovered).resolves.toEqual({ state: holderless ? 'retryable-preparation' : 'settled-preparation' });
+    expect(recoverPrepared).toHaveBeenCalledTimes(outcome === 'initial-inode-change' ? 1 : 2);
+    expect(settlePreparedAttempt).toHaveBeenCalledTimes(snapshotReplaced ? 1 : 2);
+    expect(settlePreparedAttempt).toHaveBeenLastCalledWith(expect.objectContaining({
+      expectedRevision: 2, observed: outcome === 'initial-inode-change' ? startup : refreshed,
+    }));
+    expect({ revision, record }).toMatchObject({ revision: 3, record: {
+      generation: original.generation + 1, retiredPreparations: [{ attempt, basis: 'contained-exit' }],
+    } });
+    expect(record).not.toHaveProperty('claimedBy');
+    expect(record).not.toHaveProperty('launchAttempt');
+  }
+});
+
+// unsafe metadata must not produce the retryable snapshot replacement error
+test.each(['public permissions', 'symlink'] as const)('stock store refuses %s without enabling a snapshot retry', async change => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-unsafe-snapshot-')));
+  try {
+    const store = await StockOmxConversationStore.create(base, 2);
+    const file = join(base, 'stock-omx-conversations.json');
+    // only modify a disposable fixture path
+    if (change === 'public permissions') await chmod(file, 0o644);
+    else {
+      const target = join(base, 'prior.json');
+      await rename(file, target);
+      await symlink(target, file);
+    }
+    const read = store.snapshot();
+    await expect(read).rejects.toThrow('stock OMX conversation store file changed');
+    await expect(read).rejects.not.toBeInstanceOf(StockOmxConversationSnapshotChanged);
+  } finally {
+    await rm(base, { recursive: true, force: true });
   }
 });
 
@@ -557,6 +763,7 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
   const fresh = { schema, operation: 'new' as const };
   const latest = { schema, operation: 'pending-latest' as const };
   const resume = { schema, operation: 'resume' as const, conversation: threadId };
+  const unrelatedResume = { ...resume, conversation: '019b0053-f4c5-7e19-8000-000000000004' };
   try {
     await mkdir(base, { mode: 0o700 });
     const store = await StockOmxConversationStore.create(base, 2);
@@ -564,8 +771,8 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
     const committed = await store.commitPrepared({ reservationId: prepared.record.reservationId,
       expectedGeneration: prepared.record.generation, expectedRevision: prepared.revision, owner });
     const provider = new StockOmxProvider({ store } as unknown as StockOmxProviderDependencies);
-    // an unresolved committed owner is never proof of no effect
-    for (const intent of [fresh, latest]) {
+    // even an unrelated owner remains evidence while its retirement is unproved
+    for (const intent of [fresh, latest, resume, unrelatedResume]) {
       await expect(provider.recoverIntent(agentId, root, intent)).resolves.toBeUndefined();
       await expect(provider.closeIntent(agentId, root, intent)).resolves.toBeUndefined();
     }
@@ -575,9 +782,9 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
         threadId, rootId: committed.record.rootId, recordGeneration: committed.record.generation,
         ownerId: owner.ownerId, wrapper: owner.wrapper, child: owner.child,
         basis: 'verified-process-exit', retiredAt: new Date(0).toISOString() } });
-    // a fresh startup before root allocation can recover without disturbing history
+    // settled history on another conversation cannot block an exact unissued resume
     expect((await store.snapshot()).records).toEqual([retired.record]);
-    for (const intent of [fresh, latest]) {
+    for (const intent of [fresh, latest, unrelatedResume]) {
       await expect(provider.recoverIntent(agentId, root, intent), `${intent.operation} recovery`).resolves.toEqual({ state: 'no-effect' });
       await expect(provider.closeIntent(agentId, root, intent), `${intent.operation} close`).resolves.toEqual({ state: 'no-effect' });
     }
@@ -588,6 +795,9 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
     await expect(provider.recoverIntent(agentId, root, fresh)).resolves.toEqual({ state: 'retryable-preparation' });
     await expect(provider.recoverIntent(agentId, root, latest)).resolves.toBeUndefined();
     await expect(provider.closeIntent(agentId, root, latest)).resolves.toBeUndefined();
+    // a different uncommitted preparation cannot be discarded as retired history
+    await expect(provider.recoverIntent(agentId, root, unrelatedResume)).resolves.toBeUndefined();
+    await expect(provider.closeIntent(agentId, root, unrelatedResume)).resolves.toBeUndefined();
     await expect(provider.closeIntent(agentId, root, fresh)).resolves.toEqual({ state: 'settled-preparation' });
     expect((await store.snapshot()).records.find(record => record.threadId === threadId)).toEqual(retired.record);
   } finally {

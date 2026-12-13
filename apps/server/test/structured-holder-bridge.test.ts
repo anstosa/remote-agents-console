@@ -262,6 +262,19 @@ describe('a bridged structured holder', () => {
     expect(start).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
     expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle, holder, conversationId: 'thread', processGeneration: 2, turnState: 'unknown', turnUncertain: true });
+
+    // a disconnected close requires the exact displayed holder generation
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+    await expect(agents.turns.closeOperator?.('native')).resolves.toBe(false);
+    await expect(agents.turns.closeOperator?.('native', 'stale-key')).resolves.toBe(false);
+    // explicit close retires only the retained holder even when its last turn is uncertain
+    await expect(agents.turns.closeOperator?.('native', key)).resolves.toBe(true);
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(false);
+    expect(stop).toHaveBeenCalledExactlyOnceWith(holder, expect.objectContaining({ id: 'native', holder }));
+    expect(attach).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(await agents.has('native')).toBe(false);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual([]);
   });
 
   // recovery requires the opaque identity projected for this exact disconnected process
@@ -311,6 +324,11 @@ describe('a bridged structured holder', () => {
     expect(start).not.toHaveBeenCalled();
     expect(stop).not.toHaveBeenCalled();
     expect(await agents.agent('native')).toMatchObject({ attention: 'question', question: { id: 'pending-native' }, structured: { lifecycle: 'live' } });
+    // a stale disconnected close cannot stop a holder after reconnect wins
+    await expect(agents.turns.closeOperator?.('native', key)).resolves.toBe(false);
+    await expect(agents.turns.closeOperator?.('native')).resolves.toBe(false);
+    expect(stop).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
     expect((await agents.agent('native'))?.structured?.nativeHolderReconnect).toBeUndefined();
     expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'live', holder, conversationId: 'thread', processGeneration: 2, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' });
   });

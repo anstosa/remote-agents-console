@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { constants as fsConstants } from 'node:fs';
+import { constants as fsConstants, type BigIntStats } from 'node:fs';
 import { lstat, mkdir, open, realpath, readdir, rename, rmdir, unlink } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -122,6 +122,25 @@ export type StockOmxConversationMutation = Readonly<{
   revision: number;
   record: StockOmxConversationRecord;
 }>;
+
+// a private store snapshot can be atomically replaced by another exact writer
+export class StockOmxConversationSnapshotChanged extends Error {
+  // preserve existing diagnostics while identifying only an inode race
+  constructor() { super('stock OMX conversation store file changed'); }
+}
+
+const writeConflictMessages = {
+  'local-write': 'stock OMX conversation write already in progress',
+  'writer-lock': 'stock OMX conversation writer is unresolved',
+  revision: 'stock OMX conversation revision changed',
+  'attempt-evidence': 'stock OMX prepared attempt evidence changed',
+} as const;
+
+// a verified conflict can be retried only with a new snapshot and host evidence
+export class StockOmxConversationWriteConflict extends Error {
+  // keep the diagnostic independent of the retry classification
+  constructor(readonly reason: keyof typeof writeConflictMessages) { super(writeConflictMessages[reason]); }
+}
 
 type MutableSnapshot = {
   schema: typeof storeSchema;
@@ -833,7 +852,7 @@ export class StockOmxConversationStore {
           || !isDeepStrictEqual(retained.terminal, input.observed.terminal)
           || !isDeepStrictEqual(retained.forkRequest, input.observed.forkRequest)
           || !isDeepStrictEqual(retained.forkResult, input.observed.forkResult))) {
-        throw new Error('stock OMX prepared attempt evidence changed');
+        throw new StockOmxConversationWriteConflict('attempt-evidence');
       }
       const reconciledEffect = settledForkEffect(current, attempt, retained, snapshot.records);
       const { claimedBy: _claim, launchAttempt: _attempt, ...remaining } = current;
@@ -1058,23 +1077,31 @@ export class StockOmxConversationStore {
   // read and freeze the exact bounded metadata file
   private async readSnapshot(): Promise<MutableSnapshot> {
     await this.verifyDirectories();
-    const frozen = await lstat(this.storePath(), { bigint: true });
     // only a private regular metadata file is readable
-    if (!frozen.isFile() || frozen.isSymbolicLink() || frozen.uid !== BigInt(this.base.uid)
-        || (frozen.mode & 0o777n) !== 0o600n || frozen.size > BigInt(maxStoreBytes)) {
-      throw new Error('stock OMX conversation store file changed');
-    }
+    const privateSnapshot = (info: BigIntStats): boolean => info.isFile() && !info.isSymbolicLink()
+      && info.uid === BigInt(this.base.uid) && (info.mode & 0o777n) === 0o600n && info.size <= BigInt(maxStoreBytes);
+    const frozen = await lstat(this.storePath(), { bigint: true });
+    // initial permissions and file shape must be exact
+    if (!privateSnapshot(frozen)) throw new Error('stock OMX conversation store file changed');
     const handle = await open(this.storePath(), fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW);
     try {
       const opened = await handle.stat({ bigint: true });
-      // the opened file must be the frozen pathname
-      if (opened.dev !== frozen.dev || opened.ino !== frozen.ino || opened.size !== frozen.size) {
+      // a malformed file or mount transition is never a publication race
+      if (!privateSnapshot(opened) || opened.dev !== frozen.dev) throw new Error('stock OMX conversation store file changed');
+      // retry only a replacement inode, not a device or in-place metadata change
+      if (opened.ino !== frozen.ino) throw new StockOmxConversationSnapshotChanged();
+      // the opened file must still be the frozen pathname
+      if (opened.size !== frozen.size) {
         throw new Error('stock OMX conversation store file changed');
       }
       const bytes = await handle.readFile();
       const final = await lstat(this.storePath(), { bigint: true });
-      // the path must remain the opened inode for the whole read
-      if (final.dev !== opened.dev || final.ino !== opened.ino || final.size !== opened.size
+      // an untrusted pathname replacement is not a transient metadata write
+      if (!privateSnapshot(final) || final.dev !== opened.dev) throw new Error('stock OMX conversation store file changed');
+      // an atomic replacement cannot be mixed with bytes from the earlier inode
+      if (final.ino !== opened.ino) throw new StockOmxConversationSnapshotChanged();
+      // in-place mutation is not a retryable publication race
+      if (final.size !== opened.size
           || final.mtimeNs !== opened.mtimeNs || final.ctimeNs !== opened.ctimeNs) {
         throw new Error('stock OMX conversation store file changed');
       }
@@ -1099,7 +1126,7 @@ export class StockOmxConversationStore {
   ): Promise<StockOmxConversationMutation> {
     requireGeneration(expectedRevision, 'expected revision', true);
     // one instance cannot overlap its own transaction attempts
-    if (this.writing) throw new Error('stock OMX conversation write already in progress');
+    if (this.writing) throw new StockOmxConversationWriteConflict('local-write');
     this.writing = true;
     let lock: WriterLock | undefined;
     try {
@@ -1107,7 +1134,7 @@ export class StockOmxConversationStore {
       await this.verifyWriterLock(lock);
       const snapshot = await this.readSnapshot();
       // exact store revision is the cross-process CAS gate
-      if (snapshot.revision !== expectedRevision) throw new Error('stock OMX conversation revision changed');
+      if (snapshot.revision !== expectedRevision) throw new StockOmxConversationWriteConflict('revision');
       // a crashed writer can leave only unpublished transaction data before its CAS effect
       await this.reconcileUnpublished(snapshot, lock);
       const record = await update(snapshot);
@@ -1139,16 +1166,19 @@ export class StockOmxConversationStore {
       const lock = { handle, device: metadata.dev, inode: metadata.ino };
       await this.verifyWriterLock(lock);
       // flock inherits the exact open description, so its successful exit leaves the parent fd locked
-      await new Promise<void>((resolve, reject) => {
+      const acquired = await new Promise<boolean>((resolve, reject) => {
         const child = spawn('/usr/bin/flock', ['--exclusive', '--nonblock', '--conflict-exit-code', '75', '3'], { stdio: ['ignore', 'ignore', 'ignore', handle.fd] });
         child.once('error', reject);
+        // distinguish only flock's explicit conflict code from other subprocess failures
         child.once('exit', code => {
-          // contention is a retryable refusal, not a stale directory that survives process death
-          if (code === 0) resolve();
+          // acknowledge whether the exact inherited file description locked successfully
+          if (code === 0 || code === 75) resolve(code === 0);
           else reject(new Error('stock OMX conversation writer is unresolved'));
         });
       });
       await this.verifyWriterLock(lock);
+      // a replaced or unsafe lock fails verification before it can qualify for retry
+      if (!acquired) throw new StockOmxConversationWriteConflict('writer-lock');
       return lock;
     } catch (error) {
       await handle.close();

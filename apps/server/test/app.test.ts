@@ -102,6 +102,73 @@ it('reconnects only the exact surviving native holder identity', async () => {
     expect(reconnect).toHaveBeenNthCalledWith(2, 'native', recoveryProcessKey);
   } finally { await nativeApp.close(); }
 });
+// both shutdown routes preserve the exact disconnected identity through prompt settlement
+it.each([['DELETE', ''], ['POST', '/deactivate']] as const)('fences disconnected shutdown through %s', async (method, suffix) => {
+  const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
+  const close = vi.spyOn(PromptService.prototype, 'close').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+  try {
+    vi.spyOn(nativeApp.structuredAgents, 'has').mockResolvedValue(true);
+    vi.spyOn(nativeApp.structuredAgents, 'agent').mockResolvedValue({ id: 'native', structured: { lifecycle: 'failed', nativeHolderReconnect: true } } as never);
+    const headers = await authenticatedHeaders(nativeApp);
+    const url = `/api/agents/native${suffix}`;
+    const invalid = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey: 'invalid' } });
+    expect(invalid.statusCode).toBe(400);
+    expect(close).not.toHaveBeenCalled();
+    const recoveryProcessKey = 'A'.repeat(43);
+    const stale = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey } });
+    expect(stale.statusCode).toBe(409);
+    expect(close).toHaveBeenLastCalledWith('native', undefined, { recoveryProcessKey });
+    const accepted = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey } });
+    expect(accepted.statusCode).toBe(204);
+    expect(close).toHaveBeenCalledTimes(2);
+  } finally { close.mockRestore(); await nativeApp.close(); }
+});
+// the winner owns the holder before either competing operation may contact its process
+it.each([
+  ['DELETE', '', 'reconnect'], ['POST', '/deactivate', 'reconnect'],
+  ['DELETE', '', 'close'], ['POST', '/deactivate', 'close']
+] as const)('preserves the native holder race through %s%s (%s wins)', async (method, suffix, winner) => {
+  const root = await mkdtemp(join(tmpdir(), 'rac-native-close-race-'));
+  const file = join(root, 'agents.json');
+  const holder = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111',
+    nativeProof: { kind: 'codex' as const, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+  await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnState: 'working', turnUncertain: true, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' }]), { mode: 0o600 });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const stop = vi.fn(async () => { await gate; });
+  const structuredAgents = new StructuredAgents({
+    start: async () => undefined, stop, holderRunning: async () => true, stderr: async () => undefined,
+    // reconnect replays the same conversation without replacing the holder
+    attach: async (_holder, _kind, emit) => {
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', activePrompt: true, items: [] });
+      return { holder, connection: { close: vi.fn(), reconcileNative: async () => true } as never };
+    }
+  }, { file });
+  await structuredAgents.reattach();
+  const nativeApp = await buildApp(config, { auth: await testAuthService(), structuredAgents });
+  try {
+    const headers = await authenticatedHeaders(nativeApp);
+    const recoveryProcessKey = (await structuredAgents.agent('native'))!.recoveryProcessKey!;
+    const closeRequest = { method, url: `/api/agents/native${suffix}`, headers, payload: { recoveryProcessKey } };
+    const reconnectRequest = { method: 'POST' as const, url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey } };
+    // a completed reconnect invalidates both the key and disconnected-only admission
+    if (winner === 'reconnect') {
+      expect((await nativeApp.inject(reconnectRequest)).statusCode).toBe(204);
+      expect((await nativeApp.inject(closeRequest)).statusCode).toBe(409);
+      expect(stop).not.toHaveBeenCalled();
+      expect(await structuredAgents.agent('native')).toMatchObject({ attention: 'working', structured: { lifecycle: 'live' } });
+    } else {
+      // hold the exact stop in flight while the losing reconnect reaches the busy fence
+      const closing = nativeApp.inject(closeRequest).then(response => response);
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+      expect((await nativeApp.inject(reconnectRequest)).statusCode).toBe(409);
+      release();
+      expect((await closing).statusCode).toBe(204);
+      expect(await structuredAgents.has('native')).toBe(false);
+    }
+  } finally { release(); await nativeApp.close(); await rm(root, { recursive: true, force: true }); }
+});
 describe('HTTP security boundary',()=>{let app:Awaited<ReturnType<typeof buildApp>>;afterEach(async()=>{await app?.close()});it('serves the browser application and its build version for the canonical host',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const response=await app.inject({method:'GET',url:'/',headers:{host:'agents.example.com'}});expect(response.statusCode).toBe(200);expect(response.headers['content-type']).toContain('text/html');expect(response.headers['cross-origin-opener-policy']).toBe('same-origin-allow-popups');expect(response.body).toContain('<!doctype html>');const version=await app.inject({method:'GET',url:'/api/ui-version',headers:{host:'agents.example.com'}});expect(version.statusCode).toBe(200);expect(version.json().version).toMatch(/^\/assets\/index-[\w-]+\.js$/)}, 15_000);it('requires canonical Host and Origin and creates a secure host cookie',async()=>{const hash=await argon2.hash('synthetic-password',{type:argon2.argon2id});app=await buildApp(config,{auth:new AuthService(hash,Buffer.alloc(32,2).toString('base64url'))});const bad=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'evil.example'}});expect(bad.statusCode).toBe(403);const boot=await app.inject({method:'GET',url:'/api/auth/bootstrap',headers:{host:'agents.example.com'}});const token=boot.json().csrfToken;const denied=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(denied.statusCode).toBe(403);const ok=await app.inject({method:'POST',url:'/api/auth/login',headers:{host:'agents.example.com',origin:'https://agents.example.com','x-csrf-token':token},payload:{password:'synthetic-password'}});expect(ok.statusCode).toBe(200);expect(ok.headers['set-cookie']).toContain('__Host-rac=');expect(ok.headers['set-cookie']).toContain('HttpOnly');expect(ok.headers['set-cookie']).toContain('Secure');expect(ok.headers['content-security-policy']).toContain("default-src 'self'");expect(ok.headers['content-security-policy']).toContain("img-src 'self' data:")}, 15_000)});
 
 describe('server identity API', () => {
