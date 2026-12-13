@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 
 const gpt = { id: 'openai/gpt-5.6', name: 'GPT-5.6', provider: 'openai', inputPrice: 1.25, outputPrice: 10, contextWindow: 400_000, efforts: ['minimal', 'low', 'medium', 'high', 'xhigh'] };
 const opus = { id: 'openrouter/~anthropic/claude-opus-latest', name: 'Claude Opus', provider: 'openrouter', contextWindow: 200_000, efforts: ['off', 'low', 'medium', 'high'] };
@@ -11,23 +11,27 @@ const inventoryAction = { actionId: 'native:literal:stop', actionRevision: 'a'.r
 const commitAction = { actionId: 'native:literal:stop', actionRevision: 'b'.repeat(43) };
 
 type Structured = { model?: { id: string; name?: string; effort?: string }; switchable: boolean; nativeCapabilities?: Record<string, boolean>; pendingModel?: { model: string; effort?: string }; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; pendingReasoningSummary?: string; observedReasoningSummary?: string; goal?: { status: string; objective: string } };
+type TranscriptStatus = { extension: string[]; contextTokens: number; contextPercent: number; cost: number };
 
 // a console whose Worktree holds one live Pi Agent; every switch and new Conversation it is asked for is recorded
-async function mockConsole(page: Page, { attention = 'finished', kind = 'pi', structured = { model: { id: gpt.id, name: gpt.name, effort: 'medium' }, switchable: true }, transcript = [], stopExpiresInMs = 120_000 }: { attention?: 'working' | 'finished'; kind?: 'pi' | 'omx'; structured?: Structured; transcript?: unknown[]; stopExpiresInMs?: number } = {}) {
+async function mockConsole(page: Page, { attention = 'finished', kind = 'pi', structured = { model: { id: gpt.id, name: gpt.name, effort: 'medium' }, switchable: true }, transcript = [], status, flyoutMarkers = false, stopExpiresInMs = 120_000 }: { attention?: 'working' | 'finished'; kind?: 'pi' | 'omx' | 'codex'; structured?: Structured; transcript?: unknown[]; status?: TranscriptStatus; flyoutMarkers?: boolean; stopExpiresInMs?: number } = {}) {
   const posted: Array<{ path: string; body: unknown }> = [];
   let previewedTerminals: readonly (typeof backgroundTerminals)[number][] = [];
+  // serve console fixtures and capture agent mutations
   await page.route('**/api/**', route => {
     const request = route.request();
     const url = new URL(request.url());
     if (request.method() === 'POST' && url.pathname.startsWith('/api/agents/')) posted.push({ path: url.pathname, body: request.postDataJSON() as unknown });
-    if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+    // let the server session control whether the browser shows markers
+    if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', flyoutMarkers } });
     if (url.pathname === '/api/dashboard') {
       const worktree = { id: 'cora', projectId: 'app', label: 'Cora', path: '/worktrees/cora', main: false, detached: false, locked: false, branch: 'cora', available: true, pinned: true, order: 0 };
       const agent = { id: 'agent-1', transport: 'structured', panel: 'transcript', home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: '', branch: 'cora', gitStatus: { files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }, kind, attention, structured: { lifecycle: 'live', revision: 1, ...structured }, queuedPromptCount: 0 };
       return route.fulfill({ json: { generation: 1, agents: [agent], projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }] } });
     }
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
-    if (url.pathname === '/api/agents/agent-1/transcript') return route.fulfill({ json: { items: transcript } });
+    // expose optional usage and extension details beside the model
+    if (url.pathname === '/api/agents/agent-1/transcript') return route.fulfill({ json: { items: transcript, status } });
     // provide negotiated commands and an exact native operator submit
     if (url.pathname === '/api/agents/agent-1/commands') return route.fulfill({ json: { commands: [
       { value: '/approve', unavailable: 'No verified native action.' },
@@ -59,16 +63,108 @@ async function mockConsole(page: Page, { attention = 'finished', kind = 'pi', st
 }
 
 const panelTitle = (page: Page) => page.locator('.log-split > .log-output .panel-header-title');
+// scope moved controls to the right side of the status line
+const statusControls = (page: Page) => page.getByRole('status', { name: 'Status line', exact: true }).locator('.transcript-status-controls');
 
+// measure the painted caret against the actual separator glyph or the pill center
+async function expectTopModelMarker(chip: Locator, anchor: 'dot' | 'pill') {
+  const marker = chip.locator('.flyout-caret');
+  await expect(marker).toBeVisible();
+  await expect(marker).toHaveAttribute('aria-hidden', 'true');
+  const chipBox = (await chip.boundingBox())!;
+  const markerBox = (await marker.boundingBox())!;
+  expect(markerBox.y).toBeGreaterThan(chipBox.y);
+  expect(markerBox.y - chipBox.y).toBeLessThan(chipBox.height / 3);
+  // model-only chips have no effort separator
+  if (anchor === 'pill') {
+    expect(markerBox.x + markerBox.width / 2).toBeCloseTo(chipBox.x + chipBox.width / 2, 0);
+    return markerBox;
+  }
+  // isolate the dot from the spaces around it and the decoration beside it
+  const dot = await chip.locator('.model-chip-separator').evaluate(separator => {
+    const text = document.createTreeWalker(separator, NodeFilter.SHOW_TEXT).nextNode()!;
+    const index = text.textContent!.indexOf('·');
+    const range = document.createRange();
+    range.setStart(text, index);
+    range.setEnd(text, index + 1);
+    const { x, y, width, height } = range.getBoundingClientRect();
+    return { x, y, width, height };
+  });
+  expect(markerBox.x + markerBox.width / 2).toBeCloseTo(dot.x + dot.width / 2, 0);
+  expect(markerBox.y + markerBox.height).toBeLessThan(dot.y + dot.height / 2);
+  return markerBox;
+}
+
+// keep the model marker above the dot before opening and after dismissing the picker
+test('the model flyout marker stays above the effort dot', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await mockConsole(page, { flyoutMarkers: true });
+  await page.goto('/');
+  const chip = statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium', exact: true });
+  const initial = await expectTopModelMarker(chip, 'dot');
+  // capture the unfocused pill only when visual evidence is requested
+  if (process.env.SHOT_DIR) await chip.screenshot({ path: `${process.env.SHOT_DIR}/model-marker-pill.png` });
+  await chip.click();
+  const picker = page.getByRole('dialog', { name: 'Model and Effort' });
+  await expect(picker.getByRole('button', { name: /Claude Opus/u })).toBeVisible();
+  const pickerBox = (await picker.boundingBox())!;
+  const chipBox = (await chip.boundingBox())!;
+  expect(pickerBox.y + pickerBox.height).toBeLessThan(chipBox.y);
+  expect(await expectTopModelMarker(chip, 'dot')).toEqual(initial);
+  await page.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+  expect(await expectTopModelMarker(chip, 'dot')).toEqual(initial);
+});
+
+// fall back to the top center when there is no effort to separate
+test('a model without effort shows its marker at the top center', async ({ page }) => {
+  await mockConsole(page, { flyoutMarkers: true, structured: { model: { id: gpt.id, name: gpt.name }, switchable: true } });
+  await page.goto('/');
+  const chip = statusControls(page).getByRole('button', { name: 'GPT-5.6', exact: true });
+  await expect(chip.locator('.model-chip-separator')).toHaveCount(0);
+  await expectTopModelMarker(chip, 'pill');
+});
+
+// retain the dot and effort when a long model name must truncate
+test('a narrow long-model pill keeps its marker aligned and still switches models', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 600 });
+  const name = 'Provider model with a long routed display name and a version suffix';
+  const posted = await mockConsole(page, { flyoutMarkers: true, structured: { model: { id: gpt.id, name, effort: 'medium' }, switchable: true } });
+  await page.goto('/');
+  const chip = statusControls(page).getByRole('button', { name: `${name} · medium`, exact: true });
+  const nameText = chip.locator('.model-chip-name');
+  await expect(nameText).toHaveCSS('text-overflow', 'ellipsis');
+  // verify the rendered model text really exceeds its allocated width
+  expect(await nameText.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  const effort = chip.locator('.model-chip-effort');
+  await expect(effort).toHaveText('medium');
+  const effortBox = (await effort.boundingBox())!;
+  const chipBox = (await chip.boundingBox())!;
+  expect(effortBox.x + effortBox.width).toBeLessThan(chipBox.x + chipBox.width);
+  await expectTopModelMarker(chip, 'dot');
+  await chip.click();
+  const picker = page.getByRole('dialog', { name: 'Model and Effort' });
+  await picker.getByRole('button', { name: /Claude Opus/u }).click();
+  await expect(picker).toHaveCount(0);
+  expect(posted).toContainEqual({ path: '/api/agents/agent-1/model', body: { model: opus.id } });
+});
+
+// preserve model and effort switching from the new status location
 test('the model chip opens a picker of Allowed models and switches model and Effort', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const posted = await mockConsole(page);
   await page.goto('/');
-  const chip = panelTitle(page).getByRole('button', { name: 'GPT-5.6 · medium' });
+  const chip = statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium' });
   await expect(chip).toBeVisible();
+  await expect(chip.locator('.flyout-caret')).toBeHidden();
+  await expect(panelTitle(page).getByText('GPT-5.6 · medium', { exact: true })).toHaveCount(0);
+  const context = (await page.getByText('Context —', { exact: true }).boundingBox())!;
+  const model = (await chip.boundingBox())!;
+  expect(model.x).toBeGreaterThanOrEqual(context.x + context.width);
 
   await chip.click();
   const picker = page.getByRole('dialog', { name: 'Model and Effort' });
+  await expect(chip.locator('.flyout-caret')).toBeHidden();
   const rows = picker.locator('.model-row');
   await expect(rows).toHaveCount(2);
   await expect(rows.nth(0)).toContainText('GPT-5.6');
@@ -88,11 +184,12 @@ test('the model chip opens a picker of Allowed models and switches model and Eff
   await expect.poll(() => posted.map(post => post.body)).toEqual([{ model: gpt.id, effort: 'high' }, { model: opus.id }]);
 });
 
+// working controls retain their existing refusal to switch
 test('the picker says to cancel the turn while the Agent works, and switches nothing', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const posted = await mockConsole(page, { attention: 'working' });
   await page.goto('/');
-  await panelTitle(page).getByRole('button', { name: 'GPT-5.6 · medium' }).click();
+  await statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium' }).click();
   const picker = page.getByRole('dialog', { name: 'Model and Effort' });
   await expect(picker.getByText('Cancel the turn to switch')).toBeVisible();
   await expect(picker.locator('.model-row').nth(1)).toBeDisabled();
@@ -100,12 +197,74 @@ test('the picker says to cancel the turn while the Agent works, and switches not
   expect(posted).toEqual([]);
 });
 
+// keep the relocated model read-only when switching is unavailable
 test('with no Allowed models the chip only shows the model', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 });
-  await mockConsole(page, { structured: { model: { id: 'openai/gpt-5.6', effort: 'off' }, switchable: false } });
+  await mockConsole(page, { flyoutMarkers: true, structured: { model: { id: 'openai/gpt-5.6', effort: 'off' }, switchable: false } });
   await page.goto('/');
-  await expect(panelTitle(page).locator('.model-chip')).toHaveText('openai/gpt-5.6 · off');
-  await expect(panelTitle(page).getByRole('button', { name: /gpt-5\.6/u })).toHaveCount(0);
+  await expect(statusControls(page).locator('.model-chip')).toHaveText('openai/gpt-5.6 · off');
+  await expect(statusControls(page).locator('.flyout-caret')).toHaveCount(0);
+  await expect(statusControls(page).getByRole('button', { name: /gpt-5\.6/u })).toHaveCount(0);
+});
+
+// compare the effort glyph bounds even when the old plain text is clipped
+async function expectPassiveModelEffortFits(chip: Locator, effort: string) {
+  const geometry = await chip.evaluate((element, suffix) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    let node = walker.nextNode();
+    // locate the suffix whether it is split out or still part of the model text
+    while (node !== null && !node.textContent?.endsWith(suffix)) node = walker.nextNode();
+    // surface missing text separately from clipping
+    if (node === null) throw new Error('The model chip has no effort text');
+    const textLength = node.textContent!.length;
+    const range = document.createRange();
+    range.setStart(node, textLength - suffix.length);
+    range.setEnd(node, textLength);
+    const text = range.getBoundingClientRect();
+    const pill = element.getBoundingClientRect();
+    return { effortLeft: text.left, effortRight: text.right, pillLeft: pill.left, pillRight: pill.right };
+  }, effort);
+  expect(geometry.effortRight).toBeGreaterThan(geometry.effortLeft);
+  expect(geometry.effortLeft).toBeGreaterThan(geometry.pillLeft);
+  expect(geometry.effortRight).toBeLessThan(geometry.pillRight);
+  const name = chip.locator('.model-chip-name');
+  await expect(name).toHaveCSS('text-overflow', 'ellipsis');
+  // trim the model name without shrinking the effort text
+  expect(await name.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  await expect(chip.locator('.model-chip-effort')).toHaveText(effort);
+  await expect(chip.locator('.flyout-caret')).toHaveCount(0);
+  await expect(chip.getByRole('button')).toHaveCount(0);
+}
+
+// expose the complete read-only label while keeping the effort visible
+test('a narrow read-only model pill truncates the name but keeps effort visible', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 600 });
+  const current = { id: 'provider/long-read-only-model', name: 'Provider model with a long read-only display name and a version suffix', effort: 'high' };
+  await mockConsole(page, { flyoutMarkers: true, structured: { model: current, switchable: false } });
+  await page.goto('/');
+  const controls = statusControls(page);
+  const label = `${current.name} · ${current.effort}`;
+  const chip = controls.locator('span.model-chip');
+  await expect(chip).toHaveText(label);
+  await expect(chip).toHaveAttribute('title', current.id);
+  await expect(controls.getByRole('button', { name: label, exact: true })).toHaveCount(0);
+  await expectPassiveModelEffortFits(chip, current.effort);
+});
+
+// preserve pending effort without making a staged setting interactive
+test('a narrow pending model pill truncates the name but keeps effort visible', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 600 });
+  const pendingModel = { model: 'openrouter/routing-provider-with-a-long-name/next-model-with-a-version-suffix', effort: 'xhigh' };
+  await mockConsole(page, { flyoutMarkers: true, kind: 'omx', structured: { model: { id: gpt.id, name: gpt.name, effort: 'medium' }, pendingModel, switchable: true } });
+  await page.goto('/');
+  const controls = statusControls(page);
+  const label = `Next: ${pendingModel.model} · ${pendingModel.effort}`;
+  const chip = controls.locator('span.model-chip').filter({ hasText: /^Next: /u });
+  await expect(chip).toHaveText(label);
+  await expect(chip).toHaveAttribute('title', 'Applies to the next native turn');
+  await expect(controls.getByRole('button', { name: label, exact: true })).toHaveCount(0);
+  await expectPassiveModelEffortFits(chip, pendingModel.effort);
+  await expect(controls.getByRole('button', { name: 'GPT-5.6 · medium', exact: true }).locator('.flyout-caret')).toBeVisible();
 });
 
 test('a Pi Agent starts a new Conversation from the Conversations menu, and its transcript marks a model switch', async ({ page }) => {
@@ -130,8 +289,9 @@ test('native pending model and paused goal are truthful and unsupported commands
     nativeCapabilities: { threadGoalSet: true, modelList: true, turnStartModel: true }
   } });
   await page.goto('/');
-  await expect(panelTitle(page).getByRole('button', { name: 'GPT-5.6 · medium' })).toBeVisible();
-  await expect(panelTitle(page).getByText('Next: ' + opus.id + ' · high')).toBeVisible();
+  await expect(statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium' })).toBeVisible();
+  await expect(statusControls(page).getByText('Next: ' + opus.id + ' · high')).toBeVisible();
+  await expect(panelTitle(page).getByText(/^Next: /u)).toHaveCount(0);
   await expect(panelTitle(page).getByText('Goal · paused')).toBeVisible();
   await expect(page.getByRole('group', { name: 'Suggested replies' }).getByRole('button', { name: '/goal resume', exact: true })).toBeVisible();
   const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
@@ -141,6 +301,7 @@ test('native pending model and paused goal are truthful and unsupported commands
   await expect(command).toContainText('No verified native action.');
 });
 
+// show current and staged collaboration modes together in the footer
 test('native collaboration chips distinguish settled current mode from the staged next mode', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, { kind: 'omx', structured: {
@@ -149,11 +310,13 @@ test('native collaboration chips distinguish settled current mode from the stage
     pendingCollaborationMode: 'Plan'
   } });
   await page.goto('/');
-  const title = panelTitle(page);
-  await expect(title.getByText('Mode · default', { exact: true })).toHaveAttribute('title', 'Mode on the last settled native turn');
-  await expect(title.getByText('Next mode · Plan', { exact: true })).toBeVisible();
+  const controls = statusControls(page);
+  await expect(controls.getByText('Mode · default', { exact: true })).toHaveAttribute('title', 'Mode on the last settled native turn');
+  await expect(controls.getByText('Next mode · Plan', { exact: true })).toBeVisible();
+  await expect(panelTitle(page).getByText(/^(?:Next mode|Mode) ·/u)).toHaveCount(0);
 });
 
+// retain the observed provenance after moving the badge
 test('native settings-event collaboration mode stays observed beside the staged next mode', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, { kind: 'omx', structured: {
@@ -162,12 +325,13 @@ test('native settings-event collaboration mode stays observed beside the staged 
     pendingCollaborationMode: 'Default'
   } });
   await page.goto('/');
-  const title = panelTitle(page);
-  await expect(title.getByText('Observed mode · plan', { exact: true })).toHaveAttribute('title', 'Observed from a native settings event; this does not prove a settled or resumed turn mode');
-  await expect(title.getByText('Mode · plan', { exact: true })).toHaveCount(0);
-  await expect(title.getByText('Next mode · Default', { exact: true })).toBeVisible();
+  const controls = statusControls(page);
+  await expect(controls.getByText('Observed mode · plan', { exact: true })).toHaveAttribute('title', 'Observed from a native settings event; this does not prove a settled or resumed turn mode');
+  await expect(controls.getByText('Mode · plan', { exact: true })).toHaveCount(0);
+  await expect(controls.getByText('Next mode · Default', { exact: true })).toBeVisible();
 });
 
+// suppress unavailable targets at their new presentation boundary
 test('an unavailable native collaboration target is never presented as the current mode', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, { kind: 'omx', structured: {
@@ -175,7 +339,8 @@ test('an unavailable native collaboration target is never presented as the curre
     collaborationMode: { conversationId: 'thread-1', turnId: 'missing-turn', status: 'target-unavailable', mode: 'plan' }
   } });
   await page.goto('/');
-  await expect(panelTitle(page).getByText(/^Mode ·/u)).toHaveCount(0);
+  await expect(statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium' })).toBeVisible();
+  await expect(statusControls(page).getByText(/^Mode ·/u)).toHaveCount(0);
 });
 
 // selected and resumed stock settings are effective for subsequent turns, not an invented settled turn
@@ -188,10 +353,95 @@ test('native effective Plan and reasoning-summary badges report exact settings e
   } });
   await page.goto('/');
   const title = panelTitle(page);
-  await expect(title.getByText('Effective mode · plan', { exact: true })).toHaveAttribute('title', 'Effective subsequent-turn mode reported by native resume');
+  await expect(statusControls(page).getByText('Effective mode · plan', { exact: true })).toHaveAttribute('title', 'Effective subsequent-turn mode reported by native resume');
   await expect(title.getByText('Observed summary · concise', { exact: true })).toBeVisible();
   await expect(title.getByText('Next summary · none', { exact: true })).toBeVisible();
-  await expect(title.getByText('Mode · plan', { exact: true })).toHaveCount(0);
+  await expect(statusControls(page).getByText('Mode · plan', { exact: true })).toHaveCount(0);
+});
+
+// exercise current and next settings together in a narrow panel
+test('the narrow status line keeps model and mode visible when Context is hidden', async ({ page }) => {
+  const viewport = { width: 320, height: 600 };
+  await page.setViewportSize(viewport);
+  const posted = await mockConsole(page, { kind: 'omx',
+    structured: {
+      model: { id: gpt.id, name: gpt.name, effort: 'medium' }, switchable: true,
+      pendingModel: { model: opus.id, effort: 'high' },
+      collaborationMode: { conversationId: 'thread-1', turnId: 'turn-1', status: 'available', source: 'active-turn', mode: 'default' },
+      pendingCollaborationMode: 'Plan'
+    },
+    // crowd the status line without making the transcript unviewable
+    status: { contextTokens: 42, contextPercent: 80, cost: 0.125, extension: ['x'.repeat(2000), ...'abcdefgh'.split('')] }
+  });
+  await page.goto('/');
+  const status = page.getByRole('status', { name: 'Status line', exact: true });
+  const controls = statusControls(page);
+  const chip = controls.getByRole('button', { name: 'GPT-5.6 · medium' });
+  const context = status.getByText('Context 42 · 80%', { exact: true });
+  const meter = status.getByRole('progressbar', { name: 'Context usage' });
+  await expect(context).toBeVisible();
+  await expect(meter).toBeVisible();
+  await expect(status.getByText('$0.125', { exact: true })).toBeVisible();
+  const extensions = status.locator('.transcript-extensions');
+  await expect(extensions).toHaveCSS('white-space', 'nowrap');
+  // confirm long status text is actually clipped within a single line
+  expect(await extensions.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+  await expect(page.getByRole('log', { name: 'Transcript', exact: true })).toBeVisible();
+  await expect(controls.locator('.model-chip')).toHaveText(['Active mode · default', 'Next mode · Plan', 'GPT-5.6 · medium', 'Next: ' + opus.id + ' · high']);
+  const statusBox = (await status.boundingBox())!;
+  // keep the usage track immediately below only the context text on narrow layouts
+  const contextBox = (await context.boundingBox())!;
+  const meterBox = (await meter.boundingBox())!;
+  expect(meterBox.x).toBeCloseTo(contextBox.x, 0);
+  expect(meterBox.width).toBeCloseTo(contextBox.width, 0);
+  expect(meterBox.width).toBeLessThan(statusBox.width);
+  expect(meterBox.height).toBe(1);
+  const gap = meterBox.y - (contextBox.y + contextBox.height);
+  expect(gap).toBeGreaterThanOrEqual(0);
+  expect(gap).toBeLessThanOrEqual(4);
+  expect(meterBox.y + meterBox.height).toBeLessThan(statusBox.y + statusBox.height);
+  expect((await extensions.boundingBox())!.width).toBeLessThan(statusBox.width);
+  // prove the chip boxes stay inside the status row when they wrap
+  for (const badge of await controls.locator('.model-chip').all()) {
+    const box = (await badge.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(statusBox.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(statusBox.x + statusBox.width + 1);
+    expect(box.y + box.height).toBeLessThanOrEqual(statusBox.y + statusBox.height + 1);
+  }
+  // capture the narrow toolbar only when visual evidence is requested
+  if (process.env.SHOT_DIR) await status.screenshot({ path: `${process.env.SHOT_DIR}/agent-context-narrow.png` });
+  await chip.click();
+  const picker = page.getByRole('dialog', { name: 'Model and Effort' });
+  await expect(picker.getByRole('button', { name: /Claude Opus/u })).toBeVisible();
+  const pickerBox = (await picker.boundingBox())!;
+  const chipBox = (await chip.boundingBox())!;
+  expect(pickerBox.x).toBeGreaterThanOrEqual(0);
+  expect(pickerBox.x + pickerBox.width).toBeLessThanOrEqual(viewport.width);
+  expect(pickerBox.y).toBeGreaterThanOrEqual(0);
+  expect(pickerBox.y + pickerBox.height).toBeLessThanOrEqual(chipBox.y);
+  await page.keyboard.press('Escape');
+  await expect(picker).toHaveCount(0);
+
+  const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  await prompt.fill('/statusline');
+  // dismiss the suggestions before submitting the exact mobile draft
+  await prompt.press('Escape');
+  await page.getByRole('group', { name: 'Prompt submission controls' }).getByRole('button', { name: 'Queue', exact: true }).click();
+  const settings = page.getByRole('region', { name: 'Status line settings' });
+  await expect(settings).toBeVisible();
+  await settings.getByRole('checkbox', { name: 'Context usage', exact: true }).uncheck();
+  await settings.getByRole('checkbox', { name: 'Cost', exact: true }).uncheck();
+  await settings.getByRole('checkbox', { name: 'Extension status', exact: true }).uncheck();
+  await settings.getByRole('button', { name: 'Done', exact: true }).click();
+  await expect(context).toHaveCount(0);
+  await expect(meter).toHaveCount(0);
+  await expect(extensions).toHaveCount(0);
+  await expect(status.getByText('$0.125', { exact: true })).toHaveCount(0);
+  await expect(controls.getByText('Active mode · default', { exact: true })).toBeVisible();
+  await chip.click();
+  await expect(picker.getByRole('button', { name: /Claude Opus/u })).toBeVisible();
+  // allow focus acknowledgments but never send the browser command to the agent
+  expect(posted).not.toContainEqual(expect.objectContaining({ path: '/api/agents/agent-1/prompt' }));
 });
 
 test('exact native operator rows carry their loaded action token while typed skills stay prompts', async ({ page }) => {

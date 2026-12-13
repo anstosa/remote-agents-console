@@ -29,14 +29,17 @@ async function mockConsole(page: Page, lifecycle: 'live' | 'exited' = 'live') {
   return posted;
 }
 
+// show the conductor model in the footer without making it switchable
 test('the Conductor\'s tab comes first, and its Panel offers Restart and Compact but no Clear, Turn off or model switch', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const posted = await mockConsole(page);
   await page.goto('/');
   await expect(page.getByRole('tab').first()).toContainText('Conductor');
   const header = page.locator('.log-split > .log-output .panel-header');
-  await expect(header.locator('.model-chip')).toHaveText('GPT-5.6 · medium');
-  await expect(header.getByRole('button', { name: /GPT-5\.6/u })).toHaveCount(0);
+  const status = page.getByRole('status', { name: 'Status line', exact: true });
+  await expect(status.locator('.model-chip')).toHaveText('GPT-5.6 · medium');
+  await expect(status.getByRole('button', { name: /GPT-5\.6/u })).toHaveCount(0);
+  await expect(header.getByText('GPT-5.6 · medium', { exact: true })).toHaveCount(0);
 
   await header.getByRole('button', { name: 'Agent power options' }).click();
   const menu = page.getByRole('menu', { name: 'Agent power options' });

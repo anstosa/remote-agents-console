@@ -74,7 +74,7 @@ for (const kind of ['pi', 'codex', 'omx'] as const) {
       const status = page.getByRole('status', { name: 'Status line', exact: true });
       await expect(status).toBeVisible();
       // wait for settled fixture delivery before checking that its done row is hidden
-      await expect(status).toHaveText(settled ? 'Transcript loadedctx —' : 'ctx —');
+      await expect(status).toHaveText(settled ? 'Transcript loadedContext —' : 'Context —');
       await expect(log(page).locator('.transcript-group')).toHaveCount(0);
       await expect(log(page)).not.toContainText('done');
       const artwork = page.locator('.structured-transcript > .codex-empty-background');
@@ -207,7 +207,73 @@ test('paginated completion summary is retained', async ({ page }) => {
 test('new conversation preserves measured zero context', async ({ page }) => {
   await mockPi(page, { items: [], status: { extension: [], contextTokens: 0, contextPercent: 0 } });
   await page.goto('/');
-  await expect(page.getByRole('status', { name: 'Status line', exact: true })).toHaveText('ctx 0 · 0%');
+  const status = page.getByRole('status', { name: 'Status line', exact: true });
+  await expect(status).toHaveText('Context 0 · 0%');
+  const meter = status.getByRole('progressbar', { name: 'Context usage' });
+  await expect(meter).toHaveAttribute('aria-valuenow', '0');
+  await expect(meter.locator(':scope > span')).toHaveCSS('width', '0px');
+});
+
+// missing window data must not look like measured zero usage
+test('known token count without a context percentage has no usage hairline', async ({ page }) => {
+  await mockPi(page, { items: [], status: { extension: [], contextTokens: 42 } });
+  await page.goto('/');
+  const status = page.getByRole('status', { name: 'Status line', exact: true });
+  await expect(status).toHaveText('Context 42');
+  await expect(status.getByRole('progressbar')).toHaveCount(0);
+});
+
+// exercise the clamp and every threshold plus orange in the light theme
+for (const { percent, reported = percent, color, light } of [
+  { percent: 0, reported: -10, color: 'rgb(166, 227, 161)' },
+  { percent: 49, color: 'rgb(166, 227, 161)' },
+  { percent: 50, color: 'rgb(249, 226, 175)' },
+  { percent: 75, color: 'rgb(250, 179, 135)' },
+  { percent: 80, color: 'rgb(250, 179, 135)' },
+  { percent: 90, color: 'rgb(243, 139, 168)' },
+  { percent: 100, reported: 110, color: 'rgb(243, 139, 168)' },
+  { percent: 80, color: 'rgb(254, 100, 11)', light: true }
+]) {
+  // check rendered fill geometry and color rather than only the inline style
+  test(`context hairline fills from the left at ${percent}% in ${light ? 'light' : 'dark'} theme`, async ({ page }) => {
+    // render against the actual alternate theme palette
+    if (light) await page.addInitScript(() => { /* apply the persisted browser theme */ localStorage.setItem('rac.color-theme', 'latte'); });
+    await mockPi(page, { items: [], status: { extension: [], contextTokens: 42, contextPercent: reported, cost: 0 } });
+    await page.goto('/');
+    const status = page.getByRole('status', { name: 'Status line', exact: true });
+    await expect(status).toHaveText(`Context 42 · ${percent}%`);
+    const meter = status.getByRole('progressbar', { name: 'Context usage' });
+    await expect(meter).toHaveAttribute('aria-valuenow', String(percent));
+    const fill = meter.locator(':scope > span');
+    await expect(fill).toHaveCSS('background-color', color);
+    await expect(fill).toHaveCSS('background-image', 'none');
+    // keep the meter under the context text rather than the toolbar edge
+    const toolbarBox = (await status.boundingBox())!;
+    const labelBox = (await status.getByText(`Context 42 · ${percent}%`, { exact: true }).boundingBox())!;
+    const meterBox = (await meter.boundingBox())!;
+    expect(meterBox.x).toBeCloseTo(labelBox.x, 0);
+    expect(meterBox.width).toBeCloseTo(labelBox.width, 0);
+    expect(meterBox.width).toBeLessThan(toolbarBox.width);
+    expect(meterBox.height).toBe(1);
+    const gap = meterBox.y - (labelBox.y + labelBox.height);
+    expect(gap).toBeGreaterThanOrEqual(0);
+    expect(gap).toBeLessThanOrEqual(4);
+    expect(meterBox.y + meterBox.height).toBeLessThan(toolbarBox.y + toolbarBox.height);
+    // compare browser pixel bounds with tolerance for fractional widths
+    expect(await meter.evaluate((track, used) => {
+      const trackBox = track.getBoundingClientRect();
+      const fillBox = track.firstElementChild!.getBoundingClientRect();
+      return Math.abs(fillBox.x - trackBox.x) < 1 && Math.abs(fillBox.width - trackBox.width * used / 100) < 1;
+    }, percent)).toBe(true);
+  });
+}
+
+// suppress zero in the status line without altering settled turn accounting
+test('zero adjacent cost does not hide zero per-turn cost', async ({ page }) => {
+  await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Check cost' }, { id: 'e1', kind: 'settled', outcome: 'done', cost: 0, toolCalls: 0 }], status: { extension: [], contextTokens: 42, cost: 0 } });
+  await page.goto('/');
+  await expect(log(page).locator('.transcript-group-end')).toHaveText('done · 0 tool calls · $0.000');
+  await expect(page.getByRole('status', { name: 'Status line', exact: true })).not.toContainText('$0.000');
 });
 
 // the always-visible default must still honor an explicit context preference
@@ -725,6 +791,7 @@ test('thinking stays hidden but for a live line, and ⋮ → Show thinking revea
   await expect(log(page).locator('.transcript-thinking')).toHaveText(['∴The badge renders unconditionally.', '∴thinking…']);
 });
 
+// preserve positive cost alongside context and the separate settled turn cost
 test('a status line above the composer shows the extension status, context and cost; a notify is an inline line', async ({ page }) => {
   await mockPi(page, { items: [
     { id: 'm1', kind: 'message', role: 'user', text: 'Run the tests' },
@@ -735,12 +802,14 @@ test('a status line above the composer shows the extension status, context and c
   await expect(log(page).locator('.transcript-notice')).toHaveText('※Tests passed');
   const panel = page.locator('.log-split > .log-output');
   const status = panel.getByRole('status', { name: 'Status line' });
-  await expect(status).toHaveText('sandbox: onctx 62.8K · 31%$0.081');
+  await expect(status).toHaveText('sandbox: onContext 62.8K · 31%$0.081');
+  await expect(log(page).locator('.transcript-group-end')).toHaveText('done · 0 tool calls · $0.020');
   const statusBox = (await status.boundingBox())!;
   const promptBox = (await panel.getByRole('region', { name: 'Prompt composer' }).boundingBox())!;
   expect(statusBox.y + statusBox.height).toBeLessThanOrEqual(promptBox.y + 1);
 });
 
+// keep background task access alongside the renamed context field
 test('background tasks show as work after the Turn ends, counted by kind in the status line, which lists them', async ({ page }) => {
   await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Start them' }, { id: 'e1', kind: 'settled', outcome: 'done', toolCalls: 2 }], status: { extension: [], contextPercent: 12 } }, { background: [
     { id: 'a1', kind: 'agent', description: 'Count to three', agentType: 'general-purpose' },
@@ -752,7 +821,7 @@ test('background tasks show as work after the Turn ends, counted by kind in the 
   const panel = page.locator('.log-split > .log-output');
   await expect(panel.locator('.agent-state-pill')).toHaveText('Background');
   const status = panel.getByRole('status', { name: 'Status line' });
-  await expect(status).toHaveText('bg 1 agent · 2 shellsctx 12%');
+  await expect(status).toHaveText('bg 1 agent · 2 shellsContext 12%');
   // the Turn's group is not live: the Agent itself waits for a prompt
   await expect(log(page).locator('.transcript-group.live')).toHaveCount(0);
   await status.getByRole('button', { name: 'bg 1 agent · 2 shells' }).click();
@@ -1427,14 +1496,14 @@ test('native statusline preferences hide only selected display fields and persis
   await settings.getByRole('checkbox', { name: 'Cost', exact: true }).uncheck();
   const status = page.getByRole('status', { name: 'Status line', exact: true });
   await expect(status).not.toContainText('$1.25');
-  await expect(status).toContainText('ctx 42');
+  await expect(status).toContainText('Context 42');
   await expect(status.getByRole('button')).toBeVisible();
   await settings.getByRole('button', { name: 'Done' }).click();
   await expect(settings).toHaveCount(0);
   await page.reload();
   const reloadedStatus = page.getByRole('status', { name: 'Status line', exact: true });
   await expect(reloadedStatus).not.toContainText('$1.25');
-  await expect(reloadedStatus).toContainText('ctx 42');
+  await expect(reloadedStatus).toContainText('Context 42');
   await expect(reloadedStatus.getByRole('button')).toBeVisible();
 });
 
