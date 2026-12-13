@@ -15,8 +15,17 @@ const details = ({ inputPrice, outputPrice, contextWindow }: ModelRow): string =
 };
 const failure = async (response: Response): Promise<string> => ((await response.json().catch(() => undefined)) as { error?: string } | undefined)?.error ?? 'The model could not be switched.';
 
+// keep effort visible while any model name truncates
+function ModelLabel({ name, effort, marker = false }: { name: string; effort?: string; marker?: boolean }) {
+  return <>
+    <span className="model-chip-name">{name}</span>
+    {/* only a switchable current model advertises a flyout */}
+    {effort === undefined ? marker && <span className="flyout-caret" aria-hidden="true" /> : <><span className="model-chip-separator">{' · '}{marker && <span className="flyout-caret" aria-hidden="true" />}</span><span className="model-chip-effort">{effort}</span></>}
+  </>;
+}
+
 /**
- * The model chip in a structured Agent's header: the model and Effort it runs on. With Allowed
+ * The model chip in a structured Agent's status bar: the model and Effort it runs on. With Allowed
  * models configured it opens a picker of them, in the operator's order, with the Efforts the
  * current model supports beside it. A switch applies from the next prompt; while the Agent works
  * the picker only says to cancel the turn first.
@@ -27,9 +36,11 @@ export function ModelChip({ agentId, model, pendingModel, switchable, working, r
   const [pending, setPending] = useState(false);
   const { anchorRef, flyoutRef, style } = useViewportFlyout<HTMLDivElement>(open);
   const label = `${model.name ?? model.id}${model.effort === undefined ? '' : ` · ${model.effort}`}`;
+  const contents = <ModelLabel name={model.name ?? model.id} effort={model.effort} marker={switchable} />;
   // distinguish next-turn selection from the observed current model
-  const next = pendingModel === undefined ? undefined : `Next: ${pendingModel.model}${pendingModel.effort === undefined ? '' : ` · ${pendingModel.effort}`}`;
-  if (!switchable) return <span className="model-chip" title={model.id}>{label}</span>;
+  const next = pendingModel === undefined ? undefined : <ModelLabel name={`Next: ${pendingModel.model}`} effort={pendingModel.effort} />;
+  // retain the passive label without exposing model selection
+  if (!switchable) return <span className="model-chip" title={model.id}>{contents}</span>;
   const base = `/api/agents/${encodeURIComponent(agentId)}`;
   const toggle = async () => {
     if (open) return setOpen(false);
@@ -52,7 +63,10 @@ export function ModelChip({ agentId, model, pendingModel, switchable, working, r
   const current = models?.find(row => row.id === model.id);
   const disabled = working || pending;
   return <div className="model-chip-control" ref={anchorRef}>
-    <button type="button" className={`model-chip${open ? ' active' : ''}`} aria-haspopup="dialog" aria-expanded={open} title={working ? 'Cancel the turn to switch' : 'Model and Effort'} onClick={() => void toggle()}>{label}<span className="flyout-caret" aria-hidden="true" /></button>
+    {/* anchor the upward marker to the model and effort separator */}
+    <button type="button" className={`model-chip${open ? ' active' : ''}`} aria-label={label} aria-haspopup="dialog" aria-expanded={open} title={working ? 'Cancel the turn to switch' : 'Model and Effort'} onClick={() => void toggle()}>
+      {contents}
+    </button>
     {next !== undefined && <span className="model-chip" title="Applies to the next native turn">{next}</span>}
     {open && <FlyoutPortal onDismiss={() => setOpen(false)}><div ref={flyoutRef} className="model-picker" style={style} role="dialog" aria-label="Model and Effort">
       <p className="model-picker-heading">Model · Allowed models</p>
