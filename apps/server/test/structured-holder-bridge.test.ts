@@ -6,6 +6,7 @@ import { StructuredAgents, holderProcesses, type HolderRef, type HolderWindows, 
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { launchTmuxAgent } from '../src/transports/tmux.js';
 import type { StructuredEvent } from '../src/transports/structured.js';
+import * as privateFiles from '../src/settings/files.js';
 
 const hostTmuxDirectory = process.env.RAC_HOST_TMUX_DIR;
 const roots: string[] = [];
@@ -312,6 +313,72 @@ describe('a bridged structured holder', () => {
     expect(await agents.agent('native')).toMatchObject({ attention: 'question', question: { id: 'pending-native' }, structured: { lifecycle: 'live' } });
     expect((await agents.agent('native'))?.structured?.nativeHolderReconnect).toBeUndefined();
     expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'live', holder, conversationId: 'thread', processGeneration: 2, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' });
+  });
+
+  // polling must not mistake a provisional controller for recovered connectivity
+  it.each(['success', 'persistence failure', 'channel loss', 'holder exit'] as const)('retains disconnect during durable reconnect: %s', async outcome => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-durable-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'codex', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'codex', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2 }]), { mode: 0o600 });
+    let emit: (event: StructuredEvent) => void = () => {};
+    let holderRunning = true;
+    const agents = new StructuredAgents({
+      start: async () => undefined, stop: async () => {}, stderr: async () => undefined, holderRunning: async () => holderRunning,
+      // supply the exact thread and its empty replay without additional frontier writes
+      attach: async (_holder, _kind, events) => {
+        emit = events;
+        emit({ type: 'conversation', id: 'thread' });
+        emit({ type: 'history', conversationId: 'thread', items: [] });
+        return { holder, connection: { close: vi.fn(), reconcileNative: async () => true } as never };
+      }
+    }, { file });
+    await agents.reattach();
+
+    let releaseAdoption!: () => void;
+    let releaseFrontier!: () => void;
+    const adoption = new Promise<void>(resolve => { releaseAdoption = resolve; });
+    const frontier = new Promise<void>(resolve => { releaseFrontier = resolve; });
+    const write = privateFiles.writePrivate;
+    // independently hold initial adoption and final replay persistence
+    const persist = vi.spyOn(privateFiles, 'writePrivate')
+      .mockImplementationOnce(async (...args) => { await adoption; await write(...args); })
+      .mockImplementationOnce(write)
+      .mockImplementationOnce(async (...args) => {
+        await frontier;
+        // let classification record the failure using the normal next write
+        if (outcome === 'persistence failure') throw new Error('fixture replay persistence failure');
+        await write(...args);
+      });
+
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+    const reconnect = agents.reconnectHolder('native', key);
+    try {
+      await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(1));
+      expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+      releaseAdoption();
+      await vi.waitFor(() => expect(persist).toHaveBeenCalledTimes(3));
+      expect(await agents.agent('native')).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+      // a transport loss during the final write must win over the older success path
+      if (outcome === 'channel loss' || outcome === 'holder exit') {
+        holderRunning = outcome !== 'holder exit';
+        emit({ type: 'exited' });
+      }
+      releaseFrontier();
+      await expect(reconnect).resolves.toBe(outcome === 'success');
+      await agents.saved();
+      const agent = await agents.agent('native');
+      expect(agent?.structured?.lifecycle).toBe(outcome === 'success' ? 'live' : outcome === 'holder exit' ? 'exited' : 'failed');
+      expect(agent?.structured?.nativeHolderReconnect).toBe(outcome === 'success' || outcome === 'holder exit' ? undefined : true);
+    } finally {
+      // release both barriers even when an assertion fails
+      releaseAdoption();
+      releaseFrontier();
+      await reconnect;
+      await agents.saved();
+      persist.mockRestore();
+    }
   });
 
   // stalled transport recovery releases admission without replacing or answering the holder

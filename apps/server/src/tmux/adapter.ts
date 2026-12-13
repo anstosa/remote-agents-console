@@ -21,7 +21,7 @@ const paneRetryBaseMs = 5_000;
 const paneRetryMaxMs = 30_000;
 const previewRetryMs = 1_000;
 
-type PaneHealthEntry = { fingerprint: string; status: 'healthy'|'unavailable'; failures: number; retryAt: number; since?: number; lastHealthyAt?: number; retry?: Promise<PaneListingSnapshot> };
+type PaneHealthEntry = { fingerprint: string; status: 'healthy'|'unavailable'; failures: number; retryAt: number; since?: number; lastHealthyAt?: number; observedAt?: number; retry?: Promise<PaneListingSnapshot> };
 
 // sanitize terminal controls without rewriting semantic SGR state
 function safeTerminalText(value: string): string {
@@ -169,8 +169,8 @@ export class TmuxAdapter {
     for (const [path, entry] of this.paneHealth) {
       // healthy entries always carry their latest successful observation
       if (entry.status === 'healthy' && entry.lastHealthyAt !== undefined) health.set(path, { fingerprint: entry.fingerprint, status: 'healthy', lastHealthyAt: entry.lastHealthyAt });
-      // unavailable entries retain the first failure and last successful observation
-      else if (entry.status === 'unavailable' && entry.since !== undefined) health.set(path, { fingerprint: entry.fingerprint, status: 'unavailable', since: entry.since, ...(entry.lastHealthyAt === undefined ? {} : { lastHealthyAt: entry.lastHealthyAt }) });
+      // retain actual failed-probe time without refreshing it during backoff reads
+      else if (entry.status === 'unavailable' && entry.since !== undefined) health.set(path, { fingerprint: entry.fingerprint, status: 'unavailable', since: entry.since, ...(entry.lastHealthyAt === undefined ? {} : { lastHealthyAt: entry.lastHealthyAt }), ...(entry.observedAt === undefined ? {} : { observedAt: entry.observedAt }) });
     }
     return health;
   }
@@ -230,6 +230,7 @@ export class TmuxAdapter {
     const health: PaneHealthEntry = {
       fingerprint: socket.fingerprint,
       status: 'unavailable',
+      observedAt: performance.now(),
       failures,
       retryAt: now + retryMs,
       since: same && previous.since !== undefined ? previous.since : now,

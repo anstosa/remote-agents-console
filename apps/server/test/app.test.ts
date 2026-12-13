@@ -7,6 +7,7 @@ import { worktreePlace } from '../src/places/places.js';
 import { AuthService } from '../src/auth/service.js';
 import { ControlService } from '../src/auth/control.js';
 import { AgentNotificationCoordinator } from '../src/notifications.js';
+import { AgentConnectionNotifications } from '../src/agent-connection-notifications.js';
 import { stated } from './helpers/agent.js';
 import { testProject, testWorktree } from './helpers/config.js';
 import type { ValidatedConfig } from '../src/config/schema.js';
@@ -383,6 +384,7 @@ describe('server administration API', () => {
     const agent = stated({ id: 'socket:%1', title: 'Working', home: '/tmp', transport: 'tmux', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' } });
     const notificationCoordinator = new AgentNotificationCoordinator(() => {});
     const notify = vi.spyOn(notificationCoordinator, 'observe');
+    const connections = vi.spyOn(AgentConnectionNotifications.prototype, 'observe');
     const observe = vi.spyOn(PromptService.prototype, 'observe').mockResolvedValue();
     const retire = vi.spyOn(PromptService.prototype, 'retireDeparted').mockResolvedValue();
     let app: Awaited<ReturnType<typeof buildApp>> | undefined;
@@ -401,10 +403,12 @@ describe('server administration API', () => {
       expect(observe).not.toHaveBeenCalled();
       expect(retire).not.toHaveBeenCalled();
       expect(notify).not.toHaveBeenCalled();
+      expect(connections).toHaveBeenCalledWith([{ agent: { ...agent, stale: true }, context: { projectName: 'tmp', worktreeName: 'tmp', multipleWorktrees: false } }], expect.any(Number));
     } finally {
       await app?.close();
       observe.mockRestore();
       retire.mockRestore();
+      connections.mockRestore();
     }
   }, 15_000);
 

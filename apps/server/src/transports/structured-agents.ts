@@ -902,7 +902,10 @@ export class StructuredAgents {
       // durable adoption is not transport work and must complete atomically
       clearTimeout(timer);
       // preserve the old durable holder receipt and generation, not a replacement identity
-      Object.assign(next, { connection: attached.connection, cursor: attached.cursor, raw: attached.raw, replyRuntimeGeneration: attached.replyRuntimeGeneration });
+      const connection = attached.connection;
+      Object.assign(next, { connection, cursor: attached.cursor, raw: attached.raw, replyRuntimeGeneration: attached.replyRuntimeGeneration });
+      // keep the outage visible through provisional adoption and replay persistence
+      next.nativeHolderReconnect = true;
       this.live.set(id, next);
       record.lifecycle = 'live';
       delete record.reason;
@@ -930,9 +933,13 @@ export class StructuredAgents {
         return false;
       }
       next.busy = false;
+      // an intervening loss or replacement owns the marker now
+      const stillConnected = (): boolean => this.live.get(id) === next && next.generation === attempt && next.connection === connection && record.lifecycle === 'live';
+      // clear only the outage owned by the durably adopted connection
+      if (!stillConnected()) return false;
+      delete next.nativeHolderReconnect;
       this.changed(next);
-      // an intervening transport loss cannot become a successful reconnect
-      return this.live.get(id) === next && next.generation === attempt && next.connection === attached.connection && record.lifecycle === 'live';
+      return stillConnected();
     } finally {
       clearTimeout(timer);
       expired = true;
@@ -3313,6 +3320,7 @@ export class StructuredAgents {
     if (this.live.get(record.id) !== live || live.generation !== lossGeneration || record.holder !== holder || record.lifecycle !== 'live') return;
     if (running === false) {
       // the specific holder is gone, so the usual exited transition is authoritative
+      delete live.nativeHolderReconnect;
       live.resyncing = false;
       this.processExited(record, live);
       record.lifecycle = 'exited';

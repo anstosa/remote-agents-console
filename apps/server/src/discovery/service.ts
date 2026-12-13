@@ -988,8 +988,8 @@ export class DiscoveryService {
         // publish only the newest build without re-aging an older agent snapshot
         if (this.dashboardRefreshInFlight === value) {
           this.dashboardSnapshot = { refreshedAt: startedAt, value: dashboard };
-          // only a complete published dashboard becomes the display fallback
-          if (dashboard.tmuxOutage === undefined) this.rememberTmuxAgents(dashboard.agents);
+          // refresh healthy sockets during partial outages without losing unavailable rows
+          this.rememberTmuxAgents([...dashboard.agents, ...(dashboard.tmuxLastKnownAgents ?? [])]);
         }
         return dashboard;
       })
@@ -1235,7 +1235,7 @@ export class DiscoveryService {
     return { generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: presentedAgents, projects, places: listed.map(place => this.placeView(place, shellCounts)) };
   }
 
-  // cache only rows from a complete inventory for display, never for targeting
+  // cache current healthy rows and retained unavailable rows for display, never targeting
   private rememberTmuxAgents(agents: readonly Agent[]): void {
     this.lastKnownTmuxAgents.clear();
     // structured agents have independent lifetimes
