@@ -12,7 +12,8 @@ import { decodeStockOmxLaunchAttempt, observeRevokedStockOmxLaunchAttempt, readS
 const storeSchema = 'rac-stock-omx-conversation-store/v1' as const;
 const recordSchema = 'rac-stock-omx-conversation/v1' as const;
 const retirementSchema = 'rac-stock-omx-retirement-proof/v1' as const;
-const maxStoreBytes = 256 * 1024;
+// give retained owner history headroom within a fixed byte ceiling
+const maxStoreBytes = 4 * 1024 * 1024;
 const maxConfiguredRecords = 256;
 const maxArchivedOwners = 32;
 const maxUnpublishedEntries = 1024;

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { chmod, lstat, mkdir, mkdtemp, realpath, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test } from 'vitest';
@@ -381,6 +381,70 @@ test('stock OMX conversation store fails closed on stale generations and record 
     await expect(store.snapshot()).rejects.toThrow('root changed');
   } finally {
     // remove only the exact disposable test base
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+// retain lineage beyond the former byte ceiling without evicting mappings
+test('stock OMX metadata above 256 KiB can reopen and publish another New preparation', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-byte-growth-')));
+  const file = join(base, 'stock-omx-conversations.json');
+  try {
+    const store = await StockOmxConversationStore.create(base, 32);
+    const initial = await store.prepareNew({ expectedRevision: 0 });
+    let source = await store.commitPrepared({
+      reservationId: initial.record.reservationId, expectedGeneration: initial.record.generation,
+      expectedRevision: initial.revision, owner: owner(firstThread, 'initial-owner', 10_000)
+    });
+    // retain exact public retirement and resume transitions for every archived owner
+    for (let index = 0; index < 32; index += 1) {
+      const proof = retirement(firstThread, source.record.rootId, source.record.generation, source.record.owner!);
+      const retired = await store.recordRetirement({ threadId: firstThread, expectedGeneration: source.record.generation,
+        expectedRevision: source.revision, retirement: proof });
+      const resumed = await store.prepareColdResume({ threadId: firstThread, expectedGeneration: retired.record.generation,
+        expectedRevision: retired.revision, retirement: proof });
+      source = await store.commitPrepared({ reservationId: resumed.record.reservationId,
+        expectedGeneration: resumed.record.generation, expectedRevision: resumed.revision,
+        owner: owner(firstThread, `resumed-owner-${index}`, 10_002 + index * 2) });
+    }
+    // public forks retain the source lineage on distinct private roots
+    let revision = source.revision;
+    for (let index = 0; index < 15; index += 1) {
+      const forked = await store.prepareFork({ sourceThreadId: firstThread, lastTurnId: source.record.owner!.turnId,
+        expectedSourceGeneration: source.record.generation, expectedRevision: revision });
+      revision = forked.revision;
+    }
+    const snapshot = await store.snapshot();
+    const records = snapshot.records;
+    expect((await lstat(file)).size).toBeGreaterThan(256 * 1024);
+    const reopened = await StockOmxConversationStore.open(base);
+    expect((await reopened.snapshot()).records).toEqual(records);
+    const prepared = await reopened.prepareNew({ expectedRevision: snapshot.revision, agentId: 'recovered-launch' });
+    expect(prepared.record.preparedAgentId).toBe('recovered-launch');
+    const retained = await (await StockOmxConversationStore.open(base)).snapshot();
+    expect(retained.records.slice(0, records.length)).toEqual(records);
+    expect(retained.records).toHaveLength(records.length + 1);
+    expect((await lstat(file)).size).toBeGreaterThan(256 * 1024);
+  } finally {
+    // remove only this disposable store and its generated roots
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+// keep the expanded metadata ceiling finite and inclusive
+test('stock OMX metadata accepts 4 MiB but rejects larger snapshots', async () => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-byte-bound-')));
+  const file = join(base, 'stock-omx-conversations.json');
+  try {
+    const store = await StockOmxConversationStore.create(base, 2);
+    await store.prepareNew({ expectedRevision: 0 });
+    const original = await readFile(file, 'utf8');
+    await writeFile(file, original.padEnd(4 * 1024 * 1024, ' '), { mode: 0o600 });
+    expect((await (await StockOmxConversationStore.open(base)).snapshot()).records).toHaveLength(1);
+    await writeFile(file, `${original.padEnd(4 * 1024 * 1024, ' ')} `, { mode: 0o600 });
+    await expect(StockOmxConversationStore.open(base)).rejects.toThrow('store file changed');
+  } finally {
+    // remove only this disposable boundary fixture
     await rm(base, { recursive: true, force: true });
   }
 });
