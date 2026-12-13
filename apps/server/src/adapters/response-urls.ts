@@ -34,15 +34,14 @@ const hookScript = [
 export const responseUrlSessionHookCommand = `node -e ${shellQuote(hookScript)}`;
 
 // serialize one stable handler so different tunnel URLs do not require new hook trust
-function codexHook(): string {
-  return `{hooks=[{type="command",command=${JSON.stringify(responseUrlSessionHookCommand)},timeout=5,additionalContextLimit=1000}]}`;
-}
+export const codexResponseUrlHookDeclaration = `{hooks=[{type="command",command=${JSON.stringify(responseUrlSessionHookCommand)},timeout=5,additionalContextLimit=1000}]}`;
 
 // recognize only the exact application-owned hook, never arbitrary operator commands
 export function isResponseUrlHookOverride(assignment: string): boolean {
+  const declaration = codexResponseUrlHookDeclaration;
   // retain the previous exact declaration for already running native sessions
-  return assignment === `hooks.SessionStart=[${codexBootstrapHookReservation},${codexHook()}]`
-    || ['SessionStart', 'SubagentStart'].some(event => assignment === `hooks.${event}=[${codexHook()}]`);
+  return assignment === `hooks.SessionStart=[${codexBootstrapHookReservation},${declaration}]`
+    || ['SessionStart', 'SubagentStart'].some(event => assignment === `hooks.${event}=[${declaration}]`);
 }
 
 // identify only real configuration options before a literal native prompt tail
@@ -90,7 +89,8 @@ function withCodexHooks(args: readonly string[]): string[] {
     const key = `hooks.${event}`;
     const existing = overrides.get(key);
     // native trust keys are shared across plain Codex and stock OMX launches
-    const generated = event === 'SessionStart' ? `${codexBootstrapHookReservation},${codexHook()}` : codexHook();
+    const declaration = codexResponseUrlHookDeclaration;
+    const generated = event === 'SessionStart' ? `${codexBootstrapHookReservation},${declaration}` : declaration;
     // introduce a session-layer event only when the operator did not provide it
     if (existing === undefined) { added.push('-c', `${key}=[${generated}]`); continue; }
     const opening = existing.value.search(/\S/u);

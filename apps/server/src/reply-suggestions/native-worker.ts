@@ -305,11 +305,15 @@ function codexFeatures(value: string): string[] | undefined {
   return validCodexReplyFeatures(features) ? features : undefined;
 }
 
-// native 0.169 refuses optional path aliases in our intentionally temporary home
+// permit only known optional path alias warnings for this temporary helper home
 export function codexMetadataStderr(bytes: Buffer, helperRoot: string): boolean {
-  const expected = `WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir ${JSON.stringify(tmpdir())} (codex_home: AbsolutePathBuf(${JSON.stringify(helperRoot)}))`;
+  const prefix = 'WARNING: proceeding, even though we could not create PATH aliases: ';
+  const home = JSON.stringify(helperRoot);
+  const temporary = JSON.stringify(tmpdir());
   const value = bytes.toString('utf8').trim();
-  return value === '' || value === expected;
+  return value === ''
+    || value === `${prefix}Refusing to create helper binaries under temporary dir ${temporary} (codex_home: AbsolutePathBuf(${home}))`
+    || value === `${prefix}Cannot create Codex helper binaries because CODEX_HOME resolves to ${home} under the system temporary directory ${temporary}. Set CODEX_HOME to an existing writable directory outside the system temporary directory.`;
 }
 
 // keep every feature disabled despite the pinned native deprecation diagnostic

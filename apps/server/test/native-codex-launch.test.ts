@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec, nativeStockOmxLaunchContext, nativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
 import type { AdapterConfigs } from '../src/adapters/types.js';
@@ -9,6 +10,15 @@ const configured: AdapterConfigs = {
 };
 
 describe('native Codex process launch', () => {
+  // shell parsing must preserve literal checkout names without expanding deployment paths
+  it.each(['checkout space', "checkout'quote", 'checkout"quote', 'checkout\\backslash', '$HOME', '$(printf expanded)', '`printf expanded`'])('preserves a literal bootstrap checkout: %s', name => {
+    const hostCheckout = `/private/${name}`;
+    const spec = nativeStockOmxProcessSpec(configured, { omxRoot: '/private/rac/omx/v1', hostCheckout });
+    const command = spec.stockOmx.bootstrapStopper.command;
+    const argumentsSeen = execFileSync('/bin/sh', ['-c', `set -- ${command}; printf '%s\n' "$@"`], { encoding: 'utf8' }).trimEnd().split('\n');
+    expect(argumentsSeen).toEqual(['/usr/bin/python3', `${hostCheckout}/scripts/stock-omx-bootstrap-stop.py`]);
+  });
+
   // v1 uses stock full access without changing approvals or hook trust
   it('sets OMX process and thread sandbox off while preserving native approvals', () => {
     const configs = { ...configured, omx: { ...configured.omx!, args: ['--sandbox', 'workspace-write', '--ask-for-approval', 'on-request'] } };

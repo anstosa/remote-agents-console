@@ -80,7 +80,7 @@ type NativeWorkerProcessRunnerOptions = {
 export const nativeReplyWorkerModules = [
   'reply-suggestions/native-worker.js', 'reply-suggestions/native-policy.js', 'reply-suggestions/native-scope.js',
   'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
-  'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js'
+  'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js', 'adapters/stock-omx-bootstrap-hook.js'
 ] as const;
 
 // quote trusted paths for the host shell
@@ -167,9 +167,11 @@ export class NativeWorkerProcessRunner implements NativeProcessRunner {
 
   // run one local worker with a clean environment and stdin payload
   private async local(payload: string, signal: AbortSignal): Promise<NativeWorkerResponse | undefined> {
+    const { RAC_HOST_PROC, RAC_HOST_REPOSITORY } = this.environment;
     const child = spawn(process.execPath, [this.workerFile], {
       cwd: dirname(this.workerFile), shell: false, detached: true,
-      env: { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', ...(this.environment.RAC_HOST_PROC === undefined ? {} : { RAC_HOST_PROC: this.environment.RAC_HOST_PROC }) },
+      // share the same source coordinates without inheriting the server environment
+      env: { PATH: '/usr/local/bin:/usr/bin:/bin', LANG: 'C.UTF-8', LC_ALL: 'C.UTF-8', RAC_HOST_PROC, RAC_HOST_REPOSITORY },
       stdio: ['pipe', 'pipe', 'ignore']
     });
     let output = '';
@@ -233,7 +235,8 @@ export class NativeWorkerProcessRunner implements NativeProcessRunner {
     if (!listening) { server?.close(); await rm(socketPath, { force: true }); return undefined; }
     const abort = () => { client?.destroy(); server?.close(); };
     signal.addEventListener('abort', abort, { once: true });
-    const command = `/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 RAC_NATIVE_SOCKET_ROOT=${shellQuote(socketRoot)} ${shellQuote(host.node)} ${shellQuote(worker)} --socket ${shellQuote(socketPath)}`;
+    // retain the verified checkout for the worker's independent stock hook check
+    const command = `/usr/bin/env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 LC_ALL=C.UTF-8 RAC_HOST_REPOSITORY=${shellQuote(repository)} RAC_NATIVE_SOCKET_ROOT=${shellQuote(socketRoot)} ${shellQuote(host.node)} ${shellQuote(worker)} --socket ${shellQuote(socketPath)}`;
     const launched = this.command(this.environment.RAC_TMUX_BIN ?? '/usr/bin/tmux', ['-S', join(this.environment.RAC_HOST_TMUX_DIR!, 'default'), 'run-shell', tmuxFormatLiteral(command)], undefined, nativeTimeoutMs + 2_000);
     let timer: NodeJS.Timeout | undefined;
     let boundedAbort: (() => void) | undefined;

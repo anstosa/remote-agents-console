@@ -5,14 +5,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as conversations from '../src/adapters/codex-conversations.js';
 import * as nativeScope from '../src/reply-suggestions/native-scope.js';
 import { fakeReadyNativeOmxHolder } from './helpers/native-omx-owner.js';
-import { StructuredAgents, type StructuredProcesses } from '../src/transports/structured-agents.js';
+import { StructuredAgents, type HolderRef, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
+import type { StockOmxHolderControl } from '../src/transports/stock-omx-provider-contract.js';
 
 const roots: string[] = [];
 const agentsToSave: StructuredAgents[] = [];
-const thread = '11111111-1111-4111-8111-111111111111';
+const thread = '11111111-1111-7111-8111-111111111111';
 const answer = 'Which option should we choose?';
 const settings = { model: 'gpt-test', effort: 'high' };
+const wrapper = { pid: 4321, startTime: '100', bootId: '00000000-0000-0000-0000-000000000000', uid: 1000 };
+const child = { ...wrapper, pid: 4322, startTime: '101' };
 
 // remove only isolated test state
 const omxFixtureCloses: Array<() => void> = [];
@@ -25,7 +28,7 @@ afterEach(async () => {
 });
 
 // construct one native admitted holder without a real process or model call
-async function fixture(kind: 'codex' | 'omx') {
+async function fixture(kind: 'codex' | 'omx', stockOmx = false) {
   const home = await mkdtemp(join(tmpdir(), 'rac-native-reply-'));
   roots.push(home);
   let emit: (event: StructuredEvent) => void = () => {};
@@ -34,15 +37,31 @@ async function fixture(kind: 'codex' | 'omx') {
     compact: async () => undefined, models: async () => [], setModel: async () => true, steer: async () => false,
     cancel: async () => [], answer: async () => false, close: () => {}
   };
+  const rootId = 'root-019b0053-f4c5-4e19-8000-000000000001';
+  const pending: StockOmxHolderControl = { schema: 'rac-stock-omx-holder/v1', rootId, rootPath: join(home, 'stock-omx-roots', rootId), reservationId: 'reservation-019b0053-f4c5-4e19-8000-000000000002', generation: 1 };
+  const ready: StockOmxHolderControl = { ...pending, generation: 2, owner: { schema: 'rac-stock-omx-owner-evidence/v1', ownerId: 'fixture-owner', threadId: thread, turnId: 'activation', wrapper, child, lineageToken: 'fixture-lineage', history: { startIndex: 0, reconciledIndex: 1 } } };
+  // simulate only the provider's independent verification result
+  const stockOmxReplySourceProcess = vi.fn<(_holder: HolderRef, _conversation: string, _workspace: string) => Promise<typeof child | undefined>>(async () => child);
+  const stockPorts = {
+    stockOmxReplySourceProcess,
+    // acknowledge the independently committed owner for this fixture
+    stockOmxReady: async () => ready
+  };
   const processes: StructuredProcesses = {
+    ...(stockOmx ? stockPorts : {}),
+    // publish the same staged stock shape as the runtime, or the historical direct holder
     start: async (launch, events) => {
       emit = events;
-      let nativeHolder: Awaited<ReturnType<typeof fakeReadyNativeOmxHolder>>['holder'] | undefined;
+      let nativeHolder: Partial<HolderRef> | undefined;
       // the fake OMX process has its own isolated test-only owner proof
       if (kind === 'omx') {
-        const owner = await fakeReadyNativeOmxHolder(home, launch.id, thread);
-        nativeHolder = owner.holder;
-        omxFixtureCloses.push(owner.close);
+        // stock OMX reports from its wrapper and retains a distinct child receipt
+        if (stockOmx) nativeHolder = { host: true, stockOmx: pending, stockOmxHolder: { schema: 'rac-stock-omx-holder-control/v1', socket: join(home, 'control.sock'), generation: 'fixture-generation', stateRoot: join(pending.rootPath, '.omx', 'state') } };
+        else {
+          const owner = await fakeReadyNativeOmxHolder(home, launch.id, thread);
+          nativeHolder = owner.holder;
+          omxFixtureCloses.push(owner.close);
+        }
         queueMicrotask(() => events({ type: 'conversation', id: thread }));
       }
       queueMicrotask(() => events({ type: 'report', report: { loaded: true, nonce: launch.nonce, sandbox: { engaged: false }, version: 'fixture' } }));
@@ -53,12 +72,12 @@ async function fixture(kind: 'codex' | 'omx') {
   const agents = new StructuredAgents(processes, { file: join(home, 'agents.json') });
   agentsToSave.push(agents);
   const id = (await agents.launch({ id: `scratch:${home}`, kind: 'scratch', projectId: 'scratch', label: 'Scratch', home }, kind))!;
-  expect(id).toBeDefined();
+  expect((await agents.agent(id))?.structured?.lifecycle).toBe('live');
   emit({ type: 'conversation', id: thread });
   emit({ type: 'model', current: settings });
   emit({ type: 'history', conversationId: thread, items: [{ id: 'a', kind: 'message', role: 'assistant', text: answer }] });
   await vi.waitFor(async () => expect((await agents.agent(id))?.structured?.preparing).toBeUndefined());
-  return { agents, id, home, connection, emit: (event: StructuredEvent) => emit(event) };
+  return { agents, id, home, connection, stockOmxReplySourceProcess, emit: (event: StructuredEvent) => emit(event) };
 }
 
 // the source reader supplies only authored bounded messages and exact actual settings
@@ -79,6 +98,29 @@ describe('structured Codex reply suggestions', () => {
     expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
     read.mockResolvedValue({ ...snapshot, messages: [{ id: 'different', role: 'assistant', text: 'Different answer?' }] });
     expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+  });
+
+  // the wrapper does not own the rollout or the native suggestion account
+  it('publishes the stock OMX child source only after independent live verification', async () => {
+    const f = await fixture('omx', true);
+    const childProcess = { pid: child.pid, startTime: child.startTime };
+    const scope = { kind: 'codex' as const, program: '/native/codex', home: f.home, configDir: join(f.home, '.codex'), process: childProcess, fingerprint: 'exact-route' };
+    const inspect = vi.spyOn(nativeScope, 'nativeReplyScope').mockResolvedValue(scope);
+    const read = vi.spyOn(conversations, 'codexStructuredReplyConversation').mockResolvedValue(snapshot);
+    expect(await f.agents.replySuggestionSource(f.id)).toMatchObject({ kind: 'omx', transport: 'structured', nativeScope: scope });
+    expect(f.stockOmxReplySourceProcess).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pid: wrapper.pid, stockOmx: expect.objectContaining({ owner: expect.objectContaining({ child }) }) }), thread, f.home);
+    expect(inspect).toHaveBeenCalledWith('codex', childProcess, process.env, thread, 'structured');
+    expect(read).toHaveBeenCalledWith({ pid: child.pid, conversationId: thread, cwd: f.home, configDir: scope.configDir });
+    expect(read.mock.invocationCallOrder[0]).toBeLessThan(f.stockOmxReplySourceProcess.mock.invocationCallOrder[0]!);
+
+    // a replacement child or owner proof loss cannot publish an old rollout
+    f.stockOmxReplySourceProcess.mockResolvedValueOnce({ ...child, startTime: '102' });
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    // an unproved candidate never falls back to reading the wrapper
+    inspect.mockClear();
+    f.stockOmxReplySourceProcess.mockResolvedValueOnce(undefined);
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    expect(inspect).toHaveBeenCalledExactlyOnceWith('codex', childProcess, process.env, thread, 'structured');
   });
 
   // reject a source read that races another native turn

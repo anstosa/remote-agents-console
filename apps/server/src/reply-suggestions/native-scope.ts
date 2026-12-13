@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isCodexCommand } from '../adapters/codex-processes.js';
 import { isOmxLeaderCommand } from '../adapters/omx-processes.js';
 import { isResponseUrlHookOverride } from '../adapters/response-urls.js';
+import { isStockOmxBootstrapHookOverride, stockOmxSandboxOverride } from '../adapters/stock-omx-bootstrap-hook.js';
 import type { NativeReplyScope } from './types.js';
 
 type NativeKind = 'codex' | 'omx' | 'claude';
@@ -391,7 +392,7 @@ function argumentValues(argv: readonly string[], name: string): string[] | undef
 }
 
 // allow only routing-neutral Codex command-line overrides
-function allowedCodexMode(process: ProcessRecord): boolean {
+function allowedCodexMode(process: ProcessRecord, stockCheckout?: string): boolean {
   // profiles, remote servers and local providers change account ownership
   if (unsafeCodexArguments.some(argument => hasArgument(process.argv, argument)) || process.argv.some(argument => /^-p.+/u.test(argument) && !argument.startsWith('--'))) return false;
   const short = argumentValues(process.argv, '-c');
@@ -399,12 +400,17 @@ function allowedCodexMode(process: ProcessRecord): boolean {
   // malformed override syntax is ambiguous
   if (short === undefined || long === undefined) return false;
   const compact = process.argv.filter(argument => /^-c.+/u.test(argument) && !argument.startsWith('--')).map(argument => argument.slice(2));
+  const assignments = [...short, ...long, ...compact];
+  const stockHook = stockCheckout === undefined ? undefined
+    : assignments.find(assignment => /* recognize only the fixed generated startup hook */ isStockOmxBootstrapHookOverride(assignment, stockCheckout));
   // ordinary overrides use keys; application hooks require exact nonrouting definitions
-  for (const assignment of [...short, ...long, ...compact]) {
+  for (const assignment of assignments) {
     const separator = assignment.indexOf('=');
     const key = separator < 0 ? '' : assignment.slice(0, separator).trim();
-    // only known nonrouting keys or the exact app-owned context hook preserve ownership
-    if (!safeCodexConfigOverrides.has(key) && !isResponseUrlHookOverride(assignment)) return false;
+    // keep the stock sandbox exception bound to the reviewed launch hook
+    const stockOverride = stockHook !== undefined && (assignment === stockOmxSandboxOverride || assignment === stockHook);
+    // known nonrouting keys and exact app-owned hooks preserve account ownership
+    if (!safeCodexConfigOverrides.has(key) && !isResponseUrlHookOverride(assignment) && !stockOverride) return false;
   }
   return true;
 }
@@ -445,9 +451,9 @@ async function inspectRoutingFile(procRoot: string, pid: number, path: string, f
 }
 
 // qualify every source-visible Codex routing layer
-async function codexRoutingGeneration(procRoot: string, process: ProcessRecord, configDir: string): Promise<string[][] | undefined> {
+async function codexRoutingGeneration(procRoot: string, process: ProcessRecord, configDir: string, stockCheckout?: string): Promise<string[][] | undefined> {
   // command-line routing must stay on the default first-party provider
-  if (!allowedCodexMode(process)) return undefined;
+  if (!allowedCodexMode(process, stockCheckout)) return undefined;
   const parents = ancestors(process.cwd);
   // cwd ancestry determines workspace config precedence
   if (parents === undefined) return undefined;
@@ -586,7 +592,7 @@ async function omxCodexProcess(procRoot: string, wrapper: ProcessRecord, convers
 }
 
 // build one stable nonsecret native process scope
-async function resolvedScope(kind: 'codex' | 'claude', process: ProcessRecord, environment: NodeJS.ProcessEnv): Promise<NativeReplyScope | undefined> {
+async function resolvedScope(kind: 'codex' | 'claude', process: ProcessRecord, environment: NodeJS.ProcessEnv, transport: NativeTransport = 'tmux'): Promise<NativeReplyScope | undefined> {
   const procRoot = environment.RAC_HOST_PROC ?? '/proc';
   const observed = await selectedEnvironment(procRoot, process.pid);
   // reject endpoint, proxy and environment credentials before account inspection
@@ -604,7 +610,7 @@ async function resolvedScope(kind: 'codex' | 'claude', process: ProcessRecord, e
   // source mount namespace paths must remain directly inspectable
   if (visibleConfig === undefined || visibleCredential === undefined) return undefined;
   const routingGeneration = kind === 'codex'
-    ? await codexRoutingGeneration(procRoot, process, configDir)
+    ? await codexRoutingGeneration(procRoot, process, configDir, transport === 'structured' ? environment.RAC_HOST_REPOSITORY?.trim() : undefined)
     : await claudeRoutingGeneration(procRoot, process, home, configDir);
   // ambiguous routing cannot borrow the helper's default account
   if (routingGeneration === undefined) return undefined;
@@ -636,6 +642,7 @@ export async function nativeReplyScope(kind: NativeKind, process: ProcessIdentit
     const codex = await omxCodexProcess(procRoot, initial, conversationId);
     return codex === undefined ? undefined : await resolvedScope('codex', codex, environment);
   }
+  // only a verified direct Codex app-server may use the stock launch settings
   if (kind === 'codex') {
     // reject wrappers and another CLI kind
     if (!isCodexCommand(initial.comm, initial.argv)) return undefined;
@@ -643,7 +650,7 @@ export async function nativeReplyScope(kind: NativeKind, process: ProcessIdentit
     if (transport === 'structured' && (!initial.argv.includes('app-server') || argumentValue(initial.argv, '--listen') !== 'stdio://')) return undefined;
     // bind a reported conversation to the process's open rollout
     if (conversationId !== undefined && !await holdsConversation(procRoot, initial.pid, conversationId)) return undefined;
-    return await resolvedScope('codex', initial, environment);
+    return await resolvedScope('codex', initial, environment, transport);
   }
   // reject non-Claude processes before account reads
   if (!isClaudeProcess(initial) || !allowedClaudeMode(initial, transport)) return undefined;

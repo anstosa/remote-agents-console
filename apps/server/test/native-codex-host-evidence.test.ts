@@ -180,15 +180,23 @@ describe('native Codex host evidence', () => {
   it.each([
     ['adapters/host-runtime', 'hostBridge'],
     ['adapters/native-omx-hooks', 'effectiveFeatureSurface'],
+    ['adapters/response-urls', 'adapterLaunch'],
+    ['adapters/stock-omx-bootstrap-hook', 'adapterLaunch'],
     ['transports/native-launch-error', 'adapterLaunch']
   ] as const)('binds local %s bytes to the installed generation', async (module, dimension) => {
-    const fixture = source('codex', []);
-    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'codex'));
+    const kind = module === 'adapters/stock-omx-bootstrap-hook' ? 'omx' : 'codex';
+    const fixture = source(kind, []);
+    const spec = nativeStockOmxProcessSpec(configs, { omxRoot: '/host/rac/state/omx/probe-1', hostCheckout: '/host/rac' });
+    const context = kind === 'omx'
+      ? nativeStockOmxLaunchContext('/host/workspace', spec)
+      : nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'codex'));
+    // collect stock evidence through its actual isolated wrapper path
+    if (kind === 'omx') vi.spyOn(fixture.evidence, 'collect').mockImplementation(async (_kind, selected) => await fixture.evidence.collectStock(selected, spec));
     const discovery = new NativeCodexManifestDiscovery({ evidence: fixture.evidence, identityKey: Buffer.alloc(32, 1), hostBridgeIdentity: runtime.fingerprint });
-    const original = createNativeQuestionInstalledContext(await discovery.discover('codex', context));
+    const original = createNativeQuestionInstalledContext(await discovery.discover(kind, context));
     // alter only the selected local module
     fixture.readModule.mockImplementation(async path => Buffer.from(`module:${path}${path === module ? ':changed' : ''}`));
-    const changed = createNativeQuestionInstalledContext(await discovery.discover('codex', context));
+    const changed = createNativeQuestionInstalledContext(await discovery.discover(kind, context));
 
     expect(changed.manifest.dependencies[dimension]).not.toBe(original.manifest.dependencies[dimension]);
     expect(changed.manifest.dependencies).toEqual({ ...original.manifest.dependencies, [dimension]: changed.manifest.dependencies[dimension] });

@@ -99,6 +99,8 @@ export interface StructuredProcesses {
   releaseNative?(proof: NativeQuestionProcessCompatibility): void;
   /** Verify the actual committed stock owner before exposing a selected conversation. */
   stockOmxReady?(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxHolderControl | undefined>;
+  /** verify only the exact committed child for read-only reply source observation */
+  stockOmxReplySourceProcess?: NonNullable<StockOmxRuntimeProvider['replySourceProcess']>;
   /** Recover only one already-staged stock launch without creating another writer. */
   recoverStockOmx?(holder: HolderRef, workspace: string): Promise<StockOmxStartupRecovery | undefined>;
   /** Recover one persisted pre-holder stock launch intent without discovering unrelated roots. */
@@ -201,6 +203,8 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
     ...(native?.stockOmx === undefined ? {} : {
       stockOmxStartup: true as const,
       stockOmxReady: (holder, conversation, workspace) => native.stockOmx!.ready(holder, conversation, workspace),
+      // observe the existing stock child without native protocol attachment
+      stockOmxReplySourceProcess: async (holder, conversation, workspace) => await native.stockOmx!.replySourceProcess?.(holder, conversation, workspace),
       recoverStockOmx: (holder, workspace) => native.stockOmx!.recover(holder, workspace),
       recoverStockOmxIntent: (agentId, workspace, intent) => native.stockOmx!.recoverIntent(agentId, workspace, intent),
       closeStockOmxIntent: (agentId, workspace, intent) => native.stockOmx!.closeIntent(agentId, workspace, intent),
@@ -2819,7 +2823,7 @@ export class StructuredAgents {
     return { kind: 'claude', transport: 'structured', agentId: record.id, identity, sourceGeneration: generation, processGeneration, runtimeGeneration, conversationId, model, nativeModel: { provider: 'anthropic', id: native.id }, nativeScope: scope, messages };
   }
 
-  // use the same exact native account and authored rollout as the former terminal source
+  // use the exact admitted native child and its authored rollout
   private async codexReplySuggestionSource(record: StructuredRecord, live: Live): Promise<ReplySuggestionSource | undefined> {
     const kind = record.kind;
     const holder = record.holder;
@@ -2834,20 +2838,27 @@ export class StructuredAgents {
     const head = this.replySuggestionMessages(live.transcript)?.at(-1);
     // require the same complete displayed source head before reading private route evidence
     if (head?.role !== 'assistant') return undefined;
-    const scope = await nativeReplyScope('codex', { pid: holder.pid, startTime: holder.startTime }, process.env, conversationId, 'structured');
+    const stock = holder.stockOmx;
+    const stockChild = stock?.owner?.child;
+    // a retained stock receipt can select a bounded private read but cannot authorize publication
+    if (stock !== undefined && (kind !== 'omx' || stockChild === undefined || record.stockOmxClear !== undefined || !validStockOmxHolderControl(stock, holder, conversationId))) return undefined;
+    const child = stockChild === undefined ? { pid: holder.pid, startTime: holder.startTime } : { pid: stockChild.pid, startTime: stockChild.startTime };
+    const scope = await nativeReplyScope('codex', child, process.env, conversationId, 'structured');
     // an unverified first-party account cannot borrow a different login
     if (scope === undefined) return undefined;
     if (live.pendingModel !== undefined) return undefined;
-    const snapshot = await codexStructuredReplyConversation({ pid: holder.pid, conversationId, cwd: record.home, configDir: scope.configDir });
+    const snapshot = await codexStructuredReplyConversation({ pid: child.pid, conversationId, cwd: record.home, configDir: scope.configDir });
     const latest = snapshot?.messages.at(-1);
     // native settings and authored final prose must agree with the live selection
     if (snapshot?.provider !== 'openai' || latest?.role !== 'assistant' || latest.text !== head.text || observed !== undefined && (observed.model !== snapshot.model || observed.effort !== undefined && observed.effort !== snapshot.effort)) return undefined;
     const allowed = this.options.allowedModels?.(kind);
     // preserve the operator's model policy without substituting another model
     if (allowed !== undefined && !allowed.some(entry => entry.model === snapshot.model)) return undefined;
+    // require independent live verification of the exact child and owner before publication
+    if (stockChild !== undefined && !isDeepStrictEqual(stockChild, await this.processes.stockOmxReplySourceProcess?.(holder, conversationId, record.home).catch(() => undefined))) return undefined;
     const current = (await this.load()).find(candidate => candidate.id === record.id);
     // discard evidence if any asynchronous read raced the selected process or conversation
-    if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || record.holder?.pid !== holder.pid || record.holder.startTime !== holder.startTime || record.holder.nativeProof?.processProofId !== holder.nativeProof.processProofId) return undefined;
+    if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || record.holder?.pid !== holder.pid || record.holder.startTime !== holder.startTime || record.holder.nativeProof?.processProofId !== holder.nativeProof.processProofId || stock !== undefined && (record.stockOmxClear !== undefined || !this.sameNativeHolder(holder, record.holder))) return undefined;
     const model = { model: snapshot.model, effort: snapshot.effort };
     const runtimeGeneration = scope.fingerprint;
     const identity = createHash('sha256').update(JSON.stringify([record.id, kind, processGeneration, holder.nativeProof.processProofId, runtimeGeneration, conversationId, generation, model, snapshot.transcriptGeneration, latest.id, latest.text])).digest('base64url');

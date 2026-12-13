@@ -731,6 +731,8 @@ const manifestModuleFiles = [
   'adapters/codex-structured.js',
   'adapters/host-runtime.js',
   'adapters/native-codex-launch.js',
+  'adapters/response-urls.js',
+  'adapters/stock-omx-bootstrap-hook.js',
   'adapters/native-omx-hooks.js',
   'adapters/native-codex-manifest.js',
   'adapters/native-codex-host-evidence.js'
@@ -1385,7 +1387,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     dependency.structuredClient = [modules['transports/codex.js']!, modules['transports/codex-agent.js']!, modules['transports/stock-omx-observation.js']!, modules['transports/structured.js']!, modules['transports/structured-agents.js']!, modules['adapters/codex-structured.js']!];
     dependency.requestIdentity = [modules['transports/codex.js']!, modules['transports/native-answer-binding.js']!];
     dependency.answerJournal = [modules['transports/native-answer-journal.js']!, modules['transports/native-answer-binding.js']!];
-    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, modules['transports/native-launch-error.js']!, ...(process.stockOmx === undefined ? [] : hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram))];
+    // extracted hook serializers remain part of the exact launch generation
+    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/response-urls.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, modules['transports/native-launch-error.js']!, ...(process.stockOmx === undefined ? [] : [modules['adapters/stock-omx-bootstrap-hook.js']!, ...hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram)])];
     dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/codex-preflight.js']!];
     dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/host-runtime.js']!, ...artifactParts('host-holder', holder)];
     dependency.childEnvironmentSanitizationPolicy = [metadataPart('detached-environment-names', nativeCodexDetachedVariables), modules['adapters/native-codex-launch.js']!, { label: 'outside-tmux-proof', value: process.outsideTmux ? 'true' : 'false' }];

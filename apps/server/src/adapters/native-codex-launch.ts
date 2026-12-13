@@ -6,6 +6,7 @@ import type { ModelSetting } from '../transports/structured.js';
 import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import { compileNativeLaunch } from '../launch/native-options.js';
 import { codexBootstrapHookReservation, withCodexResponseUrlContext } from './response-urls.js';
+import { stockOmxBootstrapStopper, stockOmxSandboxOverride } from './stock-omx-bootstrap-hook.js';
 
 // a direct app-server must never borrow another terminal, OMX launch or native turn identity
 export const nativeCodexDetachedVariables = ['TMUX', 'TMUX_PANE', 'OMX_QUESTION_RETURN_PANE', 'OMX_LEADER_PANE_ID', 'OMX_TMUX_HUD_OWNER', 'OMX_TMUX_HUD_LEADER_PANE', 'OMX_CODEX_LAUNCH_ID', 'OMX_ENTRY_PATH', 'OMX_SESSION_ID', 'OMX_TEAM_WORKER', 'OMX_TEAM_STATE_ROOT', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TOOL_CALL_ID', 'RAC_OPENAI_ADMIN_KEY', 'RAC_OPENAI_API_KEY_IDS'] as const;
@@ -107,15 +108,6 @@ function stockOmxPath(path: string, label: string): string {
   return path;
 }
 
-// serialize the fixed reviewed startup stopper without accepting caller command text
-function stockOmxBootstrapStopper(hostCheckout: string): Readonly<{ command: string; declaration: string }> {
-  const checkout = stockOmxPath(hostCheckout, 'host checkout');
-  const script = join(checkout, 'scripts', 'stock-omx-bootstrap-stop.py');
-  const command = `${JSON.stringify('/usr/bin/python3')} ${JSON.stringify(script)}`;
-  const declaration = `{matcher="startup|resume|clear",hooks=[{type="command",command=${JSON.stringify(command)},async=false,onFailure="block",timeout=10}]}`;
-  return { command, declaration };
-}
-
 // place the application-owned stopper before existing same-layer event groups
 function withStockOmxBootstrapStopper(args: readonly string[], declaration: string, reserved: boolean): string[] {
   const result = [...args];
@@ -190,6 +182,8 @@ export function nativeStockOmxProcessSpec(
   // derive options only from the already-validated direct Codex spec
   if (codexIndex < 0 || base.args.slice(codexIndex, codexIndex + 4).join('\0') !== [codex.program, 'app-server', '--listen', 'stdio://'].join('\0')) throw new Error('Native stock OMX base launch is unavailable');
   const stopper = stockOmxBootstrapStopper(options.hostCheckout);
+  // keep hook review bound to a valid application checkout
+  if (stopper === undefined) throw new Error('Native stock OMX host checkout is invalid');
   const inherited = ['OMX_ROOT', 'OMX_STATE_ROOT'] as const;
   const assignments = [`OMX_ROOT=${root}`, `OMX_STATE_ROOT=${root}`];
   const wrapperArgs = [
@@ -199,7 +193,7 @@ export function nativeStockOmxProcessSpec(
     wrapper.program, '--direct', 'app-server', '--listen', 'stdio://',
     ...base.args.slice(codexIndex + 4),
     // process-level commands and threads use the same explicit stock policy
-    '-c', 'sandbox_mode="danger-full-access"'
+    '-c', stockOmxSandboxOverride
   ];
   const contextual = withCodexResponseUrlContext('omx', options.responseOrigin, {
     args: wrapperArgs,

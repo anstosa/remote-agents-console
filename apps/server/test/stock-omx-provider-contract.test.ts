@@ -29,6 +29,33 @@ function provisional(base: string): StockOmxHolderControl {
   return { schema: 'rac-stock-omx-holder/v1', rootId, rootPath: join(base, 'stock-omx-roots', rootId), reservationId, generation: 1 };
 }
 
+// suggestion source observation cannot attach, use a stale receipt, or choose a different child
+test('stock provider resolves only the independently verified live reply source child', async () => {
+  const stockOmx = { ...provisional('/private'), owner, generation: 2 };
+  const holder: HolderRef = { agentId: 'agent-1', socket: '/private/data.sock', pane: '%10', host: true, pid: wrapper.pid, startTime: wrapper.startTime, stockOmx, nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64), processProofId: 'proof_123456789012345678901234', admittedAt: new Date().toISOString() } };
+  const record = { ...stockOmx, threadId, phase: 'committed' };
+  const snapshot = vi.fn(async () => ({ records: [record] }));
+  const verifyLiveProof = vi.fn(async () => true);
+  const reattach = vi.fn(async () => true);
+  const attach = vi.fn();
+  const provider = new StockOmxProvider({ store: { snapshot }, compatibility: { verifyLiveProof }, capture: { reattach }, lifecycle: { attach } } as unknown as StockOmxProviderDependencies);
+  await expect(provider.replySourceProcess(holder, threadId, '/workspace')).resolves.toEqual(owner.child);
+  expect(verifyLiveProof).toHaveBeenCalledWith(holder.nativeProof);
+  expect(reattach).toHaveBeenCalledWith({ receipt: owner, stateRoot: join(stockOmx.rootPath, '.omx', 'state'), workspace: '/workspace', uid: wrapper.uid });
+  await expect(provider.replySourceProcess(holder, 'other-thread', '/workspace')).resolves.toBeUndefined();
+  await expect(provider.replySourceProcess({ ...holder, stockOmx: { ...stockOmx, owner: { ...owner, child: { ...owner.child, pid: 999 } } } }, threadId, '/workspace')).resolves.toBeUndefined();
+  const retired = { ...record, retirement: {} };
+  snapshot.mockResolvedValueOnce({ records: [retired] });
+  await expect(provider.replySourceProcess(holder, threadId, '/workspace')).resolves.toBeUndefined();
+  snapshot.mockResolvedValueOnce({ records: [record] }).mockResolvedValueOnce({ records: [retired] });
+  await expect(provider.replySourceProcess(holder, threadId, '/workspace')).resolves.toBeUndefined();
+  verifyLiveProof.mockResolvedValueOnce(false);
+  await expect(provider.replySourceProcess(holder, threadId, '/workspace')).resolves.toBeUndefined();
+  reattach.mockResolvedValueOnce(false);
+  await expect(provider.replySourceProcess(holder, threadId, '/workspace')).resolves.toBeUndefined();
+  expect(attach).not.toHaveBeenCalled();
+});
+
 // late proof completion cannot acquire or initialize a superseded native controller
 test.each(['proof', 'capture', 'hello'] as const)('stock provider cancels reattachment during %s', async phase => {
   const stockOmx = { ...provisional('/private'), owner, generation: 2 };

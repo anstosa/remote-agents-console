@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { nativeReplyScope } from '../src/reply-suggestions/native-scope.js';
+import { nativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
 import { withCodexResponseUrlContext } from '../src/adapters/response-urls.js';
 
 const roots: string[] = [];
@@ -240,6 +241,49 @@ describe('native reply process scope', () => {
     // a changed command must not inherit the application's routing-neutral exception
     if (tampered) expect(scope).toBeUndefined();
     else expect(scope).toBeDefined();
+  });
+
+  // exercise real stock launch args and keep unauthorized routing overrides closed
+  it.each([
+    ['stopper only', false, 'none', true],
+    ['stopper and workspace URL hook', true, 'none', true],
+    ['literal shell checkout', true, 'literal-checkout', true],
+    ['unescaped shell checkout', true, 'unescaped-checkout', false],
+    ['changed stopper command', true, 'command', false],
+    ['additional hook group', true, 'hook', false],
+    ['changed sandbox setting', true, 'sandbox', false],
+    ['alternate provider', true, 'provider', false],
+    ['unmatched checkout', true, 'checkout', false],
+    ['missing checkout', true, 'missing-checkout', false],
+    ['tmux transport', true, 'tmux', false]
+  ] as const)('validates structured stock OMX source args: %s', async (_label, url, change, admitted) => {
+    const { root, environment } = await fixture();
+    const { home, config } = await fakeHome(root, 'codex');
+    const program = join(root, 'bin', 'codex-101', 'codex');
+    const wrapper = join(root, 'bin', 'omx');
+    const hostCheckout = join(root, change === 'literal-checkout' || change === 'unescaped-checkout' ? 'checkout space \"quote\" \\ $HOME $(printf expanded) `printf expanded`' : 'checkout');
+    const spec = nativeStockOmxProcessSpec({
+      codex: { program, args: [], env: {}, launchable: true },
+      omx: { program: wrapper, args: [], env: { HOME: home, CODEX_HOME: config }, launchable: true }
+    }, { hostCheckout, omxRoot: join(root, 'omx'), ...(url ? { responseOrigin: 'https://app.example.test' } : {}) });
+    // inspect the Codex app-server argv downstream of the stock wrapper
+    const args = spec.args.slice(spec.args.indexOf(wrapper) + 2).map(argument => {
+      // another sandbox override is not part of the exact stock launch
+      if (change === 'sandbox' && argument.startsWith('sandbox_mode=')) return 'sandbox_mode="workspace-write"';
+      // leave generated non-startup settings untouched
+      if (!argument.startsWith('hooks.SessionStart=')) return argument;
+      // old shell-active command bytes must not inherit the fixed exact exception
+      if (change === 'unescaped-checkout') return argument.replace(JSON.stringify(spec.stockOmx.bootstrapStopper.command), JSON.stringify(spec.stockOmx.bootstrapStopper.command.replaceAll('\\$', '$').replaceAll('\\`', '`')));
+      return change === 'command' ? argument.replace('stock-omx-bootstrap-stop.py', 'other-hook.py')
+        : change === 'hook' ? `${argument.slice(0, -1)},{hooks=[]}]` : argument;
+    });
+    // a valid launch prefix cannot authorize a subsequent account override
+    if (change === 'provider') args.push('-c', 'model_provider="synthetic"');
+    const process = { pid: 101, startTime: '5001' };
+    await fakeProcess(root, { ...process, name: 'codex', argv: [program, ...args], environment: spec.env, conversationId: conversation });
+    const checkout = change === 'checkout' ? join(root, 'other-checkout') : hostCheckout;
+    const scope = await nativeReplyScope('codex', process, { ...environment, ...(change === 'missing-checkout' ? {} : { RAC_HOST_REPOSITORY: checkout }) }, conversation, change === 'tmux' ? 'tmux' : 'structured');
+    expect(scope !== undefined).toBe(admitted);
   });
 
   // retain source rejection for every hook definition not exclusively owned by the console
