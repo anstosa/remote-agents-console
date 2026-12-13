@@ -180,6 +180,7 @@ export class MaintenanceGate {
   private readonly leases = new Map<symbol, LeaseRecord>();
   private readonly dispatchKeys = new Set<string>();
   private readonly admissionContext = new AsyncLocalStorage<symbol>();
+  private readonly dispatchReceipts = new WeakMap<MaintenanceGateLease, { token: symbol; key: string }>();
   private readonly settlementContext = new AsyncLocalStorage<symbol>();
   private mutation = Promise.resolve();
   private pendingTransitions = 0;
@@ -308,6 +309,17 @@ export class MaintenanceGate {
       return this.lease({ kind: 'dispatch', queueKey: key }, entry).lease;
     }
     return this.lease({ kind: 'dispatch' }, entry).lease;
+  }
+
+  // reuse only one exact live dispatch receipt for its queued operator effect
+  async withDispatchAdmission<T>(receipt: MaintenanceGateLease, entry: MaintenanceQueueEntry, operation: () => Promise<T>): Promise<MaintenanceGateOperation<T>> {
+    const owned = this.dispatchReceipts.get(receipt);
+    // caller fields and copied or released receipts cannot authorize a reset
+    if (this.stateUnavailable || this.state.phase === 'closed' || !validQueueEntry(entry) || owned === undefined || owned.key !== queueKey(entry) || this.leases.get(owned.token)?.kind !== 'dispatch') return refusal('maintenance_queue_not_frozen');
+    const nested = this.lease({ kind: 'admission' });
+    try {
+      return await this.admissionContext.run(nested.token, async () => ({ ok: true as const, value: await operation() }));
+    } finally { nested.lease.release(); }
   }
 
   /** settle pre-existing work without granting ordinary admission */
@@ -518,6 +530,8 @@ export class MaintenanceGate {
         return true;
       },
     };
+    // capture queue identity privately rather than trusting the public receipt fields
+    if (record.kind === 'dispatch' && queue !== undefined) this.dispatchReceipts.set(lease, { token, key: queueKey(queue) });
     return { lease, token };
   }
 

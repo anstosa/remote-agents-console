@@ -43,6 +43,31 @@ describe('QueuedPromptService', () => {
     expect(maxStoredAttachmentFootprintBytes).toBeGreaterThan(encodedDecodedBudget + 1024 * 1024);
   });
 
+  // keep reset routing durable without converting operator actions into unadmitted prose
+  it('restores queued operator resets and rejects semantic edits', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-queued-clear-'));
+    const file = join(directory, 'queue.json');
+    try {
+      const first = new QueuedPromptService(file);
+      const reset = await first.enqueue('agent:native', '/clear', [], undefined, {}, 'clear');
+      expect(reset).toBeDefined();
+      const restored = new QueuedPromptService(file);
+      await expect(restored.next('agent:native')).resolves.toMatchObject({ text: '/clear', operatorAction: 'clear' });
+      await restored.update('agent:native', reset!.id, ' /clear\n');
+      await expect(restored.next('agent:native')).resolves.toMatchObject({ text: '/clear', operatorAction: 'clear' });
+      await expect(restored.update('agent:native', reset!.id, 'ordinary text')).resolves.toBeUndefined();
+      await expect(new QueuedPromptService(file).next('agent:native')).resolves.toMatchObject({ text: '/clear', operatorAction: 'clear' });
+      const ordinary = (await restored.enqueue('agent:native', 'ordinary text'))!;
+      await restored.update('agent:native', ordinary.id, '/clear');
+      const edited = await new QueuedPromptService(file).next('agent:native', prompt => prompt.id === ordinary.id);
+      expect(edited?.text).toBe('/clear');
+      expect(edited?.operatorAction).toBeUndefined();
+      await expect(restored.enqueue('agent:native', '/clear extra', [], undefined, {}, 'clear')).resolves.toBeUndefined();
+      await expect(restored.enqueue('agent:native', '/clear', [], undefined, { label: 'report' }, 'clear')).resolves.toBeUndefined();
+      await expect(restored.enqueue('agent:native', '/clear', [{ name: 'context.txt', data: 'eA==' }], undefined, {}, 'clear')).resolves.toBeUndefined();
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
   it('keeps a prompt\'s origin across a reload', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-queued-origin-'));
     const file = join(directory, 'queue.json');

@@ -123,6 +123,7 @@ export const nativeReadCommand = (name: string): NativeReadKind | undefined => O
 const readDescriptions: Readonly<Record<string, string>> = {
   '/plan': 'Use /plan [on|off|status] with verified native Plan and Default presets',
   '/recap': 'Generate a verified recap of the latest settled native thread',
+  '/clear': 'Queue a fresh conversation after earlier work finishes',
   '/memories': 'View scoped memory status; changing mode requires verified expected-state authority',
   '/ide': 'Read bounded IDE connection status without injecting editor selections',
   '/ps': 'List native background terminals for the selected thread (read-only)',
@@ -170,7 +171,7 @@ const effectScopes: Readonly<Record<string, NativeCommandEffectScope>> = {
   '/keymap': 'browser', '/vim': 'browser', '/voice': 'browser', '/copy': 'browser', '/raw': 'browser', '/tui': 'browser', '/theme': 'browser', '/pets': 'browser', '/title': 'browser', '/statusline': 'browser'
 };
 const confirmedActions = new Set(['/delete', '/archive', '/setup-default-sandbox', '/approve', '/permissions', '/experimental', '/import', '/hooks', '/daemon', '/logout', '/feedback', '/stop', '/usage', '/apps', '/plugins', '/memories']);
-const idleActions = new Set(['/new', '/clear', '/fork', '/rename', '/compact', '/init', '/plan', '/recap', '/stop', '/quit', '/exit']);
+const idleActions = new Set(['/new', '/fork', '/rename', '/compact', '/init', '/plan', '/recap', '/stop', '/quit', '/exit']);
 const localReads = new Set(['/help', '/pwd', '/status', '/skills', '/ide', '/ps']);
 
 // classify one catalog row without creating a second execution path

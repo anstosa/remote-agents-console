@@ -35,6 +35,27 @@ afterEach(async () => {
 });
 
 describe('maintenance gate', () => {
+  // only a live exact frozen dispatch receipt may admit its nested reset effect
+  it('admits nested reset work from an exact dispatch without trusting copied or released receipts', async () => {
+    const { gate } = await fixture();
+    const draining = success(await gate.beginDrain(controller));
+    expect(gate.enterDispatch(queued[0]).ok).toBe(false);
+    success(await gate.freezeQueue(draining.epoch, controller, () => queued));
+    const receipt = success(gate.enterDispatch(queued[0]));
+    // an exact dispatch can retain the nested launch admission needed by stock owner replacement
+    const nested = async () => {
+      expect(gate.snapshot()).toMatchObject({ activeDispatches: 1, activeAdmissions: 1 });
+      return await gate.withAdmission(async () => 'reset');
+    };
+    expect(await gate.withDispatchAdmission({ ...receipt }, queued[0], nested)).toMatchObject({ ok: false });
+    expect(await gate.withDispatchAdmission(receipt, queued[1], nested)).toMatchObject({ ok: false });
+    expect(await gate.withDispatchAdmission(receipt, queued[0], nested)).toEqual({ ok: true, value: { ok: true, value: 'reset' } });
+    expect(gate.snapshot()).toMatchObject({ activeDispatches: 1, activeAdmissions: 0 });
+    receipt.release();
+    expect(await gate.withDispatchAdmission(receipt, queued[0], nested)).toMatchObject({ ok: false });
+    expect(gate.snapshot()).toMatchObject({ activeDispatches: 0, activeAdmissions: 0 });
+  });
+
   // the first boot creates a strict private open record
   it('persists strict versioned open state with exact lease release', async () => {
     const { file, gate } = await fixture();
