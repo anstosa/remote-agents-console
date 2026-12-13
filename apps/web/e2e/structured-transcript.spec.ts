@@ -334,6 +334,164 @@ test('an answer renders its markdown', async ({ page }) => {
   await expect(answer.locator('pre code')).toHaveText('pnpm test');
 });
 
+// exercise response markdown rather than terminal URL overlays
+const responseLinkUrl = 'http://127.0.0.1:8787/';
+// preserve the exact reported labelled link and record browser-local copying
+async function mockResponseLink(page: Page, text = `[Test locally](${responseLinkUrl})`) {
+  // replace only the external clipboard boundary
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      // retain the complete destination rather than its visible label
+      writeText: async (text: string) => { (window as unknown as { copied?: string }).copied = text; }
+    } });
+  });
+  await mockPi(page, { items: [
+    { id: 'm1', kind: 'message', role: 'assistant', text }
+  ] }, { kind: 'omx' });
+  await page.goto('/');
+  const link = log(page).getByRole('link', { name: 'Test locally', exact: true });
+  await expect(link).toHaveAttribute('href', responseLinkUrl);
+  return link;
+}
+
+// desktop context menus must offer the same destination as mobile holds
+test('structured response link context menu copies its URL', async ({ page }) => {
+  const link = await mockResponseLink(page);
+  await link.click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: 'Agent actions' });
+  await menu.getByRole('menuitem', { name: 'Copy URL', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(responseLinkUrl);
+  await log(page).locator('p').click({ button: 'right', position: { x: 200, y: 5 } });
+  await expect(menu.getByRole('menuitem', { name: 'Copy URL', exact: true })).toHaveCount(0);
+});
+
+// native structured agents share one response renderer and one touch contract
+test.describe('structured response link long press', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+  // leave nonlink selections alone while cancelling short and moved link holds
+  test('structured text stays native and cancelled link holds show no URL menu', async ({ page }) => {
+    await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'assistant', text: `Plain response text.\n\n[Test locally](${responseLinkUrl})` }] }, { kind: 'omx' });
+    await page.goto('/');
+    const text = log(page).getByText('Plain response text.', { exact: true });
+    const link = log(page).getByRole('link', { name: 'Test locally', exact: true });
+    await expect(link).toBeVisible();
+    // drive gestures without asking the browser to create a native context menu
+    const pointer = (target: typeof link, type: string, offset = 0) => target.evaluate((element, { type, offset }) => {
+      const bounds = element.getBoundingClientRect();
+      element.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 1, isPrimary: true, button: 0, clientX: bounds.x + offset, clientY: bounds.y }));
+    }, { type, offset });
+    await pointer(text, 'pointerdown');
+    await page.waitForTimeout(450);
+    await pointer(text, 'pointerup');
+    expect(await text.evaluate(element => element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })))).toBe(true);
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+    await pointer(link, 'pointerdown');
+    await pointer(link, 'pointerup');
+    await page.waitForTimeout(450);
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+    await pointer(link, 'pointerdown');
+    await pointer(link, 'pointermove', 30);
+    await page.waitForTimeout(450);
+    await pointer(link, 'pointerup');
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+    await pointer(link, 'pointerdown');
+    // a recycled response anchor must not copy a destination that changed during the hold
+    await link.evaluate(element => element.setAttribute('href', 'https://example.test/replaced'));
+    await page.waitForTimeout(450);
+    await pointer(link, 'pointerup');
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+  });
+
+  // cancellation and competing contacts must invalidate a single-pointer hold
+  for (const interruption of ['cancel', 'second-inside', 'second-outside'] as const) {
+    // a later valid hold must still work after the interrupted gesture ends
+    test(`interrupted response link hold stays closed (${interruption})`, async ({ page }) => {
+      const link = await mockResponseLink(page);
+      const bounds = await link.boundingBox();
+      const promptBounds = await page.getByRole('textbox', { name: 'Prompt', exact: true }).boundingBox();
+      // require visible targets for trusted single- and multi-contact events
+      if (bounds === null || promptBounds === null) throw new Error('touch targets are not rendered');
+      const first = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2, id: 1 };
+      const second = interruption === 'second-outside'
+        ? { x: promptBounds.x + promptBounds.width / 2, y: promptBounds.y + promptBounds.height / 2, id: 2 }
+        : { x: first.x + 5, y: first.y, id: 2 };
+      const session = await page.context().newCDPSession(page);
+      try {
+        await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [first] });
+        // cancel explicitly or start a second contact before the hold threshold
+        if (interruption === 'cancel') await session.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        else await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [first, second] });
+        await page.waitForTimeout(450);
+        const menu = page.getByRole('menu', { name: 'Agent actions' });
+        await expect(menu).toHaveCount(0);
+        // finish both contacts without synthesizing a navigation tap
+        if (interruption !== 'cancel') await session.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
+        await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [first] });
+        await expect(menu.getByRole('menuitem', { name: 'Copy URL', exact: true })).toBeVisible();
+        await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+        await menu.getByRole('menuitem', { name: 'Copy URL', exact: true }).tap();
+        await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(responseLinkUrl);
+      } finally {
+        await session.detach();
+      }
+    });
+  }
+
+  // no-click releases must not suppress later keyboard, assistive or hybrid mouse activation
+  for (const activation of ['keyboard', 'programmatic', 'mouse'] as const) {
+    // preserve the link destination after dismissing a held-link menu
+    test(`response link activation works after a no-click release (${activation})`, async ({ page }) => {
+      const link = await mockResponseLink(page);
+      // initial popup requests are owned by the browser context rather than the opener page
+      await page.context().route('http://127.0.0.1:8787/**', route => route.fulfill({ contentType: 'text/html', body: 'Link destination' }));
+      await link.dispatchEvent('pointerdown', { pointerType: 'touch', pointerId: 1, isPrimary: true, button: 0, clientX: 100, clientY: 100 });
+      await expect(page.getByRole('menu', { name: 'Agent actions' })).toBeVisible();
+      await link.dispatchEvent('pointerup', { pointerType: 'touch', pointerId: 1, isPrimary: true, button: 0 });
+      await page.keyboard.press('Escape');
+      const popupPromise = page.waitForEvent('popup');
+      // detail-zero clicks model assistive or programmatic activation
+      if (activation === 'programmatic') expect(await link.evaluate(element => element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 0 })))).toBe(true);
+      // a genuine mouse press must disarm a stale touch guard on hybrid devices
+      else if (activation === 'mouse') await link.click();
+      else { await link.focus(); await link.press('Enter'); }
+      const popup = await popupPromise;
+      await expect(popup).toHaveURL(responseLinkUrl);
+      // prove the popup used the controlled destination rather than a live local service
+      await expect(popup.locator('body')).toHaveText('Link destination');
+      await popup.close();
+    });
+  }
+
+  // all structured kinds share this renderer; target a nested label to protect closest-anchor lookup
+  // a hold opens URL actions without navigating or changing the prompt
+  test('nested response link copies the URL after a touch hold', async ({ page }) => {
+    const link = await mockResponseLink(page, `[**Test locally**](${responseLinkUrl})`);
+    const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+    await prompt.fill('keep this draft');
+    await prompt.blur();
+    const popups: Page[] = [];
+    // record navigation without relying on the destination being reachable
+    page.on('popup', popup => { popups.push(popup); });
+    const bounds = await link.locator('strong').boundingBox();
+    // require the actual rendered markdown link to receive the touch
+    if (bounds === null) throw new Error('response link is not rendered');
+    const session = await page.context().newCDPSession(page);
+    try {
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }] });
+      const menu = page.getByRole('menu', { name: 'Agent actions' });
+      await expect(menu.getByRole('menuitem', { name: 'Copy URL', exact: true })).toBeVisible();
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await menu.getByRole('menuitem', { name: 'Copy URL', exact: true }).tap();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(responseLinkUrl);
+      expect(popups).toHaveLength(0);
+      await expect(prompt).toHaveValue('keep this draft');
+      await expect(prompt).not.toBeFocused();
+    } finally {
+      await session.detach();
+    }
+  });
+});
+
 // use the full transcript width and keep status on the shared rail
 test('answers match the composer text color and tool states use patterned left borders', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });

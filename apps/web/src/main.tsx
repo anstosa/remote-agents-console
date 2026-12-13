@@ -13,6 +13,7 @@ import { pollWhileVisible } from './client-scheduling.js';
 import { OperationFeedbackContext, type OperationFeedback } from './operation-feedback.js';
 import { closeOnMiddleClick, preserveMiddleClickPress } from './middle-click.js';
 import { currentOutputLinkUrl, outputUrlMatchesHost } from './output-links.js';
+import { preserveOutputLongPressSelection } from './output-touch.js';
 import { mountKeptTerminal, releaseKeptTerminal, showKeptWorkspace } from './kept-terminals.js';
 import { attachTerminalSelection, type TerminalSelection, type TerminalSelectionController } from './terminal-selection.js';
 import { createAgentPaneConnector, createWorktreePaneConnector } from './pane-socket-client.js';
@@ -9970,6 +9971,12 @@ const codexEmptyBlossom = `           ⣀⣤⣤⣤⣀⣀
        ⠙⠛⠛⠛⠻⠛⢿⣿⣿⣿⣿⣷⣾⣿⣿⣿⡿⠏
               ⠈⠙⠛⠿⠿⠿⠿⠛⠉`;
 
+// resolve actual response anchors independently of the terminal's semantic overlays
+const currentTranscriptLinkUrl = (target: EventTarget | null): string | undefined => {
+  const anchor = target instanceof Element ? target.closest('a[href]') : null;
+  return anchor instanceof HTMLAnchorElement && anchor.isConnected && anchor.closest('.transcript-log') !== null ? anchor.href : undefined;
+};
+
 // A structured Agent's transcript as a grouped log with a status line beneath. It reads the latest
 // lines again whenever the revision moves, follows new lines while scrolled to the bottom, and
 // keeps its place while earlier lines load above.
@@ -10028,12 +10035,20 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
     const latest = agent.attention === 'finished' && state?.lifecycle === 'live' ? current?.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text : undefined;
     onMetadata(agentId, latest, (latest?.length ?? 0) > 30_000);
   }, [agentId, agent.kind, agent.attention, state?.lifecycle, current?.items, current?.latestAnswer, onMetadata]);
+  // share link holds and portal release-click protection with terminal output
+  useEffect(() => {
+    const element = log.current;
+    // detached transcripts have no gesture surface
+    if (element === null) return;
+    return preserveOutputLongPressSelection(element, () => { /* transcripts have no xterm focus to suppress */ }, { linksOnly: true, linkUrl: currentTranscriptLinkUrl });
+  }, [agentId]);
   // use the same copy and note/prompt context actions as terminal output
   const openTranscriptSelection = (event: React.MouseEvent<HTMLDivElement>) => {
     const element = log.current;
     const selected = window.getSelection();
     const selectedText = element !== null && selected?.anchorNode !== null && selected?.focusNode !== null && selected?.anchorNode !== undefined && selected.focusNode !== undefined && element.contains(selected.anchorNode) && element.contains(selected.focusNode) ? selected.toString() : '';
-    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, selectAll: () => {
+    const linkUrl = currentTranscriptLinkUrl(event.target);
+    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, copyUrl: linkUrl === undefined ? undefined : () => copyText(linkUrl), selectAll: () => {
       // select only this transcript, not the entire browser document
       if (element === null || selected === null) return;
       const range = document.createRange(); range.selectNodeContents(element); selected.removeAllRanges(); selected.addRange(range);
