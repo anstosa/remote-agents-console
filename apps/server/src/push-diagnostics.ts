@@ -26,7 +26,7 @@ export type PushDiagnosticRecord = {
   eventId?: string;
   eventEpoch?: string;
   eventSequence?: number;
-  kind?: 'question' | 'finished' | 'review' | 'schedule' | 'conductor' | 'cleanup';
+  kind?: 'question' | 'finished' | 'review' | 'schedule' | 'conductor' | 'cleanup' | 'disconnected';
   endpointFingerprint?: string;
   status?: string;
   attempt?: number;
@@ -39,7 +39,7 @@ const recordKeys = new Set(['id', 'stage', 'at', 'eventId', 'eventEpoch', 'event
 const safeIdentifier = /^[A-Za-z0-9._:-]{1,128}$/u;
 const statusClasses = new Set(['accepted', 'failed', 'native-fallback', 'network', 'newer_waiting', 'no-op', 'pending', 'request_active', 'settled', 'show-rejected', 'shown', 'shown-minimal']);
 const endpointIdentity = /^[A-Za-z0-9_-]{12}$/u;
-const eventKinds = new Set(['question', 'finished', 'review', 'schedule', 'conductor', 'cleanup']);
+const eventKinds = new Set(['question', 'finished', 'review', 'schedule', 'conductor', 'cleanup', 'disconnected']);
 const receiptStages = new Set<PushDiagnosticStage>(['worker_received', 'show_started', 'show_succeeded', 'show_failed', 'page_resumed', 'reconciled']);
 const sevenDaysMs = 7 * 24 * 60 * 60 * 1_000;
 

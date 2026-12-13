@@ -348,7 +348,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const temporaryPreviews = deps.temporaryPreviews ?? new TemporaryPreviewService();
   // what happens in the console, published once for every subscriber; push notifications are the first (ADR 0019)
   const events = new ConsoleEvents();
-  pushNotifications(events, notifications, message => push.notify(message));
+  const stopPushNotifications = pushNotifications(events, notifications, message => push.notify(message));
   // what one Agent queues to another is reported back to it, and the Turns the console starts on an
   // Agent's behalf are held to the Conductor's budget (ADR 0018, ADR 0019)
   const dispatches = new Dispatches({
@@ -617,6 +617,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   await registerSettingsRoutes(app, { service: settings, conductorModels, session, controlled, isController: id => control.ownerSessionId() === id });
   // monitor public reachability only after the origin listener is accepting requests
   app.addHook('onListen', async () => { if (typeof settings.startTunnelMonitor === 'function') settings.startTunnelMonitor(); });
+  // discard connection-alert state when this application closes
+  app.addHook('onClose', async () => { stopPushNotifications(); });
   // stop timers before releasing application state
   app.addHook('onClose', async () => { if (typeof settings.stopTunnelMonitor === 'function') settings.stopTunnelMonitor(); });
   // keep outbound google authorization separate from inbound integration principals
@@ -718,6 +720,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   };
   // one snapshot's Agents as the console events publish them
   const observedAgents = (discovered: { agents: Agent[] } & Parameters<typeof notificationContextForAgent>[1], queuedCounts: ReadonlyMap<string, number>) => ({ type: 'agents' as const, agents: discovered.agents.map(agent => ({ agent, queued: (queuedCounts.get(agent.id) ?? 0) > 0, context: notificationContextForAgent(agent, discovered), quiet: prompts.quiet?.(agent) ?? false, davoOwned: prompts.davoOwned?.(agent.id) ?? false })) });
+  // include stale tmux rows solely for connection alerts without replaying their attention state
+  const observeAgentConnections = (discovered: { agents: Agent[]; tmuxLastKnownAgents?: Agent[] } & Parameters<typeof notificationContextForAgent>[1], observedAt: number): void => {
+    // backoff snapshots must retain the actual failed probe time rather than age into an alert
+    const failedProbes = new Map([...(tmux.socketHealthNow?.().values() ?? [])].flatMap(health => health.status === 'unavailable' && health.observedAt !== undefined ? [[health.fingerprint, health.observedAt] as const] : []));
+    // retain disconnected rows alongside independently healthy structured agents
+    events.emit({ type: 'agent-connections', observedAt, agents: [...discovered.agents, ...(discovered.tmuxLastKnownAgents ?? [])].map(agent => {
+      // bind stale rows to their exact socket's latest failed probe
+      const probeAt = agent.stale === true && agent.pane !== undefined ? failedProbes.get(agent.pane.socketFingerprint) : undefined;
+      return { agent, context: notificationContextForAgent(agent, discovered), ...(probeAt === undefined ? {} : { observedAt: probeAt }) };
+    }) });
+  };
   // count prompts before dispatch starts
   const queuedPromptCounts = async (agents: Agent[]) => new Map(await Promise.all(agents.map(async agent => {
     // suppress false completion alerts on storage errors
@@ -749,9 +762,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return published;
   };
   // publish current pane observations on each dashboard update
-  const dashboard = async ({ steps, counts }: DashboardBuild): Promise<DashboardPayload> => {
+  const dashboard = async ({ steps, counts, startedAt }: DashboardBuild): Promise<DashboardPayload> => {
     const previewPublication = screensaverPreviewPublicationVersion += 1;
     const discovered = await timed(steps, 'discovery', () => discovery.dashboard(false, true, steps));
+    observeAgentConnections(discovered, startedAt);
     // an incomplete pane inventory cannot retire prompts, dispatches or notifications
     if (discovered.tmuxOutage !== undefined) {
       const { tmuxLastKnownAgents, ...current } = discovered;

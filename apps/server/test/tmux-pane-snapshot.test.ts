@@ -377,18 +377,20 @@ describe('shared pane snapshots', () => {
 
   // transport failures use the same bounded per-socket retry as absent servers
   it('backs off every failed fallback and resets health after a complete listing', async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'performance'] });
     vi.setSystemTime(new Date('2026-11-18T20:00:00.000Z'));
     const commands = { listPanes: vi.fn().mockResolvedValue(undefined), retainSockets: vi.fn(), closeAll: vi.fn() };
     const adapter = new TmuxAdapter(commands);
     run.mockResolvedValue({ code: 1, stdout: '', stderr: 'server overloaded', timedOut: true });
 
     await adapter.listPanes(socket);
-    expect(adapter.socketHealthNow().get(socket.path)).toEqual({ fingerprint: 'one', status: 'unavailable', since: Date.now() });
+    expect(adapter.socketHealthNow().get(socket.path)).toEqual({ fingerprint: 'one', status: 'unavailable', since: Date.now(), observedAt: 0 });
     await vi.advanceTimersByTimeAsync(5_000);
     await adapter.listPanes(socket);
+    expect(adapter.socketHealthNow().get(socket.path)).toMatchObject({ status: 'unavailable', observedAt: 5_000 });
     await vi.advanceTimersByTimeAsync(5_000);
     await adapter.listPanes(socket);
+    expect(adapter.socketHealthNow().get(socket.path)).toMatchObject({ status: 'unavailable', observedAt: 5_000 });
     expect(run).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(5_000);
     run.mockResolvedValueOnce({ code: 0, stdout: row(), stderr: '' });

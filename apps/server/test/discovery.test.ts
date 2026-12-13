@@ -149,19 +149,24 @@ describe('DiscoveryService dashboard', () => {
     const second: SocketRef = { fingerprint: 'second', path: '/tmp/tmux-second', device: 1, inode: 2 };
     const outageSince = Date.parse('2026-11-18T20:00:00.000Z');
     let firstUnavailable = false;
+    let secondUnavailable = false;
     let firstPanes = [{ paneId: '%1', sessionId: '$1', pid: 101, path: '/tmp', title: 'First' }];
+    let secondPaneId = '%2';
     let secondTitle = 'Second';
     const tmux = {
       // pair the inventory status with the exact read
-      listPaneInventory: async (socket: SocketRef) => socket.fingerprint === first.fingerprint && firstUnavailable
+      listPaneInventory: async (socket: SocketRef) => socket.fingerprint === first.fingerprint ? firstUnavailable
         ? { status: 'unavailable' }
-        : { status: 'available', panes: socket.fingerprint === first.fingerprint ? firstPanes : [{ paneId: '%2', sessionId: '$2', pid: 202, path: '/tmp', title: secondTitle }] },
+        : { status: 'available', panes: firstPanes }
+        : secondUnavailable ? { status: 'unavailable' } : { status: 'available', panes: [{ paneId: secondPaneId, sessionId: '$2', pid: 202, path: '/tmp', title: secondTitle }] },
       markSessionPlace: async () => true,
       socketHealthNow: () => new Map([
         [first.path, firstUnavailable
           ? { fingerprint: first.fingerprint, status: 'unavailable' as const, since: outageSince, lastHealthyAt: outageSince - 1_000 }
           : { fingerprint: first.fingerprint, status: 'healthy' as const, lastHealthyAt: outageSince - 1_000 }],
-        [second.path, { fingerprint: second.fingerprint, status: 'healthy' as const, lastHealthyAt: outageSince - 1_000 }]
+        [second.path, secondUnavailable
+          ? { fingerprint: second.fingerprint, status: 'unavailable' as const, since: outageSince, lastHealthyAt: outageSince - 1_000 }
+          : { fingerprint: second.fingerprint, status: 'healthy' as const, lastHealthyAt: outageSince - 1_000 }]
       ])
     };
     const service = new DiscoveryService(socketFinder([first, second]), tmux as never, processInspector());
@@ -183,11 +188,23 @@ describe('DiscoveryService dashboard', () => {
     expect(await service.snapshotTarget('first:%1')).toBeUndefined();
     expect(await service.snapshotTarget('second:%2')).toBeDefined();
 
+    // a healthy socket can retire and replace agents while another socket remains unavailable
+    secondPaneId = '%3';
+    await service.dashboard(false, true);
+    secondUnavailable = true;
+    const overlapping = await service.dashboard(false, true);
+    expect(overlapping.tmuxLastKnownAgents).toMatchObject([
+      { id: 'second:%3', title: 'Second updated', stale: true },
+      { id: 'first:%1', title: 'First', stale: true }
+    ]);
+    expect(overlapping.tmuxLastKnownAgents?.some(agent => agent.id === 'second:%2')).toBe(false);
+
     firstUnavailable = false;
     firstPanes = [];
+    secondUnavailable = false;
     const recovered = await service.dashboard(false, true);
     expect(recovered).not.toHaveProperty('tmuxOutage');
-    expect(recovered.agents.map(agent => agent.id)).toEqual(['second:%2']);
+    expect(recovered.agents.map(agent => agent.id)).toEqual(['second:%3']);
   });
 
   it('reports commits available from the configured branch upstream', async () => {

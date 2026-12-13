@@ -3,6 +3,7 @@ import { isReviewRun, type Agent } from './domain/models.js';
 import type { AttentionState } from './adapters/types.js';
 import type { ConsoleEvents } from './events.js';
 import { agentLogicalTag, createAgentNotificationEvent, type NotificationEvent, type NotificationState } from './notification-events.js';
+import { AgentConnectionNotifications, type AgentConnectionNotification } from './agent-connection-notifications.js';
 
 export type AgentAttentionState = AttentionState;
 export type AgentNotificationContext = {
@@ -44,7 +45,7 @@ export type ScheduleNotification = {
 };
 export type ConductorNotification = { kind: 'conductor'; title: string; body: string; tag: string; url: string };
 export type DavoNotification = { kind: 'davo'; title: 'Davo update'; body: 'Your request is complete' | 'Your input is needed'; tag: string; url: '/#davo' };
-export type PushMessage = AgentNotification | CleanupNotification | ReviewNotification | ScheduleNotification | ConductorNotification | DavoNotification;
+export type PushMessage = AgentNotification | CleanupNotification | ReviewNotification | ScheduleNotification | ConductorNotification | DavoNotification | AgentConnectionNotification;
 
 type NotificationDelivery = (notification: AgentNotification) => void | Promise<void>;
 // retain current ordinary-delivery authority per agent
@@ -338,7 +339,11 @@ export class AgentNotificationCoordinator {
  * Push notifications, the console events' first subscriber (ADR 0019): each snapshot's Agents
  * through the coordinator, which diffs them, a ready review, and a Schedule Run that needs the operator.
  */
-export function pushNotifications(events: ConsoleEvents, coordinator: AgentNotificationCoordinator, deliver: (message: PushMessage) => Promise<void>): void {
+export function pushNotifications(events: ConsoleEvents, coordinator: AgentNotificationCoordinator, deliver: (message: PushMessage) => Promise<void>): () => void {
+  const connections = new AgentConnectionNotifications(deliver);
+  // observe connection health independently of attention and queue ownership
+  events.on('agent-connections', ({ agents, observedAt }) => connections.observe(agents, observedAt));
+  // isolate push failures from the console event subscriber
   const send = (message: PushMessage) => { void deliver(message).catch(() => undefined); };
   events.on('agents', ({ agents }) => {
     for (const { agent, queued, context, quiet, davoOwned } of agents) coordinator.observe(agent, queued, context, quiet, davoOwned);
@@ -346,4 +351,6 @@ export function pushNotifications(events: ConsoleEvents, coordinator: AgentNotif
   });
   events.on('review-ready', ({ worktreeId, projectName, worktreeName }) => send(reviewNotification(worktreeId, projectName, worktreeName)));
   events.on('schedule-run', ({ type: _type, ...run }) => send(scheduleNotification(run)));
+  // expose lifecycle cleanup to the application that owns this subscription
+  return () => connections.stop();
 }

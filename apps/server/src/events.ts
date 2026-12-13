@@ -1,5 +1,6 @@
 import type { Agent, StackProcessState } from './domain/models.js';
 import type { AgentNotificationContext } from './notifications.js';
+import type { AgentConnectionObservation } from './agent-connection-notifications.js';
 
 /** One Agent as a dashboard snapshot saw it: whether prompts wait for it, its names, and whether its Turn is one another Agent or the console started. */
 export type ObservedAgent = { agent: Agent; queued: boolean; context: AgentNotificationContext; quiet: boolean; davoOwned?: boolean };
@@ -10,6 +11,7 @@ export type ObservedAgent = { agent: Agent; queued: boolean; context: AgentNotif
  * that needs the operator (skipped, failed, timed out, or ended asking).
  */
 export type ConsoleEvent =
+  | { type: 'agent-connections'; agents: AgentConnectionObservation[]; observedAt?: number }
   | { type: 'agents'; agents: ObservedAgent[] }
   | { type: 'stack'; worktrees: Array<{ worktreeId: string; processes: StackProcessState[] }> }
   | { type: 'review-ready'; worktreeId: string; projectName: string; worktreeName: string }

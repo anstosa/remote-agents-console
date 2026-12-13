@@ -86,6 +86,20 @@ const waitForCalls = async (count: number) => {
 
 // exercise delivery and storage contracts
 describe('PushService', () => {
+  // retain connection alerts in the standard retrying provider and diagnostics pipeline
+  it('sends and journals a disconnected agent notification', async () => {
+    const { service } = await enabledService();
+    await service.subscribe(subscription('disconnected-agent'));
+    webpush.sendNotification.mockResolvedValue({ statusCode: 201, body: '', headers: {} });
+    const message = { kind: 'disconnected' as const, title: 'Agent disconnected in RAC', body: 'Shared: connection has not recovered for 2 minutes', tag: 'agent-disconnected-agent-a', url: '/#agent=agent-a' };
+    await service.notify(message);
+    expect(webpush.sendNotification).toHaveBeenCalledOnce();
+    expect(JSON.parse(webpush.sendNotification.mock.calls[0]![1])).toMatchObject(message);
+    expect((await service.diagnostics.snapshot()).map(record => [record.kind, record.stage])).toEqual([
+      ['disconnected', 'generated'], ['disconnected', 'send_started'], ['disconnected', 'provider_accepted']
+    ]);
+  });
+
   // preserve private permissions when a stale temporary inode already exists
   it('privatizes an existing Davo attempt next inode', async () => {
     const { attemptsFile, service } = await enabledService();

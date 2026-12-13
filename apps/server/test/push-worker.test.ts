@@ -179,6 +179,17 @@ function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; wind
 
 // preserve legacy delivery while adding strict worker arbitration
 describe('push service worker', () => {
+  // show connection alerts without requiring a page or changing strict attention events
+  it('displays a disconnected agent push and preserves its exact agent route', async () => {
+    const harness = worker({ windows: false });
+    await harness.push({ kind: 'disconnected', title: 'Agent disconnected in Remote Agents', body: 'Shared: connection has not recovered for 2 minutes', tag: 'agent-disconnected-agent-a', url: '/#agent=agent-a' });
+    expect(harness.showNotification).toHaveBeenCalledWith('Agent disconnected in Remote Agents', expect.objectContaining({
+      body: 'Shared: connection has not recovered for 2 minutes', tag: 'agent-disconnected-agent-a',
+      data: { url: '/#agent=agent-a', kind: 'disconnected', worktreeId: undefined }
+    }));
+    expect(harness.clientMessages).toEqual([]);
+  });
+
   // honor cached mute without suppressing legacy visibility
   it.each([false, true])('displays legacy notifications with cached sound muting set to %s', async muted => {
     const harness = worker();

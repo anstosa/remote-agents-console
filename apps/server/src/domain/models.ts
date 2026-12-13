@@ -5,7 +5,7 @@ import type { AgentPanel, Transport } from '../transports/transport.js';
 
 export type SocketRef = { fingerprint: string; path: string; device: number; inode: number };
 // one fingerprint-bound dashboard observation; replacements never inherit health
-export type TmuxSocketHealth = { fingerprint: string; status: 'healthy'; lastHealthyAt: number } | { fingerprint: string; status: 'unavailable'; since: number; lastHealthyAt?: number };
+export type TmuxSocketHealth = { fingerprint: string; status: 'healthy'; lastHealthyAt: number } | { fingerprint: string; status: 'unavailable'; since: number; lastHealthyAt?: number; observedAt?: number };
 // `role` is the console's pane-role marker (`@rac_role`): `shell` on a Console shell the
 // operator created, so launch adoption, Remove's blind kill and cleanup all skip it, and
 // discovery can count a Worktree's shells; `process` on a Stack process's pane, whose
