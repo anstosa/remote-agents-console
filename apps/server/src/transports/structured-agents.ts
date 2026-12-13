@@ -1531,8 +1531,9 @@ export class StructuredAgents {
         await this.finishStockOmxClear(record, live);
         return;
       }
+      // an exited label does not settle a staged launch whose owner was never committed
       const stagedStock = record.holder?.stockOmxAttempt !== undefined
-        && (record.lifecycle === 'starting' || record.lifecycle === 'failed' && record.holder.stockOmx?.owner === undefined);
+        && (record.lifecycle === 'starting' || (record.lifecycle === 'failed' || record.lifecycle === 'exited') && record.holder.stockOmx?.owner === undefined);
       const pendingStock = record.holder === undefined && record.stockOmxIntent !== undefined
         && (record.lifecycle === 'starting' || record.lifecycle === 'failed' || record.lifecycle === 'exited');
       // recover one crash-window effect under an exact record and lifecycle fence
@@ -2084,6 +2085,8 @@ export class StructuredAgents {
     steer: async (id, prompt, mayDispatch) => await this.steer(id, prompt, mayDispatch),
     interrupt: async (id, returned, mayDispatch) => await this.interrupt(id, returned, mayDispatch),
     close: async id => await this.close(id),
+    // operator closes atomically fence either idle work or one exact disconnected holder
+    closeOperator: async (id, recoveryProcessKey) => await this.close(id, { operator: true, ...(recoveryProcessKey === undefined ? {} : { recoveryProcessKey }) }),
     // managed reconciliation uses only its already-held settlement
     closeScheduledRun: async id => await this.closeScheduledRun(id)
   };
@@ -2609,7 +2612,7 @@ export class StructuredAgents {
    * Close an Agent: stop its process, remove its holder and forget it. The Conductor is closed only
    * when it is `retired` (its configuration removed), never by an operation on Agents.
    */
-  async close(id: string, options: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean } = {}): Promise<boolean> {
+  async close(id: string, options: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
     return await this.withMaintenanceAdmission(false, async () => await this.closeRecord(id, options));
   }
 
@@ -2621,13 +2624,20 @@ export class StructuredAgents {
   }
 
   // close only the selected record after admission or settlement is established
-  private async closeRecord(id: string, { retired = false, expectedGeneration, requireIdle = false }: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean } = {}): Promise<boolean> {
+  private async closeRecord(id: string, { retired = false, expectedGeneration, requireIdle = false, operator, recoveryProcessKey }: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
     const records = await this.load();
     const record = records.find(candidate => candidate.id === id);
     if (record === undefined || record.role === 'conductor' && !retired) return false;
     const selected = this.live.get(id);
     // an in-flight startup or recovery owns the record until its exact CAS settles
     if (selected?.busy) return false;
+    // native operator closes preserve connected work while explicit recovery closes bind its exact key
+    const operatorCloseAllowed = (): boolean => selected?.compacting !== true && (recoveryProcessKey === undefined
+      ? selected?.nativeHolderReconnect !== true && (!codexFamily(record.kind) || !selected?.working && !selected?.resyncing && (selected?.questions.length ?? 0) === 0)
+      : selected?.nativeHolderReconnect === true && selected.connection === undefined && record.lifecycle !== 'live' && record.lifecycle !== 'starting'
+        && this.nativeHolderReceipt(record) !== undefined && this.projectAgent(record).recoveryProcessKey === recoveryProcessKey);
+    // no awaited write or process contact occurs before the displayed precondition is checked
+    if (operator && !operatorCloseAllowed()) return false;
     // settle an ownerless provider reservation before removing its only RAC retry identity
     if (record.stockOmxIntent !== undefined && record.holder === undefined) {
       const closeIntent = this.processes.closeStockOmxIntent;
@@ -2673,6 +2683,8 @@ export class StructuredAgents {
       if (live !== undefined) live.busy = true;
       try {
         if (!await this.save()) throw new Error('The native holder could not be safely recorded before Close.');
+        // recheck the operator fence after persistence without releasing its busy admission
+        if (operator && (this.live.get(id) !== selected || !operatorCloseAllowed())) return false;
         // recheck the idle task fence after the durable write
         if (expectedGeneration !== undefined && (record.processGeneration ?? 0) !== expectedGeneration || requireIdle && (record.lifecycle !== 'live' || live?.working || live?.resyncing || (live?.questions.length ?? 0) > 0)) return false;
         // retain the connection and visible question on a failed exact-holder stop

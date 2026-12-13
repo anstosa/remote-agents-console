@@ -68,6 +68,8 @@ type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: 
 export type StructuredTurnTransport = TurnTransport & {
   owns(agentId: string): Promise<boolean>;
   closeScheduledRun(agentId: string): Promise<boolean>;
+  // operator shutdown must retain its disconnected-holder precondition
+  closeOperator?(agentId: string, recoveryProcessKey?: string): Promise<boolean>;
 };
 type PromptSettlement = boolean | 'scheduled-run';
 type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string };
@@ -1589,10 +1591,10 @@ export class PromptService {
 
   // stop one Agent; closing it makes every accepted tracked request terminal. A structured
   // Agent's queue becomes Notes at once; a pane's departs with it after the departure grace.
-  async close(agentId: string, restart?: RestartPaneTarget): Promise<boolean> {
+  async close(agentId: string, restart?: RestartPaneTarget, operator?: { recoveryProcessKey?: string }): Promise<boolean> {
     // reuse an outer manual activity stamp when one exists
-    if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId, restart);
-    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart), closed => closed, false);
+    if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId, restart, false, operator);
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart, false, operator), closed => closed, false);
   }
 
   // only the scheduler's live settlement context may close without ordinary admission
@@ -1601,10 +1603,12 @@ export class PromptService {
   }
 
   // close one exact transport after its caller owns the activity boundary
-  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false): Promise<boolean> {
+  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false, operator?: { recoveryProcessKey?: string }): Promise<boolean> {
     const transport = await this.transportFor(agentId);
     // never downgrade an exact restart or scheduled settlement to a different transport
-    const closed = restart !== undefined ? transport === this.transport && await this.transport.close(agentId, restart)
+    // a disconnected precondition never falls back to a plain or replacement transport
+    const closed = operator !== undefined ? restart === undefined && transport === this.structured && await this.structured.closeOperator?.(agentId, operator.recoveryProcessKey) === true
+      : restart !== undefined ? transport === this.transport && await this.transport.close(agentId, restart)
       : scheduled && transport === this.structured ? await this.structured.closeScheduledRun(agentId)
       : await transport.close(agentId);
     // preserve prompt ownership after refusal

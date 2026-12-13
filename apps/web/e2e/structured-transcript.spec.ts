@@ -908,7 +908,8 @@ test('an Exited Agent shows its stderr tail with Resume, Open holder window and 
   await expect(page.getByRole('dialog', { name: 'Holder window · tmux pane %12' })).toBeVisible();
 });
 
-test('a disconnected native holder offers only exact in-place reconnect', async ({ page }) => {
+// retain exact in-place reconnect without offering process replacement
+test('a disconnected native holder can reconnect or close but cannot resume', async ({ page }) => {
   const reconnected: string[] = [];
   await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Keep working' }] }, { kind: 'omx', lifecycle: 'failed', attention: 'working', reconnected: key => { reconnected.push(key); } });
   await page.goto('/');
@@ -916,10 +917,61 @@ test('a disconnected native holder offers only exact in-place reconnect', async 
   const disconnected = panel.locator('.transcript-disconnected');
   await expect(disconnected).toContainText('still running');
   await expect(panel.getByRole('textbox')).toHaveCount(0);
-  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect existing holder', 'Open holder window']);
-  await expect(disconnected.getByRole('button', { name: 'Resume' })).toHaveCount(0);
+  await expect(panel.getByText('The agent failed to start.', { exact: true })).toHaveCount(0);
+  await expect(panel.getByRole('button', { name: 'Cancel agent' })).toHaveCount(0);
+  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect existing holder', 'Open holder window', 'Close']);
   await disconnected.getByRole('button', { name: 'Reconnect existing holder' }).click();
   await expect.poll(() => reconnected).toEqual(['A'.repeat(43)]);
+});
+
+// preserve the primary Conductor's special lifetime even when its holder disconnects
+test('a disconnected Conductor offers reconnect without Close', async ({ page }) => {
+  await mockPi(page, { items: [] }, { kind: 'omx', lifecycle: 'failed', attention: 'working', watches: [], reconnected: () => { /* not needed for the visibility check */ } });
+  await page.goto('/');
+  const disconnected = page.locator('.transcript-disconnected');
+  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect existing holder', 'Open holder window']);
+});
+
+// tab shutdown must reject the protected Conductor before mutating its workspace
+test('a disconnected Conductor prevents workspace shutdown preflight', async ({ page }) => {
+  let stopped = false;
+  let confirmations = 0;
+  await mockPi(page, { items: [] }, { kind: 'omx', lifecycle: 'failed', attention: 'working', watches: [], reconnected: () => { /* not needed for the close check */ } });
+  // provide one managed terminal that would be stopped before the agent
+  await page.route('**/api/worktrees/cora/panes', route => route.fulfill({ json: { panes: [{ paneId: '%5', session: '$1', window: '@1', role: 'shell', name: 'build', command: 'zsh', path: '/worktrees/cora', title: '', agent: false, busy: false }] } }));
+  // collect attempted shutdowns of the terminal or agent
+  await page.route(/\/api\/(?:worktrees\/cora\/panes\/[^/?]+|agents\/agent-1\/deactivate)(?:\?|$)/u, route => {
+    stopped = true;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto('/');
+  await expect(page.locator('.transcript-disconnected')).toBeVisible();
+  // the protected conductor must be refused before any confirmation
+  page.on('dialog', async dialog => { confirmations += 1; await dialog.dismiss(); });
+  await page.getByRole('tab', { name: /^Cora —/u }).click({ button: 'middle' });
+  await expect(page.getByRole('alert').filter({ hasText: 'could not be turned off' })).toContainText('The Conductor turns off when its configuration is removed');
+  expect(stopped).toBe(false);
+  expect(confirmations).toBe(0);
+});
+
+// keep the explicit compaction guard distinct from cached working attention
+test('a disconnected native holder cannot close during compaction', async ({ page }) => {
+  let closes = 0;
+  let confirmations = 0;
+  await mockPi(page, { items: [] }, { kind: 'omx', lifecycle: 'failed', attention: 'working', compacting: true, reconnected: () => { /* not needed for the close check */ } });
+  // detect any attempted close despite the compaction guard
+  await page.route('**/api/agents/agent-1/deactivate', route => {
+    closes += 1;
+    return route.fulfill({ status: 204 });
+  });
+  await page.goto('/');
+  // refuse compaction before asking to stop unfinished work
+  page.on('dialog', async dialog => { confirmations += 1; await dialog.dismiss(); });
+  await page.locator('.transcript-disconnected').getByRole('button', { name: 'Close', exact: true }).click();
+
+  await expect(page.getByRole('alert').filter({ hasText: /could not be turned off/u })).toContainText('Wait for the agent to finish compacting');
+  expect(closes).toBe(0);
+  expect(confirmations).toBe(0);
 });
 
 test('a report and a scheduled run are labelled rows, with the worker\'s own text as plain text in a box marked untrusted', async ({ page }) => {

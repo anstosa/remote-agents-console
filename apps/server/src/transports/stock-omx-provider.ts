@@ -1,6 +1,7 @@
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { structuredAdapterFor } from '../adapters/registry.js';
 import type { AdapterConfigs } from '../adapters/types.js';
 import type { Place } from '../places/places.js';
@@ -20,7 +21,7 @@ import type { StockOmxDeviceLoginDriver } from './stock-omx-device-login.js';
 import type { StockOmxSandboxProbeDriver } from './stock-omx-sandbox-probe.js';
 import type { StockOmxWorkflowCancelDriver } from './stock-omx-workflow-cancel.js';
 import type { StockOmxHostCapture } from './stock-omx-host-capture.js';
-import type { StockOmxConversationRecord, StockOmxConversationStore, StockOmxRetirementProof } from './stock-omx-conversation-store.js';
+import { StockOmxConversationSnapshotChanged, StockOmxConversationWriteConflict, type StockOmxConversationRecord, type StockOmxConversationStore, type StockOmxRetirementProof } from './stock-omx-conversation-store.js';
 import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxLaunchChoice, type StockOmxRuntimeProvider, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
 import { NativeStructuredLaunchError } from './native-launch-error.js';
 import { stockOmxActiveReceiptBinding, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from './stock-omx-launch-attempt.js';
@@ -28,6 +29,8 @@ import type { StockOmxLifecycleObservation } from './stock-omx-observation.js';
 import type { StockOmxOwnerReceipt } from './stock-omx-owner.js';
 
 type StockConnection = { holder: HolderRef; connected: { channel: LineChannel; hello: HolderHello } };
+
+const maxStartupRecoveryAttempts = 4;
 
 // the fixed host holder implementation owns exact process creation and retirement, not this router
 export interface StockOmxOwnerLifecycle {
@@ -88,9 +91,10 @@ function control(record: StockOmxConversationRecord): StockOmxHolderControl {
     reservationId: record.reservationId, generation: record.generation, ...(record.owner === null ? {} : { owner: record.owner }) };
 }
 
-// fresh startup cannot have produced an already retired owner for the same agent
-function hasStartupAgentEvidence(record: StockOmxConversationRecord, agentId: string, operation: StockOmxStartupIntent['operation']): boolean {
-  return (operation === 'resume' || record.phase !== 'committed' || record.retirement == null)
+// retired history is startup evidence only for its exact resume conversation
+function hasStartupAgentEvidence(record: StockOmxConversationRecord, agentId: string, intent: StockOmxStartupIntent): boolean {
+  const exactResume = intent.operation === 'resume' && record.threadId === intent.conversation;
+  return (exactResume || record.phase !== 'committed' || record.retirement == null)
     && (record.preparedAgentId === agentId || record.launchAttempt?.agentId === agentId);
 }
 
@@ -150,6 +154,8 @@ export function stockOmxOwnerReceiptDigest(owner: StockOmxOwnerReceipt): `sha256
 
 /** Concrete orchestration for a fully qualified stock provider. Not enabled by default. */
 export class StockOmxProvider implements StockOmxRuntimeProvider {
+  private recoveryStoreTail: Promise<void> = Promise.resolve();
+
   // dependencies are host-owned typed services, never user-supplied commands or paths
   constructor(private readonly deps: StockOmxProviderDependencies) {}
 
@@ -384,48 +390,77 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     }
   }
 
-  // read the committed root independently of the holder's provisional routing metadata
-  private async exactRoot(holder: HolderRef, conversation?: string): Promise<StockOmxConversationRecord | undefined> {
+  // select an exact root from one immutable store snapshot
+  private async exactRoot(holder: HolderRef, conversation?: string, records?: readonly StockOmxConversationRecord[]): Promise<StockOmxConversationRecord | undefined> {
     if (holder.stockOmx === undefined || !validStockOmxHolderControl(holder.stockOmx, holder) || holder.nativeOmx !== undefined) return undefined;
-    const snapshot = await this.deps.store.snapshot();
-    const matches = snapshot.records.filter(record => record.rootId === holder.stockOmx!.rootId && record.rootPath === holder.stockOmx!.rootPath
+    const matches = (records ?? (await this.deps.store.snapshot()).records).filter(record => record.rootId === holder.stockOmx!.rootId && record.rootPath === holder.stockOmx!.rootPath
       && record.reservationId === holder.stockOmx!.reservationId && (conversation === undefined || record.threadId === conversation));
     // duplicate or attempt-shifted records never select a recovery target
     return matches.length === 1 && exactAttempt(holder, matches[0]!, this.deps.containedLaunches === true) ? matches[0] : undefined;
+  }
+
+  // order boot recovery reads and cas writes without queueing independent host probes
+  private runRecoveryStoreOperation<T>(operation: () => Promise<T>): Promise<T> {
+    const pending = this.recoveryStoreTail.then(operation);
+    // a refusal in one recovery must not block the next queued recovery
+    this.recoveryStoreTail = pending.then(() => undefined, () => undefined);
+    return pending;
+  }
+
+  // renew exact store and host evidence only after an independently classified conflict
+  private async retryStartupRecovery(recover: () => Promise<StockOmxStartupRecovery | undefined>): Promise<StockOmxStartupRecovery | undefined> {
+    // only external contention and evidence changes consume the bounded retry budget
+    for (let retry = 0; ; retry += 1) {
+      try {
+        return await recover();
+      } catch (error) {
+        // unsafe file and ambiguous ownership failures must remain terminal
+        if (!(error instanceof StockOmxConversationSnapshotChanged || error instanceof StockOmxConversationWriteConflict)
+            || retry + 1 === maxStartupRecoveryAttempts) throw error;
+        // spread repeated races with writers outside the boot recovery queue
+        await wait(25 * 2 ** retry + randomInt(25));
+      }
+    }
   }
 
   // recover one staged startup without creating, resuming or selecting another native writer
   async recover(holder: HolderRef, workspace: string): Promise<StockOmxStartupRecovery | undefined> {
     const proof = holder.nativeProof;
     const provisional = holder.stockOmx;
+    // only the exact admitted holder may recover its staged startup
     if (!workspace.startsWith('/') || proof?.kind !== 'omx' || provisional === undefined
         || !validStockOmxHolderControl(provisional, holder, provisional.owner?.threadId)
         || !await this.deps.compatibility.verifyLiveProof(proof)) return undefined;
-    const snapshot = await this.deps.store.snapshot();
-    const settled = snapshot.records.filter(record => record.rootId === provisional.rootId && record.rootPath === provisional.rootPath
-      && record.reservationId === provisional.reservationId && record.phase === 'prepared' && record.owner === null
-      && record.claimedBy === undefined && record.launchAttempt === undefined && record.generation === provisional.generation + 1
-      && holder.stockOmxAttempt !== undefined && holder.stockOmxAttempt.agentId === holder.agentId
-      && isDeepStrictEqual(holder.stockOmxAttempt.endpoint, holder.stockOmxHolder)
-      && holder.stockOmxAttempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state')
-      && isDeepStrictEqual(record.retiredPreparations?.at(-1)?.attempt, holder.stockOmxAttempt));
-    // an already archived exact attempt makes holder clearing idempotent after a RAC write failure
-    if (provisional.owner === undefined && settled.length === 1) return { state: 'settled-preparation' };
-    const root = await this.exactRoot(holder);
-    if (root === undefined) return undefined;
+    let selected: StockOmxConversationRecord | undefined;
+    // discard failed snapshot reads and select the same evidence again on retry
+    return await this.retryStartupRecovery(async () => {
+      // do not read through another local recovery's publication
+      const { records } = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
+      // match only the latest archived exact attempt for this staged holder
+      const settled = records.filter(record => record.rootId === provisional.rootId && record.rootPath === provisional.rootPath
+        && record.reservationId === provisional.reservationId && record.phase === 'prepared' && record.owner === null
+        && record.claimedBy === undefined && record.launchAttempt === undefined && record.generation === provisional.generation + 1
+        && holder.stockOmxAttempt !== undefined && holder.stockOmxAttempt.agentId === holder.agentId
+        && isDeepStrictEqual(holder.stockOmxAttempt.endpoint, holder.stockOmxHolder)
+        && holder.stockOmxAttempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state')
+        && isDeepStrictEqual(record.retiredPreparations?.at(-1)?.attempt, holder.stockOmxAttempt));
+      // an already archived exact attempt makes holder clearing idempotent after a rac write failure
+      if (provisional.owner === undefined && settled.length === 1) return { state: 'settled-preparation' };
+      const root = await this.exactRoot(holder, undefined, records);
+      // a replacement claim or another owner must never inherit the retry
+      if (root === undefined || selected !== undefined && !isDeepStrictEqual(root, selected)) return undefined;
+      selected = root;
+      return await this.recoverRoot(holder, workspace, provisional, root);
+    });
+  }
+
+  // resolve only the selected root and obtain fresh host evidence for this attempt
+  private async recoverRoot(holder: HolderRef, workspace: string, provisional: StockOmxHolderControl, root: StockOmxConversationRecord): Promise<StockOmxStartupRecovery | undefined> {
     // an ownerless attempt can only be retired and archived through independent host evidence
     if (root.phase === 'prepared') {
-      const claimId = root.claimedBy;
-      if (provisional.owner !== undefined || root.owner !== null || claimId === undefined || root.generation !== provisional.generation || claimId !== root.launchAttempt?.claimId
-          || root.launchAttempt?.agentId !== holder.agentId || this.deps.lifecycle.recoverPrepared === undefined) return undefined;
-      const observed = await this.deps.lifecycle.recoverPrepared(root, workspace, holder).catch(() => undefined);
-      if (observed === undefined) return undefined;
-      const snapshot = await this.deps.store.snapshot();
-      const current = snapshot.records.find(record => record.reservationId === root.reservationId);
-      if (current?.generation !== root.generation || current.claimedBy !== root.claimedBy || !isDeepStrictEqual(current.launchAttempt, root.launchAttempt)) return undefined;
-      await this.deps.store.settlePreparedAttempt({ reservationId: root.reservationId, expectedGeneration: root.generation,
-        expectedRevision: snapshot.revision, claimId, observed });
-      return { state: 'settled-preparation' };
+      // the provisional routing receipt has no authority over a successor generation
+      if (provisional.owner !== undefined || root.generation !== provisional.generation) return undefined;
+      return await this.recoverPreparation(root, holder.agentId, workspace, holder) ? { state: 'settled-preparation' } : undefined;
     }
     // a committed owner must be the sole one-generation successor to the staged routing receipt
     const expectedGeneration = provisional.owner === undefined ? provisional.generation + 1 : provisional.generation;
@@ -441,38 +476,59 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     return { state: 'committed', holder: { ...holder, stockOmx: control(root) }, conversation: root.owner.threadId };
   }
 
+  // obtain live host evidence before entering the short serialized publication section
+  private async recoverPreparation(root: StockOmxConversationRecord, agentId: string, workspace: string, holder?: HolderRef): Promise<boolean> {
+    const claimId = root.claimedBy;
+    const attempt = root.launchAttempt;
+    // require one exact ownerless attempt before asking the host to retire it
+    if (root.phase !== 'prepared' || root.owner !== null || attempt === undefined || claimId !== attempt.claimId
+        || attempt.agentId !== agentId || this.deps.lifecycle.recoverPrepared === undefined) return false;
+    const observed = await this.deps.lifecycle.recoverPrepared(root, workspace, holder).catch(() => undefined);
+    // no write is authorized without the exact independent retirement receipt
+    if (observed === undefined || !isDeepStrictEqual(observed.attempt, attempt)) return false;
+    // snapshot and settle together so concurrent local recovery cannot reuse a stale revision
+    return await this.runRecoveryStoreOperation(async () => {
+      const { records, revision } = await this.deps.store.snapshot();
+      const current = records.find(record => record.reservationId === root.reservationId);
+      // even a changed field on the same generation ends the operation
+      if (!isDeepStrictEqual(current, root)) return false;
+      await this.deps.store.settlePreparedAttempt({ reservationId: root.reservationId, expectedGeneration: root.generation,
+        expectedRevision: revision, claimId, observed });
+      return true;
+    });
+  }
+
   // recover only a store-owned pre-holder preparation selected by this RAC launch intent
   async recoverIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined> {
+    // scope recovery to a supported intent and an absolute workspace
     if (!workspace.startsWith('/') || intent.schema !== 'rac-stock-omx-startup-intent/v1') return undefined;
-    const snapshot = await this.deps.store.snapshot();
-    const owned = snapshot.records.filter(record => record.phase === 'prepared' && record.owner === null && (
-      intent.operation === 'new' && record.operation === 'new' && record.threadId === null && record.preparedAgentId === agentId
-      || intent.operation === 'resume' && record.operation === 'cold-resume' && record.threadId === intent.conversation
-        && (record.launchAttempt === undefined || record.launchAttempt.agentId === agentId)
-    ));
-    // latest cannot have a preparation until its intent is resolved
-    if (owned.length === 0) {
-      return snapshot.records.some(record => hasStartupAgentEvidence(record, agentId, intent.operation))
+    let selected: StockOmxConversationRecord | undefined;
+    // an intent without a holder still retries only its initially selected claim
+    return await this.retryStartupRecovery(async () => {
+      // take one snapshot outside any local publication
+      const { records } = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
+      // match only roots a startup intent could have created
+      const owned = records.filter(record => record.phase === 'prepared' && record.owner === null && (
+        intent.operation === 'new' && record.operation === 'new' && record.threadId === null && record.preparedAgentId === agentId
+        || intent.operation === 'resume' && record.operation === 'cold-resume' && record.threadId === intent.conversation
+          && (record.launchAttempt === undefined || record.launchAttempt.agentId === agentId)
+      ));
+      const prepared = owned.length === 1 ? owned[0] : undefined;
+      // losing the selected claim is not evidence that the intent had no effect
+      if (selected !== undefined && !isDeepStrictEqual(prepared, selected)) return undefined;
+      // latest cannot have a preparation until its intent is resolved
+      if (owned.length === 0) return records.some(record => hasStartupAgentEvidence(record, agentId, intent))
         ? undefined : { state: 'no-effect' };
-    }
-    if (owned.length !== 1) return undefined;
-    const prepared = owned[0]!;
-    // only New carries the exact RAC identity needed to reuse a preclaim root
-    if (prepared.claimedBy === undefined) return prepared.launchAttempt === undefined && (
-      intent.operation === 'new' && prepared.preparedAgentId === agentId
-      || intent.operation === 'resume' && prepared.retiredPreparations?.at(-1)?.attempt.agentId === agentId
-    ) ? { state: 'retryable-preparation' } : undefined;
-    if (prepared.launchAttempt === undefined || prepared.claimedBy !== prepared.launchAttempt.claimId
-        || prepared.launchAttempt.agentId !== agentId || this.deps.lifecycle.recoverPrepared === undefined) return undefined;
-    const observed = await this.deps.lifecycle.recoverPrepared(prepared, workspace).catch(() => undefined);
-    if (observed === undefined) return undefined;
-    const fresh = await this.deps.store.snapshot();
-    const current = fresh.records.find(record => record.reservationId === prepared.reservationId);
-    if (current?.generation !== prepared.generation || current.claimedBy !== prepared.claimedBy
-        || !isDeepStrictEqual(current.launchAttempt, prepared.launchAttempt)) return undefined;
-    await this.deps.store.settlePreparedAttempt({ reservationId: prepared.reservationId, expectedGeneration: prepared.generation,
-      expectedRevision: fresh.revision, claimId: prepared.claimedBy, observed });
-    return { state: 'retryable-preparation' };
+      // duplicate roots never grant retirement authority
+      if (prepared === undefined) return undefined;
+      // reuse only an unclaimed New or a Resume with its archived exact attempt
+      if (prepared.claimedBy === undefined) return prepared.launchAttempt === undefined && (
+        intent.operation === 'new' && prepared.preparedAgentId === agentId
+        || intent.operation === 'resume' && prepared.retiredPreparations?.at(-1)?.attempt.agentId === agentId
+      ) ? { state: 'retryable-preparation' } : undefined;
+      selected = prepared;
+      return await this.recoverPreparation(prepared, agentId, workspace) ? { state: 'retryable-preparation' } : undefined;
+    });
   }
 
   // close only a startup with no effect or one exact preparation proven safe to retain or abandon
@@ -480,7 +536,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     if (!workspace.startsWith('/') || intent.schema !== 'rac-stock-omx-startup-intent/v1') return undefined;
     let snapshot = await this.deps.store.snapshot();
     // abandoned New allocations are terminal but never mask another unresolved root
-    const agentEvidence = snapshot.records.some(record => hasStartupAgentEvidence(record, agentId, intent.operation)
+    const agentEvidence = snapshot.records.some(record => hasStartupAgentEvidence(record, agentId, intent)
       || intent.operation !== 'new' && record.abandonedAgentId === agentId);
     // an unresolved latest lookup cannot have created a provider root under this RAC identity
     if (intent.operation === 'pending-latest') return agentEvidence ? undefined : { state: 'no-effect' };

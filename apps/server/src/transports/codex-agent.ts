@@ -177,22 +177,27 @@ function stockLifecycleJsonFits(value: Json, maximum: number): boolean {
   return Buffer.byteLength(JSON.stringify(value)) <= maximum;
 }
 
+const stockMcpStartupMethod = 'mcpServer/startupStatus/updated';
+
+// validate the passive mcp envelope separately from its thread binding
+function validStockMcpStartupParams(params: Json): boolean {
+  const duration = params.durationMs;
+  return exactStockLifecycleKeys(params, ['threadId', 'name', 'status'], ['threadId', 'name', 'environmentId', 'status', 'durationMs', 'error', 'failureReason'])
+    && typeof params.name === 'string' && safeToken.test(params.name)
+    && (params.environmentId === null || params.environmentId === undefined || typeof params.environmentId === 'string' && safeToken.test(params.environmentId))
+    && (params.status === 'starting' || params.status === 'ready' || params.status === 'failed' || params.status === 'cancelled')
+    && (duration === null || duration === undefined || Number.isSafeInteger(duration) && Number(duration) >= 0 && Number(duration) <= 86_400_000)
+    && (params.error === null || params.error === undefined || typeof params.error === 'string' && params.error.length <= 16_384)
+    && (params.failureReason === null || params.failureReason === undefined || params.failureReason === 'reauthenticationRequired');
+}
+
 // accept only source-pinned harmless lifecycle refresh shapes before a stock thread owns turns
 function harmlessStockPreOwnerNotification(notice: CodexRpcNotification, selectedThreadId?: string): boolean {
   const params = isObject(notice.params) ? notice.params : undefined;
   if (params === undefined) return false;
   const threadMatches = params.threadId === null || selectedThreadId !== undefined && params.threadId === selectedThreadId;
   // MCP startup refreshes are read-only and may bind only the selected thread or no thread
-  if (notice.method === 'mcpServer/startupStatus/updated') {
-    const duration = params.durationMs;
-    return exactStockLifecycleKeys(params, ['threadId', 'name', 'status'], ['threadId', 'name', 'environmentId', 'status', 'durationMs', 'error', 'failureReason'])
-      && threadMatches && typeof params.name === 'string' && safeToken.test(params.name)
-      && (params.environmentId === null || params.environmentId === undefined || typeof params.environmentId === 'string' && safeToken.test(params.environmentId))
-      && (params.status === 'starting' || params.status === 'ready' || params.status === 'failed' || params.status === 'cancelled')
-      && (duration === null || duration === undefined || Number.isSafeInteger(duration) && Number(duration) >= 0 && Number(duration) <= 86_400_000)
-      && (params.error === null || params.error === undefined || typeof params.error === 'string' && params.error.length <= 16_384)
-      && (params.failureReason === null || params.failureReason === undefined || params.failureReason === 'reauthenticationRequired');
-  }
+  if (notice.method === stockMcpStartupMethod) return threadMatches && validStockMcpStartupParams(params);
   // account identity refreshes contain no thread, turn or callback authority
   if (notice.method === 'account/updated') {
     return exactStockLifecycleKeys(params, ['authMode', 'planType', 'reason'])
@@ -1401,6 +1406,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let cancelling = false;
     let selecting = false;
     let selectingThreadId: string | undefined;
+    // a holder batch can deliver mcp status before selection's continuation
+    let stockMcpSelectionThreadId: string | undefined;
     let selectionEpoch = 0;
     let reconciling = nativeContext?.resume !== undefined;
     let replayingHolder = context.attached !== undefined;
@@ -1870,6 +1877,13 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           }
         } else if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)) {
           // the exact global lifecycle refresh has no thread, turn, callback or owner effect
+          return;
+        } else if (notice.method === stockMcpStartupMethod && selecting && threadId === undefined && selectingThreadId === undefined
+            && typeof params?.threadId === 'string' && safeToken.test(params.threadId)
+            && (stockMcpSelectionThreadId === undefined || stockMcpSelectionThreadId === params.threadId)
+            && validStockMcpStartupParams(params)) {
+          // retain only an untrusted candidate identity, never the status or error
+          stockMcpSelectionThreadId = params.threadId;
           return;
         } else if (notice.method === 'thread/goal/cleared' && nativeContext?.resume !== undefined && selecting
             && selectingThreadId === nativeContext.resume && params !== undefined
@@ -2441,6 +2455,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         let snapshot = threadSnapshot(result);
         // never accept a start or resume response without the requested identity
         if (snapshot === undefined || resume !== undefined && snapshot.id !== resume) throw new Error('Codex app-server thread response is invalid');
+        // a pre-selection mcp notice must agree with the exact response before owner setup
+        if (stockMcpSelectionThreadId !== undefined && stockMcpSelectionThreadId !== snapshot.id) {
+          stockActivationViolationStage = 'pre_owner_notice_mcp_thread_mismatch';
+          throw new Error('Stock OMX MCP startup status does not match thread selection');
+        }
         // bind subsequent pre-owner refreshes to the exact native selection response
         selectingThreadId = snapshot.id;
         // stock selection never accepts a provider fallback or an unproved resumed model
@@ -2504,6 +2523,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         replayingHolder = false;
         selecting = false;
         selectingThreadId = undefined;
+        stockMcpSelectionThreadId = undefined;
       }
     };
 

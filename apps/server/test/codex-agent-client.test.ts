@@ -1557,6 +1557,49 @@ describe('structured Codex agent client', () => {
     }
   });
 
+  // a coalesced mcp refresh must be proved against the response before any owner setup
+  it.each([
+    { threads: ['thread-a', 'thread-a'], extra: {}, early: false, permitted: true },
+    { threads: ['thread-b'], extra: {}, early: false, permitted: false },
+    { threads: ['thread-a', 'thread-b'], extra: {}, early: false, permitted: false },
+    { threads: ['thread-a'], extra: { turnId: 'unexpected' }, early: false, permitted: false },
+    { threads: ['thread-a'], extra: {}, early: true, permitted: false },
+  ])('binds startup MCP refreshes to the exact fresh thread: $permitted ($threads, $extra, early=$early)', async ({ threads, extra, early, permitted }) => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const prepare = vi.fn(async () => { throw new Error('fixture terminal preparation'); });
+    try {
+      const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: '0.177.4' } };
+      const f = fixture({ stockOmxActivation: { prepare, prove: async () => false, reattach: async () => false } }, context);
+      // mirror the installed app server's selected-thread status shape
+      const emitMcpStatuses = () => {
+        // multiple identities in one selection can never be accepted
+        for (const threadId of threads) f.incoming({ method: 'mcpServer/startupStatus/updated', params: {
+          threadId, name: 'rac_probe', environmentId: null, status: 'starting', durationMs: null, error: null, failureReason: null, ...extra,
+        } });
+      };
+      f.respond('initialize', { serverInfo: { version: '0.177.4' } });
+      await settle();
+      // exercise an unsolicited status before any thread selection exists
+      if (early) emitMcpStatuses();
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      f.respond('thread/start', threadResult());
+      // deliver the response and status before the socket callback yields
+      if (!early) emitMcpStatuses();
+      await settle();
+
+      expect(prepare).toHaveBeenCalledTimes(permitted ? 1 : 0);
+      expect(f.events.some(event => event.type === 'conversation' || event.type === 'report')).toBe(false);
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   it('revalidates trusted OMX hooks and the maintained skill before reporting live', async () => {
     const context = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } } as ClientContext;
     const f = fixture({ nativeQuestionFeatureNames: ['native_question_stable'] }, context);
@@ -1605,6 +1648,8 @@ describe('structured Codex agent client', () => {
     ]) f.incoming(notice);
     expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
     f.respond('thread/start', threadResult());
+    // the actual holder can deliver a selected-thread refresh in this same batch
+    f.incoming({ method: 'mcpServer/startupStatus/updated', params: { threadId: 'thread-a', name: 'stock-mcp', status: 'starting' } });
     await settle();
     expect(f.request('turn/start').params).toMatchObject({ threadId: 'thread-a', input: [{ type: 'text', text: expect.stringContaining('RAC visible no-model initialization') }] });
     expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
