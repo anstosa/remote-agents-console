@@ -64,6 +64,8 @@ export interface StockOmxRuntimeProvider {
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
   attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
   ready(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxHolderControl | undefined>;
+  /** observe the exact committed child without attaching another controller */
+  replySourceProcess?(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxOwnerReceipt['child'] | undefined>;
   recover(holder: HolderRef, workspace: string): Promise<StockOmxStartupRecovery | undefined>;
   recoverIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined>;
   closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' }> | undefined>;

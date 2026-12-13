@@ -10,7 +10,7 @@ import { NativeWorkerProcessRunner } from '../src/reply-suggestions/native-proce
 const workerFiles = [
   'reply-suggestions/native-worker.js', 'reply-suggestions/native-policy.js', 'reply-suggestions/native-scope.js',
   'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
-  'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js'
+  'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js', 'adapters/stock-omx-bootstrap-hook.js'
 ];
 const hostFiles = ['transports/holder.js', ...hostRuntime.stockOmxContainedHolderModules, 'transports/stock-omx-owner.js', ...workerFiles];
 const serverFiles = ['transports/structured-agents.js', 'reply-suggestions/native-process.js', 'reply-suggestions/diagnostics.js'];

@@ -127,6 +127,19 @@ describe('native worker policies', () => {
     expect(codexMetadataStderr(Buffer.from(warning), `${root}-other`)).toBe(false);
   });
 
+  // tolerate the newer native warning only for this worker's exact temporary home
+  it('keeps the live Codex temporary-home diagnostic compatible', () => {
+    const root = join(tmpdir(), 'rac-native-codex-test');
+    const warning = `WARNING: proceeding, even though we could not create PATH aliases: Cannot create Codex helper binaries because CODEX_HOME resolves to ${JSON.stringify(root)} under the system temporary directory ${JSON.stringify(tmpdir())}. Set CODEX_HOME to an existing writable directory outside the system temporary directory.\n`;
+    const diagnostic = Buffer.from(warning);
+    expect(codexMetadataStderr(diagnostic, root)).toBe(true);
+    expect(codexStartupStderr(diagnostic, root)).toBe(true);
+    expect(codexGenerationPolicy(codexSource(), cachedCodexModel, codexFeatureOutput(249), diagnostic, root)?.features).toHaveLength(249);
+    expect(codexMetadataStderr(diagnostic, `${root}-other`)).toBe(false);
+    expect(codexMetadataStderr(Buffer.from(warning.replace(`directory ${JSON.stringify(tmpdir())}`, 'directory "/elsewhere"')), root)).toBe(false);
+    expect(codexMetadataStderr(Buffer.from(`${warning}other warning`), root)).toBe(false);
+  });
+
   // only the pinned inert protocol can publish a native final answer
   it('accepts supported inert Codex notifications and exactly one final answer', () => {
     const audit = new CodexAudit();

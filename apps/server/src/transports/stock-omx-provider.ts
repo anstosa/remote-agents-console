@@ -551,6 +551,29 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     }
   }
 
+  // confirm the selected live child without changing ownership or attaching to its stream
+  async replySourceProcess(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxOwnerReceipt['child'] | undefined> {
+    const stock = holder.stockOmx;
+    const owner = stock?.owner;
+    const proof = holder.nativeProof;
+    // only a committed product holder with exact local provenance can supply replies
+    if (stock === undefined || owner === undefined || proof?.kind !== 'omx' || holder.host !== true
+        || !workspace.startsWith('/') || !validStockOmxHolderControl(stock, holder, conversation)
+        || this.deps.qualifySandboxProbe !== undefined || this.deps.qualifyWorkflowCancel !== undefined) return undefined;
+    // match the holder receipt to the durable root and still-selected native thread
+    const committed = async (): Promise<StockOmxConversationRecord | undefined> => {
+      const root = await this.exactRoot(holder, conversation);
+      return root?.phase === 'committed' && root.retirement == null && root.generation === stock.generation
+        && isDeepStrictEqual(root.owner, owner) ? root : undefined;
+    };
+    const root = await committed();
+    // recheck the committed root after independent host observation of the wrapper and child
+    if (root === undefined || !await this.deps.compatibility.verifyLiveProof(proof)
+        || !await this.deps.capture.reattach({ receipt: owner, stateRoot: join(root.rootPath, '.omx', 'state'), workspace, uid: owner.wrapper.uid })
+        || await committed() === undefined) return undefined;
+    return { ...owner.child };
+  }
+
   // same-holder reattachment retains the original native request connection and answer journal
   async attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined> {
     // expired attempts cannot open another controller or start native reconciliation
