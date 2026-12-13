@@ -23,7 +23,7 @@ import { nativeOperatorCommand, nativeServiceTierCatalog, type NativeCommandRow 
 import { nativeSkillSelection } from './native-skill-selection.js';
 import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles, type AttachmentStagingWorkspace } from '../prompts/attachments.js';
 import type { StructuredTurnTransport } from '../prompts/service.js';
-import type { PromptLabel } from '../prompts/queue.js';
+import { promptScope, type PromptLabel } from '../prompts/queue.js';
 import { setAside } from '../set-aside.js';
 import { writePrivate } from '../settings/files.js';
 import type { ReplySuggestionMessage, ReplySuggestionSource } from '../reply-suggestions/types.js';
@@ -368,7 +368,7 @@ type Live = { generation: number; nativeSelectionRevision: number; nativeCatalog
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
 /** Minimal maintenance admission surface needed by the structured process owner. */
-export type StructuredMaintenanceGate = Pick<MaintenanceGate, 'withAdmission' | 'enterSettlement' | 'hasSettlement' | 'snapshot'>;
+export type StructuredMaintenanceGate = Pick<MaintenanceGate, 'withAdmission' | 'withDispatchAdmission' | 'enterSettlement' | 'hasSettlement' | 'snapshot'>;
 /** Content-free exact holder ownership and activity snapshot for maintenance settlement checks. */
 export type StructuredHolderProofSnapshot = Readonly<{
   revision: string;
@@ -1966,8 +1966,34 @@ export class StructuredAgents {
     gate: async () => 'none',
     held: () => false,
     mark: async agent => await this.turnMark(agent.id),
+    // route explicit queued resets separately from model delivery
     deliver: async (id, prompt, attachments, options) => {
       const target = (await this.load()).find(candidate => candidate.id === id);
+      // queued clear is a reset boundary rather than a model turn
+      if (options.operatorAction === 'clear') {
+        // refuse altered actions and target changes rather than resetting another kind
+        if (target === undefined || !codexFamily(target.kind) || prompt !== '/clear' || attachments.length > 0 || options.sender?.from !== undefined || options.sender?.label !== undefined) return { status: 'held' };
+        const revision = await this.nativeCommandRevision(id);
+        // wait for a live selected owner before attempting the idle-only reset
+        if (revision === undefined) return { status: 'busy' };
+        let outcome: 'ok' | StructuredRefusal;
+        try {
+          const gate = this.options.maintenance;
+          // a frozen queued reset keeps its exact dispatch lease through nested owner replacement
+          if (gate !== undefined && options.maintenanceDispatch !== undefined && options.queuedPromptId !== undefined) {
+            const admitted = await gate.withDispatchAdmission(options.maintenanceDispatch, { scope: promptScope(id), promptId: options.queuedPromptId }, async () => await this.newConversation(id, revision));
+            outcome = admitted.ok ? admitted.value : 'busy';
+          } else outcome = await this.newConversation(id, revision);
+        } catch {
+          outcome = 'refused';
+        }
+        // consume only confirmed resets and hold failures ahead of later prompts
+        if (outcome === 'ok') return { status: 'submitted', instant: true, reset: true, prompt };
+        const live = this.live.get(id);
+        // deferred failures must halt visibly rather than retrying a failed launch forever
+        if (outcome !== 'busy' && live !== undefined) this.notice(live, 'Queued /clear could not start a fresh conversation. Check agent launch settings and hook trust before retrying; later queued work has not been sent.', 'warning');
+        return { status: outcome === 'busy' ? 'busy' : 'held' };
+      }
       // plain delivery paths cannot run operator controls or smuggle them via attachments
       if (target !== undefined && codexFamily(target.kind) && await this.nativeOperatorControl(id, prompt)) return { status: 'refused' };
       let workspace: string | undefined;

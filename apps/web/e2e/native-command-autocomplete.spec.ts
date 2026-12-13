@@ -35,8 +35,10 @@ const commands = [
 ];
 
 // exercise rendered controls without touching a live conversation
-async function mockCommands(page: Page) {
+async function mockCommands(page: Page, busy = false) {
   const posts: Array<{ path: string; body: unknown }> = [];
+  const queued: Array<{ id: string; text: string; createdAt: string }> = [];
+  const clear = command('/clear', 'mutation');
   // keep all privileged effects as observable mock requests
   await page.route('**/api/**', route => {
     const request = route.request();
@@ -50,6 +52,8 @@ async function mockCommands(page: Page) {
     if (request.method() === 'POST') {
       // ignore unrelated browser housekeeping posts
       if (path.endsWith('/prompt') || path.includes('/native-background-terminals/') || path.startsWith('/api/launch/hooks/')) posts.push({ path, body: request.postDataJSON() });
+      // keep prompts queued while the mock agent works
+      if (busy && path.endsWith('/prompt')) queued.push({ id: `queued-prompt-${queued.length + 1}`, text: (request.postDataJSON() as { prompt: string }).prompt, createdAt: '2026-12-12T00:00:00Z' });
       // preview returns a reviewable scope rather than mutating it
       if (path === '/api/launch/hooks/review') return route.fulfill({ json: { reviewId: 'review-1', profile: '/profiles/current', hooks: [] } });
       return route.fulfill({ status: 204 });
@@ -58,19 +62,42 @@ async function mockCommands(page: Page) {
     if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     // bind the catalog to the selected agent
     if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, projects: [], agents: [{
-      id: 'omx-1', transport: 'structured', panel: 'transcript', kind: 'omx', home: '/workspace', title: '', attention: 'finished', conversationId: 'thread-1',
+      id: 'omx-1', transport: 'structured', panel: 'transcript', kind: 'omx', home: '/workspace', title: '', attention: busy ? 'working' : 'finished', conversationId: 'thread-1',
       structured: { lifecycle: 'live', revision: 1, nativeActionCatalogRevision: 'catalog-1', nativeCapabilities: { backgroundTerminalList: true, backgroundTerminalStopPreview: true, backgroundTerminalStopCommit: true } }
     }] } });
-    // advertise only the exact test forms
-    if (path === '/api/agents/omx-1/commands') return route.fulfill({ json: { commands } });
+    // advertise queueable clear only when exercising the busy composer
+    if (path === '/api/agents/omx-1/commands') return route.fulfill({ json: { commands: busy ? [...commands, { ...clear, descriptor: { ...clear.descriptor, precondition: 'connected' } }] : commands } });
     // keep ordinary transcript and draft owners ready
     if (path.endsWith('/transcript')) return route.fulfill({ json: { items: [] } });
+    // expose accepted queue entries independently from prompt history
+    if (path.endsWith('/queued-prompts')) return route.fulfill({ json: { prompts: queued } });
     // avoid stale history affecting editor behavior
-    if (path.endsWith('/queued-prompts') || path.endsWith('/prompt-history') || path.endsWith('/saved-prompts')) return route.fulfill({ json: { prompts: [] } });
+    if (path.endsWith('/prompt-history') || path.endsWith('/saved-prompts')) return route.fulfill({ json: { prompts: [] } });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
   return posts;
 }
+
+// queue a native reset without blocking the next draft
+test('queues /clear while the native agent is working', async ({ page }) => {
+  const posts = await mockCommands(page, true);
+  await page.goto('/');
+  const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  await prompt.fill('/cle');
+  await page.getByRole('option', { name: '/clear', exact: true }).click();
+  await expect(prompt).toHaveValue('/clear');
+  await prompt.press('Enter');
+  await expect(page.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
+  await expect(prompt).toHaveValue('');
+  await prompt.fill('Follow-up');
+  await prompt.press('Enter');
+  await page.getByRole('button', { name: 'Queued prompts (2)' }).click();
+  await expect(page.getByLabel('Queued prompts', { exact: true }).locator('.queued-prompt-copy')).toHaveText(['/clear', 'Follow-up']);
+  expect(posts.map(post => post.body)).toEqual([
+    { prompt: '/clear', attachments: [], nativeAction: { actionId: 'action:/clear', actionRevision: 'revision:/clear' } },
+    { prompt: 'Follow-up', attachments: [] }
+  ]);
+});
 
 // partial forms replace only their active span and carry their exact token on submission
 test('completes multiword commands without submitting or consuming nearby draft text', async ({ page }) => {

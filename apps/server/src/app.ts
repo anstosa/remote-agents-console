@@ -3310,7 +3310,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       else if (name === '/status' && args === '') output = [`Workspace: ${structured.home}`, `Conversation: ${structured.conversationId ?? 'unknown'}`, `Model: ${structured.structured.model?.id ?? 'unknown'}`, `Effort: ${structured.structured.model?.effort ?? 'default'}`, `Lifecycle: ${structured.attention}`, `Context tokens: ${structuredAgents.contextTokens(id) ?? 'unknown'}`].join('\n');
       // skill conflicts remain visible without being described as enabled
       else if (name === '/skills' && args === '') output = (await structuredAgents.commands(id) ?? []).map(row => `${row.name} — ${row.unavailable ?? row.description ?? 'Enabled skill'}`).join('\n') || 'No enabled native skills were reported.';
-      else if (name === '/new' || name === '/clear') {
+      // clear follows FIFO order while new remains an immediate idle-only control
+      else if (name === '/clear') {
+        // queue only the exact reset command without arguments or attachments
+        if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
+        return await prompts.submitClear(id) ? reply.code(204).send() : reply.code(409).send({ error: 'The clear command could not be queued.' });
+      } else if (name === '/new') {
+        // preserve the immediate new-conversation argument contract
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
         outcome = await prompts.withExternalActivity(id, () => structuredAgents.newConversation(id, revision), result => result === 'ok');
       } else if (name === '/fork') {

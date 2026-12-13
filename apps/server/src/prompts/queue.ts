@@ -12,7 +12,7 @@ export type PromptLabel = typeof promptLabels[number];
 /** Who sent a prompt, when not the operator: another Agent (`from`, its id), or the console (`label`). */
 export type PromptSender = { from?: string; label?: PromptLabel };
 export type StablePromptIdentity = { id: string; operationKey: string; davoRequestId: string };
-export type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: PromptAttachment[]; origin?: QueuedPromptOrigin; operationKey?: string; davoRequestId?: string } & PromptSender;
+export type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: PromptAttachment[]; origin?: QueuedPromptOrigin; operationKey?: string; davoRequestId?: string; operatorAction?: 'clear' } & PromptSender;
 // queued prompts and history belong to the Agent they were sent to, never to a sibling at its Worktree
 export const promptScope = (agentId: string) => `agent:${agentId}`;
 export type QueuedPromptSummary = { id: string; text: string; createdAt: string; attachments?: Array<{ name: string; size: number }>; operationKey?: string; davoRequestId?: string } & PromptSender;
@@ -28,6 +28,8 @@ const validScope = (value: string) => value.length > 0 && value.length <= 4096 &
 const validId = (value: string) => /^[A-Za-z0-9_-]{12,64}$/u.test(value);
 const validCorrelation = (value: string) => value.length > 0 && value.length <= 256 && !value.includes('\0');
 const validSender = ({ from, label }: { from?: unknown; label?: unknown }): boolean => (from === undefined || typeof from === 'string' && validScope(from)) && (label === undefined || (promptLabels as readonly unknown[]).includes(label));
+// preserve only an explicit attachment-free operator reset through queue persistence
+const validOperatorAction = (action: unknown, text: string, attachments: readonly unknown[], sender: { from?: unknown; label?: unknown }): boolean => action === undefined || action === 'clear' && text === '/clear' && attachments.length === 0 && sender.from === undefined && sender.label === undefined;
 // the sender fields a prompt carries, and none it does not
 export const senderOf = ({ from, label }: PromptSender): PromptSender => ({ ...(from === undefined ? {} : { from }), ...(label === undefined ? {} : { label }) });
 const validOrigin = (value: unknown): value is QueuedPromptOrigin => {
@@ -35,17 +37,20 @@ const validOrigin = (value: unknown): value is QueuedPromptOrigin => {
   const origin = value as { home?: unknown; placeId?: unknown };
   return typeof origin.home === 'string' && validScope(origin.home) && (origin.placeId === undefined || typeof origin.placeId === 'string' && validScope(origin.placeId));
 };
+// validate stored prompt routing before restoring durable entries
 const parsePrompt = (value: unknown): QueuedPrompt | undefined => {
   if (value === null || typeof value !== 'object') return undefined;
-  const prompt = value as { id?: unknown; text?: unknown; createdAt?: unknown; attachments?: unknown; origin?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown };
+  const prompt = value as { id?: unknown; text?: unknown; createdAt?: unknown; attachments?: unknown; origin?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown; operatorAction?: unknown };
   if (typeof prompt.id !== 'string' || !validId(prompt.id) || typeof prompt.text !== 'string' || typeof prompt.createdAt !== 'string' || !Number.isFinite(Date.parse(prompt.createdAt))) return undefined;
   const rawAttachments = prompt.attachments ?? [];
   if (!Array.isArray(rawAttachments)) return undefined;
   const attachments = rawAttachments.filter((attachment): attachment is PromptAttachment => attachment !== null && typeof attachment === 'object' && typeof (attachment as { name?: unknown }).name === 'string' && typeof (attachment as { data?: unknown }).data === 'string');
   const correlated = typeof prompt.operationKey === 'string' && validCorrelation(prompt.operationKey) && typeof prompt.davoRequestId === 'string' && validCorrelation(prompt.davoRequestId) && prompt.label === 'davo';
   const uncorrelated = prompt.operationKey === undefined && prompt.davoRequestId === undefined;
+  // malformed reset metadata cannot turn persisted prose into a native action
+  if (!validOperatorAction(prompt.operatorAction, prompt.text, attachments, prompt)) return undefined;
   if (attachments.length !== rawAttachments.length || !validPrompt(prompt.text, attachments) || prompt.origin !== undefined && !validOrigin(prompt.origin) || !validSender(prompt) || !correlated && !uncorrelated) return undefined;
-  return { id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...senderOf(prompt as PromptSender), ...(correlated ? { operationKey: prompt.operationKey as string, davoRequestId: prompt.davoRequestId as string } : {}), ...(attachments.length === 0 ? {} : { attachments }), ...(prompt.origin === undefined ? {} : { origin: { home: prompt.origin.home, ...(prompt.origin.placeId === undefined ? {} : { placeId: prompt.origin.placeId }) } }) };
+  return { id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...senderOf(prompt as PromptSender), ...(prompt.operatorAction === 'clear' ? { operatorAction: 'clear' as const } : {}), ...(correlated ? { operationKey: prompt.operationKey as string, davoRequestId: prompt.davoRequestId as string } : {}), ...(attachments.length === 0 ? {} : { attachments }), ...(prompt.origin === undefined ? {} : { origin: { home: prompt.origin.home, ...(prompt.origin.placeId === undefined ? {} : { placeId: prompt.origin.placeId }) } }) };
 };
 const summarize = (prompt: QueuedPrompt): QueuedPromptSummary => ({ id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...senderOf(prompt), ...(prompt.operationKey === undefined ? {} : { operationKey: prompt.operationKey }), ...(prompt.davoRequestId === undefined ? {} : { davoRequestId: prompt.davoRequestId }), ...(prompt.attachments === undefined ? {} : { attachments: prompt.attachments.map(attachment => ({ name: attachment.name, size: promptAttachmentBytes(attachment)! })) }) });
 // compare the immutable durable prompt payload
@@ -77,16 +82,18 @@ export class QueuedPromptService {
   }
 
   // validate complete prompt content once before queue persistence
-  async enqueue(scope: string, text: string, attachments: PromptAttachment[] = [], origin?: QueuedPromptOrigin, sender: PromptSender = {}): Promise<QueuedPromptSummary | undefined> {
+  async enqueue(scope: string, text: string, attachments: PromptAttachment[] = [], origin?: QueuedPromptOrigin, sender: PromptSender = {}, operatorAction?: QueuedPrompt['operatorAction']): Promise<QueuedPromptSummary | undefined> {
     // prompt validation includes every attachment safeguard
     if (!validScope(scope) || !validPrompt(text, attachments) || origin !== undefined && !validOrigin(origin) || !validSender(sender)) return undefined;
+    // callers must use the exact operator reset payload
+    if (!validOperatorAction(operatorAction, text, attachments, sender)) return undefined;
     return await this.mutate(stored => {
       if (stored[scope] === undefined && Object.keys(stored).length >= maxScopes) return undefined;
       const queue = stored[scope] ?? [];
       if (queue.length >= maxPromptsPerScope) return undefined;
       // the console's own prompts (held back by a budget) leave room for the operator's
       if (sender.label !== undefined && queue.filter(candidate => candidate.label !== undefined).length >= maxLabelledPerScope) return undefined;
-      const prompt: QueuedPrompt = { id: randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(attachments.length === 0 ? {} : { attachments }), ...(origin === undefined ? {} : { origin }) };
+      const prompt: QueuedPrompt = { id: randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(operatorAction === undefined ? {} : { operatorAction }), ...(attachments.length === 0 ? {} : { attachments }), ...(origin === undefined ? {} : { origin }) };
       queue.push(prompt);
       stored[scope] = queue;
       const size = totals(stored);
@@ -138,13 +145,18 @@ export class QueuedPromptService {
     return prompt === undefined ? undefined : structuredClone(prompt);
   }
 
+  // typed resets require cancellation and resubmission before becoming model work
   async update(scope: string, id: string, text: string): Promise<QueuedPromptSummary | undefined> {
     if (!validScope(scope) || !validId(id) || typeof text !== 'string') return undefined;
     return await this.mutate(stored => {
       const prompt = stored[scope]?.find(candidate => candidate.id === id);
       if (prompt === undefined || !validPrompt(text, prompt.attachments ?? [])) return undefined;
+      // semantic reset edits would bypass ordinary prompt lifecycle admission
+      if (prompt.operatorAction === 'clear' && text.trim() !== '/clear') return undefined;
       const previous = prompt.text;
-      prompt.text = text;
+      // whitespace-only edits preserve an existing reset but never create one
+      const normalized = prompt.operatorAction === 'clear' ? '/clear' : text;
+      prompt.text = normalized;
       if (totals(stored).text > maxStoredTextLength) {
         prompt.text = previous;
         return undefined;

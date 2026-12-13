@@ -9,6 +9,7 @@ import { DiscoveryService } from '../src/discovery/service.js';
 import { WorktreeLaunchStore } from '../src/worktrees/store.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import { PromptService } from '../src/prompts/service.js';
 import { StructuredAgents, type HolderRef, type RawLine, type StructuredLaunch, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import { PushService } from '../src/push-service.js';
 import { AgentNotificationCoordinator, type AgentNotification } from '../src/notifications.js';
@@ -235,6 +236,38 @@ async function consoleWith(fake: ReturnType<typeof fakeAgent>, options: { report
 }
 
 describe('structured Agent maintenance admission', () => {
+  // a queued reset uses its frozen dispatch receipt without reopening general admission
+  it('drains a pre-fence /clear and follow-up while refusing immediate reset admission', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-clear-maintenance-'));
+    dirs.push(root);
+    const gate = await MaintenanceGate.load(join(root, 'maintenance.json'));
+    const fake = fakeAgent();
+    const agents = new StructuredAgents(fake.processes, { file: join(root, 'agents.json'), maintenance: gate });
+    const queue = new QueuedPromptService(join(root, 'queue.json'));
+    const prompts = new PromptService({} as never, {} as never, undefined, queue, undefined, undefined, undefined, undefined, undefined, undefined, agents.turns, gate);
+    const id = (await agents.launch({ id: 'checkout', kind: 'directory', projectId: 'project', label: 'Checkout', home: root }, 'codex'))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'turn', turn: { type: 'started' } });
+    await expect(prompts.submitClear(id)).resolves.toBe(true);
+    await expect(prompts.submit(id, 'After clear')).resolves.toBe(true);
+    const draining = await gate.beginDrain('controller-clear');
+    // fail setup explicitly rather than allowing an unfenced reset
+    if (!draining.ok) throw new Error(draining.reason);
+    fake.emit({ type: 'turn', turn: { type: 'settled', message: 'done' } });
+    await prompts.observe((await agents.agent(id))!);
+    expect(fake.operations).not.toContain('new');
+    expect((await queue.list(`agent:${id}`))).toHaveLength(2);
+    expect(await gate.freezeQueue(draining.epoch, 'controller-clear', async () => (await prompts.maintenanceSnapshot([id]))!.liveQueue)).toMatchObject({ ok: true });
+    await expect(agents.newConversation(id)).resolves.toBe('busy');
+    await prompts.observe((await agents.agent(id))!);
+    expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(1);
+    await prompts.observe((await agents.agent(id))!);
+    expect(fake.delivered).toEqual(['After clear']);
+    await expect(queue.list(`agent:${id}`)).resolves.toEqual([]);
+    expect(gate.snapshot()).toMatchObject({ activeAdmissions: 0, activeDispatches: 0 });
+    await agents.saved();
+  });
+
   it('holds launch admission through the async effect and refuses new mutations while reads stay available', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-structured-maintenance-'));
     dirs.push(root);
@@ -613,7 +646,7 @@ describe('a structured Agent over HTTP', () => {
     } finally { await app.close(); }
   });
 
-  // native operator actions stay outside prompt history, queues and model delivery
+  // native operator actions stay outside model delivery and prompt history
   it.each(['codex', 'omx'] as const)('routes %s operator controls without model prompt fallback', async kind => {
     const fake = fakeAgent({ models: [{ id: 'gpt-test', name: 'Test model', provider: 'openai', efforts: ['low', 'high'] }] });
     const { app, headers, root, structuredAgents } = await consoleWith(fake);
@@ -654,7 +687,7 @@ describe('a structured Agent over HTTP', () => {
       expect(fake.compactions).toEqual([{}]);
       expect((await send('/new')).statusCode).toBe(204);
       expect(fake.operations).toContain('new');
-      // clear shares the new-conversation operator route and never becomes model text
+      // an idle clear completes through the queue without becoming model text
       expect((await send('/clear extra')).statusCode).toBe(400);
       expect((await send('/clear')).statusCode).toBe(204);
       expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(2);
@@ -2151,6 +2184,89 @@ describe('a structured Agent\'s Allowed models', () => {
 });
 
 describe('a structured Agent\'s queued prompts', () => {
+  // retain unsuccessful resets so later work cannot reach the old conversation
+  it.each(['busy', 'refused', 'throws'] as const)('keeps /clear ahead of follow-up work when reset is %s', async outcome => {
+    const fake = fakeAgent();
+    const { app, headers, root, structuredAgents, dashboardAgent } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, 'codex'))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    const reset = vi.spyOn(structuredAgents, 'newConversation');
+    // exercise deferred launch failures as well as ordinary idle refusals
+    if (outcome === 'throws') reset.mockRejectedValueOnce(new Error('synthetic reset failure'));
+    else reset.mockResolvedValueOnce(outcome);
+    // submit through durable admission even when immediate dispatch cannot reset
+    const send = (prompt: string) => app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments: [] } });
+    // read the queue without triggering another dispatch
+    const queued = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/queued-prompts`, headers })).json().prompts;
+    try {
+      expect((await send('/clear')).statusCode).toBe(204);
+      expect((await send('After clear')).statusCode).toBe(204);
+      expect(await queued()).toMatchObject([{ text: '/clear' }, { text: 'After clear' }]);
+      expect(fake.delivered).toEqual([]);
+      expect(fake.operations).not.toContain('new');
+      // retry a busy reset once its owner is ready without waiting for a model answer
+      if (outcome === 'busy') {
+        await dashboardAgent(id);
+        expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(1);
+        await dashboardAgent(id);
+        expect(fake.delivered).toEqual(['After clear']);
+        expect(await queued()).toEqual([]);
+      } else {
+        expect((await structuredAgents.transcript(id, 100))?.items).toContainEqual(expect.objectContaining({ kind: 'notice', tone: 'warning', text: expect.stringContaining('Queued /clear could not start a fresh conversation') }));
+      }
+    } finally { reset.mockRestore(); await app.close(); }
+  });
+
+  // reset only after earlier turns settle and keep later work on the fresh conversation
+  it.each(['codex', 'omx'] as const)('queues %s /clear in FIFO order without sending it to the model', async kind => {
+    const fake = fakeAgent();
+    const { app, headers, root, structuredAgents, dashboardAgent } = await consoleWith(fake);
+    const home = join(root, 'repo');
+    await mkdir(home);
+    const id = (await structuredAgents.launch({ id: `proj:${home}`, kind: 'worktree', projectId: 'proj', label: 'Repo', home }, kind))!;
+    fake.emit({ type: 'conversation', id: 'original' });
+    // exercise the same authenticated queue and action selection as the composer
+    const send = (prompt: string, nativeAction?: unknown, attachments: unknown[] = []) => app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt, attachments, ...(nativeAction === undefined ? {} : { nativeAction }) } });
+    // inspect durable queue contents without advancing dispatch
+    const queued = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/queued-prompts`, headers })).json().prompts;
+    try {
+      // plain delivery still cannot invoke operator controls or reset the conversation
+      await expect(structuredAgents.turns.deliver(id, '/clear', [], {}, () => {})).resolves.toEqual({ status: 'refused' });
+      expect(fake.operations).not.toContain('new');
+      expect((await send('First')).statusCode).toBe(204);
+      fake.emit({ type: 'turn', turn: { type: 'started' } });
+      expect((await send('Before clear')).statusCode).toBe(204);
+      const row = (await app.inject({ method: 'GET', url: `/api/agents/${id}/commands`, headers })).json().commands.find((row: { value: string }) => row.value === '/clear');
+      const selection = { actionId: row.descriptor.actionId, actionRevision: row.actionRevision };
+      expect(row.descriptor.precondition).toBe('connected');
+      expect((await send('/clear extra')).statusCode).toBe(400);
+      expect((await send('/clear', selection, [{ name: 'context.txt', data: 'eA==' }])).statusCode).toBe(400);
+      expect((await send('/clear', { ...selection, actionRevision: 'stale' })).statusCode).toBe(409);
+      expect((await send('  /clear\n', selection)).statusCode).toBe(204);
+      expect((await send('After clear')).statusCode).toBe(204);
+      expect(await queued()).toMatchObject([{ text: 'Before clear' }, { text: '/clear' }, { text: 'After clear' }]);
+      expect(fake.operations).not.toContain('new');
+      expect(fake.delivered).toEqual(['First']);
+
+      fake.emit({ type: 'turn', turn: { type: 'settled', message: 'First answered' } });
+      await dashboardAgent(id);
+      expect(fake.delivered).toEqual(['First', 'Before clear']);
+      expect(fake.operations).not.toContain('new');
+      fake.emit({ type: 'turn', turn: { type: 'started' } });
+      fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Before answered' } });
+      await dashboardAgent(id);
+      expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(1);
+      expect((await structuredAgents.agent(id))?.conversationId).toBe('new-1');
+      await dashboardAgent(id);
+      expect(fake.delivered).toEqual(['First', 'Before clear', 'After clear']);
+      expect(await queued()).toEqual([]);
+      const history = (await app.inject({ method: 'GET', url: `/api/agents/${id}/prompt-history`, headers })).json().prompts;
+      expect(history).toMatchObject([{ text: 'After clear' }, { text: 'Before clear', answer: 'Before answered' }, { text: 'First', answer: 'First answered' }]);
+    } finally { await app.close(); }
+  });
+
   // launch a live Agent and send it one prompt, which starts a Turn
   async function working(fake: ReturnType<typeof fakeAgent>) {
     const console = await consoleWith(fake);
