@@ -5,7 +5,7 @@ import type { NativeQuestionLaunchContext } from '../agent-compatibility/contrac
 import type { ModelSetting } from '../transports/structured.js';
 import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import { compileNativeLaunch } from '../launch/native-options.js';
-import { withCodexResponseUrlContext } from './response-urls.js';
+import { codexBootstrapHookReservation, withCodexResponseUrlContext } from './response-urls.js';
 
 // a direct app-server must never borrow another terminal, OMX launch or native turn identity
 export const nativeCodexDetachedVariables = ['TMUX', 'TMUX_PANE', 'OMX_QUESTION_RETURN_PANE', 'OMX_LEADER_PANE_ID', 'OMX_TMUX_HUD_OWNER', 'OMX_TMUX_HUD_LEADER_PANE', 'OMX_CODEX_LAUNCH_ID', 'OMX_ENTRY_PATH', 'OMX_SESSION_ID', 'OMX_TEAM_WORKER', 'OMX_TEAM_STATE_ROOT', 'CODEX_SESSION_ID', 'CODEX_THREAD_ID', 'CODEX_TOOL_CALL_ID', 'RAC_OPENAI_ADMIN_KEY', 'RAC_OPENAI_API_KEY_IDS'] as const;
@@ -117,7 +117,7 @@ function stockOmxBootstrapStopper(hostCheckout: string): Readonly<{ command: str
 }
 
 // place the application-owned stopper before existing same-layer event groups
-function withStockOmxBootstrapStopper(args: readonly string[], declaration: string): string[] {
+function withStockOmxBootstrapStopper(args: readonly string[], declaration: string, reserved: boolean): string[] {
   const result = [...args];
   let selected: { index: number; prefix: string; assignment: string; value: string } | undefined;
   // inspect only native configuration options and stop before a literal prompt tail
@@ -156,7 +156,15 @@ function withStockOmxBootstrapStopper(args: readonly string[], declaration: stri
   const opening = selected.value.search(/\S/u);
   // malformed or non-array event values cannot preserve existing handlers
   if (opening < 0 || selected.value[opening] !== '[') throw new Error('Native stock OMX bootstrap requires SessionStart hook arrays');
-  result[selected.index] = `${selected.prefix}${selected.assignment}${selected.value.slice(0, opening + 1)}${declaration},${selected.value.slice(opening + 1)}`;
+  let remaining = selected.value.slice(opening + 1);
+  // replace only the reservation introduced by this launch's response URL helper
+  if (reserved) {
+    const reservation = `${codexBootstrapHookReservation},`;
+    // a missing generated reservation must not shift native trust identities
+    if (!remaining.startsWith(reservation)) throw new Error('Native stock OMX bootstrap hook reservation is unavailable');
+    remaining = remaining.slice(reservation.length);
+  }
+  result[selected.index] = `${selected.prefix}${selected.assignment}${selected.value.slice(0, opening + 1)}${declaration},${remaining}`;
   return result;
 }
 
@@ -200,7 +208,7 @@ export function nativeStockOmxProcessSpec(
   return {
     ...base,
     // keep the stopper's native trust slot stable across workspaces with different url preferences
-    args: withStockOmxBootstrapStopper(contextual.args, stopper.declaration),
+    args: withStockOmxBootstrapStopper(contextual.args, stopper.declaration, options.responseOrigin !== undefined),
     env: contextual.env ?? {},
     ...(options.responseOrigin === undefined ? {} : { responseOrigin: options.responseOrigin }),
     stockOmx: {

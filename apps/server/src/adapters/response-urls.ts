@@ -1,6 +1,8 @@
 import type { AgentKind, LaunchSpec } from './types.js';
 
 const instructionsVariable = 'RAC_RESPONSE_URL_INSTRUCTIONS';
+// reserve stock OMX's startup slot without introducing an executable hook
+export const codexBootstrapHookReservation = '{hooks=[]}';
 
 // keep the workspace preference in stable process/session context rather than user queries
 export function responseUrlEnvironment(origin?: string): Record<string, string> {
@@ -38,7 +40,9 @@ function codexHook(): string {
 
 // recognize only the exact application-owned hook, never arbitrary operator commands
 export function isResponseUrlHookOverride(assignment: string): boolean {
-  return ['SessionStart', 'SubagentStart'].some(event => assignment === `hooks.${event}=[${codexHook()}]`);
+  // retain the previous exact declaration for already running native sessions
+  return assignment === `hooks.SessionStart=[${codexBootstrapHookReservation},${codexHook()}]`
+    || ['SessionStart', 'SubagentStart'].some(event => assignment === `hooks.${event}=[${codexHook()}]`);
 }
 
 // identify only real configuration options before a literal native prompt tail
@@ -85,12 +89,14 @@ function withCodexHooks(args: readonly string[]): string[] {
   for (const event of events) {
     const key = `hooks.${event}`;
     const existing = overrides.get(key);
+    // native trust keys are shared across plain Codex and stock OMX launches
+    const generated = event === 'SessionStart' ? `${codexBootstrapHookReservation},${codexHook()}` : codexHook();
     // introduce a session-layer event only when the operator did not provide it
-    if (existing === undefined) { added.push('-c', `${key}=[${codexHook()}]`); continue; }
+    if (existing === undefined) { added.push('-c', `${key}=[${generated}]`); continue; }
     const opening = existing.value.search(/\S/u);
     // a hook definition must already be a TOML array to merge safely
     if (opening < 0 || existing.value[opening] !== '[') throw Object.assign(new Error('Workspace URL context requires Codex hook overrides to use arrays.'), { statusCode: 409, code: 'response_url_hook_conflict' });
-    result[existing.index] = `${existing.prefix}${existing.assignment}${existing.value.slice(0, opening + 1)}${codexHook()},${existing.value.slice(opening + 1)}`;
+    result[existing.index] = `${existing.prefix}${existing.assignment}${existing.value.slice(0, opening + 1)}${generated},${existing.value.slice(opening + 1)}`;
   }
   return [...result.slice(0, tail), ...added, ...result.slice(tail)];
 }

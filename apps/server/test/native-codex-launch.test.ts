@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec, nativeStockOmxLaunchContext, nativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
 import type { AdapterConfigs } from '../src/adapters/types.js';
+import { responseUrlSessionHookCommand } from '../src/adapters/response-urls.js';
 
 const configured: AdapterConfigs = {
   codex: { program: '/usr/bin/codex', args: ['-c', 'check_for_update_on_startup=false', '--no-daemon', '--dangerously-bypass-hook-trust'], env: { CODEX_HOME: '/account/codex' }, launchable: true },
@@ -120,14 +121,19 @@ describe('native Codex process launch', () => {
     expect(nativeCodexProcessSpec(configured, 'omx').args).not.toContain('/usr/bin/omx');
   });
 
-  // preserve native trust identities when a workspace adds response url guidance
-  it('keeps the bootstrap stopper in group zero before response url guidance', () => {
-    const options = { omxRoot: '/private/rac/omx/conversation-1', hostCheckout: '/home/ubuntu/remoteagents' };
-    const tunneled = nativeStockOmxProcessSpec(configured, { ...options, responseOrigin: 'https://workspace.example.test' });
-    const assignment = tunneled.args.find(argument => argument.startsWith('hooks.SessionStart='))!;
+  // shared native trust keys must identify the same command across launch kinds and workspaces
+  it.each(['codex', 'omx'] as const)('keeps the bootstrap stopper in group zero and URL guidance in slot one across plain %s and stock OMX launches', kind => {
+    const urlHook = `{hooks=[{type="command",command=${JSON.stringify(responseUrlSessionHookCommand)},timeout=5,additionalContextLimit=1000}]}`;
+    const plain = nativeCodexProcessSpec(configured, kind, { responseOrigin: 'https://plain.example.test' });
+    const stock = nativeStockOmxProcessSpec(configured, {
+      omxRoot: '/private/rac/omx/conversation-1', hostCheckout: '/checkout', responseOrigin: 'https://stock.example.test'
+    });
+    const command = stock.stockOmx.bootstrapStopper.command;
+    const stopper = `{matcher="startup|resume|clear",hooks=[{type="command",command=${JSON.stringify(command)},async=false,onFailure="block",timeout=10}]}`;
 
-    expect(tunneled.stockOmx.bootstrapStopper.sessionFlagGroupOrder).toBe(0);
-    expect(assignment.indexOf('stock-omx-bootstrap-stop.py')).toBeLessThan(assignment.indexOf('RAC_RESPONSE_URL_INSTRUCTIONS'));
+    expect(plain.args.find(argument => argument.startsWith('hooks.SessionStart='))).toBe(`hooks.SessionStart=[{hooks=[]},${urlHook}]`);
+    expect(stock.args.find(argument => argument.startsWith('hooks.SessionStart='))).toBe(`hooks.SessionStart=[${stopper},${urlHook}]`);
+    expect(plain.args.find(argument => argument.startsWith('hooks.SubagentStart='))).toBe(stock.args.find(argument => argument.startsWith('hooks.SubagentStart=')));
   });
 
   // application hooks extend an existing event array and remain subject to native trust
@@ -153,6 +159,18 @@ describe('native Codex process launch', () => {
     expect(assignment).toContain('RAC_RESPONSE_URL_INSTRUCTIONS');
     expect(nativeCodexLaunchContext('/workspace', first).profile).not.toBe(nativeCodexLaunchContext('/workspace', second).profile);
     expect(nativeStockOmxLaunchContext('/workspace', first).profile).toBe(nativeStockOmxLaunchContext('/workspace', second).profile);
+  });
+
+  // replacing the generated reservation must never consume an operator-authored empty group
+  it.each([undefined, 'https://workspace.example.test'])('preserves authored empty groups with response origin %s', responseOrigin => {
+    const args = ['-c', 'hooks.SessionStart=[{hooks=[]},{hooks=[{type="command",command="operator-hook"}]}]'];
+    const configs = { ...configured, omx: { ...configured.omx!, args } };
+    const stock = nativeStockOmxProcessSpec(configs, { omxRoot: '/private/rac/omx/conversation-1', hostCheckout: '/checkout', responseOrigin });
+    const assignment = stock.args.find(argument => argument.startsWith('hooks.SessionStart='))!;
+
+    expect(assignment).toContain('stock-omx-bootstrap-stop.py');
+    expect(assignment).toContain('{hooks=[]},{hooks=[{type="command",command="operator-hook"}]}]');
+    expect(assignment.match(/\{hooks=\[\]\}/gu)).toHaveLength(1);
   });
 
   // no relative, broad, control-bearing or opaque hook coordinate may enter the stock launch
