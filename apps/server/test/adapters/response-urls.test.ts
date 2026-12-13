@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { responseUrlEnvironment, responseUrlSessionHookCommand, withCodexResponseUrlContext } from '../../src/adapters/response-urls.js';
+import { isResponseUrlHookOverride, responseUrlEnvironment, responseUrlSessionHookCommand, withCodexResponseUrlContext } from '../../src/adapters/response-urls.js';
 import { compileNativeLaunch } from '../../src/launch/native-options.js';
 
 const origin = 'https://app.example.test:8443';
@@ -44,6 +44,17 @@ describe('persistent response URL context', () => {
     expect(first.env).not.toEqual(second.env);
     expect(first.args.join(' ')).not.toContain(origin);
     expect(first.args.join(' ')).not.toContain('trusted_hash');
+  });
+
+  // existing sessions keep their original argv while new sessions reserve the bootstrap slot
+  it('recognizes both exact application declarations without allowing command changes', () => {
+    const current = withCodexResponseUrlContext('codex', origin, { args: [] }).args.find(argument => argument.startsWith('hooks.SessionStart='))!;
+    const previous = current.replace('[{hooks=[]},', '[');
+    expect(current).not.toBe(previous);
+    expect(isResponseUrlHookOverride(current)).toBe(true);
+    expect(isResponseUrlHookOverride(previous)).toBe(true);
+    expect(isResponseUrlHookOverride(current.replace('node -e', 'untrusted-command'))).toBe(false);
+    expect(isResponseUrlHookOverride(previous.replace('node -e', 'untrusted-command'))).toBe(false);
   });
 
   // unrelated provider settings and literal native prompt tails retain their exact values
