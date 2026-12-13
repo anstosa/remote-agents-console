@@ -1000,6 +1000,74 @@ test('output link menus copy the target URL', async ({ page }) => {
   await expect.poll(() => page.evaluate(() => (window as unknown as ClipboardWindow).__contextClipboard.writes)).toEqual([agentUrl, terminalUrl]);
 });
 
+// share URL actions across phone and tablet touch holds without native contextmenu support
+test.describe('response link long press', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  // model touch pointer events independently of browser-owned contextmenu generation
+  const touchPointer = (link: Locator, type: string, offset = 0) => link.evaluate((element, { type, offset }) => {
+    const bounds = element.getBoundingClientRect();
+    element.dispatchEvent(new PointerEvent(type, {
+      bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 1, isPrimary: true,
+      button: 0, clientX: bounds.x + bounds.width / 2 + offset, clientY: bounds.y + bounds.height / 2
+    }));
+  }, { type, offset });
+
+  // retain the full target on wrapped continuation rows at both mobile widths
+  for (const width of [390, 768]) {
+    // copy the destination rather than the visible fragment without opening the keyboard
+    test(`long press shows Copy URL at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 844 });
+      await installClipboardMock(page);
+      await mountConsole(page);
+      await seedPaneSize(page, 'agent-1', 31, 24);
+      const url = 'https://example.test/releases?view=summary';
+      await pushBytes(page, 'agent-1', `${url.slice(0, 31)}\r\n${url.slice(31)}`);
+      const output = page.getByLabel('Live log', { exact: true });
+      const link = output.getByRole('link', { name: `Open ${url}`, exact: true }).last();
+      await expect(link).toBeVisible();
+      const inputBefore = await paneInputText(page, 'agent-1');
+      await touchPointer(link, 'pointerdown');
+      const menu = page.getByRole('menu', { name: 'Agent actions' });
+      await expect(menu.getByRole('menuitem', { name: 'Copy URL', exact: true })).toBeVisible();
+      await touchPointer(link, 'pointerup');
+      // cover portal click-through and a browser that emits no release click
+      if (width === 390) {
+        const releaseTarget = menu.getByRole('menuitemradio', { name: 'Prompt', exact: true });
+        expect(await releaseTarget.evaluate(element => element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })))).toBe(false);
+      }
+      await expect(menu).toBeVisible();
+      await menu.getByRole('menuitem', { name: 'Copy URL', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as ClipboardWindow).__contextClipboard.writes)).toEqual([url]);
+      await expect(output.locator('.xterm-helper-textarea')).not.toBeFocused();
+      expect(await paneInputText(page, 'agent-1')).toBe(inputBefore);
+    });
+  }
+
+  // scrolling, quick taps and removed destinations must not leave a delayed URL menu
+  test('short, moved and stale holds do not open URL actions', async ({ page }) => {
+    await mountConsole(page);
+    const url = 'https://example.test/releases';
+    await pushBytes(page, 'agent-1', url);
+    const link = page.getByRole('link', { name: `Open ${url}`, exact: true });
+    await expect(link).toBeVisible();
+    await touchPointer(link, 'pointerdown');
+    await touchPointer(link, 'pointerup');
+    await page.waitForTimeout(450);
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+    await touchPointer(link, 'pointerdown');
+    await touchPointer(link, 'pointermove', 30);
+    await page.waitForTimeout(450);
+    await touchPointer(link, 'pointerup');
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+    await touchPointer(link, 'pointerdown');
+    await pushBytes(page, 'agent-1', '\r\x1b[2Kresponse replaced');
+    await expect(link).toHaveCount(0);
+    await page.waitForTimeout(450);
+    await expect(page.getByRole('menu', { name: 'Agent actions' })).toHaveCount(0);
+  });
+});
+
 test('terminal menu preserves neutral mode until paste explicitly enters output mode', async ({ page }) => {
   const browserErrors: string[] = [];
   page.on('pageerror', error => browserErrors.push(error.message));
