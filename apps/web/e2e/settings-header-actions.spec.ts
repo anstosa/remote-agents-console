@@ -497,41 +497,17 @@ async function expectThemeColor(
   expect(colors.actual).toBe(colors.expected);
 }
 
-// overlay content without covering the settings toolbar
-async function expectNoticeBelowHeader(settings: Locator, notice: Locator) {
-  const layout = await settings.evaluate((panel) => {
-    const panelBounds = panel.getBoundingClientRect();
-    const contentBounds = panel
-      .querySelector(".client-settings-page-content")!
-      .getBoundingClientRect();
-    const headerBounds = panel
-      .querySelector(".panel-header")!
-      .getBoundingClientRect();
-    const noticeBounds = document
-      .querySelector<HTMLElement>('[aria-label="Restart pending"]')!
-      .getBoundingClientRect();
-    return {
-      contentFromPane: contentBounds.top - panelBounds.top,
-      headerBottom: headerBounds.bottom,
-      noticeBottomFromPane: noticeBounds.bottom - panelBounds.top,
-      noticeTop: noticeBounds.top,
-    };
-  });
-  await expect(notice).toBeVisible();
-  expect(layout.noticeTop).toBeGreaterThanOrEqual(layout.headerBottom);
-  expect(layout.contentFromPane).toBeLessThan(layout.noticeBottomFromPane);
-}
-
-// keep notices clear of navigation and source actions after geometry changes
-async function expectToastControlClearance(settings: Locator) {
-  await expect.poll(() => settings.evaluate(panel => {
-    // measure rendered controls rather than the cached clearance variable
-    const bounds = [...panel.querySelectorAll<HTMLElement>(':scope > .panel-header, .settings-source-select, .settings-source-header-with-actions')]
-      .map(element => element.getBoundingClientRect())
-      .filter(box => box.width > 0 && box.right > 0 && box.left < innerWidth && box.bottom > 0 && box.top < innerHeight);
-    const top = document.querySelector('.toast-region')!.getBoundingClientRect().top;
-    return top - Math.max(...bounds.map(box => box.bottom));
-  })).toBeGreaterThanOrEqual(8);
+// keep shared notices at their ordinary viewport inset regardless of settings
+async function expectToastAtDefaultPosition(page: Page) {
+  await expect.poll(() => page.evaluate(() => {
+    const reference = document.createElement('div');
+    reference.style.position = 'fixed';
+    reference.style.top = `calc(var(--panel-header-clearance) + ${innerWidth <= 600 ? '.5rem' : '.6rem'} + env(safe-area-inset-top, 0px))`;
+    document.body.append(reference);
+    const expected = reference.getBoundingClientRect().top;
+    reference.remove();
+    return document.querySelector('.toast-region')!.getBoundingClientRect().top - expected;
+  })).toBe(0);
 }
 
 // retain content geometry while transient and persistent notices enter and leave
@@ -559,30 +535,28 @@ for (const width of [320, 390, 1440]) {
     await expect(saved).toBeVisible();
     await expect(notice).toBeVisible();
     await expect.poll(geometry).toEqual(baseline);
-    await expectNoticeBelowHeader(settings, notice);
-    await page.screenshot({ path: `/tmp/remoteagents-settings-toast-overlay-${width}.png` });
+    await expectToastAtDefaultPosition(page);
 
     await saved.getByRole('button', { name: 'Dismiss operation status', exact: true }).click();
     await expect(saved).toHaveCount(0);
     await expect.poll(geometry).toEqual(baseline);
-    await expectToastControlClearance(settings);
-    // retain usable mobile navigation while the persistent notice stays visible
+    // minimize the persistent notice before using overlapped mobile content
     if (width <= 780) {
+      await notice.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
       await selectSection(settings, 'env', 'Environment & keys');
       await expect(notice).toBeVisible();
-      await expectToastControlClearance(settings);
+      await expectToastAtDefaultPosition(page);
       await selectSection(settings, 'app', 'Application');
-      await expectToastControlClearance(settings);
+      await expectToastAtDefaultPosition(page);
       const source = settings.locator('.settings-source-panel');
       const beforeScroll = await page.locator('.toast-region').evaluate(element => element.getBoundingClientRect().top);
-      // scroll the source header away and require a fresh animation-frame measurement
+      // scrolling source actions must not reposition the global notices
       await source.evaluate(element => { element.scrollTop = 120; });
       await expect.poll(() => source.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
-      await expect.poll(() => page.locator('.toast-region').evaluate(element => element.getBoundingClientRect().top)).toBeLessThan(beforeScroll);
-      await expectToastControlClearance(settings);
+      await expect.poll(() => page.locator('.toast-region').evaluate(element => element.getBoundingClientRect().top)).toBe(beforeScroll);
       // restore the original geometry before retaining the existing cleanup checks
       await source.evaluate(element => { element.scrollTop = 0; });
-      await expectToastControlClearance(settings);
+      await expectToastAtDefaultPosition(page);
       await expect.poll(geometry).toEqual(baseline);
     }
     state.pending = false;
@@ -887,9 +861,9 @@ test("keeps Refresh files retryable after a catalog error", async ({
   await expect(settings).toBeFocused();
 });
 
-// verify persistent notices against the responsive wrapped header
+// preserve notice position through draft changes and wrapped header actions
 for (const width of [320, 390, 1440]) {
-  test(`keeps header actions above Restart pending after a save at ${width}px`, async ({
+  test(`keeps toasts fixed through settings edits at ${width}px`, async ({
     page,
   }) => {
     await page.setViewportSize({ width, height: 760 });
@@ -907,44 +881,25 @@ for (const width of [320, 390, 1440]) {
     });
     await expect(notice).toBeVisible();
     await expectNoFileActions(settings);
+    // clear the transient toast and retain a reversible persistent reminder
+    await page.locator('.operation-feedback.success').getByRole('button', { name: 'Dismiss operation status', exact: true }).click();
+    await notice.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
+    await expect(notice.getByRole('button', { name: 'Show restart notice', exact: true })).toBeVisible();
 
     await title.fill("Draft above pending restart");
     const actions = fileActions(settings);
     await expect(actions.save).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            Number.parseFloat(
-              document.documentElement.style.getPropertyValue(
-                "--settings-header-toast-clearance",
-              ),
-            ) || 0,
-        ),
-      )
-      .toBeGreaterThan(0);
+    await expectToastAtDefaultPosition(page);
     await expect(actions.validate).toHaveCount(0);
     await expectButtonCenterHit(actions.discard);
     await expectButtonCenterHit(actions.save);
-    await expectNoticeBelowHeader(settings, notice);
+    await settings.getByRole('button', { name: 'Close settings', exact: true }).click({ trial: true });
 
     expect(state.validations).toHaveLength(1);
     await actions.discard.click();
     await confirmSettingsDiscard(page);
     await expectNoFileActions(settings);
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            Number.parseFloat(
-              document.documentElement.style.getPropertyValue(
-                "--settings-header-toast-clearance",
-              ),
-            ) || 0,
-        ),
-      )
-      .toBeGreaterThan(0);
-    await expectNoticeBelowHeader(settings, notice);
+    await expectToastAtDefaultPosition(page);
     await expectButtonCenterHit(actions.refresh);
     await expect(title).toHaveValue("Saved pending title");
 
@@ -953,37 +908,19 @@ for (const width of [320, 390, 1440]) {
     await expect.poll(() => state.saves.length).toBe(2);
     await expectNoFileActions(settings);
     await expect(notice).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            Number.parseFloat(
-              document.documentElement.style.getPropertyValue(
-                "--settings-header-toast-clearance",
-              ),
-            ) || 0,
-        ),
-      )
-      .toBeGreaterThan(0);
-    await expectNoticeBelowHeader(settings, notice);
+    await page.locator('.operation-feedback.success').getByRole('button', { name: 'Dismiss operation status', exact: true }).click();
+    await expectToastAtDefaultPosition(page);
     await expectButtonCenterHit(actions.refresh);
+    // restore the full notice without changing the stack position
+    await notice.getByRole('button', { name: 'Show restart notice', exact: true }).click();
+    await expect(notice.getByRole('button', { name: 'Restart', exact: true })).toBeVisible();
+    await expectToastAtDefaultPosition(page);
     await settings
       .getByRole("button", { name: "Close settings", exact: true })
       .click();
     await expect(settings).toHaveCount(0);
     await expect(notice).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            Number.parseFloat(
-              document.documentElement.style.getPropertyValue(
-                "--settings-header-toast-clearance",
-              ),
-            ) || 0,
-        ),
-      )
-      .toBe(0);
+    await expectToastAtDefaultPosition(page);
   });
 }
 
@@ -1276,6 +1213,8 @@ test("shows mobile validation issue icons in the selected trigger and options", 
   });
 
   await page.keyboard.press("Escape");
+  // dismiss the overlaid error before using the wrapped toolbar
+  await page.locator('.operation-feedback.error').getByRole('button', { name: 'Dismiss operation status', exact: true }).click();
   await fileActions(settings).discard.click();
   await confirmSettingsDiscard(page);
   await expect(trigger).not.toHaveAttribute("data-has-issues", "true");

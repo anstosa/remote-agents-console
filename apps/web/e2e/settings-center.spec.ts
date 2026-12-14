@@ -4100,6 +4100,8 @@ for (const width of [390, 1440]) {
       expect((app.value as { adapters: Record<string, { args: string[] }> }).adapters[adapter]!.args).toEqual([argument, "--added"]);
       // reopen only after the saved revision has refreshed its cards
       await expect(page.getByRole("status").filter({ hasText: "Settings updated." })).toBeVisible();
+      // keep the pending reminder without covering the next mobile save
+      await page.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
       await openAgentSettingsCard(settings, adapter);
       await expect(first).toBeEditable();
       await expect(first).toHaveValue(argument);
@@ -4701,6 +4703,8 @@ for (const width of [1440, 390]) {
         expect((state.saves[0] as { body: unknown }).body).toEqual({ changes: [{ sourceId: "app", revisionId: "app-r1", patches: [{ op: "remove", path: ["editor"] }] }] });
         await expect(editor).toBeEditable();
         await expect(editor).toHaveValue("");
+        // retain the reminder while freeing the next wrapped save action
+        await page.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
       } else {
         await expect(settings.getByRole("button", { name: "Save changes", exact: true })).toHaveCount(0);
         expect(state.saves).toEqual([]);

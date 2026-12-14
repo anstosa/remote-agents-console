@@ -2186,25 +2186,6 @@ const nativeSettingsNavigationEvent = 'rac:open-native-settings';
 const nativeWorkspaceNavigationEvent = 'rac:open-workspace-selector';
 const ClientSettingsSplitContext = createContext<{ open: boolean; page: ReactNode; trigger: ReactNode; close: () => Promise<boolean> } | null>(null);
 
-// keep global notices below visible settings navigation and file actions
-const syncSettingsToastClearance = () => {
-  let clearance = 0;
-  // ignore offscreen carousel panels and settings hidden by another dialog
-  for (const panel of Array.from(document.querySelectorAll<HTMLElement>('.settings-center-page:not([aria-hidden="true"]):not([inert])'))) {
-    // reserve both persistent navigation and the selected source actions
-    for (const controls of Array.from(panel.querySelectorAll<HTMLElement>(':scope > .panel-header, .settings-source-select, .settings-source-header-with-actions'))) {
-      const bounds = controls.getBoundingClientRect();
-      // reserve only controls that intersect this browser viewport
-      if (bounds.width > 0 && bounds.right > 0 && bounds.left < window.innerWidth && bounds.bottom > 0 && bounds.top < window.innerHeight) clearance = Math.max(clearance, Math.ceil(bounds.bottom + 8));
-    }
-  }
-  const root = document.documentElement;
-  const next = `${clearance}px`;
-  // avoid feedback when measuring unchanged header geometry
-  if (root.style.getPropertyValue('--settings-header-toast-clearance') === next) return;
-  root.style.setProperty('--settings-header-toast-clearance', next);
-};
-
 // apply split expansion inside the owning workspace context
 function ClientSettingsPage({ panelRef, busy, hidden, onKeyDown, onClose, children }: { panelRef: React.RefObject<HTMLDivElement | null>; busy: boolean; hidden: boolean; onKeyDown: (event: React.KeyboardEvent<HTMLDivElement>) => void; onClose: () => void; children: ReactNode }) {
   const expanded = usePanelExpand('settings')?.expanded === true;
@@ -2220,36 +2201,16 @@ function ClientSettingsPage({ panelRef, busy, hidden, onKeyDown, onClose, childr
     // measure only the header rather than changing any split geometry
     const measure = () => {
       panel.style.setProperty('--settings-header-clearance', `${Math.ceil(header.getBoundingClientRect().bottom - panel.getBoundingClientRect().top + 6)}px`);
-      syncSettingsToastClearance();
     };
     const observer = new ResizeObserver(measure);
     observer.observe(header);
     observer.observe(panel);
     // action width can change even while the outer header remains one row
     if (actionsTarget?.parentElement !== null && actionsTarget?.parentElement !== undefined) observer.observe(actionsTarget.parentElement);
-    const intersection = new IntersectionObserver(measure);
-    intersection.observe(header);
-    let clearanceFrame = 0;
-    // coalesce nested scrolls and source mutations into one layout read
-    const queueToastClearance = () => {
-      // keep only one measurement queued for the next frame
-      if (clearanceFrame !== 0) return;
-      clearanceFrame = requestAnimationFrame(() => {
-        // allow the next frame to observe newer geometry
-        clearanceFrame = 0;
-        syncSettingsToastClearance();
-      });
-    };
-    // refresh clearance when navigation replaces the inner source actions
-    const mutations = new MutationObserver(queueToastClearance);
-    const content = panel.querySelector('.client-settings-page-content');
-    // wait for mounted settings content before observing its descendants
-    if (content !== null) mutations.observe(content, { childList: true, subtree: true });
-    panel.addEventListener('scroll', queueToastClearance, true);
     window.addEventListener('resize', measure);
     measure();
-    // release every geometry observer with the owning settings split
-    return () => { observer.disconnect(); intersection.disconnect(); mutations.disconnect(); cancelAnimationFrame(clearanceFrame); panel.removeEventListener('scroll', queueToastClearance, true); window.removeEventListener('resize', measure); requestAnimationFrame(syncSettingsToastClearance); };
+    // release header measurements with the owning settings split
+    return () => { observer.disconnect(); window.removeEventListener('resize', measure); };
   }, [actionsTarget, hidden, panelRef]);
   // restore expansion before allowing escape to close the split
   const panelKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
