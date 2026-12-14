@@ -5945,6 +5945,8 @@ test("hides unused application fields and marks unsupported adapters unimplement
   expect(appChange?.patches?.some((patch) => patch.path[0] === "proxy")).toBe(
     false,
   );
+  // reveal the source action beneath the fixed restart notice
+  await page.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
   await settings
     .getByRole("button", { name: "Edit base file", exact: true })
     .click();
@@ -6162,6 +6164,8 @@ test("hides native Project Host path controls and preserves saved overrides", as
       ],
     },
   });
+  // restore source access without losing the pending restart reminder
+  await page.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
   await selectSettingsSection(settings, "app", "Application config");
   await settings
     .getByRole("button", { name: "Edit base file", exact: true })
@@ -11691,7 +11695,7 @@ test("edits every source class without leaking masked values and keeps restart p
 
   const notice = page.getByRole("status", { name: "Restart pending" });
   await expect(notice).toBeVisible();
-  await expect(notice.getByRole("button")).toHaveText("Restart");
+  await expect(notice.getByRole("button", { name: "Restart", exact: true })).toHaveText("Restart");
   await expect(
     notice.getByRole("button", { name: /dismiss|close/iu }),
   ).toHaveCount(0);
@@ -11921,8 +11925,8 @@ test("keeps pending state visible but disables restart when another browser owns
   await expect(page.getByText("Controlling browser is active")).toBeVisible();
   const notice = page.getByRole("status", { name: "Restart pending" });
   await expect(notice).toBeVisible();
-  await expect(notice.getByRole("button", { name: "Restart" })).toBeDisabled();
-  await expect(notice.getByRole("button", { name: "Restart" })).toHaveAttribute(
+  await expect(notice.getByRole("button", { name: "Restart", exact: true })).toBeDisabled();
+  await expect(notice.getByRole("button", { name: "Restart", exact: true })).toHaveAttribute(
     "title",
     "Take control to restart",
   );
