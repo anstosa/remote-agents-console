@@ -2,7 +2,7 @@ import { HookTrustDialog } from './hook-trust-dialog.js';
 import { HookTrustActionProvider, useHookTrustRequest } from './hook-trust-actions.js';
 import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
 import { cloneElement, Component, createContext, type Dispatch, lazy, type ReactElement, type ReactNode, type SetStateAction, Suspense, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { createPortal } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import { useBrowserZoom } from './browser-zoom.js';
 import { PublicHomepage } from './public-homepage.js';
@@ -18,6 +18,7 @@ import { mountKeptTerminal, releaseKeptTerminal, showKeptWorkspace } from './kep
 import { attachTerminalSelection, type TerminalSelection, type TerminalSelectionController } from './terminal-selection.js';
 import { createAgentPaneConnector, createWorktreePaneConnector } from './pane-socket-client.js';
 import { FlyoutPortal } from './flyout-portal.js';
+import { NoteListRow } from './note-list-row.js';
 import { ServerResources } from './server-resources.js';
 import { TmuxRecovery } from './tmux-recovery.js';
 import { useServerResourceCache } from './server-resource-cache.js';
@@ -5760,16 +5761,18 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
       setMenuRenamingId(undefined);
     }
   };
-  // change one note option without replacing the current draft
-  const toggleNoteOption = async (option: 'locked' | 'allWorkspaces') => {
-    const note = activeNoteRef.current;
+  // change a pane or list note option without replacing the current draft
+  const toggleNoteOption = async (option: 'locked' | 'allWorkspaces', target?: WorktreeNote) => {
+    const note = target ?? activeNoteRef.current;
     // serialize options with deletes, renames, schedules and attachment writes
-    if (resourceBase === undefined || note === undefined || noteMetadataMutation.current !== undefined || deleteBusy || renameBusy || scheduleBusy || scheduleRunning || attachmentMutation.current) return;
+    if (resourceBase === undefined || note === undefined || noteMetadataMutation.current !== undefined || deleteBusy || renameBusy || sendState === 'sending' || scheduleBusy || scheduleRunning || attachmentMutation.current) return;
     const mutation = { noteId: note.id, resourceBase, option };
     const enabled = !note[option];
     noteMetadataMutation.current = mutation;
     setNoteMetadataPending(true);
     setNoteMetadataError('');
+    // clear prior list failures before a list-owned mutation
+    if (target !== undefined) setMenuError('');
     try {
       // save before unsharing can remove this workspace's access
       if (option === 'allWorkspaces') {
@@ -5810,7 +5813,12 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
       }
     } catch {
       // surface failures only in their originating context
-      if (noteMetadataMutation.current === mutation && noteContext.current === mutation.resourceBase) setNoteMetadataError(option === 'allWorkspaces' ? 'Unable to change note visibility. Your draft is preserved. Please try again.' : enabled ? 'Unable to lock note. Please try again.' : 'Unable to unlock note. Please try again.');
+      if (noteMetadataMutation.current === mutation && noteContext.current === mutation.resourceBase) {
+        const message = option === 'allWorkspaces' ? 'Unable to change note visibility. Your draft is preserved. Please try again.' : enabled ? 'Unable to lock note. Please try again.' : 'Unable to unlock note. Please try again.';
+        // keep failures visible at the surface that owns the action
+        if (target !== undefined) setMenuError(message);
+        else setNoteMetadataError(message);
+      }
     } finally {
       // do not release a newer context's pending operation
       if (noteMetadataMutation.current === mutation) {
@@ -6029,6 +6037,11 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
 
   // hide notes without any persistence context
   if (resourceBase === undefined) return { active: false, appendToActive, canAppendToActive, canCreate: false, canClose: false, close, control: null, createWithText: create, pane: null, toggleMenu: undefined, openPresets: undefined };
+  // group unlocked notes before locked notes, with local notes before shared notes
+  const sortedNotes = notes === undefined ? undefined : [...notes].sort((left, right) => { // preserve server order within each group
+    return Number(Boolean(left.locked)) - Number(Boolean(right.locked))
+      || Number(Boolean(left.allWorkspaces)) - Number(Boolean(right.allWorkspaces));
+  });
   const noteCount = notes?.length ?? 0;
   const noteCounts = { shared: 0, locked: 0, other: 0 };
   // count each note once, with sharing taking precedence over locking
@@ -6044,7 +6057,65 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
   const latestResponseAvailable = notes !== undefined && substantialResponse !== undefined && !notes.some(note => note.text === substantialResponse);
   const highlightLatestResponse = latestResponseAvailable && substantialResponse === latestAssistantMessage && latestAssistantMessageOverflows;
   const notesLabel = dirtyCount === 0 ? `Notes (${noteCount})` : `Notes (${noteCount}; ${dirtyCount} unsaved)`;
-  const noteMenuBusy = attachmentPending || noteMetadataPending || deleteBusy || renameBusy || menuRunningId !== undefined;
+  const noteMenuBusy = attachmentPending || noteMetadataPending || deleteBusy || renameBusy || sendState === 'sending' || menuRunningId !== undefined;
+  // share inline rename initialization with the contextual list action
+  const renameFromMenu = (note: WorktreeNote) => {
+    setMenuRenameDraft({ id: note.id, title: Array.from(note.title ?? noteName(note)).slice(0, 120).join('') });
+  };
+  // mount the selected pane before actions that require its controls
+  const openNoteForAction = (note: WorktreeNote, action: () => void) => {
+    flushSync(() => { /* preserve activation and picker expansion while mounting note controls */ open(note, undefined, pickerOpen); setPickerOpen(false); });
+    // a pending mutation can reject switching to another note
+    if (activeNoteRef.current?.id === note.id) action();
+  };
+  // expose the same note mutations without requiring the pane to be opened first
+  const noteListActions = (note: WorktreeNote): ContextMenuItem[] => {
+    const text = activeNoteRef.current?.id === note.id ? draftRef.current : dirtyTexts.current.get(note.id) ?? note.text;
+    const busy = noteMenuBusy || scheduleBusy || scheduleRunning || menuRenameDraft !== undefined;
+    return [
+      { type: 'action', id: 'open', label: 'Open note', disabled: busy, onSelect: () => { /* preserve expansion when opening from the note picker */ setPickerOpen(false); open(note, undefined, pickerOpen); } },
+      { type: 'action', id: 'run', label: launchAndRunMode ? 'Launch and run note' : 'Run note', disabled: busy || promptPending || !noteHasContent({ ...note, text }) || (!launchAndRunMode && agentId === undefined), onSelect: () => { /* reuse the guarded note dispatch */ return runNote(note); } },
+      { type: 'separator', id: 'text-actions' },
+      { type: 'action', id: 'copy', label: 'Copy', icon: <PanelIcon path={panelIcons.copy} />, disabled: !text, onSelect: async () => {
+        // clear stale clipboard failures before retrying the current draft
+        setMenuError('');
+        try { await copyText(text); }
+        catch { setMenuError('Unable to copy note. Please try again.'); }
+      } },
+      { type: 'action', id: 'add-to-prompt', label: 'Add to prompt', disabled: busy || onAddToPrompt === undefined || promptNote === undefined || !text, onSelect: () => {
+        // require the composer identity before reading its current draft
+        if (promptNote === undefined) return;
+        // refuse oversized appends without truncating drafts or touching attachments
+        if (appendTextBlock(getPromptDraft(promptNote.id), text).length > 32_000) {
+          setMenuError('Adding this note would exceed the 32,000-character prompt limit. Your draft is unchanged.');
+          return;
+        }
+        // append without submitting or replacing the existing composer draft
+        onAddToPrompt?.(text);
+        setMenuOpen(false);
+        setPickerOpen(false);
+      } },
+      { type: 'separator', id: 'note-options' },
+      { type: 'action', id: 'rename', label: 'Rename note', icon: <PanelIcon path={actionIconPaths.pencil} />, disabled: busy, onSelect: () => { /* inline renaming belongs to the main notes list */ setPickerOpen(false); setMenuMode('notes'); setMenuOpen(true); renameFromMenu(note); } },
+      { type: 'action', id: 'lock', label: note.locked ? 'Unlock note' : 'Lock note', icon: <PanelIcon path={note.locked ? actionIconPaths.lock : actionIconPaths.unlock} />, disabled: busy, onSelect: () => { /* mutate only this row's lock */ return toggleNoteOption('locked', note); } },
+      { type: 'action', id: 'visibility', label: 'Show in all workspaces', mode: 'checkbox', checked: Boolean(note.allWorkspaces), disabled: busy, onSelect: () => { /* preserve this row's ownership while changing scope */ return toggleNoteOption('allWorkspaces', note); } },
+      { type: 'action', id: 'attach', label: 'Attach files', icon: <MoreMenuIcon name="attachment" />, disabled: busy, onSelect: () => openNoteForAction(note, () => { /* open the selected note's file picker */ noteAttachmentInput.current?.click(); }) },
+      // scheduling uses the existing pane editor and default schedule authority
+      ...(schedulePrefill === undefined ? [] : [
+        { type: 'action' as const, id: 'schedule', label: note.schedule === undefined ? 'Schedule note' : 'Edit schedule', disabled: busy, onSelect: () => openNoteForAction(note, () => {
+          // existing schedules are edited in the pane without changing their values
+          if (note.schedule === undefined) void applySchedule({ cron: defaultScheduleCron, kind: schedulePrefill.kind, target: schedulePrefill.target, enabled: true });
+        }) },
+        // only scheduled notes expose their existing run and removal actions
+        ...(note.schedule === undefined ? [] : [
+          { type: 'action' as const, id: 'schedule-run', label: 'Run schedule now', disabled: busy, onSelect: () => openNoteForAction(note, () => { /* run through the existing scheduler endpoint */ void runScheduleNow(); }) },
+          { type: 'action' as const, id: 'schedule-remove', label: 'Remove schedule', disabled: busy, onSelect: () => openNoteForAction(note, () => { /* remove scheduling without deleting the note */ void removeSchedule(); }) }
+        ])
+      ]),
+      { type: 'separator', id: 'delete-actions' },
+      { type: 'action', id: 'delete', label: 'Delete note', icon: <PanelIcon path={actionIconPaths.trash} />, disabled: busy || Boolean(note.locked), onSelect: () => { /* retain the shared deletion and undo boundary */ return removeFromMenu(note); } }
+    ];
+  };
   const selectedPreset = notes?.find(note => note.id === presetSelectionId);
   const selectedPresetCommand = selectedPreset !== undefined && /^[!/]/u.test(selectedPreset.text.trimStart());
   const selectedPresetCommandBlocked = selectedPresetCommand && (selectedPreset.attachments?.length ?? 0) > 0;
@@ -6082,7 +6153,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
         {menuError && <p className="note-menu-error" role="alert">{menuError}</p>}
         {notes?.length === 0 ? <p>No saved Notes are available.</p> : <fieldset disabled={noteMenuBusy}><legend>Saved Notes</legend>
           {/* choose only a saved note identity from the existing Notes authority */}
-          {notes?.map(note => {
+          {sortedNotes?.map(note => {
             const label = noteName(note);
             return <label key={note.id}><input type="radio" name={`prompt-preset-${worktreeId ?? agentId ?? 'workspace'}`} checked={presetSelectionId === note.id} disabled={!noteHasContent(note)} onChange={() => setPresetSelectionId(note.id)} /><span><strong>{label}</strong><small>{notePreview(note.text)}</small></span></label>;
           })}
@@ -6099,7 +6170,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
       </div>
       {launchAndRunMode && launchRunLabel !== undefined && <p className="note-menu-hint">No agent on this tab: Run becomes Launch and run ({launchRunLabel}).</p>}
       {menuError && <p className="note-menu-error" role="alert">{menuError}</p>}
-      {notes?.map(note => {
+      {sortedNotes?.map(note => {
         // render one sticky note row
         const label = noteName(note);
         const editingTitle = menuRenameDraft?.id === note.id;
@@ -6120,10 +6191,10 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
         const deletionControl = note.locked
           ? <button className="log-control note-menu-lock" type="button" disabled aria-label={`Locked note: ${label}`} title="Open note to unlock before deleting"><svg viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.lock} /></svg></button>
           : <button className={`log-control note-menu-delete progress-icon-button${progressBorder(menuDeleting, 'red')}`} type="button" aria-busy={menuDeleting || undefined} disabled={noteMenuBusy || menuRenameDraft !== undefined || scheduleBusy || scheduleRunning} aria-label={`Delete note: ${label}`} title="Delete note" onClick={() => void removeFromMenu(note)}><ProgressRing busy={menuDeleting} /><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.trash} /></svg></button>;
-        return <div className="note-row" key={note.id}>{editingTitle ? <form className="note-menu-rename-form" onSubmit={event => { event.preventDefault(); void saveMenuTitle(); }} onKeyDown={event => {
+        return <NoteListRow key={note.id} items={noteListActions(note)} disabled={editingTitle}>{editingTitle ? <form className="note-menu-rename-form" onSubmit={event => { event.preventDefault(); void saveMenuTitle(); }} onKeyDown={event => {
           // save or cancel from the keyboard
           if (event.key === 'Escape') { event.preventDefault(); setMenuRenameDraft(undefined); }
-        }}><input aria-label="Note name" value={menuRenameDraft.title} maxLength={120} autoFocus disabled={menuRenamingId !== undefined} onChange={event => setMenuRenameDraft({ id: note.id, title: event.target.value })} /><button className={`log-control note-menu-rename-save progress-icon-button${progressBorder(menuRenamingId === note.id, 'blue')}`} type="submit" aria-busy={menuRenamingId === note.id || undefined} disabled={noteMenuBusy || !menuRenameDraft.title.trim()} aria-label="Save note name" title="Save note name"><ProgressRing busy={menuRenamingId === note.id} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button className="log-control note-menu-rename-cancel" type="button" disabled={noteMenuBusy} aria-label="Cancel note rename" title="Cancel" onClick={() => setMenuRenameDraft(undefined)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></form> : <><button className="log-control note-choice" type="button" disabled={noteMenuBusy || menuRenameDraft !== undefined} title={(note.title ?? note.text) || 'Blank note'} onClick={() => open(note)}>{note.schedule !== undefined && (() => {
+        }}><input aria-label="Note name" value={menuRenameDraft.title} maxLength={120} autoFocus disabled={menuRenamingId !== undefined} onChange={event => setMenuRenameDraft({ id: note.id, title: event.target.value })} /><button className={`log-control note-menu-rename-save progress-icon-button${progressBorder(menuRenamingId === note.id, 'blue')}`} type="submit" aria-busy={menuRenamingId === note.id || undefined} disabled={noteMenuBusy || !menuRenameDraft.title.trim()} aria-label="Save note name" title="Save note name"><ProgressRing busy={menuRenamingId === note.id} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button className="log-control note-menu-rename-cancel" type="button" disabled={noteMenuBusy} aria-label="Cancel note rename" title="Cancel" onClick={() => setMenuRenameDraft(undefined)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></form> : <><button className="log-control note-choice" type="button" aria-haspopup="menu" disabled={noteMenuBusy || menuRenameDraft !== undefined} title={(note.title ?? note.text) || 'Blank note'} onClick={() => open(note)}>{note.schedule !== undefined && (() => {
           // dim the clock when the schedule is paused or its stored cron won't run (no server nextRun);
           // red when an enabled schedule's last Run failed or was skipped (a paused one stays dim)
           const invalid = scheduleInvalid(note);
@@ -6131,7 +6202,7 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
           const failed = !dim && lastRunNeedsAttention(note.schedule.lastRun);
           const badgeLabel = invalid ? 'Schedule invalid' : !note.schedule.enabled ? 'Schedule paused' : failed ? 'Last run needs attention' : 'Scheduled';
           return <span className={`note-schedule-badge${dim ? ' paused' : failed ? ' bad' : ''}`} aria-label={badgeLabel} title={badgeLabel}><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg></span>;
-        })()}<span className="note-menu-name">{label}</span>{note.source === 'conductor' && <span className="prompt-sender-chip label" title="The Conductor wrote this Note; it is yours once you save it">Conductor</span>}{note.source?.startsWith('agent:') === true && <span className="prompt-sender-chip label" title="An Agent wrote this Note; it is yours once you save it">Agent</span>}</button><span className="note-menu-actions"><button className={`log-control note-menu-run progress-icon-button${launchAndRunMode ? ' note-menu-launch-run' : ''}${noteQueued ? ' note-queued' : ''}${progressBorder(running, 'blue')}`} type="button" aria-busy={running || undefined} disabled={noteMenuBusy || menuRenameDraft !== undefined || !noteHasContent(note) || (!launchAndRunMode && agentId === undefined)} aria-label={`${actionTitle}: ${label}`} title={actionTitle} onClick={() => void runNote(note)}><ProgressRing busy={running} />{actionIcon}</button><button className="log-control note-menu-rename" type="button" disabled={noteMenuBusy || menuRenameDraft !== undefined} aria-label={`Rename note: ${label}`} title="Rename note" onClick={() => setMenuRenameDraft({ id: note.id, title: Array.from(note.title ?? label).slice(0, 120).join('') })}><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.pencil} /></svg></button>{deletionControl}</span></>}</div>;
+        })()}<span className="note-menu-name">{label}</span>{note.source === 'conductor' && <span className="prompt-sender-chip label" title="The Conductor wrote this Note; it is yours once you save it">Conductor</span>}{note.source?.startsWith('agent:') === true && <span className="prompt-sender-chip label" title="An Agent wrote this Note; it is yours once you save it">Agent</span>}</button><span className="note-menu-actions"><button className={`log-control note-menu-run progress-icon-button${launchAndRunMode ? ' note-menu-launch-run' : ''}${noteQueued ? ' note-queued' : ''}${progressBorder(running, 'blue')}`} type="button" aria-busy={running || undefined} disabled={noteMenuBusy || menuRenameDraft !== undefined || !noteHasContent(note) || (!launchAndRunMode && agentId === undefined)} aria-label={`${actionTitle}: ${label}`} title={actionTitle} onClick={() => void runNote(note)}><ProgressRing busy={running} />{actionIcon}</button><button className="log-control note-menu-rename" type="button" disabled={noteMenuBusy || menuRenameDraft !== undefined} aria-label={`Rename note: ${label}`} title="Rename note" onClick={() => renameFromMenu(note)}><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.pencil} /></svg></button>{deletionControl}</span></>}</NoteListRow>;
       })}
       <button className="log-control new-note" disabled={noteMenuBusy || menuRenameDraft !== undefined} onClick={() => void create()}>+ New note</button>
       </>}
@@ -6261,7 +6332,8 @@ function useWorktreeNotes(worktreeId: string | undefined, expansion: PanelExpans
     ? <form className="note-title-form" onSubmit={event => { event.preventDefault(); void saveTitle(); }} onKeyDown={event => { event.stopPropagation(); if (event.key === 'Escape') { event.preventDefault(); setRenaming(false); } }}><input ref={titleEditorRef} aria-label="Note name" value={titleDraft} maxLength={120} disabled={renamePending} onChange={event => setTitleDraft(event.target.value)} /><button type="submit" className={renamePending ? 'progress-icon-button progress-border progress-blue' : 'progress-icon-button'} aria-busy={renamePending || undefined} disabled={renamePending || !titleDraft.trim()} aria-label="Save note name" title="Save note name"><ProgressRing busy={renamePending} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button type="button" disabled={renamePending} aria-label="Cancel note rename" title="Cancel" onClick={() => setRenaming(false)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></form>
     : <><button ref={picker.anchorRef} type="button" className="note-picker" aria-label={`Switch note (${noteCount} here): ${noteTitle}`} data-context-flyout aria-expanded={pickerOpen} title={noteTitle} disabled={noteFilesDisabled} onClick={() => setPickerOpen(value => !value)} onKeyDown={event => { if (event.key === 'Escape' && pickerOpen) { event.preventDefault(); event.stopPropagation(); setPickerOpen(false); } }}><strong>{noteTitle}</strong>{noteCount > 1 && <span className="note-picker-count" aria-hidden="true">{noteCount}</span>}<svg className="note-picker-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></button><span className="panel-header-sub">{activeNote.allWorkspaces ? 'All workspaces' : activeNote.schedule === undefined ? 'Note' : 'Scheduled'}</span>{saveStatus === 'error' && <span className="note-save-status error" role="alert" aria-live="assertive">Unable to save</span>}{actionStatus && <span className={`note-action-status${copyState === 'error' || sendState === 'error' ? ' error' : ''}`} role={copyState === 'error' || sendState === 'error' ? 'alert' : 'status'}>{actionStatus}</span>}</>;
   const notePicker = pickerOpen && activeNote !== undefined && <FlyoutPortal onDismiss={() => setPickerOpen(false)}><div ref={picker.flyoutRef} className="more-menu note-picker-menu" style={picker.style} role="group" aria-label="Notes here" onKeyDown={event => { if (event.key === 'Escape') { event.stopPropagation(); setPickerOpen(false); } }}>
-    {notes?.map(note => <button key={note.id} type="button" className="note-picker-choice" aria-current={note.id === activeNote.id ? 'true' : undefined} onClick={() => { setPickerOpen(false); if (note.id !== activeNote.id) open(note, undefined, true); }}>{note.schedule !== undefined && <svg className="note-picker-scheduled" viewBox="0 0 24 24" aria-label="Scheduled"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>}<span>{noteName(note)}</span></button>)}
+    {menuError && <p className="note-menu-error" role="alert">{menuError}</p>}
+    {sortedNotes?.map(note => <NoteListRow key={note.id} className="note-picker-row" items={noteListActions(note)}><button type="button" aria-haspopup="menu" className="note-picker-choice" aria-current={note.id === activeNote.id ? 'true' : undefined} onClick={() => { setPickerOpen(false); if (note.id !== activeNote.id) open(note, undefined, true); }}>{note.schedule !== undefined && <svg className="note-picker-scheduled" viewBox="0 0 24 24" aria-label="Scheduled"><circle cx="12" cy="12" r="9" /><path d="M12 7v5l3 2" /></svg>}<span>{noteName(note)}</span></button></NoteListRow>)}
     <button type="button" className="note-picker-new" disabled={noteMenuBusy} onClick={() => { setPickerOpen(false); void create(); }}>+ New note</button>
   </div></FlyoutPortal>;
   const activeNoteQueued = activeNote !== undefined && queuedNoteFeedback[activeNote.id] !== undefined;
