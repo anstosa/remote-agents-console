@@ -156,10 +156,16 @@ export class AgentNotificationCoordinator {
   // track agents independently and keep automated conductor turns out of operator unread status
   observe(agent: Agent, hasQueuedPrompt = false, context?: AgentNotificationContext, quiet = false, davoOwned = false): void {
     const key = agent.id;
-    const current = agentPresentationAttentionState(agent);
+    const observed = agentPresentationAttentionState(agent);
     const previous = this.states.get(key);
-    const semantic = current === 'question' ? `question:${agent.question?.id ?? 'message'}` : current;
+    const resyncing = observed === 'working' && agent.structured?.resyncing === true;
+    const current = resyncing ? previous : observed;
+    // cold reconnect uncertainty supplies no attention baseline
+    if (current === undefined) return;
     const previousSemantic = this.semanticStates.get(key);
+    const observedSemantic = current === 'question' ? `question:${agent.question?.id ?? 'message'}` : current;
+    // preserve attention identity while queue and delivery ownership remain authoritative
+    const semantic = resyncing ? previousSemantic ?? observedSemantic : observedSemantic;
     const previousPolicy = this.deliveryPolicies.get(key);
     const quietConductor = quiet && !davoOwned && agent.structured?.role === 'conductor';
     const requestedSuppression = davoOwned || current === 'finished' && (quiet || hasQueuedPrompt);
