@@ -1277,6 +1277,8 @@ button.schedule-slot:disabled { cursor: default; opacity: .7; }
   .log-split:has(> :is(.log-output, .note-pane, .browser-pane, .files-pane, .code-pane, .review-pane, .stack-pane, .github-pane, .terminal-pane, .client-settings-page)) { display: flex; overflow-x: auto; overflow-y: hidden; overscroll-behavior-x: contain; scroll-snap-type: x mandatory; scrollbar-width: none; }
   /* let horizontal swipes over note content reach the panel carousel */
   .note-pane :is(.note-markdown, textarea) { touch-action: pan-y; }
+  /* keep horizontal table gestures inside the phone carousel's table at either edge */
+  .log-split .note-table-scroll { overscroll-behavior-x: contain; }
   .log-split::-webkit-scrollbar { display: none; }
   .log-split > :is(.log-output, .note-pane, .browser-pane, .files-pane, .code-pane, .review-pane, .stack-pane, .github-pane, .terminal-pane, .client-settings-page) { flex: 0 0 100%; width: 100%; min-width: 0; height: 100%; scroll-snap-align: start; scroll-snap-stop: always; }
   .log-split > .split-resizer { display: none; }

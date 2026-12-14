@@ -7285,9 +7285,10 @@ function ResizableLogSplit({ worktreeId, output, empty, note, browser, files, co
     return { key: column.key, kind, title, label };
   });
   const contentSwipe = usePanelSwipe({ panels: carouselPanels, visibleKey: carousel.visibleKey, show: carousel.show });
-  // enable carousel swipes over notes, wrapped diffs and noninteractive settings content
+  // let note and agent text switch splits without consuming native nested scrolling or controls
   const swipeContentTarget = (target: EventTarget | null) => target instanceof Element && (
-    target.closest('.note-pane :is(.note-markdown, textarea)') !== null
+    target.closest('.note-pane :is(.note-markdown, textarea)') !== null && target.closest('.note-table-scroll') === null
+    || target.closest('.log-output .transcript-log') !== null && target.closest('a, button, input, textarea, select, summary, .note-table-scroll, pre, .transcript-open') === null
     || target.closest('.code-pane[data-wrap-lines="true"] .code-pane-view') !== null
     || target.closest('.client-settings-page-content') !== null && target.closest('input, textarea, select, button, a, .settings-source-nav, .settings-code-editor') === null
   );
