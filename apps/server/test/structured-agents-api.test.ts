@@ -2646,6 +2646,40 @@ describe('a Schedule\'s unattended Run on a structured Agent', () => {
 });
 
 describe('a structured Agent across a console restart', () => {
+  // an idle holder replay is not a completed operator prompt
+  it.each(['conductor', 'worker'] as const)('keeps an idle %s read through delayed reattachment', async role => {
+    const deliver = vi.fn();
+    const notifications = new AgentNotificationCoordinator(deliver, 0);
+    const fake = fakeAgent();
+    const { app, headers, restart, dashboardAgent } = await consoleWith(fake, { conductor: {}, deps: { notifications } });
+    await app.conductor.start();
+    const id = role === 'conductor'
+      ? (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().agents.find((candidate: { structured?: { role?: string } }) => candidate.structured?.role === 'conductor').id
+      : (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    expect(await dashboardAgent(id)).toMatchObject({ attention: 'finished', unread: false });
+    let attached = () => {};
+    const next = fakeAgent({ attaching: new Promise<void>(resolve => { attached = resolve; }), attached: [{ type: 'conversation', id: 'idle-conversation' }] });
+    const restarted = await restart(next);
+    try {
+      expect(await restarted.dashboardAgent(id)).toMatchObject({ attention: 'working', structured: { resyncing: true } });
+      attached();
+      await restarted.reattached;
+      await restarted.dashboardAgent(id);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      const idle = await restarted.dashboardAgent(id);
+      expect(idle).toMatchObject({ attention: 'finished', unread: false });
+      expect(idle.structured.resyncing).toBeUndefined();
+      expect(idle.completionId).toBeUndefined();
+      expect(idle.notificationEvent).toBeUndefined();
+      expect(deliver).not.toHaveBeenCalled();
+    } finally {
+      attached();
+      await restarted.reattached;
+      notifications.stop();
+      await restarted.app.close();
+    }
+  });
+
   // restore an automated conductor turn's durable sender after reattachment
   it.each([false, true])('keeps a replayed conductor event quiet after a console restart with a failed history write: %s', async failWrite => {
     const historyRoot = await mkdtemp(join(tmpdir(), 'rac-structured-history-'));
@@ -2670,7 +2704,9 @@ describe('a structured Agent across a console restart', () => {
     await restarted.app.conductor.start();
     next.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
     next.emitTo(conductor, { type: 'transcript', item: { id: 'event', kind: 'message', role: 'user', text: 'Background event' } });
-    expect(await restarted.dashboardAgent(conductor)).toMatchObject({ attention: 'working' });
+    const replayed = await restarted.dashboardAgent(conductor);
+    expect(replayed).toMatchObject({ attention: 'working' });
+    expect(replayed.structured.resyncing).toBeUndefined();
     // a transient persistence failure cannot make an exact background turn operator-owned
     if (failWrite) vi.spyOn(promptHistory, 'recordAnswer').mockResolvedValueOnce(undefined);
     next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Background handled' } });

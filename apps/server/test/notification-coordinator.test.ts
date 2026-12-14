@@ -50,6 +50,48 @@ afterEach(() => {
 });
 
 describe('cold notification inventory', () => {
+  // authoritative cancellation and remote reads survive uncertainty without resolving questions
+  it.each([['finished', false], ['finished', true], ['question', false], ['question', true]] as const)('reconciles a settled %s during resync with prior state: %s', async (kind, known) => {
+    const current = event({ kind });
+    const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry({ kind })] } : reconciled(message));
+    const inventory = await captureNotificationInventory();
+    // exercise both warm snapshot memory and inventory-only ownership
+    if (known) await reconcileNotificationSnapshot([{ id: 'one', attention: kind, unread: true, notificationEvent: current, notificationState: current }], 'known');
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', structured: { resyncing: true }, unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'cancelled-or-read', inventory);
+    const closed = harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []);
+    expect(closed.map(value => value.eventId)).toEqual(kind === 'finished' ? ['turn-one'] : []);
+  });
+
+  // reconnect uncertainty cannot retire an unanswered question or its inventory identity
+  it('retains a question through resync until authoritative resolution', async () => {
+    const question = event({ kind: 'question' });
+    const stored = entry({ kind: 'question' });
+    const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [stored] } : reconciled(message));
+    const inventory = await captureNotificationInventory();
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'question', notificationEvent: question, notificationState: question }], 'question', inventory);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', structured: { resyncing: true }, notificationState: { eventEpoch: otherEpoch, eventSequence: 1 } }], 'resync');
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'question' }], 'replayed');
+    expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished' }], 'resolved');
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toContainEqual(expect.objectContaining({ eventId: question.eventId }));
+  });
+
+  // synthetic work cannot establish a cross-epoch supersession bridge
+  it.each([false, true])('does not bridge an inventoried completion through resync with prior state: %s', async known => {
+    const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry()] } : reconciled(message));
+    const inventory = await captureNotificationInventory();
+    // exercise inventory-only and previously observed event ownership
+    if (known) await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, completionId: 'turn-one', notificationEvent: event(), notificationState: event() }], 'known-completion');
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', structured: { resyncing: true }, notificationState: { eventEpoch: otherEpoch, eventSequence: 1 } }], 'resync', inventory);
+    const next = event({ eventEpoch: otherEpoch, eventId: 'next-turn' });
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, notificationEvent: next, notificationState: next }], 'unproven-turn');
+    expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: otherEpoch, eventSequence: 3 } }], 'real-work');
+    const finished = { ...next, eventId: 'real-turn', eventSequence: 4 };
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, notificationEvent: finished, notificationState: finished }], 'real-completion');
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toContainEqual(expect.objectContaining({ eventId: 'turn-one' }));
+  });
+
   // a remotely read turn loses its completion id but advances its same-process revision
   it('closes a cold exact-read completion without page enumeration', async () => {
     const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry()] } : reconciled(message));

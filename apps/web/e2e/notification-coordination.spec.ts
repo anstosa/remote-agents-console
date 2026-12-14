@@ -680,3 +680,120 @@ test('successful receipt flush preserves records added after its exact batch was
   await expect.poll(() => uploads.some(batch => batch.some(record => record.id === concurrent.id))).toBe(true);
   await expect.poll(async () => (await journalRecords(page)).some(record => record.id === concurrent.id)).toBe(false);
 });
+
+// an incomplete reconnect cannot resolve an exact unanswered question across server epochs
+test('retains the Conductor question notification through resync across a console restart', async ({ context, page }) => {
+  await context.grantPermissions(['notifications'], { origin });
+  const session = await context.newCDPSession(page);
+  const registrationId = await register(page, session);
+  const question = { ...event(2), eventId: 'conductor-unanswered-question', kind: 'question' as const };
+  const structured: { role: string; lifecycle: string; revision: number; resyncing?: true } = { role: 'conductor', lifecycle: 'live', revision: 1 };
+  const base = { id: question.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: question.worktreeId, queuedPromptCount: 0, structured };
+  const prompt = { id: question.eventId, text: 'Continue with the smaller change?', source: 'structured', field: { kind: 'text', multiline: false }, choices: [] };
+  const original = { ...base, attention: 'question', question: prompt, notificationEvent: question, notificationState: { eventEpoch: epoch, eventSequence: question.eventSequence } };
+  await mountConsole(page, false, undefined, [original]);
+  // leave the question unread so only reconciliation can close its push
+  await page.evaluate(() => { Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false }); });
+  const questionTab = page.getByRole('tab', { name: / — Action required$/u });
+  await expect(questionTab).toBeVisible();
+  await push(session, registrationId, question);
+  const retained = [{ tag: question.displayTag, data: expect.objectContaining({ eventId: question.eventId }) }];
+  await expect.poll(() => notices(page)).toEqual(retained);
+
+  const scope = { serverStartedAt: 101, projects: [] };
+  await emitDashboard(page, { ...scope, generation: 1, agents: [{ ...base, attention: 'working', structured: { ...structured, resyncing: true } }] });
+  await expect(page.getByRole('tab', { name: / — Working$/u })).toBeVisible();
+  await rpc(page, 'inventory', {});
+  await emitDashboard(page, { ...scope, generation: 2, agents: [{ ...base, attention: 'question', question: prompt }] });
+  await expect(questionTab).toBeVisible();
+  await rpc(page, 'inventory', {});
+  // check the history as well as the tray, so a close and redisplay cannot pass
+  const closeAttempts = await page.evaluate(eventId => {
+    const records = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string; event?: { eventId?: string }; entries?: Array<{ eventId?: string }> } }> }).__coordinationOperations;
+    return records.filter(({ direction, value }) => direction === 'request' && (value.operation === 'close' && value.event?.eventId === eventId || value.operation === 'reconcile' && value.entries?.some(entry => entry.eventId === eventId)));
+  }, question.eventId);
+  expect(closeAttempts).toEqual([]);
+  await expect.poll(() => notices(page)).toEqual(retained);
+  // confirm an authoritative resolution still closes the preserved identity
+  await emitDashboard(page, { ...scope, generation: 3, agents: [{ ...base, attention: 'finished' }] });
+  await expect.poll(() => notices(page)).toEqual([]);
+  await session.detach();
+});
+
+// a queued prompt can invalidate an already pending completion even while attention is synthetic
+test('cancels a pending Conductor completion when a prompt queues during resync', async ({ context, page }) => {
+  await context.grantPermissions(['notifications'], { origin });
+  const completed = event(2);
+  const structured: { role: string; lifecycle: string; revision: number; resyncing?: true } = { role: 'conductor', lifecycle: 'live', revision: 1 };
+  const base = { id: completed.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: completed.worktreeId, queuedPromptCount: 0, structured, unread: false };
+  const working = { ...base, attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 1 } };
+  await mountConsole(page, false, undefined, [working]);
+  const workingTab = page.getByRole('tab', { name: / — Working$/u });
+  const doneTab = page.getByRole('tab', { name: / — Prompt done$/u });
+  await expect(workingTab).toBeVisible();
+  // wait for the working snapshot's notification effect before the real completion
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const idle = { ...base, attention: 'finished', completionId: completed.eventId, notificationEvent: completed, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence } };
+  const scope = { serverStartedAt: 100, projects: [] };
+  let dashboard = { ...scope, generation: 2, agents: [idle] };
+  // keep the grace timer's refresh on the exact fixture snapshot
+  await page.route('**/api/dashboard', route => route.fulfill({ json: dashboard }));
+  await emitDashboard(page, dashboard);
+  await expect(doneTab).toBeVisible();
+  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  dashboard = { ...scope, generation: 3, agents: [{ ...idle, attention: 'working', queuedPromptCount: 1, structured: { ...structured, resyncing: true } }] };
+  await emitDashboard(page, dashboard);
+  await expect(workingTab).toBeVisible();
+  await page.waitForTimeout(2_200);
+  // replay the same completion after the queue drains, with no new work evidence
+  dashboard = { ...scope, generation: 4, agents: [idle] };
+  await emitDashboard(page, dashboard);
+  await expect(doneTab).toBeVisible();
+  await page.waitForTimeout(300);
+  await rpc(page, 'inventory', {});
+  expect(await notices(page)).toEqual([]);
+  expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual([]);
+});
+
+// independently prove closure from a newer read revision, with and without an already observed event
+for (const mode of ['warm', 'cold'] as const) {
+  // an authoritative completion read is not synthetic working evidence
+  test(`clears a ${mode} Conductor completion when a newer read arrives during resync`, async ({ context, page }) => {
+    await context.grantPermissions(['notifications'], { origin });
+    const pageErrors: string[] = [];
+    // capture unhandled browser failures while exercising the real worker
+    page.on('pageerror', error => { pageErrors.push(error.message); });
+    const session = await context.newCDPSession(page);
+    const registrationId = await register(page, session);
+    const completed = event(2);
+    const structured = { role: 'conductor', lifecycle: 'live', revision: 1 };
+    const base = { id: completed.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: completed.worktreeId, queuedPromptCount: 0, structured };
+    const unread = { ...base, attention: 'finished', unread: true, completionId: completed.eventId, notificationEvent: completed, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence } };
+    const readDuringResync = { ...base, attention: 'working', unread: false, queuedPromptCount: 1, structured: { ...structured, resyncing: true }, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence + 1 } };
+    // warm coverage seeds the page's prior exact event before the device receives the push
+    if (mode === 'warm') {
+      await mountConsole(page, false, undefined, [unread]);
+      await expect(page.getByRole('tab', { name: / — Prompt done — Unread$/u })).toBeVisible();
+    }
+    await push(session, registrationId, completed);
+    await expect.poll(() => notices(page)).toEqual([{ tag: completed.displayTag, data: expect.objectContaining({ eventId: completed.eventId }) }]);
+    // the cold console never observed the unread event on its dashboard
+    if (mode === 'cold') {
+      await mountConsole(page, false, undefined, [readDuringResync]);
+    } else {
+      // this same-process update drops the current completion metadata but preserves freshness
+      await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [readDuringResync], projects: [] });
+    }
+    await expect(page.getByRole('tab', { name: / — Working$/u })).toBeVisible();
+    await expect.poll(() => notices(page)).toEqual([]);
+    const operations = await page.evaluate(eventId => {
+      const records = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string; event?: { eventId?: string }; entries?: Array<{ eventId?: string }> } }> }).__coordinationOperations;
+      const requests = records.filter(record => record.direction === 'request').map(record => record.value);
+      return { reconciled: requests.some(request => request.operation === 'reconcile' && request.entries?.some(entry => entry.eventId === eventId)), redisplayed: requests.some(request => request.operation === 'display' && request.event?.eventId === eventId) };
+    }, completed.eventId);
+    expect(operations).toEqual({ reconciled: true, redisplayed: false });
+    expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual([]);
+    expect(pageErrors).toEqual([]);
+    await session.detach();
+  });
+}

@@ -24,6 +24,83 @@ const context: AgentNotificationContext = { projectName: 'Remote Agents', worktr
 describe('agent notifications', () => {
   afterEach(() => vi.useRealTimers());
 
+  // queue metadata still cancels a real completion while attention is uncertain
+  it('cancels pending completion when work queues during resync', async () => {
+    vi.useFakeTimers();
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    coordinator.observe({ ...conductor, attention: 'working' });
+    coordinator.observe({ ...conductor, attention: 'finished' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    coordinator.observe({ ...conductor, attention: 'working', structured: { ...conductor.structured!, resyncing: true } }, true);
+    const revision = coordinator.notificationState(conductor);
+    expect(coordinator.completionId(conductor)).toBeUndefined();
+    expect(coordinator.notificationEvent(conductor)).toBeUndefined();
+    coordinator.observe({ ...conductor, attention: 'working', structured: { ...conductor.structured!, resyncing: true } }, true);
+    expect(coordinator.notificationState(conductor)).toEqual(revision);
+    await vi.advanceTimersByTimeAsync(2_000);
+    coordinator.observe({ ...conductor, attention: 'finished' });
+    expect(coordinator.notificationState(conductor)).not.toEqual(revision);
+    expect(coordinator.completionId(conductor)).toBeUndefined();
+    expect(coordinator.isUnread(conductor)).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  // late ownership applies independently of reconnect attention
+  it.each(['quiet', 'davo'] as const)('applies late %s suppression during resync', async owner => {
+    vi.useFakeTimers();
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    coordinator.observe({ ...conductor, attention: 'working' });
+    coordinator.observe({ ...conductor, attention: 'finished' });
+    await vi.advanceTimersByTimeAsync(1_000);
+    coordinator.observe({ ...conductor, attention: 'working', structured: { ...conductor.structured!, resyncing: true } }, false, context, owner === 'quiet', owner === 'davo');
+    expect(coordinator.notificationSuppressed(conductor)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(coordinator.isUnread(conductor)).toBe(owner === 'davo');
+    expect(deliver).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  // reconnect synchronization cannot manufacture an unread completion
+  it.each([false, true])('ignores resync-only work with a prior idle snapshot: %s', async seeded => {
+    vi.useFakeTimers();
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    // exercise both a cold coordinator and an already observed idle agent
+    if (seeded) coordinator.observe({ ...conductor, attention: 'finished' });
+    // repeat reconnects without any operator or background turn
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      coordinator.observe({ ...conductor, attention: 'working', structured: { ...conductor.structured!, resyncing: true } });
+      coordinator.observe({ ...conductor, attention: 'finished' });
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(coordinator.completionId(conductor)).toBeUndefined();
+      expect(coordinator.notificationEvent(conductor)).toBeUndefined();
+      expect(coordinator.isUnread(conductor)).toBe(false);
+    }
+    expect(deliver).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  // genuine work following synchronization keeps its ordinary completion contract
+  it('notifies once for a real Conductor turn after resync', async () => {
+    vi.useFakeTimers();
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver, 2_000);
+    const conductor = agent({ structured: { role: 'conductor', lifecycle: 'live', revision: 1 } });
+    coordinator.observe({ ...conductor, attention: 'working', structured: { ...conductor.structured!, resyncing: true } });
+    coordinator.observe({ ...conductor, attention: 'working' });
+    coordinator.observe({ ...conductor, attention: 'finished' });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(coordinator.isUnread(conductor)).toBe(true);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    coordinator.stop();
+  });
+
   // automated conductor turns are idle rather than unread work for the operator
   it('keeps quiet Conductor completions read', async () => {
     vi.useFakeTimers();

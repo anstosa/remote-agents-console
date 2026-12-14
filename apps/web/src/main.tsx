@@ -9934,7 +9934,7 @@ function AgentPanelTitle({ kind, sandboxed, title, switcher, state, connection =
 // A structured Agent's process state (`revision` changes with its transcript). `questions` are
 // every open question (the first is the Agent's `question`), `steers` the steers its process holds
 // not yet taken, and `draft` text it offers for an empty composer
-type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; observedReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; nativeActionCatalogRevision?: string; nativeCapabilities?: { modelList: boolean; skillsList: boolean; skillsTypedInput: boolean; threadSetName: boolean; threadFork?: boolean; threadCompactStart: boolean; threadGoalGet: boolean; threadGoalSet: boolean; threadGoalClear: boolean; turnStartModel: boolean; turnStartServiceTier?: boolean; turnStartCollaborationMode?: boolean; threadRecap?: boolean; threadMemoryStateRead?: boolean; threadMemoryModeSet?: boolean; turnSteer: boolean; nativeChildrenRead?: boolean; backgroundTerminalList?: boolean; backgroundTerminalStopPreview?: boolean; backgroundTerminalStopCommit?: boolean }; pendingModel?: { model: string; effort?: string }; goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete' }; lifecycle: 'starting' | 'live' | 'exited' | 'failed'; nativeHolderReconnect?: true; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
+type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; observedReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; nativeActionCatalogRevision?: string; nativeCapabilities?: { modelList: boolean; skillsList: boolean; skillsTypedInput: boolean; threadSetName: boolean; threadFork?: boolean; threadCompactStart: boolean; threadGoalGet: boolean; threadGoalSet: boolean; threadGoalClear: boolean; turnStartModel: boolean; turnStartServiceTier?: boolean; turnStartCollaborationMode?: boolean; threadRecap?: boolean; threadMemoryStateRead?: boolean; threadMemoryModeSet?: boolean; turnSteer: boolean; nativeChildrenRead?: boolean; backgroundTerminalList?: boolean; backgroundTerminalStopPreview?: boolean; backgroundTerminalStopCommit?: boolean }; pendingModel?: { model: string; effort?: string }; goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete' }; lifecycle: 'starting' | 'live' | 'exited' | 'failed'; nativeHolderReconnect?: true; resyncing?: true; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
 // A tool call as the transcript lists it: one result (a short line, an edit's diff, or a command's
 // last lines with their count). Its full output and a script's source are read when it is opened.
 type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string; format?: 'native-add-content' | 'native-delete-content'; truncated?: true }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
@@ -12588,14 +12588,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const next = new Map<string, AgentState>();
     const observed = new Set<string>();
     for (const agent of data.agents) {
-      const state = agentState(agent);
+      const observedState = agentState(agent);
       const previous = agentStates.current.get(agent.id);
+      const state = observedState === 'working' && agent.structured?.resyncing === true ? previous : observedState;
+      observed.add(agent.id);
+      // cold reconnect uncertainty cannot establish a local attention baseline
+      if (state === undefined) continue;
       const notificationEvent = isBrowserNotificationEvent(agent.notificationEvent) ? agent.notificationEvent : undefined;
       const tag = notificationEvent?.tag ?? agentNotificationTag(agent);
       const names = agentNotificationNames(agent, data.projects);
       const focused = canAcknowledge() && viewedAgentId.current === agent.id && pageFocused();
       const hasQueuedPrompt = agent.queuedPromptCount > 0;
-      observed.add(agent.id);
       const pendingCompletion = pendingCompletions.current.get(agent.id);
       const completionViewed = agent.completionId !== undefined && viewedCompletions.current.get(agent.id) === agent.completionId;
       // cancel grace when the exact turn is read, superseded or queued work starts

@@ -23,6 +23,7 @@ export type CapturedNotificationInventory = { entries: readonly NotificationInve
 type SnapshotAgent = {
   id: string;
   attention?: 'working' | 'finished' | 'question';
+  structured?: { resyncing?: true };
   hasMessageQuestion?: true;
   unread?: boolean;
   completionId?: string;
@@ -502,27 +503,33 @@ export const closeNotificationEvent = async (event: NotificationEvent): Promise<
 };
 
 // compare a current state to one prior event
-const newerComparableState = (state: NotificationState | undefined, event: NotificationEvent): boolean => state !== undefined
+const newerComparableState = (state: NotificationState | undefined, event: NotificationState): boolean => state !== undefined
   && state.eventEpoch === event.eventEpoch
   && state.eventSequence > event.eventSequence;
 
 // normalize prose questions to the same relevance state as structured questions
 const snapshotAttention = (agent: SnapshotAgent): SnapshotAgent['attention'] => agent.attention === 'finished' && agent.hasMessageQuestion === true ? 'question' : agent.attention;
 
+// distinguish reconnect uncertainty from confirmed working evidence
+const snapshotResyncing = (agent: SnapshotAgent): boolean => agent.attention === 'working' && agent.structured?.resyncing === true;
+
 // prove one previous event obsolete from authoritative current state
 const previousEventObsolete = (previous: NotificationEvent, current: SnapshotAgent): boolean => {
   const event = current.notificationEvent;
   const attention = snapshotAttention(current);
+  const resyncing = snapshotResyncing(current);
   // current metadata also identifies pending grace, whose unread=false is not a read receipt
   if (sameEvent(previous, event)) return false;
-  // a comparable newer working turn resolves either prior alert
-  if (attention === 'working' && newerComparableState(current.notificationState, previous)) return true;
+  // server cancellation and remote reads remain authoritative during reconnects
+  if (previous.kind === 'finished' && event === undefined && current.unread === false && newerComparableState(current.notificationState, previous)) return true;
+  // only confirmed work can resolve either prior alert by attention alone
+  if (!resyncing && attention === 'working' && newerComparableState(current.notificationState, previous)) return true;
   // an identified different question resolves only the old question
   if (previous.kind === 'question' && event?.kind === 'question' && event.eventId !== previous.eventId) return true;
   // a current non-question state resolves an old question across epochs
-  if (previous.kind === 'question' && attention !== 'question') return true;
+  if (!resyncing && previous.kind === 'question' && attention !== 'question') return true;
   // a comparable newer revision proves supersession
-  if (newerComparableState(current.notificationState, previous)) return event !== undefined || attention !== 'finished' || current.unread === false;
+  if (newerComparableState(current.notificationState, previous)) return event !== undefined || !resyncing && (attention !== 'finished' || current.unread === false);
   // exact read evidence closes one completion across snapshots
   if (previous.kind === 'finished' && current.completionId === previous.eventId && current.unread !== true) return true;
   return false;
@@ -541,10 +548,14 @@ const inventoryEventObsolete = (event: NotificationInventoryEntry, current: Snap
   if (state?.eventEpoch === event.eventEpoch && state.eventSequence < event.eventSequence) return false;
   // an exact completed-turn read is useful even across process restarts
   if (event.kind === 'finished' && current.completionId === event.eventId && current.unread === false) return true;
+  // a newer settled revision retires a cleared completion without relying on attention
+  if (event.kind === 'finished' && currentEvent === undefined && current.unread === false && newerComparableState(state, event)) return true;
   // identified comparable progression supersedes only an older event
   if (currentEvent?.eventEpoch === event.eventEpoch && currentEvent.eventSequence > event.eventSequence) return true;
   // bridge only opaque epochs; comparable identities require a strictly newer revision
   if (observedWorking !== undefined && event.eventEpoch !== observedWorking.eventEpoch && currentEvent !== undefined && !sameEvent(event, currentEvent) && currentEvent.eventEpoch === observedWorking.eventEpoch && currentEvent.eventSequence > observedWorking.eventSequence) return true;
+  // synthetic working supplies no attention-derived inventory authority
+  if (snapshotResyncing(current)) return false;
   // opaque epochs and missing revisions retain their still-ambiguous alerts
   if (state?.eventEpoch !== event.eventEpoch || state.eventSequence <= event.eventSequence) return false;
   // a same-process newer non-question revision resolves the old question
@@ -589,7 +600,7 @@ export const reconcileNotificationSnapshot = async (agents: readonly SnapshotAge
     if (previous?.event !== undefined && (previousEventObsolete(previous.event, { ...agent, notificationEvent: event }) || workingBridgeSupersedes)) { markNotificationEventObsolete(previous.event); invalidateNotificationEvent(previous.event); }
     // close a current exact completion already read or resolved question
     if (event !== undefined && eventObsolete) { markNotificationEventObsolete(event); invalidateNotificationEvent(event); }
-    const observedWorking = snapshotAttention(agent) === 'working' && agent.notificationState !== undefined ? agent.notificationState : previous?.observedWorking;
+    const observedWorking = !snapshotResyncing(agent) && snapshotAttention(agent) === 'working' && agent.notificationState !== undefined ? agent.notificationState : previous?.observedWorking;
     // publish the latest exact snapshot before consulting view receipt expiry
     previousAgents.set(agent.id, { ...agent, event: event ?? previous?.event, ...(observedWorking === undefined ? {} : { observedWorking }) });
     // invalidate pending display work only for a proved newer/current event
@@ -609,7 +620,7 @@ export const reconcileNotificationSnapshot = async (agents: readonly SnapshotAge
     const agent = agentsByEntity.get(remembered.event.entityId);
     const obsolete = eventWasViewed(remembered.event) || inventoryEventObsolete(remembered.event, agent, remembered.observedWorking);
     // retain working evidence for a later identified progression across epochs
-    if (agent !== undefined && snapshotAttention(agent) === 'working' && agent.notificationState !== undefined) remembered.observedWorking = agent.notificationState;
+    if (agent !== undefined && !snapshotResyncing(agent) && snapshotAttention(agent) === 'working' && agent.notificationState !== undefined) remembered.observedWorking = agent.notificationState;
     // leave unknown, unread, current, and future resources untouched
     if (!obsolete) continue;
     const current = currentEvents.get(remembered.event.entityId);

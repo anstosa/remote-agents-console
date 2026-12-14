@@ -306,3 +306,81 @@ for (const fallbackMode of ['never-ready', 'show-rejected'] as const) test(`uses
   await expect.poll(() => page.evaluate(() => (window as typeof window & { __boundedDisplays: Array<{ options?: NotificationOptions }> }).__boundedDisplays), { timeout: 15_000 }).toEqual([expect.objectContaining({ options: expect.objectContaining({ tag: expect.stringMatching(/^rac-v1-failopen-/u), silent: false, data: expect.objectContaining({ eventId: event.eventId }) }) })]);
   expect(await page.evaluate(() => (window as typeof window & { __boundedSounds: string[] }).__boundedSounds)).toEqual([]);
 });
+
+// a reconnect may look busy but must not alert when the Conductor was already idle
+test('does not alert when the idle Conductor finishes reconnecting', async ({ page }) => {
+  await installDashboardSocket(page);
+  await page.clock.install();
+  const pageErrors: string[] = [];
+  // retain unhandled errors without counting expected mocked network responses
+  page.on('pageerror', error => { pageErrors.push(error.message); });
+  const worktree = { id: 'home', projectId: 'rac', label: 'Conductor', path: '/worktrees/home', main: true, detached: false, locked: false, available: true, pinned: true, order: 0 };
+  const project = { id: 'rac', label: 'Remote Agents', available: true, worktrees: [worktree] };
+  const structured = { role: 'conductor', lifecycle: 'live', revision: 1 };
+  const working = { id: 'conductor', kind: 'pi', transport: 'structured', home: worktree.path, projectId: project.id, worktreeId: worktree.id, title: '', attention: 'working', structured, queuedPromptCount: 0, unread: false };
+  const resync = { ...working, structured: { ...structured, resyncing: true } };
+  const idle = { ...working, attention: 'finished' };
+  let dashboard = { generation: 1, agents: [resync], projects: [project] };
+  // capture the browser notification and chime without touching a real device
+  await page.addInitScript(() => {
+    Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
+    const alerts: string[] = [];
+    const sounds: string[] = [];
+    Object.defineProperty(window, '__testActivity', { value: { alerts, sounds } });
+    Object.defineProperty(window, 'Notification', { configurable: true, value: class { static permission = 'granted'; } });
+    Object.defineProperty(window, 'Audio', { configurable: true, value: class {
+      // identify the chime asset the app requests
+      constructor(source: string) { sounds.push(source); }
+      // simulate a playable chime
+      async play() {}
+    } });
+    const registration = { getNotifications: async () => [], showNotification: async (title: string) => { alerts.push(title); } };
+    Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: { ready: Promise.resolve(registration), register: async () => registration } });
+  });
+  // feed both dashboard reads and socket pushes from the same snapshot
+  await page.route('**/api/**', async route => {
+    switch (new URL(route.request().url()).pathname) {
+      case '/api/auth/session': return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+      case '/api/push/public-key': return route.fulfill({ json: {} });
+      case '/api/dashboard/ticket': return route.fulfill({ json: { ticket: 'dashboard-ticket' } });
+      case '/api/dashboard': return route.fulfill({ json: dashboard });
+      default: return route.fulfill({ status: 404, json: { error: 'not mocked' } });
+    }
+  });
+  // advance the snapshot generation before each authoritative push
+  const show = async (agent: typeof working) => {
+    dashboard = { ...dashboard, generation: dashboard.generation + 1, agents: [agent] };
+    await emitDashboard(page, dashboard);
+  };
+  // use a fresh snapshot after the completion grace elapses
+  const passGrace = async (agent: typeof working) => {
+    await page.clock.runFor(2_200);
+    await show(agent);
+  };
+  // inspect only activity actually requested by the rendered page
+  const activity = () => page.evaluate(() => (window as unknown as { __testActivity: { alerts: string[]; sounds: string[] } }).__testActivity);
+  const busyTab = page.getByRole('tab', { name: 'Conductor — Working' });
+  const idleTab = page.getByRole('tab', { name: 'Conductor — Prompt done', exact: true });
+  await page.goto('/');
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await expect(busyTab).toBeVisible();
+  // verify a cold reconnect and another reconnect after idle was already observed
+  for (const retry of [false, true]) {
+    // only the second reconnect needs a new synthetic work snapshot
+    if (retry) { await show(resync); await expect(busyTab).toBeVisible(); }
+    await show(idle);
+    await expect(idleTab).toBeVisible();
+    await expect(idleTab).not.toHaveClass(/\bunread\b/u);
+    await passGrace(idle);
+    expect(await activity()).toEqual({ alerts: [], sounds: [] });
+  }
+  await show(working);
+  await expect(busyTab).toBeVisible();
+  // simulate a confirmed completion through the same browser path
+  const done = { ...idle, unread: true, completionId: 'real-turn' };
+  await show(done);
+  await expect(page.getByRole('tab', { name: 'Conductor — Prompt done — Unread' })).toBeVisible();
+  await passGrace(done);
+  await expect.poll(activity).toEqual({ alerts: ['Done working in Remote Agents'], sounds: ['/notification-success.wav'] });
+  expect(pageErrors).toEqual([]);
+});
