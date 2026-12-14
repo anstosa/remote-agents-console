@@ -9675,20 +9675,31 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const modelChip = model === undefined ? undefined : <ModelChip agentId={agent.id} model={model} pendingModel={agent.structured?.pendingModel} switchable={agent.structured?.switchable === true} working={active} request={request} onError={detail => onOperationFeedback({ tone: 'error', message: 'Model not switched', detail, worktreeId: agent.worktreeId })} />;
   const watchesButton = conductor ? <WatchesButton agentId={agent.id} watches={agent.watches ?? []} request={request} onError={detail => onOperationFeedback({ tone: 'error', message: 'Watch not removed', detail })} /> : undefined;
   const collaborationMode = agent.structured?.collaborationMode;
-  // distinguish observed settings from a mode proven on an active or settled turn
-  const collaborationModePresentation = collaborationMode?.source === 'active-turn'
-    ? { label: 'Active mode', title: 'Mode on the active native turn' }
-    : collaborationMode?.source === 'settings-event'
-      ? { label: 'Observed mode', title: 'Observed from a native settings event; this does not prove a settled or resumed turn mode' }
-      : collaborationMode?.source === 'selected-settings' || collaborationMode?.source === 'resumed-settings'
-        ? { label: 'Effective mode', title: collaborationMode.source === 'resumed-settings' ? 'Effective subsequent-turn mode reported by native resume' : 'Effective subsequent-turn mode reported by the selected native settings update' }
-      : { label: 'Mode', title: 'Mode on the last settled native turn' };
-  // publish only an exact available native read-back, never an unavailable target as current state
-  const collaborationModeChip = collaborationMode?.status === 'available' && collaborationMode.mode !== undefined && collaborationMode.source !== undefined
-    ? <span className="model-chip" title={collaborationModePresentation.title}>{collaborationModePresentation.label} · {collaborationMode.mode}</span>
-    : undefined;
+  const modeSource = collaborationMode?.source;
+  // keep every native provenance source explicit and exhaustive without lengthening the badge
+  const modeTitles: Record<NonNullable<typeof modeSource>, string> = {
+    'active-turn': 'Mode on the active native turn',
+    'settings-event': 'Observed from a native settings event; this does not prove a settled or resumed turn mode',
+    'selected-settings': 'Effective subsequent-turn mode reported by the selected native settings update',
+    'resumed-settings': 'Effective subsequent-turn mode reported by native resume',
+    'settled-rollout': 'Mode on the last settled native turn'
+  };
+  // unavailable or unproven settings must not masquerade as a confirmed current mode
+  const currentMode = collaborationMode?.status === 'available' && modeSource !== undefined ? collaborationMode.mode : undefined;
+  const nextMode = agent.structured?.pendingCollaborationMode;
+  const modeLabels = { default: 'Default', plan: 'Plan' };
+  const nextModeKey = nextMode?.toLowerCase();
+  // preserve arbitrary native preset names without looking up inherited object properties
+  const nextModeLabel = nextModeKey === 'default' || nextModeKey === 'plan' ? modeLabels[nextModeKey] : nextMode;
+  const changingMode = nextMode !== undefined && nextModeKey !== currentMode;
+  // omit the default baseline and collapse staged settings that already match
+  const modeText = [currentMode === 'plan' ? 'Plan' : undefined, changingMode ? `→ ${nextModeLabel}` : undefined].filter(Boolean).join(' ');
+  const currentModeTitle = currentMode === undefined || modeSource === undefined ? 'Current mode unconfirmed' : `${modeLabels[currentMode]}: ${modeTitles[modeSource]}`;
+  // retain staged hover details even when the displayed mode is unchanged
+  const modeTitle = [currentModeTitle, nextMode !== undefined ? `Next turn: ${nextModeLabel} (staged)` : undefined].filter(Boolean).join('\n');
+  const collaborationModeChip = modeText === '' ? undefined : <span className="model-chip" title={modeTitle}>{modeText}</span>;
   // keep model and mode controls independent of optional usage fields
-  const statusControls = modelChip === undefined && collaborationModeChip === undefined && agent.structured?.pendingCollaborationMode === undefined ? undefined : <>{collaborationModeChip}{agent.structured?.pendingCollaborationMode !== undefined && <span className="model-chip">Next mode · {agent.structured.pendingCollaborationMode}</span>}{modelChip}</>;
+  const statusControls = modelChip === undefined && collaborationModeChip === undefined ? undefined : <>{collaborationModeChip}{modelChip}</>;
   // preserve terminal headers while transcript controls move beside context
   const header = (connection: string, menuContent?: (closeMenu: () => void) => ReactNode) => <PanelHeader panelKey="agent" label="agent output" menuContent={menuContent} title={<AgentPanelTitle kind={agent.kind} sandboxed={agent.sandboxed} title={title} switcher={switcher} state={panelState} connection={connection} chip={<>{agent.panel !== 'transcript' && statusControls}{agent.structured?.serviceTier !== undefined && <span className="model-chip">Tier · {agent.structured.serviceTier}</span>}{agent.structured?.pendingServiceTier !== undefined && <span className="model-chip">Next tier · {agent.structured.pendingServiceTier}</span>}{agent.structured?.pendingReasoningSummary !== undefined && <span className="model-chip" title="Staged for the next native turn">Next summary · {agent.structured.pendingReasoningSummary}</span>}{agent.structured?.observedReasoningSummary !== undefined && <span className="model-chip" title="Observed from native settings, not a settled or resumed readback">Observed summary · {agent.structured.observedReasoningSummary}</span>}{agent.structured?.goal !== undefined && <span className="model-chip" title={agent.structured.goal.objective}>Goal · {agent.structured.goal.status}</span>}{watchesButton}{agent.spawnedBy !== undefined && <PromptSenderChips sender={{ from: agent.spawnedBy }} />}</>} />} actions={<>{workspace.conversations.control}</>} close={<>{cancelButton}{power}<button type="button" className="panel-header-action pane-minimize" aria-label="Minimize agent output" title="Minimize agent (it keeps running)" onClick={() => { /* reject minimizing the last visible split */ workspace.minimizePanel('agent', () => setAgentSplitHidden(workspace.viewKey, true)); }}><PanelIcon path="M5 12h14" /></button></>} />;
   // wait for retained split restoration before admitting any completed prose response
