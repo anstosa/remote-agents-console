@@ -8,6 +8,8 @@ const launcherRowButton = (page: Page, name: string): Locator => page.getByRole(
 test('keeps a queued prompt pending only on its originating agent tab', async ({ page }) => {
   let finishQueue!: () => void;
   const queueFinished = new Promise<void>(resolve => { finishQueue = resolve; });
+  let accepted = false;
+  const receipt = 'alpha-prompt-00000001';
 
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -25,10 +27,14 @@ test('keeps a queued prompt pending only on its originating agent tab', async ({
       });
     }
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
+    // hold acceptance until the originating-agent assertions finish
     if (url.pathname === '/api/agents/agent-alpha/prompt') {
       await queueFinished;
-      return route.fulfill({ status: 204 });
+      accepted = true;
+      return route.fulfill({ status: 204, headers: { 'x-rac-prompt-id': receipt } });
     }
+    // only alpha's exact committed queue row can finish its pending submission
+    if (/^\/api\/agents\/agent-(?:alpha|bravo)\/queued-prompts$/u.test(url.pathname)) return route.fulfill({ json: { prompts: accepted && url.pathname.includes('agent-alpha') ? [{ id: receipt, text: 'Run the alpha checks', createdAt: '2026-12-14T20:00:00Z' }] : [] } });
     if (/^\/api\/agents\/agent-(?:alpha|bravo)\/saved-prompts$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
@@ -49,6 +55,7 @@ test('keeps a queued prompt pending only on its originating agent tab', async ({
 
   finishQueue();
   await expect(prompt).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Queueing' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
 });

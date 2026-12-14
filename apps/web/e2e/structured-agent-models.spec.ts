@@ -49,7 +49,8 @@ async function mockConsole(page: Page, { attention = 'finished', kind = 'pi', st
       return route.fulfill({ json: { preview: { conversationId: 'thread-1', all: body.all, terminals: body.terminals, operationId: stopOperationId, expiresInMs: stopExpiresInMs, canCommit: true }, nativeAction: commitAction } });
     }
     if (url.pathname === '/api/agents/agent-1/native-background-terminals/stop-commit') return route.fulfill({ json: { conversationId: 'thread-1', operationId: stopOperationId, terminal: true, complete: true, outcomes: previewedTerminals.map(terminal => ({ terminal, status: 'exit-observed' })) } });
-    if (url.pathname === '/api/agents/agent-1/prompt') return route.fulfill({ status: 204 });
+    // native model controls complete without creating a user transcript row
+    if (url.pathname === '/api/agents/agent-1/prompt') return route.fulfill({ status: 204, headers: { 'x-rac-prompt-handled': 'true' } });
     if (url.pathname === '/api/agents/agent-1/models') return route.fulfill({ json: { models: [gpt, opus], current: { model: gpt.id, effort: 'medium' } } });
     if (url.pathname === '/api/agents/agent-1/model' || url.pathname === '/api/agents/agent-1/conversations/new') return route.fulfill({ status: 204 });
     if (url.pathname === '/api/agents/agent-1/conversations') return route.fulfill({ json: { conversations: [], canResume: true } });

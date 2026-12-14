@@ -3,7 +3,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { promptLabels, senderOf, type PromptSender, type StablePromptIdentity } from '../prompts/queue.js';
 
-export type PromptHistoryEntry = { id: string; text: string; createdAt: string; answer?: string; answeredAt?: string; operationKey?: string; davoRequestId?: string } & PromptSender;
+export type PromptHistoryEntry = { id: string; text: string; createdAt: string; answer?: string; answeredAt?: string; operationKey?: string; davoRequestId?: string; promptId?: string } & PromptSender;
 type StoredHistory = Record<string, PromptHistoryEntry[]>;
 
 const maxScopes = 500;
@@ -13,11 +13,13 @@ const maxTotalTextLength = 10_000_000;
 const validScope = (value: string) => value.length > 0 && value.length <= 4096 && !value.includes("\0");
 const validText = (value: string) => value.trim().length > 0 && value.length <= 64_000 && !value.includes('\0');
 const validCorrelation = (value: string) => value.length > 0 && value.length <= 256 && !value.includes('\0');
+// validate an ordinary receipt independently from stable Davo correlation
+const validPromptId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{12,64}$/u.test(value);
 // validate persisted history entries
 const validEntry = (value: unknown): value is PromptHistoryEntry => {
   // require the base prompt fields
   if (value === null || typeof value !== 'object') return false;
-  const entry = value as { id?: unknown; text?: unknown; createdAt?: unknown; answer?: unknown; answeredAt?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown };
+  const entry = value as { id?: unknown; text?: unknown; createdAt?: unknown; answer?: unknown; answeredAt?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown; promptId?: unknown };
   const validAnswer = entry.answer === undefined && entry.answeredAt === undefined
     || typeof entry.answer === 'string'
       && validText(entry.answer)
@@ -33,6 +35,7 @@ const validEntry = (value: unknown): value is PromptHistoryEntry => {
     && Number.isFinite(Date.parse(entry.createdAt))
     && (entry.from === undefined || typeof entry.from === 'string' && validScope(entry.from))
     && (entry.label === undefined || (promptLabels as readonly unknown[]).includes(entry.label))
+    && (entry.promptId === undefined || validPromptId(entry.promptId))
     && (correlated || uncorrelated)
     && validAnswer;
 };
@@ -50,7 +53,10 @@ export class PromptHistoryService {
     return ((await this.read())[scope] ?? []).slice(0, listedEntriesPerScope);
   }
 
-  async record(scope: string, text: string, sender: PromptSender = {}, identity?: StablePromptIdentity): Promise<PromptHistoryEntry | undefined> {
+  // keep the submission receipt separate from the answer's history entry id
+  async record(scope: string, text: string, sender: PromptSender = {}, identity?: StablePromptIdentity, promptId?: string): Promise<PromptHistoryEntry | undefined> {
+    // reject malformed receipt ids before writing history
+    if (promptId !== undefined && !validPromptId(promptId)) return undefined;
     // validate optional stable correlation as one complete tuple
     if (!validScope(scope) || !validText(text) || identity !== undefined && (!/^[A-Za-z0-9_-]{12,64}$/u.test(identity.id) || !validCorrelation(identity.operationKey) || !validCorrelation(identity.davoRequestId) || sender.label !== 'davo')) return undefined;
     return await this.mutate(stored => {
@@ -71,7 +77,7 @@ export class PromptHistoryService {
         const oldestScope = Object.entries(stored).sort(([, left], [, right]) => Date.parse(left.at(-1)?.createdAt ?? '') - Date.parse(right.at(-1)?.createdAt ?? ''))[0]?.[0];
         if (oldestScope !== undefined) delete stored[oldestScope];
       }
-      const entry: PromptHistoryEntry = { id: identity?.id ?? randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(identity === undefined ? {} : { operationKey: identity.operationKey, davoRequestId: identity.davoRequestId }) };
+      const entry: PromptHistoryEntry = { id: identity?.id ?? randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(identity === undefined ? {} : { operationKey: identity.operationKey, davoRequestId: identity.davoRequestId }), ...(promptId === undefined ? {} : { promptId }) };
       stored[scope] = [entry, ...(stored[scope] ?? [])].slice(0, maxEntriesPerScope);
       // enforce the existing global presentation budget
       while (totalTextLength(stored) > maxTotalTextLength) {

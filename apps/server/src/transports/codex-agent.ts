@@ -432,10 +432,14 @@ export function codexQuestionId(request: CodexServerRequest): string | undefined
 }
 
 // read text blocks from one native user input list
+// project authored prose or an echoed typed skill without exposing its native path
 function inputText(value: unknown): string {
-  // retain only text input blocks in transcript prose
+  // unsupported content is not displayed as user prose
   if (!Array.isArray(value)) return '';
-  return bounded(value.flatMap(item => isObject(item) && item.type === 'text' && typeof item.text === 'string' ? [item.text] : []).join('\n'));
+  const prose = value.flatMap(item => isObject(item) && item.type === 'text' && typeof item.text === 'string' ? [item.text] : []).join('\n');
+  // a bare typed skill can have no text block in the native user item
+  if (prose !== '') return bounded(prose);
+  return bounded(value.flatMap(item => isObject(item) && item.type === 'skill' && typeof item.name === 'string' && safeToken.test(item.name) ? [`$${item.name}`] : []).join('\n'));
 }
 
 // map native lifecycle labels without inventing successful completion

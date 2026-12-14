@@ -56,7 +56,8 @@ async function mockCommands(page: Page, busy = false) {
       if (busy && path.endsWith('/prompt')) queued.push({ id: `queued-prompt-${queued.length + 1}`, text: (request.postDataJSON() as { prompt: string }).prompt, createdAt: '2026-12-12T00:00:00Z' });
       // preview returns a reviewable scope rather than mutating it
       if (path === '/api/launch/hooks/review') return route.fulfill({ json: { reviewId: 'review-1', profile: '/profiles/current', hooks: [] } });
-      return route.fulfill({ status: 204 });
+      // idle native controls report completion separately from queued prompts
+      return route.fulfill({ status: 204, headers: !busy && path.endsWith('/prompt') ? { 'x-rac-prompt-handled': 'true' } : {} });
     }
     // expose one authenticated native composer
     if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });

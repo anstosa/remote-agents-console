@@ -367,7 +367,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // by `offers` so the web takes each one once. `nonce` is what the latest process's launch report
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
-type Live = { generation: number; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
+type Live = { generation: number; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
@@ -1818,6 +1818,8 @@ export class StructuredAgents {
     live.busy = true;
     live.queuedNext = queued;
     live.labelNext = label;
+    live.promptIdNext = undefined;
+    let started = false;
     // the Turn this prompt starts settles afresh, and an offered draft is spent
     live.turn = undefined;
     live.draft = undefined;
@@ -1845,8 +1847,11 @@ export class StructuredAgents {
       // typed dispatch requires a selection from the actual enabled native catalog
       const selected = skill !== null && connection.invokeSkill !== undefined ? nativeSkillSelection(record.kind, skill[1]!, await connection.commands?.().catch(() => []) ?? []) : undefined;
       const requestedAlias = selected !== undefined && record.kind === 'omx' && selected !== skill![1] ? skill![1].slice(1) : undefined;
+      // arm correlation just before dispatch because an echo can arrive synchronously
+      live.promptIdNext = activityId;
       // omx prompt hooks read text blocks rather than typed skills
       const delivery = selected !== undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias) : await connection.deliver(prompt, correlation);
+      started = delivery === 'started';
       // retain uncertain starts until exact settlement; a definitive busy result did not start
       if (delivery !== 'started' && activity !== undefined && record.calendarActivity === activity && activity.turnId === undefined) {
         // a busy attempt can retry the same queued activity, whereas refusal is ambiguous
@@ -1854,12 +1859,15 @@ export class StructuredAgents {
         delete record.calendarActivity;
         await this.save();
       }
-      if (delivery !== 'started') { live.queuedNext = undefined; live.labelNext = undefined; }
       // bind a successful native delivery even before its echoed start event
       if (delivery === 'started') this.observeTurnEvent(record, { type: 'started' });
       // a process that went with the prompt unanswered refused nothing: the queue waits for a resume
       return delivery === 'refused' && live.connection !== connection ? 'busy' : delivery;
-    } finally { live.busy = false; }
+    } finally {
+      // a refused or handled dispatch must not tag a later independent prompt
+      if (!started) { live.queuedNext = undefined; live.labelNext = undefined; live.promptIdNext = undefined; }
+      live.busy = false;
+    }
   }
 
   /** Steer a working Agent only while its caller's freshly sampled Turn guard still holds. */
@@ -3115,7 +3123,20 @@ export class StructuredAgents {
         break;
       case 'conversation':
         // the console's own notices belong to the Conversation they were made in
-        if (record.conversationId !== undefined && record.conversationId !== event.id) live.notices = [];
+        if (record.conversationId !== undefined && record.conversationId !== event.id) {
+          live.notices = [];
+          // a pending echo cannot carry the prior conversation's receipt into the next one
+          live.promptIdNext = undefined;
+          live.queuedNext = undefined;
+          live.labelNext = undefined;
+          // old rows remain visible until refresh but cannot lend receipts to the new conversation
+          live.transcript = live.transcript.map(item => {
+            // only user rows can carry managed prompt presentation
+            if (item.kind !== 'message' || item.role !== 'user' || item.steer === true) return item;
+            const { promptId: _promptId, queued: _queued, label: _label, ...previous } = item;
+            return previous;
+          });
+        }
         // a Conversation is unready until its matching history arrives
         if (record.conversationId !== event.id) { live.nativeSelectionRevision += 1; live.goal = undefined; live.pendingModel = undefined; live.serviceTier = undefined; live.pendingServiceTier = undefined; live.pendingReasoningSummary = undefined; live.observedReasoningSummary = undefined; live.collaborationMode = undefined; live.pendingCollaborationMode = undefined; live.historyConversationId = undefined; live.historyGeneration = undefined; live.previewAnswer = undefined; live.replySourceGeneration += 1; }
         record.conversationId = event.id;
@@ -3246,18 +3267,26 @@ export class StructuredAgents {
 
       case 'transcript': {
         let item = event.item;
+        const index = live.transcript.findIndex(candidate => candidate.id === item.id);
+        const previous = index === -1 ? undefined : live.transcript[index];
         // one prompt is delivered at a time, so the next prompt shown (not a steer) is the delivered one
         if (item.kind === 'message' && item.role === 'user' && item.steer !== true) {
           live.prompt = item.text;
-          if (live.queuedNext === true) item = { ...item, queued: true };
-          if (live.labelNext !== undefined) item = { ...item, label: live.labelNext };
-          live.queuedNext = undefined;
-          live.labelNext = undefined;
+          // a replacement retains its own metadata without consuming the next prompt's receipt
+          const original = previous?.kind === 'message' ? previous : undefined;
+          const queued = previous === undefined ? live.queuedNext : original?.queued;
+          const label = previous === undefined ? live.labelNext : original?.label;
+          const promptId = previous === undefined ? live.promptIdNext : original?.promptId;
+          item = { ...item, ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
+          // retire pending correlation only when the new user row appears
+          if (previous === undefined) {
+            live.queuedNext = undefined;
+            live.labelNext = undefined;
+            live.promptIdNext = undefined;
+          }
           this.observeNativePrompt(record, item.id);
         }
         if (item.kind === 'tool' && item.source !== undefined && item.parentId === undefined) this.watchScript(record, live, item);
-        const index = live.transcript.findIndex(candidate => candidate.id === item.id);
-        const previous = index === -1 ? undefined : live.transcript[index];
         // retain the first server-observation time across streaming replacements
         if (index === -1) {
           live.observedAt.set(item.id, new Date().toISOString());
@@ -3279,12 +3308,21 @@ export class StructuredAgents {
         }
         break;
       }
-      case 'history':
+      case 'history': {
         // ignore stale history from a replaced Conversation
         if (event.conversationId !== undefined && event.conversationId !== record.conversationId) return;
         // a history (loaded on a launch or a Conversation change) replaces the transcript, but not the
         // notices the console made for this Conversation since
-        live.transcript = [...event.items, ...live.notices].slice(-maxTranscriptItems);
+        const byId = new Map(live.transcript.map(item => [item.id, item]));
+        // a history row can retain an existing receipt but cannot claim a pending one
+        const items = event.items.map((item): TranscriptItem => {
+          const previous = byId.get(item.id);
+          // copy presentation only between non-steer user rows with the same native id
+          if (item.kind !== 'message' || item.role !== 'user' || item.steer === true || previous?.kind !== 'message' || previous.role !== 'user' || previous.steer === true) return item;
+          const { promptId, queued, label } = previous;
+          return { ...item, ...(promptId === undefined ? {} : { promptId }), ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }) };
+        });
+        live.transcript = [...items, ...live.notices].slice(-maxTranscriptItems);
         live.historyConversationId = event.conversationId;
         live.historyGeneration = live.generation;
         live.replySourceGeneration += 1;
@@ -3298,6 +3336,7 @@ export class StructuredAgents {
         // history may restore a protocol-proven completed answer without a live turn event
         if (event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && event.conversationId === record.conversationId) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
         break;
+      }
       case 'status':
         if (event.text === undefined) live.status.delete(event.key); else live.status.set(event.key, event.text);
         break;

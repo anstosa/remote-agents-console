@@ -3242,6 +3242,14 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const attachments = promptAttachments(data.attachments);
     if (typeof data.prompt !== 'string' || attachments === undefined || !validPrompt(data.prompt, attachments)) return reply.code(400).send({ error: 'invalid prompt' });
     const id = (request.params as { id: string }).id;
+    // correlate accepted requests without changing existing response bodies
+    const acknowledge = ({ promptId, handled }: { promptId?: string; handled?: true }) => {
+      // an exact identity may appear in the queue or the agent's history
+      if (promptId !== undefined) reply.header('x-rac-prompt-id', promptId);
+      // non-prompt actions do not have a user message to render
+      if (handled === true) reply.header('x-rac-prompt-handled', 'true');
+      return reply;
+    };
     // take the owner revision before projecting the selection and discovered capabilities
     const revision = await structuredAgents.nativeCommandRevision(id);
     const structured = await structuredAgents.agent(id);
@@ -3253,6 +3261,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (data.nativeAction !== undefined && command === undefined) return reply.code(409).send({ error: 'The selected native action does not match this command.' });
     // native operator commands have a fixed route and cannot become ordinary model text
     if (command !== undefined && structured !== undefined) {
+      // completed controls may leave a notice instead of a prompt
+      const handled = () => acknowledge({ handled: true }).code(204).send();
       if (attachments.length > 0) return reply.code(400).send({ error: 'Operator commands cannot carry attachments.' });
       if (structured.structured?.lifecycle !== 'live') return reply.code(409).send({ error: 'Restart or resume the native agent first.' });
       const caps = structured.structured.nativeCapabilities;
@@ -3280,13 +3290,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         if (value !== 'auto' && value !== 'concise' && value !== 'detailed' && value !== 'none') return reply.code(400).send({ error: 'Use /config summary auto|concise|detailed|none.' });
         if (caps?.stockConfigSummaryStage !== true) return reply.code(409).send({ error: 'Stock selected-thread reasoning summary selection is not proved.' });
         const result = await prompts.withExternalActivity(id, () => structuredAgents.setReasoningSummary(id, value, revision), outcome => outcome === 'ok');
-        return result === 'ok' ? reply.code(204).send() : reply.code(409).send({ error: 'The selected idle native thread could not verify the preference.' });
+        return result === 'ok' ? handled() : reply.code(409).send({ error: 'The selected idle native thread could not verify the preference.' });
       }
       const read = nativeReadCommand(name);
       // metadata reads accept no arbitrary arguments, IDs, credentials, or mutation options
       if (read !== undefined) {
         if (args !== '' && !(name === '/config' && args === 'status')) return reply.code(400).send({ error: 'This native diagnostic command is read-only and takes no arguments.' });
-        return await structuredAgents.readNativeCommand(id, read, revision) ? reply.code(204).send() : reply.code(409).send({ error: 'The exact native metadata could not be verified.' });
+        return await structuredAgents.readNativeCommand(id, read, revision) ? handled() : reply.code(409).send({ error: 'The exact native metadata could not be verified.' });
       }
       // IDE status is a bounded read and never becomes automatic prompt context
       if (name === '/ide') {
@@ -3294,7 +3304,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         const context = await structuredAgents.nativeIdeContext(id);
         if (context === undefined || context.revision !== revision || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'The exact native IDE status could not be verified.' });
         const output = [`IDE status: ${context.value.status}`, `Active file observed: ${context.value.activeFile === undefined ? 'no' : 'yes'}`, `Open tabs observed: ${context.value.openTabs?.length ?? 0}`].join('\n');
-        return await structuredAgents.commandNotice(id, output, revision) ? reply.code(204).send() : reply.code(409).send({ error: 'The native selection changed before IDE status could be shown.' });
+        return await structuredAgents.commandNotice(id, output, revision) ? handled() : reply.code(409).send({ error: 'The native selection changed before IDE status could be shown.' });
       }
       // process status is read-only; stopping requires the separate typed preview and commit flow
       if (name === '/ps') {
@@ -3302,7 +3312,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         const inventory = await structuredAgents.nativeBackgroundTerminals(id);
         if (inventory === undefined || inventory.revision !== revision || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'The exact native background terminal inventory could not be verified.' });
         const output = [`Managed background terminals: ${inventory.value.terminals.length}`, `Stop preview available: ${inventory.value.canPreviewStop ? 'yes' : 'no'}`].join('\n');
-        return await structuredAgents.commandNotice(id, output, revision) ? reply.code(204).send() : reply.code(409).send({ error: 'The native selection changed before process status could be shown.' });
+        return await structuredAgents.commandNotice(id, output, revision) ? handled() : reply.code(409).send({ error: 'The native selection changed before process status could be shown.' });
       }
       // a slash command never carries the exact preview token and explicit confirmation
       if (name === '/stop') return reply.code(409).send({ error: 'Use the typed background-terminal preview and confirmed commit controls.' });
@@ -3310,7 +3320,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (name === '/init') {
         if (args !== '') return reply.code(400).send({ error: 'Initialize repository guidance without arguments.' });
         if (structured.attention !== 'finished' || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'Wait until the native agent is idle.' });
-        return await prompts.submit(id, nativeInitializationPrompt, []) ? reply.code(204).send() : reply.code(409).send({ error: 'The initialization request could not be delivered.' });
+        const receipt = await prompts.submitWithReceipt(id, nativeInitializationPrompt);
+        return receipt.accepted ? acknowledge(receipt).code(204).send() : reply.code(409).send({ error: 'The initialization request could not be delivered.' });
       }
       // clipboard and download are browser-local operator effects
       if (nativeBrowserCommands.has(name)) return reply.code(409).send({ error: 'Use the native browser control for this command.' });
@@ -3329,7 +3340,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       else if (name === '/clear') {
         // queue only the exact reset command without arguments or attachments
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
-        return await prompts.submitClear(id) ? reply.code(204).send() : reply.code(409).send({ error: 'The clear command could not be queued.' });
+        const receipt = await prompts.submitClearWithReceipt(id);
+        return receipt.accepted ? acknowledge(receipt).code(204).send() : reply.code(409).send({ error: 'The clear command could not be queued.' });
       } else if (name === '/new') {
         // preserve the immediate new-conversation argument contract
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
@@ -3412,8 +3424,10 @@ Tokens used: ${goal.tokensUsed}`;
           outcome = await prompts.withExternalActivity(id, () => structuredAgents.setGoal(id, { status }, revision), result => result === 'ok');
         } else outcome = await prompts.withExternalActivity(id, () => structuredAgents.setGoal(id, { objective: args }, revision), result => result === 'ok');
       }
-      if (output !== undefined && await structuredAgents.commandNotice(id, output, revision)) return reply.code(204).send();
-      if (outcome === 'ok') return reply.code(204).send();
+      // acknowledge only effects the selected owner confirmed
+      if (output !== undefined && await structuredAgents.commandNotice(id, output, revision)) return handled();
+      // successful non-prompt mutations may render no transcript row
+      if (outcome === 'ok') return handled();
       return reply.code(409).send({ error: typeof outcome === 'object' ? outcome.refused : outcome === 'busy' ? 'Wait until the native agent is idle.' : outcome === 'not-allowed' ? 'That model is not allowed.' : 'The native operator command was refused or is unavailable.' });
     }
     if (attachments.length > 0 && structured !== undefined && structuredAdapterFor(structured.kind)?.attachments !== true) return reply.code(400).send({ error: 'This agent does not take attachments yet.' });
@@ -3421,14 +3435,16 @@ Tokens used: ${goal.tokensUsed}`;
     const source = config.autoDeleteSentNotes && typeof data.noteId === 'string'
       ? await sentNoteSource(id, data.noteId, data.prompt, attachments).catch(() => undefined)
       : undefined;
+    const receipt = await prompts.submitWithReceipt(id, data.prompt, attachments);
     // distinguish a retired terminal agent from a missing target
-    if (!await prompts.submit(id, data.prompt, attachments)) {
+    if (!receipt.accepted) {
       if ((await discovery.target(id).catch(() => undefined))?.agent.manualInputOnly === true) return reply.code(409).send({ error: 'Use terminal Input mode or restart this agent to resume with the native protocol.' });
       return reply.code(404).send({ error: 'target unavailable' });
     }
     // a prompt to an Exited Agent waits in its queue while the Agent resumes
     if ((await structuredAgents.agent(id))?.structured?.lifecycle === 'exited') void prompts.withExternalActivity(id, async () => await structuredAgents.resume(id), result => result === true).catch(error => { console.error(`[structured] ${id} could not resume:`, error); });
     const deletedNote = source === undefined ? undefined : await consumeSentNote(source.saveKey, source.sent);
+    acknowledge(receipt);
     return deletedNote === undefined ? reply.code(204).send() : reply.code(200).send({ deletedNote });
   });
   // a structured Agent's Raw events: the latest lines between the console and its process

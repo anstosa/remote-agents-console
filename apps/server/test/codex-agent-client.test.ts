@@ -139,6 +139,15 @@ async function respondHistoryExport(f: ReturnType<typeof fixture>, turns: Record
 }
 
 describe('structured Codex agent client', () => {
+  // a native skill echo is a user item even when it carries no text
+  it('projects a bare typed skill without disclosing its path', () => {
+    const skill = { type: 'skill', name: 'review', path: '/private/skills/review/SKILL.md' };
+    const item = { id: 'm1', type: 'userMessage', content: [skill] };
+    expect(codexTranscriptItem(item)).toEqual({ id: 'm1', kind: 'message', role: 'user', text: '$review' });
+    expect(codexTranscriptItem({ ...item, content: [skill, { type: 'text', text: 'Read recent changes' }] })).toMatchObject({ text: 'Read recent changes' });
+    expect(codexTranscriptItem({ ...item, content: [{ ...skill, name: '\ninvalid' }] })).toBeUndefined();
+  });
+
   // stock native add and delete carry whole-file content rather than unified hunks
   it.each([
     { type: 'add', format: 'native-add-content', patch: 'marker\n\n@@ literal\n' },

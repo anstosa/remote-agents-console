@@ -12,6 +12,7 @@ type PromptRequestHandler = (route: Route) => Promise<void> | void;
 
 // serve one active composer with optional prompt control
 const mockComposerApi = async (page: Page, promptRequest?: PromptRequestHandler) => {
+  let acceptedPrompt: { id: string; text: string; createdAt: string } | undefined;
   // isolate the composer from backend state
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -26,10 +27,14 @@ const mockComposerApi = async (page: Page, promptRequest?: PromptRequestHandler)
     if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'test-ticket' } });
     // return no saved prompts
     if (url.pathname === '/api/agents/agent-1/saved-prompts' && request.method() === 'GET') return route.fulfill({ json: { prompts: [] } });
-    // return no queued prompts
-    if (url.pathname === '/api/agents/agent-1/queued-prompts' && request.method() === 'GET') return route.fulfill({ json: { prompts: [] } });
+    // publish accepted prompts as visible queue confirmation
+    if (url.pathname === '/api/agents/agent-1/queued-prompts' && request.method() === 'GET') return route.fulfill({ json: { prompts: acceptedPrompt === undefined ? [] : [acceptedPrompt] } });
     // let tests inspect prompt submission
-    if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST' && promptRequest !== undefined) return promptRequest(route);
+    if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST' && promptRequest !== undefined) {
+      await promptRequest(route);
+      acceptedPrompt = { id: 'queued-1', text: (request.postDataJSON() as { prompt: string }).prompt, createdAt: '2026-12-14T20:00:00Z' };
+      return;
+    }
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
 };
