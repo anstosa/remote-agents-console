@@ -297,7 +297,9 @@ test('restarts instead of reloading when both actions are queued for automatic e
   const restart = page.getByRole('status', { name: 'Restart pending', exact: true });
   await expect(restart).toBeVisible();
   await expect(update.getByRole('button')).toHaveCount(2);
-  await expect(restart.getByRole('button')).toHaveCount(2);
+  // keep maintenance actions distinct from the reversible notice disclosure
+  await expect(restart.locator('.maintenance-notice-actions').getByRole('button')).toHaveCount(2);
+  await expect(restart.getByRole('button', { name: 'Minimize restart notice', exact: true })).toBeVisible();
   await expectActionsInsideNotice(update);
   await expectActionsInsideNotice(restart);
   let navigations = 0;
