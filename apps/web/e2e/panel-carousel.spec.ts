@@ -74,14 +74,17 @@ const expectPanelFocused = (panel: Locator) => expect.poll(() => panel.evaluate(
 // a one-finger swipe across the middle of `over`, `distance` pixels (positive moves the finger
 // right). A quick swipe flings; a `slow` one drags and stops before lifting, so it carries no
 // velocity and the carousel snaps to the nearest panel. Small controls start at their centre.
-const swipe = async (page: Page, over: Locator, distance: number, slow = false, fromCenter = false) => {
+// explicit vectors can start on a nested scroller's padding instead of its content
+const swipe = async (page: Page, over: Locator, distance: number | { dx: number; dy: number; from?: { x: number; y: number } }, slow = false, fromCenter = false) => {
   const box = (await over.boundingBox())!;
-  const x = Math.round(box.x + box.width / 2 - (fromCenter ? 0 : distance / 2));
-  const y = Math.round(box.y + box.height / 2);
+  const { dx, dy, from } = typeof distance === 'number' ? { dx: distance, dy: 0, from: undefined } : distance;
+  const x = Math.round(box.x + (from?.x ?? box.width / 2 - (fromCenter ? 0 : dx / 2)));
+  const y = Math.round(box.y + (from?.y ?? box.height / 2 - (fromCenter ? 0 : dy / 2)));
   const session = await page.context().newCDPSession(page);
   await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] });
+  // let the browser arbitrate the complete native gesture
   for (let step = 1; step <= 12; step++) {
-    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + Math.round(distance * step / 12), y }] });
+    await session.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + Math.round(dx * step / 12), y: y + Math.round(dy * step / 12) }] });
     if (slow) await page.waitForTimeout(30);
   }
   if (slow) await page.waitForTimeout(300);
@@ -312,6 +315,158 @@ test('the split indicator swipes in both directions without opening its menu', a
   // check menu opening separately from the touch swipe click-suppression lifecycle
   await trigger.click();
   await expect(page.getByRole('menu', { name: 'Splits' })).toBeVisible();
+});
+
+// cover native structured agents as well as the terminal-backed agent canvas
+for (const kind of ['codex', 'pi', 'omx'] as const) {
+  // a transcript owns its vertical scroll, so split navigation must handle horizontal touches
+  test(`swiping ${kind} agent responses preserves nested scrolling and controls`, async ({ page }) => {
+    const text = 'Swipe this response.\n\n| Feature | State | Count |\n| --- | --- | --- |\n| Console | Ready | 42 |\n\n```text\n' + 'wide-code-'.repeat(30) + '\n```';
+    const tool = { id: 'tool', kind: 'tool', name: 'Run', summary: 'fixture checks', state: 'done', result: 'Complete' };
+    // naturally overflow the expanded wrapper vertically and its output horizontally
+    const output = Array.from({ length: 120 }, (_, index) => `${index} ${'wide-output-'.repeat(12)}`).join('\n');
+    const items = [{ id: 'answer', kind: 'message', role: 'assistant', text }, { id: 'notice', kind: 'notice', tone: 'info', text: 'Context compacted', detail: 'Readable transcript summary' }, tool];
+    // load the shared transcript renderer instead of the legacy terminal fixture
+    await page.route('**/api/dashboard', route => route.fulfill({ json: { generation: 1, agents: [{ ...coraAgent, kind, transport: 'structured', panel: 'transcript', attention: 'finished', structured: { lifecycle: 'live', revision: 1 } }], projects: [] } }));
+    // serve the full tool result only when its disclosure requests it
+    await page.route('**/api/agents/agent-1/transcript?**', route => route.fulfill({ json: new URL(route.request().url()).searchParams.has('item') ? { item: { ...tool, output } } : { earlier: 0, status: { extension: [] }, items } }));
+    await page.reload();
+    const transcript = agentPanel(page).locator('.transcript-log');
+    await expect(transcript.getByText('Swipe this response.', { exact: true })).toBeVisible();
+    await toolbar(page).getByRole('button', { name: 'Notes (1)' }).click();
+    await page.getByRole('button', { name: 'Phone checklist…', exact: true }).click();
+    await chooseSplit(page, 'Agent output');
+
+    // nested horizontal content keeps its own touch gesture instead of changing splits
+    const table = transcript.locator('.note-table-scroll');
+    await swipe(page, table, -160, true);
+    await expect.poll(() => table.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+    await expectCurrentDot(page, 'Show agent output');
+    const code = transcript.locator('pre');
+    await swipe(page, code, -160, true);
+    await expect.poll(() => code.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+    await expectCurrentDot(page, 'Show agent output');
+
+    // native disclosure controls own drags and still respond to ordinary taps
+    const summary = transcript.locator('summary');
+    await swipe(page, summary, -160, true);
+    await expectCurrentDot(page, 'Show agent output');
+    await expect(agentPanel(page)).toBeInViewport({ ratio: 0.99 });
+    await expectSnapped(page);
+    await expect(transcript.locator('details')).not.toHaveAttribute('open');
+    await summary.click();
+    await expect(transcript.locator('details')).toHaveAttribute('open', '');
+
+    await transcript.getByRole('button', { name: 'Run(fixture checks)', exact: true }).click();
+    const expanded = transcript.locator('.transcript-open');
+    await expect(expanded.locator('.transcript-output')).toHaveText(output);
+    await expanded.scrollIntoViewIfNeeded();
+    // hit the wrapper itself so these gestures cannot pass through the pre exclusion
+    const points = await expanded.evaluate(element => {
+      const style = getComputedStyle(element);
+      return {
+        horizontal: { x: element.clientWidth * .7, y: parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) / 2 },
+        vertical: { x: parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) / 2, y: element.clientHeight / 2 }
+      };
+    });
+    // require a real wrapper target rather than accidentally exercising a nested pre
+    expect(await expanded.evaluate((element, point) => {
+      const box = element.getBoundingClientRect();
+      return document.elementFromPoint(box.left + point.x, box.top + point.y) === element;
+    }, points.horizontal)).toBe(true);
+    await swipe(page, expanded, { dx: -160, dy: 0, from: points.horizontal }, true);
+    await expectCurrentDot(page, 'Show agent output');
+    await expect(agentPanel(page)).toBeInViewport({ ratio: 0.99 });
+    await expectSnapped(page);
+    await swipe(page, expanded, { dx: 0, dy: -155, from: points.vertical }, true);
+    // vertical movement belongs to the expanded result, not the surrounding transcript
+    await expect.poll(() => expanded.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
+    await expectCurrentDot(page, 'Show agent output');
+
+    // deliberate swipes shorter than half a screen still advance one split
+    await transcript.getByText('Swipe this response.', { exact: true }).scrollIntoViewIfNeeded();
+    await swipe(page, transcript.getByText('Swipe this response.', { exact: true }), -160, true);
+    await expectCurrentDot(page, 'Show note');
+    await expect(page.getByRole('dialog', { name: 'Note' })).toBeInViewport({ ratio: 0.99 });
+    await expectSnapped(page);
+  });
+}
+
+// preserve empty-agent navigation and vertical transcript touch scrolling
+test('empty and vertically scrolling agent transcripts keep their distinct gestures', async ({ page }) => {
+  // provide enough ordinary prose to require a real vertical scroll
+  let items = [{ id: 'answer', kind: 'message', role: 'assistant', text: Array.from({ length: 80 }, (_, index) => `Response paragraph ${index}`).join('\n\n') }];
+  // keep the saved note as a neighboring split for both transcript states
+  await page.route('**/api/dashboard', route => route.fulfill({ json: { generation: 1, agents: [{ ...coraAgent, kind: 'codex', transport: 'structured', panel: 'transcript', attention: 'finished', structured: { lifecycle: 'live', revision: 1 } }], projects: [] } }));
+  // return the current fixture on each reload without changing provider capabilities
+  await page.route('**/api/agents/agent-1/transcript?**', route => route.fulfill({ json: { earlier: 0, status: { extension: [] }, items } }));
+  await page.reload();
+  await toolbar(page).getByRole('button', { name: 'Notes (1)' }).click();
+  await page.getByRole('button', { name: 'Phone checklist…', exact: true }).click();
+  await chooseSplit(page, 'Agent output');
+  const transcript = agentPanel(page).locator('.transcript-log');
+  // begin away from either boundary so a downward drag must reveal earlier prose
+  await transcript.evaluate(element => { element.scrollTop = (element.scrollHeight - element.clientHeight) / 2; });
+  const before = await transcript.evaluate(element => element.scrollTop);
+  expect(before).toBeGreaterThan(0);
+  await swipe(page, transcript, { dx: 0, dy: 160 }, true);
+  // native vertical movement must not select the neighboring note
+  await expect.poll(() => transcript.evaluate(element => element.scrollTop)).toBeLessThan(before);
+  await expectCurrentDot(page, 'Show agent output');
+  await expect(agentPanel(page)).toBeInViewport({ ratio: 0.99 });
+  await expectSnapped(page);
+
+  items = [];
+  await page.reload();
+  await expect(agentPanel(page).locator('.codex-empty-background')).toBeVisible();
+  await swipe(page, transcript, -160, true);
+  await expectCurrentDot(page, 'Show note');
+  await expect(page.getByRole('dialog', { name: 'Note' })).toBeInViewport({ ratio: 0.99 });
+  await expectSnapped(page);
+});
+
+// keep native table drags inside the note, including outward gestures at either edge
+test('scrolling a note table never swipes between splits', async ({ page }) => {
+  const text = 'Phone table\n\n| Feature | State | Count |\n| --- | --- | --- |\n| **Console** | Ready | 42 |';
+  // replace the saved note before the application reloads it
+  await page.route('**/api/worktrees/cora/notes', route => route.fulfill({ json: { notes: [{ id: 'note-cora-000001', text }] } }));
+  await page.reload();
+  await toolbar(page).getByRole('button', { name: 'Notes (1)' }).click();
+  await page.getByRole('button', { name: /^Phone table/u }).click();
+  // keep a neighboring split on each side so either accidental swipe is observable
+  await toolbar(page).getByRole('button', { name: 'More options' }).click();
+  await page.getByRole('button', { name: 'Browser', exact: true }).click();
+  await chooseSplit(page, 'Note');
+  const note = page.getByRole('dialog', { name: 'Note' });
+  const table = note.locator('.note-table-scroll');
+  await expect(note).toBeInViewport({ ratio: 0.99 });
+  // require real overflow rather than a styled but unscrollable table
+  expect(await table.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
+
+  await swipe(page, table, -200, true);
+  // native touch input must reveal off-screen columns without selecting another split
+  await expect.poll(() => table.evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  await expectCurrentDot(page, 'Show note');
+  await expect(note).toBeInViewport({ ratio: 0.99 });
+  await expect(note.getByRole('textbox', { name: 'Note content' })).toHaveCount(0);
+
+  await swipe(page, table, 200, true);
+  // scrolling back must reach the first column without navigating to the agent
+  await expect.poll(() => table.evaluate(element => element.scrollLeft)).toBe(0);
+  await expectCurrentDot(page, 'Show note');
+  await swipe(page, table, 200, true);
+  await expectCurrentDot(page, 'Show note');
+  await expect(note).toBeInViewport({ ratio: 0.99 });
+
+  // isolate the opposite overscroll boundary from touch momentum
+  await table.evaluate(element => { element.scrollLeft = element.scrollWidth; });
+  await swipe(page, table, -200, true);
+  await expectCurrentDot(page, 'Show note');
+  await expect(note).toBeInViewport({ ratio: 0.99 });
+  await expectSnapped(page);
+  // leave the desktop table's pre-existing scroll-chain policy unchanged
+  await page.setViewportSize({ width: 1000, height: 880 });
+  await expect(table).toHaveCSS('overscroll-behavior-x', 'auto');
 });
 
 // preserve note navigation and the mobile editor's unsaved draft
