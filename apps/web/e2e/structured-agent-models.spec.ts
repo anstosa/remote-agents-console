@@ -301,8 +301,64 @@ test('native pending model and paused goal are truthful and unsupported commands
   await expect(command).toContainText('No verified native action.');
 });
 
-// show current and staged collaboration modes together in the footer
-test('native collaboration chips distinguish settled current mode from the staged next mode', async ({ page }) => {
+// cover compact labels without assuming an unknown mode is default
+for (const [current, next, label] of [
+  ['default', undefined, undefined],
+  ['default', 'Default', undefined],
+  ['default', 'DEFAULT', undefined],
+  ['default', 'Plan', '→ Plan'],
+  ['plan', undefined, 'Plan'],
+  ['plan', 'Plan', 'Plan'],
+  ['plan', 'plan', 'Plan'],
+  ['plan', 'Default', 'Plan → Default'],
+  [undefined, 'Plan', '→ Plan'],
+  [undefined, 'Default', '→ Default'],
+  [undefined, 'constructor', '→ constructor'],
+  [undefined, undefined, undefined]
+] as const) {
+  // exercise the agreed current and staged combinations in the rendered footer
+  test(`compact collaboration mode: ${current ?? 'unknown'} → ${next ?? 'unchanged'}`, async ({ page }) => {
+    await mockConsole(page, { kind: 'omx', structured: {
+      switchable: false,
+      collaborationMode: current === undefined ? undefined : { conversationId: 'thread-1', status: 'available', source: 'selected-settings', mode: current },
+      pendingCollaborationMode: next
+    } });
+    await page.goto('/');
+    await expect(page.getByRole('log', { name: 'Transcript', exact: true })).toBeVisible();
+    const chips = statusControls(page).locator('.model-chip');
+    // the default state must not leave even an empty controls wrapper
+    if (label === undefined) {
+      await expect(statusControls(page)).toHaveCount(0);
+    } else {
+      await expect(chips).toHaveText([label]);
+      await expect(chips).toHaveAttribute('title', /.+/u);
+      // matching staged plan remains explicit on hover without adding another visible badge
+      if (current === 'plan' && label === 'Plan') await expect(chips).toHaveAttribute('title', 'Plan: Effective subsequent-turn mode reported by the selected native settings update' + (next === undefined ? '' : '\nNext turn: Plan (staged)'));
+    }
+  });
+}
+
+// incomplete readbacks cannot invent a current mode from either the other field or the pending preset
+for (const [missing, readback] of [
+  ['source', { mode: 'plan' }],
+  ['mode', { source: 'active-turn' }]
+] as const) {
+  // preserve the unconfirmed state even when the target itself is available
+  test(`available native mode without ${missing} stays unconfirmed`, async ({ page }) => {
+    await mockConsole(page, { kind: 'omx', structured: {
+      switchable: false,
+      collaborationMode: { conversationId: 'thread-1', status: 'available', ...readback },
+      pendingCollaborationMode: 'Default'
+    } });
+    await page.goto('/');
+    const chips = statusControls(page).locator('.model-chip');
+    await expect(chips).toHaveText(['→ Default']);
+    await expect(chips).toHaveAttribute('title', 'Current mode unconfirmed\nNext turn: Default (staged)');
+  });
+}
+
+// retain settled provenance while combining the next mode into one compact chip
+test('native collaboration chip combines settled current mode with the staged next mode', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, { kind: 'omx', structured: {
     model: { id: gpt.id, name: gpt.name, effort: 'medium' }, switchable: true,
@@ -311,8 +367,8 @@ test('native collaboration chips distinguish settled current mode from the stage
   } });
   await page.goto('/');
   const controls = statusControls(page);
-  await expect(controls.getByText('Mode · default', { exact: true })).toHaveAttribute('title', 'Mode on the last settled native turn');
-  await expect(controls.getByText('Next mode · Plan', { exact: true })).toBeVisible();
+  await expect(controls.getByText('→ Plan', { exact: true })).toHaveAttribute('title', 'Default: Mode on the last settled native turn\nNext turn: Plan (staged)');
+  await expect(controls.locator('span.model-chip')).toHaveCount(1);
   await expect(panelTitle(page).getByText(/^(?:Next mode|Mode) ·/u)).toHaveCount(0);
 });
 
@@ -326,9 +382,8 @@ test('native settings-event collaboration mode stays observed beside the staged 
   } });
   await page.goto('/');
   const controls = statusControls(page);
-  await expect(controls.getByText('Observed mode · plan', { exact: true })).toHaveAttribute('title', 'Observed from a native settings event; this does not prove a settled or resumed turn mode');
-  await expect(controls.getByText('Mode · plan', { exact: true })).toHaveCount(0);
-  await expect(controls.getByText('Next mode · Default', { exact: true })).toBeVisible();
+  await expect(controls.getByText('Plan → Default', { exact: true })).toHaveAttribute('title', 'Plan: Observed from a native settings event; this does not prove a settled or resumed turn mode\nNext turn: Default (staged)');
+  await expect(controls.locator('span.model-chip')).toHaveCount(1);
 });
 
 // suppress unavailable targets at their new presentation boundary
@@ -336,11 +391,11 @@ test('an unavailable native collaboration target is never presented as the curre
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, { kind: 'omx', structured: {
     model: { id: gpt.id, name: gpt.name, effort: 'medium' }, switchable: true,
-    collaborationMode: { conversationId: 'thread-1', turnId: 'missing-turn', status: 'target-unavailable', mode: 'plan' }
+    collaborationMode: { conversationId: 'thread-1', turnId: 'missing-turn', status: 'target-unavailable', source: 'active-turn', mode: 'plan' }
   } });
   await page.goto('/');
   await expect(statusControls(page).getByRole('button', { name: 'GPT-5.6 · medium' })).toBeVisible();
-  await expect(statusControls(page).getByText(/^Mode ·/u)).toHaveCount(0);
+  await expect(statusControls(page).locator('span.model-chip')).toHaveCount(0);
 });
 
 // selected and resumed stock settings are effective for subsequent turns, not an invented settled turn
@@ -353,10 +408,10 @@ test('native effective Plan and reasoning-summary badges report exact settings e
   } });
   await page.goto('/');
   const title = panelTitle(page);
-  await expect(statusControls(page).getByText('Effective mode · plan', { exact: true })).toHaveAttribute('title', 'Effective subsequent-turn mode reported by native resume');
+  await expect(statusControls(page).getByText('Plan', { exact: true })).toHaveAttribute('title', 'Plan: Effective subsequent-turn mode reported by native resume');
   await expect(title.getByText('Observed summary · concise', { exact: true })).toBeVisible();
   await expect(title.getByText('Next summary · none', { exact: true })).toBeVisible();
-  await expect(statusControls(page).getByText('Mode · plan', { exact: true })).toHaveCount(0);
+  await expect(page.getByText(/^(?:Effective mode|Observed mode|Active mode|Next mode|Mode) ·/u)).toHaveCount(0);
 });
 
 // exercise current and next settings together in a narrow panel
@@ -387,7 +442,7 @@ test('the narrow status line keeps model and mode visible when Context is hidden
   // confirm long status text is actually clipped within a single line
   expect(await extensions.evaluate(element => element.scrollWidth > element.clientWidth)).toBe(true);
   await expect(page.getByRole('log', { name: 'Transcript', exact: true })).toBeVisible();
-  await expect(controls.locator('.model-chip')).toHaveText(['Active mode · default', 'Next mode · Plan', 'GPT-5.6 · medium', 'Next: ' + opus.id + ' · high']);
+  await expect(controls.locator('.model-chip')).toHaveText(['→ Plan', 'GPT-5.6 · medium', 'Next: ' + opus.id + ' · high']);
   const statusBox = (await status.boundingBox())!;
   // keep the usage track immediately below only the context text on narrow layouts
   const contextBox = (await context.boundingBox())!;
@@ -437,7 +492,7 @@ test('the narrow status line keeps model and mode visible when Context is hidden
   await expect(meter).toHaveCount(0);
   await expect(extensions).toHaveCount(0);
   await expect(status.getByText('$0.125', { exact: true })).toHaveCount(0);
-  await expect(controls.getByText('Active mode · default', { exact: true })).toBeVisible();
+  await expect(controls.getByText('→ Plan', { exact: true })).toHaveAttribute('title', 'Default: Mode on the active native turn\nNext turn: Plan (staged)');
   await chip.click();
   await expect(picker.getByRole('button', { name: /Claude Opus/u })).toBeVisible();
   // allow focus acknowledgments but never send the browser command to the agent
