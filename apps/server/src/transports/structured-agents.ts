@@ -2747,6 +2747,20 @@ export class StructuredAgents {
     return (await this.agents()).find(agent => agent.id === id);
   }
 
+  // test the latest authored message in the current idle conversation
+  hasMessageResponse(id: string, conversationId: string | undefined): boolean {
+    const live = this.live.get(id);
+    // ignore superseded history and unresolved or active turns
+    if (conversationId === undefined || live?.connection === undefined || live.working || live.busy || live.resyncing === true || live.questions.length > 0 || live.historyConversationId !== conversationId || live.historyGeneration !== live.generation) return false;
+    // status and tool items do not change the latest authored role
+    for (let index = live.transcript.length - 1; index >= 0; index -= 1) {
+      const item = live.transcript[index];
+      // a newer user message must not fall back to an older answer
+      if (item?.kind === 'message') return item.role === 'assistant' && item.text.trim() !== '';
+    }
+    return false;
+  }
+
   /** Read one content-free store snapshot without contacting or changing any holder. */
   async holderProofSnapshot(): Promise<StructuredHolderProofSnapshot> {
     const holders = (await this.load()).flatMap(record => {
@@ -2809,7 +2823,7 @@ export class StructuredAgents {
     // saved efforts are launch defaults while native state proves the active effort
     if (allowed === undefined || !allowed.some(entry => entry.model === model.model)) return undefined;
     const messages = this.replySuggestionMessages(live.transcript);
-    // the latest complete assistant question is the source head
+    // the latest complete assistant response is the source head
     if (messages === undefined || messages.at(-1)?.role !== 'assistant') return undefined;
     const latest = messages.at(-1)!;
     // pi retains its exact physical route and runtime generation contract
@@ -2881,7 +2895,7 @@ export class StructuredAgents {
   private replySuggestionMessages(items: readonly TranscriptItem[]): ReplySuggestionMessage[] | undefined {
     const messages = items.flatMap((item): ReplySuggestionMessage[] => item.kind === 'message' && (item.role === 'user' || item.role === 'assistant') ? [{ id: item.id, role: item.role, text: item.text }] : []);
     const latest = messages.at(-1);
-    // never truncate the live question into a different one
+    // never truncate the live response into a different one
     if (latest?.role !== 'assistant' || latest.text.length === 0 || latest.text.length > 20_000 || Buffer.byteLength(latest.text, 'utf8') > 32 * 1_024) return undefined;
     const selected: ReplySuggestionMessage[] = [];
     let bytes = 0;

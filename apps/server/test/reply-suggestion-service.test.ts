@@ -35,7 +35,7 @@ describe('reply suggestion demand coordinator', () => {
     });
     const service = new ReplySuggestionService({ source: async () => current, routeFingerprint: async () => 'own-login-1', generate });
     const first = (await service.observe('pi-1'))!;
-    await service.request('pi-1', first, () => true);
+    expect(await service.request('pi-1', first, () => true)).toEqual({ status: 'ready', sourceKey: first, suggestions: outcome === 'success' ? replies : [] });
     current = undefined;
     expect(await service.observe('pi-1')).toBeUndefined();
     current = source();
@@ -207,7 +207,7 @@ describe('reply suggestion demand coordinator', () => {
     const pending = service.request('pi-1', key, () => true);
     await began.promise;
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await pending).toEqual({ status: 'ready', sourceKey: key, suggestions: [] });
+    expect(await pending).toEqual({ status: 'ready', sourceKey: key, suggestions: [], timedOut: true });
     expect(signal?.aborted).toBe(true);
     held.resolve(true);
     await vi.runAllTimersAsync();
@@ -227,15 +227,19 @@ describe('reply suggestion demand coordinator', () => {
     service.stop();
   });
 
-  // unsupported auth and nonquestions never expose a generation key
-  it('hides unavailable routes and statements without a generic fallback', async () => {
+  // statements may get suggestions but unavailable routes and nonresponses may not
+  it('observes an assistant statement without falling back for an unavailable route, a user message, or blank prose', async () => {
     const generate = vi.fn(async () => replies);
     let fingerprint: string | undefined;
-    let current = source();
+    const statement = { id: 'done', role: 'assistant', text: 'The local test is complete.' } as const;
+    let current: ReplySuggestionSource = { ...source(), messages: [statement] };
     const service = new ReplySuggestionService({ source: async () => current, routeFingerprint: async () => fingerprint, generate });
     expect(await service.observe('pi-1')).toBeUndefined();
     fingerprint = 'own-login-1';
-    current = { ...source(), messages: [{ id: 'done', role: 'assistant', text: 'The local test is complete.' }] };
+    expect(await service.observe('pi-1')).toEqual(expect.any(String));
+    current = { ...source(), messages: [statement, { id: 'next', role: 'user', text: 'Check the logs.' }] };
+    expect(await service.observe('pi-1')).toBeUndefined();
+    current = { ...source(), messages: [statement, { id: 'blank', role: 'assistant', text: ' \n ' }] };
     expect(await service.observe('pi-1')).toBeUndefined();
     expect(generate).not.toHaveBeenCalled();
     service.stop();
@@ -352,14 +356,20 @@ describe('reply suggestion demand coordinator', () => {
     const second = service.request('pi-2', secondKey, () => true);
     await Promise.all(began.map(item => item.promise));
     await vi.advanceTimersByTimeAsync(20_000);
-    expect(await first).toEqual({ status: 'ready', sourceKey: firstKey, suggestions: [] });
-    expect(await second).toEqual({ status: 'ready', sourceKey: secondKey, suggestions: [] });
+    const timedOut = { status: 'ready', sourceKey: firstKey, suggestions: [], timedOut: true };
+    expect(await first).toEqual(timedOut);
+    expect(await second).toEqual({ ...timedOut, sourceKey: secondKey });
+    expect(await service.request('pi-1', firstKey, () => true)).toEqual(timedOut);
     expect(signals.every(signal => signal.aborted)).toBe(true);
     const thirdKey = (await service.observe('pi-3'))!;
     expect(await service.request('pi-3', thirdKey, () => true)).toEqual({ status: 'ready', sourceKey: thirdKey, suggestions: [] });
     expect(generate).toHaveBeenCalledTimes(2);
     held[0]!.resolve(replies);
     held[1]!.resolve(replies);
+    // an ignored abort cannot replace a cached timeout with late drafts
+    await vi.runAllTimersAsync();
+    expect(await service.request('pi-1', firstKey, () => true)).toEqual(timedOut);
+    expect(generate).toHaveBeenCalledTimes(2);
     service.stop();
   });
 

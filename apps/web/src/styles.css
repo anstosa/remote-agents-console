@@ -1470,6 +1470,8 @@ html.software-keyboard-open :is(.log, .log-split) > :is(.log-output, .terminal-p
 /* keep reply shortcuts in one scrollable row above the prompt */
 .prompt-reply-suggestions { grid-column: 1 / -1; display: flex; min-width: 0; gap: .375rem; overflow-x: auto; overscroll-behavior-x: contain; padding: .125rem .125rem .25rem; scrollbar-width: thin; }
 .prompt-reply-suggestions button { box-sizing: border-box; flex: none; height: calc(var(--standard-control-size) / 2); min-height: calc(var(--standard-control-size) / 2); max-width: 100%; padding: 0 .75rem; overflow: hidden; border: 1px solid var(--surface-1); border-radius: 999px; background: var(--mantle); box-shadow: none; color: var(--subtext-0); font: inherit; font-size: .78rem; line-height: 1; text-overflow: ellipsis; white-space: nowrap; }
+/* reserve the row with plain status text rather than an interactive pill */
+.reply-suggestion-status { display: inline-flex; box-sizing: border-box; flex: none; height: calc(var(--standard-control-size) / 2); max-width: 100%; align-items: center; color: var(--subtext-0); font-size: .78rem; line-height: 1; white-space: nowrap; }
 .prompt-reply-suggestions button:not(:disabled):hover, .prompt-reply-suggestions button[aria-expanded='true'] { border-color: var(--lavender); background: color-mix(in srgb, var(--lavender) 13%, var(--mantle)); color: var(--text); }
 .prompt-reply-suggestions button:focus-visible { outline: 2px solid var(--lavender); outline-offset: -2px; }
 .prompt-reply-suggestions button:disabled { opacity: .45; }

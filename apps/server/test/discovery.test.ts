@@ -996,6 +996,45 @@ describe('DiscoveryService dashboard', () => {
     }
   });
 
+  // publication of an older snapshot cannot retire a newer response source
+  it.each(['working', 'no response'] as const)('does not invalidate a fresh response when an older %s dashboard finishes', async prior => {
+    let releaseOlder!: () => void;
+    let startOlder!: () => void;
+    const blocked = new Promise<void>(resolve => { releaseOlder = resolve; });
+    const started = new Promise<void>(resolve => { startOlder = resolve; });
+    const github = {
+      invalidateRepositories: () => {},
+      branch: async () => ({}),
+      // hold only the first publication after its message observation
+      repositoryAt: vi.fn(async (): Promise<undefined> => undefined).mockImplementationOnce(async () => { startOlder(); await blocked; return undefined; })
+    };
+    const latestMessage = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue(undefined);
+    const checkout = await mkdtemp(join(tmpdir(), 'rac-dashboard-reply-'));
+    execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
+    const pane = { paneId: '%1', sessionId: '$0', pid: 123, path: checkout, title: prior === 'working' ? '⠋ Working' : 'Ready', reportedSession: 'old' };
+    const service = new DiscoveryService(socketFinder(), paneLister([pane]) as never, processInspector(), github);
+    const suggestions = { observe: vi.fn(async () => 'current-source'), invalidate: vi.fn(), refresh: vi.fn() };
+    service.useReplySuggestions(suggestions as never);
+    const older = service.dashboard(true);
+    try {
+      await started;
+      pane.title = 'Ready';
+      pane.reportedSession = 'current';
+      latestMessage.mockResolvedValue('The local test is complete.');
+      expect((await service.dashboard(true)).agents[0]).toMatchObject({ attention: 'finished', messageReplySuggestionKey: 'current-source' });
+      suggestions.invalidate.mockClear();
+
+      releaseOlder();
+      expect((await older).agents[0]).not.toHaveProperty('messageReplySuggestionKey');
+      expect(suggestions.invalidate).not.toHaveBeenCalled();
+    } finally {
+      releaseOlder();
+      await Promise.allSettled([older]);
+      latestMessage.mockRestore();
+      await rm(checkout, { recursive: true, force: true });
+    }
+  });
+
   // native dialogs discard old prose reads even when the title remains idle
   it('does not revive an older message question after a native question disappears', async () => {
     let finishRead!: (message: string) => void;

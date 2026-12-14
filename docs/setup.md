@@ -84,7 +84,14 @@ failed file validation or saving leaves browser preferences unapplied.
 Set **Flyout markers** on **Interface**, **Dynamic worktrees** on **Projects**,
 **Default file action** on **Files**, and **Usage pace** and **Reply suggestions**
 on **Agents**. These are application settings and take effect after restart; old
-browser overrides no longer apply. To set the default adapter, star a configured
+browser overrides no longer apply. When reply suggestions are enabled, an idle
+Agent with a latest assistant response can show suggestions, including for
+statements. The row stays hidden without a usable source. It shows plain
+**Generating suggestions...** text during generation and **No suggestions** only
+when an attempted generation times out. Empty or failed results hide the row.
+A stalled browser request stops loading after 35 seconds without automatically
+retrying.
+To set the default adapter, star a configured
 agent on **Agents**, or choose **Use automatic** to use the first available adapter.
 
 Settings lists start as compact item summaries. Use **Edit** to open an item's

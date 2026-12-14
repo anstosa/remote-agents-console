@@ -1420,6 +1420,37 @@ describe('a structured Agent over HTTP', () => {
     await app.close();
   });
 
+  // only the current idle structured conversation head can expose response state
+  it('detects a structured response only for the latest idle assistant message', async () => {
+    const fake = fakeAgent();
+    const { app, headers, dashboardAgent, structuredAgents } = await consoleWith(fake);
+    try {
+      const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+      fake.emit({ type: 'conversation', id: 'current' });
+      fake.emit({ type: 'history', conversationId: 'current', items: [{ id: 'answer', kind: 'message', role: 'assistant', text: 'The test passed.' }] });
+      expect(await dashboardAgent(id)).not.toHaveProperty('hasMessageQuestion');
+      expect(structuredAgents.hasMessageResponse(id, 'current')).toBe(true);
+
+      fake.emit({ type: 'turn', turn: { type: 'started' } });
+      expect(await dashboardAgent(id)).toHaveProperty('attention', 'working');
+      expect(structuredAgents.hasMessageResponse(id, 'current')).toBe(false);
+      fake.emit({ type: 'transcript', item: { id: 'follow-up', kind: 'message', role: 'user', text: 'Run the other test.' } });
+      fake.emit({ type: 'turn', turn: { type: 'aborted' } });
+      const idle = await dashboardAgent(id);
+      expect(idle).toHaveProperty('attention', 'finished');
+      expect(structuredAgents.hasMessageResponse(id, 'current')).toBe(false);
+
+      fake.emit({ type: 'transcript', item: { id: 'next-answer', kind: 'message', role: 'assistant', text: 'The other test passed.' } });
+      await dashboardAgent(id);
+      expect(structuredAgents.hasMessageResponse(id, 'current')).toBe(true);
+      fake.emit({ type: 'conversation', id: 'replacement' });
+      await dashboardAgent(id);
+      expect(structuredAgents.hasMessageResponse(id, 'replacement')).toBe(false);
+    } finally {
+      await app.close();
+    }
+  });
+
   // screensaver content stays bound to matching native conversation history
   it('rejects an earlier structured answer during a conversation switch and shows only the current reply or live tail', async () => {
     const fake = fakeAgent();

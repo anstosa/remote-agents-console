@@ -167,6 +167,7 @@ export async function gitPublication(workspace: string, branch: string, command:
 type GitMeta = { workspace: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; publication?: GitPublication };
 // retain one pending or completed root lookup until expiry
 type RootLookup = { expiresAt: number; value: Promise<string> };
+type MessageState = { hasQuestion: boolean; hasResponse: boolean };
 // discovery reads branch summaries and forgets origins when checkouts change
 type BranchLookup = Pick<GithubService, 'repositoryAt' | 'branch' | 'invalidateRepositories'> & Partial<Pick<GithubService, 'knownRepositoryParent'>>;
 // resolve one pane path to its repository root
@@ -218,7 +219,7 @@ export class DiscoveryService {
   // server-side so the dashboard and answer path can re-derive it; never published
   private paneQuestionPayloads = new Map<string, string>();
   // coalesce transcript reads without delaying live pane status scans
-  private readonly messageQuestions = new Map<string, { identity: string; hasQuestion: boolean; pending: boolean; nextReadAt: number }>();
+  private readonly messageStates = new Map<string, MessageState & { identity: string; pending: boolean; nextReadAt: number }>();
   // each tmux session's `@rac_place` mark, keyed like `Agent.sessionId`
   // (`${fingerprint}:${session}`); rediscovered every scan, then extended by the dashboard's claims
   private sessionMarks = new Map<string, string>();
@@ -277,6 +278,8 @@ export class DiscoveryService {
   private structuredAgents: () => Promise<readonly Agent[]> = async () => [];
   // a structured Agent's final message, which its Transport holds
   private structuredAnswer: (agentId: string) => Promise<string | undefined> = async () => undefined;
+  // distinguish a current structured response from any historical assistant message
+  private structuredHasResponse: (agentId: string, conversationId: string | undefined) => boolean = () => false;
   // inference remains demand-only and separate from question attention
   private replySuggestions?: ReplySuggestionService;
   private static readonly refreshCacheMs = 2_000;
@@ -287,9 +290,11 @@ export class DiscoveryService {
   // opt into writer-bound identity discovery without changing reported session semantics
   enableScreensaverPreviews(): void { this.screensaverPreviews = true; }
   // list the structured Agents on the dashboard beside the panes' Agents, fresh on every change
-  useStructuredAgents(source: { agents(): Promise<readonly Agent[]>; onChange(listener: () => void): void; turns: { latestAnswer(agentId: string): Promise<string | undefined> } }): void {
+  useStructuredAgents(source: { agents(): Promise<readonly Agent[]>; onChange(listener: () => void): void; turns: { latestAnswer(agentId: string): Promise<string | undefined> }; hasMessageResponse(agentId: string, conversationId: string | undefined): boolean }): void {
     this.structuredAgents = () => source.agents();
     this.structuredAnswer = agentId => source.turns.latestAnswer(agentId);
+    // read the current conversation head independently of question presentation
+    this.structuredHasResponse = (agentId, conversationId) => source.hasMessageResponse(agentId, conversationId);
     source.onChange(() => { this.dashboardSnapshot = undefined; this.replySuggestions?.refresh(); });
   }
   // attach only the source-key projection and invalidation boundary
@@ -572,7 +577,7 @@ export class DiscoveryService {
     this.paneConversationProcessProofs = paneConversationProcessProofs;
     this.publishReplyTargets(replyCandidates);
     // discard removed panes so late transcript reads cannot restore their state
-    for (const id of this.messageQuestions.keys()) {
+    for (const id of this.messageStates.keys()) {
       // detach absent panes from both cached and in-flight reads
       if (!panePids.has(id)) this.invalidateMessageQuestion(id);
     }
@@ -1018,41 +1023,44 @@ export class DiscoveryService {
     return capture === undefined ? undefined : questions.reported(payload, capture);
   }
 
-  // accepted prompts and native dialogs supersede cached and in-flight prose questions
+  // accepted prompts and native dialogs supersede cached and in-flight responses
   invalidateMessageQuestion(agentId: string): void {
-    const state = this.messageQuestions.get(agentId);
+    const state = this.messageStates.get(agentId);
     // dashboard builds may still hold this mutable observation
-    if (state !== undefined) state.hasQuestion = false;
-    this.messageQuestions.delete(agentId);
+    if (state !== undefined) { state.hasQuestion = false; state.hasResponse = false; }
+    this.messageStates.delete(agentId);
     this.replySuggestions?.invalidate(agentId);
     this.dashboardSnapshot = undefined;
   }
 
-  // read unanswered prose independently of browser connections and native answer dialogs
-  private agentMessageQuestion(agent: Agent): { hasQuestion: boolean } {
+  // read idle responses independently of browser connections and native answer dialogs
+  private agentMessageState(agent: Agent): MessageState {
     const read = adapterFor(agent.kind)?.conversations?.latestMessage;
     const pid = this.panePids.get(agent.id);
-    // new work, native dialogs and vanished panes invalidate older question reads
+    // new work, native dialogs and vanished panes invalidate older message reads
     if (agent.attention !== 'finished' || read === undefined || pid === undefined) {
       this.invalidateMessageQuestion(agent.id);
-      return { hasQuestion: false };
+      return { hasQuestion: false, hasResponse: false };
     }
     // claude has an exact session id; codex's directory fallback must be unshared
     const cwd = agent.kind === 'claude' ? this.paneDirectory(agent.id) : this.paneWorkingDirectory(agent.id);
     const pane = { pid, ...(cwd === undefined ? {} : { cwd }), ...(agent.conversationId === undefined ? {} : { conversationId: agent.conversationId }) };
-    const identity = JSON.stringify([agent.kind, pane]);
-    const previous = this.messageQuestions.get(agent.id);
+    const identity = JSON.stringify([agent.kind, agent.recoveryProcessKey ?? this.agentPids.get(agent.id), pane]);
+    const previous = this.messageStates.get(agent.id);
     // prevent an older dashboard build from publishing a replaced conversation
-    if (previous !== undefined && previous.identity !== identity) previous.hasQuestion = false;
-    const state = previous?.identity === identity ? previous : { identity, hasQuestion: false, pending: false, nextReadAt: 0 };
-    this.messageQuestions.set(agent.id, state);
+    if (previous !== undefined && previous.identity !== identity) this.invalidateMessageQuestion(agent.id);
+    const state = previous?.identity === identity ? previous : { identity, hasQuestion: false, hasResponse: false, pending: false, nextReadAt: 0 };
+    this.messageStates.set(agent.id, state);
     // bound identity scans across faster pane polls without caching a stale rollout path
     if (!state.pending && Date.now() >= state.nextReadAt) {
       state.pending = true;
       void read(pane).catch(() => undefined).then(message => {
         // ignore replies from removed panes, older conversations or resumed work
-        if (this.messageQuestions.get(agent.id) === state) {
+        if (this.messageStates.get(agent.id) === state) {
           state.hasQuestion = messageAsksQuestion(message);
+          state.hasResponse = Boolean(message?.trim());
+          // retire the source only from the current transcript observation
+          if (!state.hasResponse) this.replySuggestions?.invalidate(agent.id);
         }
       }).finally(() => {
         state.pending = false;
@@ -1150,7 +1158,7 @@ export class DiscoveryService {
     // the stable tab order follows configured checkout order and discovery defaults
     const orderOf = new Map(worktrees.map((worktree, index) => [worktree.id, index] as const));
     // retain mutable observations until all panes and places finish enrichment
-    const messageQuestionStates = new Map<string, { hasQuestion: boolean; sourceKey?: string }>();
+    const messageStates = new Map<string, MessageState>();
     const agents = await timed(steps, 'discovery.agentDetails', () => Promise.all(discovered.map(async (discoveredAgent) => {
       const place = this.placeOf(discoveredAgent, places);
       const agent = place === undefined ? discoveredAgent : { ...discoveredAgent, placeId: place.id, home: place.home };
@@ -1166,22 +1174,19 @@ export class DiscoveryService {
       ]);
       // native questions replace prose state without starting another transcript read
       if (question !== undefined) this.invalidateMessageQuestion(agent.id);
-      let messageQuestionState: { hasQuestion: boolean };
+      let messageState: MessageState;
       // native questions suppress prose reply suggestions
-      if (question !== undefined) messageQuestionState = { hasQuestion: false };
+      if (question !== undefined) messageState = { hasQuestion: false, hasResponse: false };
       // a structured Agent's final message is read directly from its Transport
       else if (agent.transport === 'structured') {
         const answer = agent.attention === 'finished'
           ? await timed(steps, 'discovery.agent.structuredAnswer', () => this.structuredAnswer(agent.id))
           : undefined;
-        const hasQuestion = messageAsksQuestion(answer);
-        messageQuestionState = { hasQuestion };
+        messageState = { hasQuestion: messageAsksQuestion(answer), hasResponse: false };
       // tmux transcripts retain their existing guarded cache
-      } else messageQuestionState = this.agentMessageQuestion(agent);
-      // resumed work and ordinary answers retire background results immediately
-      if (!messageQuestionState.hasQuestion) this.replySuggestions?.invalidate(agent.id);
+      } else messageState = this.agentMessageState(agent);
       // retain tmux observations by reference until concurrent transcript reads settle
-      messageQuestionStates.set(agent.id, messageQuestionState);
+      messageStates.set(agent.id, messageState);
       const branch = meta.branch ?? agent.branch;
       const pullRequest = await timed(steps, 'discovery.agent.pullRequest', () => this.pullRequestOf(meta, branch));
       const gitPrStatus = await timed(steps, 'discovery.agent.prComparison', () => this.gitPrComparisonForBase(meta, branch, pullRequest, defaultBranch));
@@ -1226,11 +1231,19 @@ export class DiscoveryService {
     this.listedPlaces = new Map(listed.map(place => [place.id, place]));
     // materialize flags only at publication so concurrent replies can invalidate earlier panes
     const presentedAgents = await Promise.all(agents.map(async agent => {
-      const state = messageQuestionStates.get(agent.id);
-      // only a final question can expose a key and source observation never starts inference
-      if (agent.attention !== 'finished' || agent.question !== undefined || state?.hasQuestion !== true) return agent;
-      const sourceKey = state.sourceKey ?? await this.replySuggestions?.observe(agent.id);
-      return { ...agent, hasMessageQuestion: true as const, ...(sourceKey === undefined ? {} : { messageReplySuggestionKey: sourceKey }) };
+      // this captured dashboard row can hide suggestions but cannot retire a newer source
+      if (agent.attention !== 'finished' || agent.question !== undefined) return agent;
+      const state = messageStates.get(agent.id);
+      // recheck the response after source lookup rather than freezing its eligibility
+      const hasResponse = () => agent.transport === 'structured'
+        ? agent.structured?.lifecycle === 'live' && this.structuredHasResponse(agent.id, agent.conversationId)
+        : state?.hasResponse === true;
+      const sourceKey = hasResponse() ? await this.replySuggestions?.observe(agent.id) : undefined;
+      // preserve the question badge independently of the suggestion source
+      const withQuestion = state?.hasQuestion === true ? { ...agent, hasMessageQuestion: true as const } : agent;
+      // a user message or an invalidated read cannot publish a response or key
+      if (!hasResponse()) return withQuestion;
+      return { ...withQuestion, ...(sourceKey === undefined ? {} : { messageReplySuggestionKey: sourceKey }) };
     }));
     return { generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: presentedAgents, projects, places: listed.map(place => this.placeView(place, shellCounts)) };
   }
