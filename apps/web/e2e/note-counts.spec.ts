@@ -205,3 +205,61 @@ test('splits note totals into shared, locked and other corner circles', async ({
   await expect(group).toHaveCount(0);
   expect(runtimeErrors).toEqual([]);
 });
+
+// keep every notes list grouped by lock state then workspace scope
+test('orders notes by lock and scope while preserving order within each group', async ({ page }) => {
+  const fixture: NoteCountsFixture = {
+    notesRevision: 0,
+    notes: [
+      { id: 'locked-shared-z', title: 'Locked shared Z', text: 'Keep', locked: true, allWorkspaces: true },
+      { id: 'locked-local-z', title: 'Locked local Z', text: 'Keep', locked: true },
+      { id: 'unlocked-shared-z', title: 'Unlocked shared Z', text: 'Keep', allWorkspaces: true },
+      { id: 'unlocked-local-z', title: 'Unlocked local Z', text: 'Keep' },
+      { id: 'locked-shared-a', title: 'Locked shared A', text: 'Keep', locked: true, allWorkspaces: true },
+      { id: 'locked-local-a', title: 'Locked local A', text: 'Keep', locked: true, allWorkspaces: false },
+      { id: 'unlocked-shared-a', title: 'Unlocked shared A', text: 'Keep', locked: false, allWorkspaces: true },
+      { id: 'unlocked-local-a', title: 'Unlocked local A', text: 'Keep', locked: false, allWorkspaces: false }
+    ]
+  };
+  const expected = [
+    'Unlocked local Z', 'Unlocked local A',
+    'Unlocked shared Z', 'Unlocked shared A',
+    'Locked local Z', 'Locked local A',
+    'Locked shared Z', 'Locked shared A'
+  ];
+  await mockNoteCounts(page, fixture);
+  await page.goto('/');
+  const toggle = page.getByRole('button', { name: 'Notes (8)' });
+  await toggle.click();
+  const menu = page.getByLabel('Worktree notes');
+  await expect(menu.locator('.note-menu-name')).toHaveText(expected);
+  await menu.getByRole('button', { name: 'Locked shared Z', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Note' });
+  const picker = dialog.getByRole('button', { name: /^Switch note/u });
+  await picker.click();
+  const choices = page.getByRole('group', { name: 'Notes here' });
+  await expect(choices.locator('.note-picker-choice span')).toHaveText(expected);
+  await page.keyboard.press('Escape');
+
+  await dialog.getByRole('button', { name: 'Unlock note', exact: true }).click();
+  const afterUnlock = [
+    'Unlocked local Z', 'Unlocked local A',
+    'Locked shared Z', 'Unlocked shared Z', 'Unlocked shared A',
+    'Locked local Z', 'Locked local A', 'Locked shared A'
+  ];
+  await expect(dialog.getByRole('button', { name: 'Lock note', exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await picker.click();
+  await expect(choices.locator('.note-picker-choice span')).toHaveText(afterUnlock);
+  await page.keyboard.press('Escape');
+  await toggle.click();
+  await expect(menu.locator('.note-menu-name')).toHaveText(afterUnlock);
+
+  fixture.notes[0]!.allWorkspaces = false;
+  fixture.notesRevision += 1;
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await emitDashboard(page, dashboardSnapshot(fixture));
+  const afterScopeChange = ['Locked shared Z', ...expected.filter(label => { // exclude the note moved into the first group
+    return label !== 'Locked shared Z';
+  })];
+  await expect(menu.locator('.note-menu-name')).toHaveText(afterScopeChange);
+});

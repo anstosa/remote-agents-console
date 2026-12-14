@@ -895,6 +895,7 @@ button.conversation-choice:not(:disabled):hover { background: color-mix(in srgb,
 .note-picker-count { flex: none; padding: .05rem .35rem; border-radius: 999px; background: color-mix(in srgb, var(--yellow) 18%, transparent); font: 700 .6rem var(--font-mono); }
 .note-picker .note-picker-chevron { flex: none; width: 1rem; height: 1rem; }
 .note-picker:hover:not(:disabled) { color: var(--text); }
+.note-picker-row { display: grid; min-width: 0; }
 .note-picker-menu { display: grid; gap: .1rem; min-width: 14rem; }
 .note-picker-menu button { display: flex; align-items: center; gap: .45rem; padding: .55rem .7rem; text-align: left; }
 .note-picker-menu button[aria-current='true'] { color: var(--yellow); }
