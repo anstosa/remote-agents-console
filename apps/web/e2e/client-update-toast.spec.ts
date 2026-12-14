@@ -54,8 +54,11 @@ async function expectFlyoutAboveToasts(page: Page, toastRegion: Locator, reload:
 
 // keep settings search results usable above overlapping notices
 async function expectSettingsSearchAboveToasts(page: Page, toastRegion: Locator, width: number) {
+  const originalTop = await toastRegion.evaluate(element => element.getBoundingClientRect().top);
   await page.getByRole('button', { name: 'Global settings', exact: true }).click();
   const settings = page.getByRole('dialog', { name: 'Settings', exact: true });
+  await expect(settings).toBeVisible();
+  await expect.poll(() => toastRegion.evaluate(element => element.getBoundingClientRect().top)).toBe(originalTop);
   await settings.getByRole('searchbox', { name: 'Search settings', exact: true }).fill('Interface');
   const results = page.getByRole('listbox', { name: 'Settings search results', exact: true });
   const result = results.getByRole('option').first();
@@ -78,6 +81,7 @@ async function expectSettingsSearchAboveToasts(page: Page, toastRegion: Locator,
   await expect(settings.getByRole('heading', { name: 'Interface', exact: true })).toBeVisible();
   await positioning.evaluate(element => element.remove());
   await settings.getByRole('button', { name: 'Close settings' }).click();
+  await expect.poll(() => toastRegion.evaluate(element => element.getBoundingClientRect().top)).toBe(originalTop);
 }
 
 // keep one latched reload notice across layouts and dismissal attempts

@@ -202,6 +202,21 @@ for (const width of [390, 1440]) {
   });
 }
 
+// never keep recovery guidance hidden after a minimized pending notice fails
+test('expands a minimized restart notice when the host reports failure', async ({ page }) => {
+  const { state, refresh } = await setup(page);
+  const pending = page.getByRole('status', { name: 'Restart pending', exact: true });
+  await pending.getByRole('button', { name: 'Minimize restart notice', exact: true }).click();
+  await expect(pending.getByRole('button', { name: 'Show restart notice', exact: true })).toHaveAttribute('aria-expanded', 'false');
+  await expect(pending.locator('strong')).toBeHidden();
+  state.status.operation = { id: 'failed-after-minimize', state: 'failed', error: 'validation-failed' };
+  await refresh();
+  const failure = page.getByRole('alert', { name: 'Restart failed', exact: true });
+  await expect(failure.locator('strong')).toBeVisible();
+  await expect(failure.getByRole('button', { name: 'Retry restart', exact: true })).toBeEnabled();
+  await expect(failure.getByRole('button', { name: /restart notice/u })).toHaveCount(0);
+});
+
 // keep the restart symbol optically centered at every responsive width
 for (const width of [390, 1440]) test(`centers the pending restart symbol at ${width}px`, async ({ page }) => {
   await page.setViewportSize({ width, height: 900 });

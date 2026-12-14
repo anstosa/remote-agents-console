@@ -678,6 +678,7 @@ function RestartResultToast({ operation, onDismiss }: { operation: SettingsOpera
 
 // render one persistent restart notice in the global toast stack
 export function SettingsRestartNotice({ deferred = false, onDefer }: { deferred?: boolean; onDefer?: () => void } = {}) {
+  const [minimized, setMinimized] = useState(false);
   const runtime = useOptionalSettingsRuntime();
   const status = runtime?.status;
   // terminal connector history must not own a later ordinary settings restart
@@ -697,11 +698,15 @@ export function SettingsRestartNotice({ deferred = false, onDefer }: { deferred?
     : recoveryFailed ? 'RAC could not restore the last working configuration. Use manual recovery before trying another restart.'
     : failed ? 'Your saved settings are still pending. Review them before retrying.'
     : `Restart ${targets || 'RAC'} to put your saved settings into effect.`;
+  // keep errors and active operations expanded rather than hiding recovery guidance
+  const canMinimize = !running && !failed && !cloudflareSetup && !showUnconfirmed && runtime.restartError === undefined && runtime.statusError === undefined;
+  const compact = canMinimize && minimized;
+  const icon = failed ? '!' : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8M20 4v4h-4" /></svg>;
   // active server progress belongs inside the single fullscreen loader
   const pendingVisible = !deferred && !runtime.restartPending && !activeServerRestart(operation) && (showUnconfirmed || hasPendingRestartNotice(status));
-  return <>{pendingVisible && <section className={`toast settings-restart-notice${failed ? ' failed' : ''}${running ? ' progress-border progress-yellow' : ''}`} role={failed || showUnconfirmed ? 'alert' : 'status'} aria-label={cloudflareSetup || failed || showUnconfirmed ? heading : 'Restart pending'} aria-live={failed ? 'assertive' : 'polite'} aria-busy={running || undefined}>
+  return <>{pendingVisible && <section className={`toast settings-restart-notice${compact ? ' minimized' : ''}${failed ? ' failed' : ''}${running ? ' progress-border progress-yellow' : ''}`} role={failed || showUnconfirmed ? 'alert' : 'status'} aria-label={cloudflareSetup || failed || showUnconfirmed ? heading : 'Restart pending'} aria-live={failed ? 'assertive' : 'polite'} aria-busy={running || undefined}>
     {running && <span className="update-progress-ring" aria-hidden="true" />}
-    <span className="settings-restart-icon" aria-hidden="true">{failed ? '!' : <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66L20 8M20 4v4h-4" /></svg>}</span>
+    {canMinimize ? <button type="button" className="settings-restart-icon settings-restart-disclosure" aria-label={compact ? 'Show restart notice' : 'Minimize restart notice'} title={compact ? 'Restart to apply settings' : 'Minimize restart notice'} aria-expanded={!compact} onClick={() => { /* retain a reminder while freeing covered settings controls */ setMinimized(current => !current); }}>{icon}</button> : <span className="settings-restart-icon" aria-hidden="true">{icon}</span>}
     <div className="settings-restart-copy"><strong>{heading}</strong>{!showUnconfirmed && <span>{detail}</span>}{status.reconnectOrigin && <a href={status.reconnectOrigin}>Open the new RAC address</a>}{status.reloginRequired && <span>You may need to sign in again.</span>}{recoveryFailed && status.recoveryCommand && <ManualRestartRecovery command={status.recoveryCommand} />}{!showUnconfirmed && !runtime.canMutate && !cloudflareSetup && !recoveryFailed && <span>Take control from this browser to restart.</span>}{!showUnconfirmed && !status.restartAvailable && !cloudflareSetup && <span>Ask the server administrator to restart RAC.</span>}{(runtime.restartError ?? runtime.statusError) && <small>{runtime.restartError ?? runtime.statusError}</small>}</div>
     {showUnconfirmed ? <a href="#settings">Review settings</a> : cloudflareSetup ? <a href="#settings">Review setup</a> : !recoveryFailed && <div className="maintenance-notice-actions"><button type="button" data-fullscreen-focus-return="restart" disabled={running || !status.restartAvailable || !runtime.canMutate} title={!runtime.canMutate ? 'Take control to restart' : undefined} onClick={() => { /* start only the fixed restart */ void runtime.restart(); }}>{failed ? 'Retry restart' : 'Restart'}</button>{onDefer !== undefined && <button type="button" onClick={onDefer} disabled={running || !status.restartAvailable || !runtime.canMutate}>Restart when idle</button>}</div>}
   </section>}{runtime.restartResult !== undefined && <RestartResultToast operation={runtime.restartResult} onDismiss={runtime.dismissRestartResult} />}</>;

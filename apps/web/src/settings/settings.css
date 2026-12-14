@@ -434,6 +434,12 @@ button.settings-installation-file-link:disabled { background: transparent; color
 .settings-restart-notice > button,
 .settings-restart-notice .maintenance-notice-actions > button { flex: none; min-height: 2rem; justify-content: center; border-color: color-mix(in srgb, var(--yellow) 70%, var(--surface-1)); padding: .3rem .58rem; background: transparent; color: var(--yellow); box-shadow: none; font: 800 .65rem var(--font-mono); }
 .settings-restart-notice.failed .maintenance-notice-actions > button { border-color: var(--red); color: var(--red); }
+/* minimize ordinary restart guidance without discarding the pending operation */
+.settings-restart-notice > button.settings-restart-disclosure { grid-column: auto; width: 2rem; height: 2rem; min-height: 2rem; border: 0; padding: 0; background: transparent; color: var(--yellow); box-shadow: none; }
+.settings-restart-notice > button.settings-restart-disclosure:hover { background: var(--surface-0); }
+/* leave a reversible badge at the same stack inset rather than moving notices */
+.settings-restart-notice.minimized { align-self: flex-start; width: auto; grid-template-columns: auto; gap: 0; padding: .25rem; }
+.settings-restart-notice.minimized > :not(.settings-restart-disclosure) { display: none; }
 /* distinguish durable restart outcomes without shifting or replacing pending changes */
 .settings-restart-notice.settings-restart-result { grid-template-columns: auto minmax(0, 1fr) auto; }
 .settings-restart-result.success { border-color: var(--green); background: color-mix(in srgb, var(--mantle) 92%, var(--green)); }
