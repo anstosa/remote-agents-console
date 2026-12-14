@@ -30,8 +30,8 @@ export type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: 
  * streams), a notice from the Agent's extension, a tool call, and the end of a Turn with its cost and tool calls.
  */
 export type TranscriptItem =
-  // a prompt the console sent of its own carries its `label`
-  | { id: string; kind: 'message'; role: 'user' | 'assistant'; text: string; steer?: true; queued?: true; label?: PromptLabel }
+  // managed user prompts carry their queue identity separately from the native item id
+  | { id: string; kind: 'message'; role: 'user' | 'assistant'; text: string; steer?: true; queued?: true; label?: PromptLabel; promptId?: string }
   | { id: string; kind: 'thinking'; text: string; live?: true }
   // a compaction's notice carries the summary it left as its `detail`
   | { id: string; kind: 'notice'; text: string; tone: 'info' | 'warning' | 'error'; detail?: string }

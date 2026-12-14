@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
+import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { promptScope, QueuedPromptService } from '../src/prompts/queue.js';
 import type { PromptAttachment } from '../src/prompts/service.js';
 import type { Agent } from '../src/domain/models.js';
@@ -23,7 +24,7 @@ const mutate = { host, origin: `https://${host}`, cookie: '__Host-rac=x', 'x-csr
 const dashboardUpdates = { setLoader: () => {}, refresh: async () => {}, close: () => {} } as never;
 const worktree = testWorktree({ id: 'wt-main', projectId: 'proj', label: 'Proj · main', path: '/repo', identity: '/repo', main: true });
 
-type Fixture = { notes: WorktreeNoteService; queued: QueuedPromptService; noteId: string; text: string };
+type Fixture = { notes: WorktreeNoteService; history: PromptHistoryService; queued: QueuedPromptService; noteId: string; text: string };
 
 // create one note and its isolated durable prompt queue
 async function fixture(attachments: PromptAttachment[] = []): Promise<Fixture> {
@@ -32,7 +33,7 @@ async function fixture(attachments: PromptAttachment[] = []): Promise<Fixture> {
   const notes = new WorktreeNoteService(join(root, 'notes.json'));
   const text = 'Draft the weekly report';
   const note = await notes.createWithText('proj', 'Weekly report', text, undefined, attachments);
-  return { notes, queued: new QueuedPromptService(join(root, 'queue.json')), noteId: note!.id, text };
+  return { notes, history: new PromptHistoryService(join(root, 'history.json')), queued: new QueuedPromptService(join(root, 'queue.json')), noteId: note!.id, text };
 }
 
 // expose one target agent and its worktree to prompt and note resolution
@@ -55,6 +56,7 @@ async function sendApp(options: Fixture & { autoDeleteSentNotes: boolean; prompt
     control,
     dashboardUpdates,
     notes: options.notes,
+    promptHistory: options.history,
     queuedPrompts: options.queued,
     discovery: discoveryFor(agent),
     ...(options.prompts === undefined ? {} : { prompts: options.prompts }),
@@ -70,6 +72,11 @@ const send = (noteId: string, prompt: string, attachments: PromptAttachment[] = 
   payload: { prompt, attachments, noteId },
 });
 
+// simulate receipt outcomes without invoking a terminal
+const acceptedPrompt = { submitWithReceipt: async () => ({ accepted: true }) };
+// a refusal produces no delivery receipt
+const refusedPrompt = { submitWithReceipt: async () => ({ accepted: false }) };
+
 describe('POST /api/agents/:id/prompt note cleanup', () => {
   // prove immediate delivery consumes the note and exposes a working undo token
   it('deletes an unlocked matching note after direct delivery and restores it through undo', async () => {
@@ -80,6 +87,10 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
       const response = await server.inject(send(stores.noteId, stores.text));
       expect(response.statusCode).toBe(200);
       expect(response.json()).toEqual({ deletedNote: { id: stores.noteId, undoToken: expect.any(String) } });
+      const promptId = response.headers['x-rac-prompt-id'];
+      expect(promptId).toEqual(expect.any(String));
+      const history = await server.inject({ method: 'GET', url: '/api/agents/agent-1/prompt-history', headers: mutate });
+      expect(history.json().prompts).toMatchObject([{ text: stores.text, promptId }]);
       expect(tmux.pasted.some(prompt => prompt.includes(stores.text))).toBe(true);
       await expect(stores.notes.resolve('proj', stores.noteId)).resolves.toBeUndefined();
 
@@ -111,12 +122,13 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   // keep the legacy response and note when cleanup is disabled
   it('returns 204 and keeps the note when the setting is off', async () => {
     const stores = await fixture();
-    const submit = vi.fn(async () => true);
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: false, prompts: { submit } });
+    // capture the exact prompt passed to the receipt boundary
+    const submitWithReceipt = vi.fn(async () => ({ accepted: true }));
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: false, prompts: { submitWithReceipt } });
     try {
       const response = await server.inject(send(stores.noteId, stores.text));
       expect(response.statusCode).toBe(204);
-      expect(submit).toHaveBeenCalledExactlyOnceWith('agent-1', stores.text, []);
+      expect(submitWithReceipt).toHaveBeenCalledExactlyOnceWith('agent-1', stores.text, []);
       await expect(stores.notes.resolve('proj', stores.noteId)).resolves.toMatchObject({ note: { id: stores.noteId } });
     } finally {
       await server.close();
@@ -126,7 +138,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   // ordinary prompts never infer a note from matching content alone
   it('returns 204 and keeps matching notes when the request has no note id', async () => {
     const stores = await fixture();
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => true } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: acceptedPrompt });
     try {
       const response = await server.inject({ method: 'POST', url: '/api/agents/agent-1/prompt', headers: mutate, payload: { prompt: stores.text, attachments: [] } });
       expect(response.statusCode).toBe(204);
@@ -140,7 +152,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   it('returns 204 and keeps a matching private note from another workspace', async () => {
     const stores = await fixture();
     const privateNote = await stores.notes.createWithText('other', 'Private report', stores.text);
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => true } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: acceptedPrompt });
     try {
       const response = await server.inject(send(privateNote!.id, stores.text));
       expect(response.statusCode).toBe(204);
@@ -155,7 +167,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   it('returns 204 and keeps a locked matching note', async () => {
     const stores = await fixture();
     await stores.notes.setLocked('proj', stores.noteId, true);
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => true } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: acceptedPrompt });
     try {
       const response = await server.inject(send(stores.noteId, stores.text));
       expect(response.statusCode).toBe(204);
@@ -168,7 +180,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   // stale text must not consume the current draft
   it('returns 204 and keeps the note when the sent text does not match', async () => {
     const stores = await fixture();
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => true } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: acceptedPrompt });
     try {
       const response = await server.inject(send(stores.noteId, 'An edited prompt'));
       expect(response.statusCode).toBe(204);
@@ -183,7 +195,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
     const saved = { name: 'context.txt', data: Buffer.from('saved').toString('base64') };
     const sent = { name: 'context.txt', data: Buffer.from('changed').toString('base64') };
     const stores = await fixture([saved]);
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => true } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: acceptedPrompt });
     try {
       const response = await server.inject(send(stores.noteId, stores.text, [sent]));
       expect(response.statusCode).toBe(204);
@@ -196,7 +208,7 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   // a rejected dispatch must leave the source note untouched
   it('returns 404 and keeps the note when prompt submission is refused', async () => {
     const stores = await fixture();
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit: async () => false } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: refusedPrompt });
     try {
       const response = await server.inject(send(stores.noteId, stores.text));
       expect(response.statusCode).toBe(404);
@@ -209,11 +221,12 @@ describe('POST /api/agents/:id/prompt note cleanup', () => {
   // an edit landing during submission wins over automatic cleanup
   it('returns 204 and keeps a note changed while prompt submission is in flight', async () => {
     const stores = await fixture();
-    const submit = vi.fn(async () => {
+    // commit the edit before returning the prompt receipt
+    const submitWithReceipt = vi.fn(async () => {
       await stores.notes.update('proj', stores.noteId, 'Newer draft');
-      return true;
+      return { accepted: true };
     });
-    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submit } });
+    const server = await sendApp({ ...stores, autoDeleteSentNotes: true, prompts: { submitWithReceipt } });
     try {
       const response = await server.inject(send(stores.noteId, stores.text));
       expect(response.statusCode).toBe(204);

@@ -44,17 +44,21 @@ const expectQueueWithoutFixedBorder = async (button: Locator) => {
 // preserve composer focus while proving the submit palette across its pending lifecycle
 test('focusing and submitting the prompt keeps keyboard input in the composer', async ({ page }, testInfo) => {
   let finishPromptRequest: (() => void) | undefined;
+  let accepted = false;
   const promptRequestFinished = new Promise<void>(resolve => { finishPromptRequest = resolve; });
   await page.route('**/api/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') return route.fulfill({ json: { generation: 1, agents: [{ id: 'agent-1', sessionId: 'socket:$1', home: '/worktrees/cora', title: 'Ready' }], projects: [] } });
+    // expose the accepted prompt before releasing the submission indicator
+    if (url.pathname === '/api/agents/agent-1/queued-prompts') return route.fulfill({ json: { prompts: accepted ? [{ id: 'queued-1', text: 'Queue this prompt', createdAt: '2026-12-14T20:00:00Z' }] : [] } });
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
     if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'terminal-ticket' } });
     if (url.pathname === '/api/agents/agent-1/saved-prompts' && request.method() === 'GET') return route.fulfill({ json: { prompts: [] } });
     if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST') {
       await promptRequestFinished;
+      accepted = true;
       return route.fulfill({ json: { ok: true } });
     }
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });

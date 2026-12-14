@@ -10,6 +10,7 @@ import { PiUpdateDialog, type PiUpdateTarget } from './pi-update-dialog.js';
 import { Terminal as XTerm } from '@xterm/xterm';
 import '@xterm/xterm/css/xterm.css';
 import { pollWhileVisible } from './client-scheduling.js';
+import { PromptSubmissionTracker } from './prompt-submission.js';
 import { OperationFeedbackContext, type OperationFeedback } from './operation-feedback.js';
 import { closeOnMiddleClick, preserveMiddleClickPress } from './middle-click.js';
 import { currentOutputLinkUrl, outputUrlMatchesHost } from './output-links.js';
@@ -366,7 +367,7 @@ type ChoiceQuestion = { text: string; detail?: string; permission?: true; choice
 // who sent a prompt when not the operator: another Agent (`from`), or the console on the Agent's behalf (`label`)
 type PromptSender = { from?: string; label?: 'report' | 'event' | 'run' };
 type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: Array<{ name: string; size: number }> } & PromptSender;
-type PromptHistoryEntry = { id: string; text: string; createdAt: string; answer?: string; answeredAt?: string } & PromptSender;
+type PromptHistoryEntry = { id: string; promptId?: string; text: string; createdAt: string; answer?: string; answeredAt?: string } & PromptSender;
 const promptLabelNames: Record<string, string> = { report: 'Report', event: 'Event', run: 'Scheduled run' };
 // the chips naming a prompt's sender: the Agent it came from (only the Conductor sends prompts), linked, or what the console sent it as
 function PromptSenderChips({ sender }: { sender: PromptSender }) {
@@ -748,6 +749,8 @@ const clearWorktreeNoteView = (worktreeId: string) => {
   try { localStorage.removeItem(worktreeNoteViewKey(worktreeId)); }
   catch { /* browser storage is optional */ }
 };
+// retain delivery confirmation across agent switches and composer remounts
+const promptSubmissions = new PromptSubmissionTracker();
 const pendingOperations = new Set<string>();
 // serialize lifecycle and prompt mutations within one workspace
 const pendingWorkspaceScopes = new Map<string, string>();
@@ -3540,7 +3543,7 @@ function SuggestedReplyPill({ label, text, disabled, editDisabled = false, disab
 
 // render the agent panel's composer: prompt history above attach on the left, the prompt, and
 // queued prompts above send on the right; a detected question swaps in the answer layout
-function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
+function Prompt({ id, transcript = false, commandRevision, onLocalOperatorCommand, ready = true, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { transcript?: boolean; onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
   // the notes this composer saves into, and the notes fly-out to refresh: the Place's (a Worktree's
   // Place id is its Worktree id), keyed as the Workspace's notes are
   const notesPlaceId = placeId ?? worktreeId;
@@ -3584,6 +3587,10 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const attachmentDragDepth = useRef(0);
   const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
   const queuedPromptReadSequence = useRef(0);
+  // acknowledge only queue counts and history rows committed to this composer
+  useLayoutEffect(() => { promptSubmissions.observe(id, 'queue', queuedPrompts); }, [id, queuedPrompts]);
+  // terminal agents lack semantic transcript rows and use their committed rac history
+  useLayoutEffect(() => { promptSubmissions.observe(id, 'history', history); }, [id, history]);
   const [queuedPromptsOpen, setQueuedPromptsOpen] = useState(false);
   const [queuedPromptAction, setQueuedPromptAction] = useState<{ id: string; kind: 'cancel' | 'edit' | 'move' | 'save' }>();
   const [queuedPromptEdit, setQueuedPromptEdit] = useState<{ id: string; text: string }>();
@@ -3677,6 +3684,12 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
     setQueuedPrompts(prompts);
     if (prompts.length === 0) setQueuedPromptsOpen(false);
   }, [id, ready]);
+  // retry terminal history confirmation after transient post-submit read failures
+  useEffect(() => {
+    // structured agents confirm their actual transcript rows instead
+    if (!ready || !pending || transcript) return;
+    return pollWhileVisible(() => onHistoryChanged().catch(() => {}), 2_000, false, 15_000);
+  }, [ready, pending, transcript, onHistoryChanged]);
   // start queue polling when the agent becomes available
   useEffect(() => {
     // invalidate reads from the previous agent or readiness state
@@ -3984,6 +3997,10 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
     if (!beginPendingOperation(pendingKey, agentItemKey({ id, placeId, worktreeId }))) return;
     // a browser shutdown transfers the workspace lock to the exact lifecycle action
     let ownsSubmission = true;
+    const delivery = promptSubmissions.begin(id, submittedValue, submittedAttachments.length > 0, transcript, () => { /* release only after committed evidence or an explicit confirmation error */ setPendingOperation(pendingKey, false); }, () => {
+      // do not restore accepted bytes or imply that resubmitting is safe
+      onOperationFeedback({ tone: 'error', message: 'Prompt accepted; confirmation unavailable', detail: 'The prompt may already be running. Check agent history before retrying.', worktreeId });
+    });
     // recover only a draft that was actually removed
     const restoreSubmission = () => {
       // a failed direct send has not modified the draft
@@ -4014,6 +4031,7 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
         }
         // release this prompt reservation before the synchronous shutdown reservation
         if (localCommand === '/quit' || localCommand === '/exit') {
+          delivery.cancel();
           setPendingOperation(pendingKey, false);
           ownsSubmission = false;
         }
@@ -4033,14 +4051,22 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
         restoreSubmission();
         setAttachmentError(onLocalOperatorCommand !== undefined && /^[!/]/u.test(submittedValue.trimStart()) ? await launchError(response) : submittedAttachments.length > 0 ? 'Unable to queue the prompt with these attachments.' : 'Unable to queue the prompt.');
       } else {
-        // release the composer after acceptance
+        // non-prompt actions have their own completed server-side effects
+        if (response.headers.get('x-rac-prompt-handled') !== 'true') {
+          ownsSubmission = false;
+          delivery.accept(response.headers.get('x-rac-prompt-id') ?? undefined);
+        }
+        // refresh failures never restore a prompt already accepted by the server
         void Promise.all([onHistoryChanged(), refreshQueuedPrompts()]).catch(() => {});
       }
     } catch {
       restoreSubmission();
       setAttachmentError(suggestion === undefined ? 'Unable to read the selected attachments.' : 'Unable to queue the prompt.');
     }
-    finally { if (ownsSubmission) setPendingOperation(pendingKey, false); }
+    finally {
+      // confirmation owns the reservation only after ordinary acceptance
+      if (ownsSubmission) { delivery.cancel(); setPendingOperation(pendingKey, false); }
+    }
   };
   const moveQueuedPrompt = async (queued: QueuedPrompt, direction: 'earlier' | 'later') => {
     if (queuedPromptAction !== undefined) return;
@@ -4411,11 +4437,6 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const questionModeToggle = question === undefined || turnBlocked || question.permission === true ? null : <button type="button" className="question-mode-toggle" aria-label={`Switch to ${answerMode ? 'normal prompt' : 'answer'} mode`} onClick={() => { /* toggle detected question mode */ setNormalPromptQuestionId(answerMode ? question.id : undefined); }}>{answerMode ? 'Normal prompt' : 'Answer mode'}</button>;
   const questionNotesId = `question-notes-${id}`;
   const questionNotes = questionNotesOpen ? <div className="question-notes" id={questionNotesId}><textarea aria-label="Reply" maxLength={32_000} placeholder="Answer in your own words…" value={value} onFocus={() => { /* leave terminal input */ exitTerminalInput.get(id)?.(); }} onChange={event => { /* update note draft */ setValue(event.target.value); }} /><div className="question-notes-actions"><button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !value.trim()} aria-label="Send reply" onClick={() => { /* answer the active question directly */ void answer(value); }}><ProgressRing busy={pending} />{pending ? 'Sending' : 'Send reply'}</button></div></div> : null;
-  // native app-server questions accept only one complete explicit answer set
-  // preserve the exact native approval detail alongside the one-shot decision controls
-  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label={question.permission ? "Permission request" : "Agent question"}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? "Permission request" : "Agent question"}</strong>{question.permission && question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div></div><NativeQuestionForm key={question.id} fields={question.nativeFields} pending={pending} onAnswer={answers => answer({ answers })} />{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
-  // render numbered answers
-  if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onFocusCapture={event => { /* acknowledge entry to the question controls */ if (!event.currentTarget.contains(event.relatedTarget)) onPromptFocus(); }} onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={pending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={pending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={pending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   const queueLabel = pending ? 'Queueing' : 'Queue';
   const queuePanel = queuedPromptsOpen && <FlyoutPortal onDismiss={() => setQueuedPromptsOpen(false)}><section className="queued-prompts-panel more-menu flyout-menu" ref={queuedPromptFlyoutRef} style={queuedPromptFlyoutStyle} aria-label="Queued prompts"><header><strong>Queued prompts</strong></header>{pendingSteers.length > 0 && <div className="pending-steers" aria-label="Pending steers"><small>Steers pending: held by the agent, not in the queue</small><ul>{pendingSteers.map((steer, index) => <li key={index}>{steer}</li>)}</ul></div>}{queuedPromptError && <p className="queued-prompt-error" role="alert">{queuedPromptError}</p>}<div className="queued-prompts-list">{queuedPrompts.map((queued, index) => { const label = queued.text || queued.attachments?.map(attachment => attachment.name).join(', ') || 'Attachments only'; const editing = queuedPromptEdit?.id === queued.id; const busy = queuedPromptAction !== undefined; return <div className={`queued-prompt-item${editing ? ' editing' : ''}`} key={queued.id}><span className="queued-prompt-order"><strong className="queued-prompt-position" aria-label={`Queue position ${index + 1}`}>{index + 1}</strong><span className="queued-prompt-order-buttons"><button type="button" disabled={busy || index === 0} aria-label={`Move queued prompt earlier: ${label}`} title="Move earlier" onClick={() => void moveQueuedPrompt(queued, 'earlier')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg></button><button type="button" disabled={busy || index === queuedPrompts.length - 1} aria-label={`Move queued prompt later: ${label}`} title="Move later" onClick={() => void moveQueuedPrompt(queued, 'later')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></button></span></span>{editing ? <textarea aria-label={`Edit queued prompt: ${label}`} value={queuedPromptEdit.text} maxLength={32_000} autoFocus onChange={event => setQueuedPromptEdit({ id: queued.id, text: event.target.value })} /> : <span className="prompt-with-sender"><PromptSenderChips sender={queued} /><button className="queued-prompt-copy" type="button" disabled={busy} title={label} onClick={() => setQueuedPromptEdit({ id: queued.id, text: queued.text })}><span>{queued.text || 'Attachments only'}</span>{queued.attachments?.length ? <small>{queued.attachments.map(attachment => attachment.name).join(', ')}</small> : null}</button></span>}<span className="queued-prompt-actions">{editing ? <><button type="button" disabled={busy || !queuedPromptEdit.text.trim() && queued.attachments === undefined} aria-label={`Save queued prompt changes: ${label}`} title="Save changes" onClick={() => void saveQueuedPromptEdit(queued)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button type="button" disabled={busy} aria-label={`Stop editing queued prompt: ${label}`} title="Stop editing" onClick={() => setQueuedPromptEdit(undefined)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></> : <button type="button" className={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' ? 'progress-icon-button progress-border progress-blue' : 'progress-icon-button'} aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' || undefined} disabled={busy} aria-label={`Save queued prompt as note: ${label}`} title="Save as note" onClick={() => void saveQueuedPromptAsNote(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save'} /><svg className="notes-icon" viewBox="0 0 24 24" aria-hidden="true">{workspacePanelGlyphs.notes}</svg></button>}<button className={`queued-prompt-cancel progress-icon-button${progressBorder(queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel', 'red')}`} type="button" aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel' || undefined} disabled={busy} aria-label={`Cancel queued prompt: ${label}`} title="Cancel queued prompt" onClick={() => void cancelQueuedPrompt(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel'} /><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.trash} /></svg></button></span></div>; })}</div></section></FlyoutPortal>;
   // the queued prompts stay one tap away: counted, and disabled while the queue is empty
@@ -4425,6 +4446,14 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const proseReplies = replySuggestions?.filter(suggestion => /* prefer the live command over a duplicate model reply */ !goalResumeAvailable || suggestion.text !== goalResumeCommand);
   // keep status text only for an admitted attempt or its proven timeout
   const replySuggestionStatus = showReplySuggestions && (replySuggestionResult === undefined || replySuggestionResult.timedOut === true) ? <span className="reply-suggestion-status" role="status">{replySuggestionResult === undefined ? 'Generating suggestions...' : 'No suggestions'}</span> : null;
+  // preserve submission progress and its queue badge when an approval replaces the composer
+  const submittingPrompt = pending && promptSubmissions.active(id);
+  const questionSubmissionControls = (submittingPrompt || queuedPrompts.length > 0) && <div className="question-tools" ref={queuedPromptAnchorRef} role="group" aria-label="Prompt submission controls">{queuedToggle}{submittingPrompt && sendButton}{queuePanel}</div>;
+  // native app-server questions accept only one complete explicit answer set
+  // preserve the exact native approval detail alongside the one-shot decision controls
+  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label={question.permission ? "Permission request" : "Agent question"}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? "Permission request" : "Agent question"}</strong>{question.permission && question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div></div>{questionSubmissionControls}<NativeQuestionForm key={question.id} fields={question.nativeFields} pending={pending} onAnswer={answers => answer({ answers })} />{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
+  // render numbered answers
+  if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onFocusCapture={event => { /* acknowledge entry to the question controls */ if (!event.currentTarget.contains(event.relatedTarget)) onPromptFocus(); }} onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={pending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={pending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={pending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{questionSubmissionControls}{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}</section>;
   const suggestedReplies = goalResumeAvailable || proseReplies?.length || replySuggestionStatus !== null ? <div className="prompt-reply-suggestions" role="group" aria-label="Suggested replies">
     {goalResumeAvailable && <SuggestedReplyPill key={`${id}:goal-resume`} label={goalResumeCommand} text={goalResumeCommand} onFocusHandoff={handoffSuggestionFocus} disabled={!ready || pending || !canDraftGoalResume || !panelVisible} {...(!canDraftGoalResume ? { disabledReason: 'Clear the draft and attachments to insert /goal resume' } : {})} onEdit={() => { /* keep the command standalone */ selectSuggestedReply(goalResumeCommand, true); }} onSend={() => { /* queue the standalone command */ void submit(goalResumeCommand); }} />}
     {replySuggestionStatus}
@@ -9827,7 +9856,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   } : undefined;
   const commandRevision = JSON.stringify([agent.recoveryProcessKey, agent.conversationId, agent.structured?.nativeActionCatalogRevision, agent.structured?.model, agent.structured?.pendingModel, agent.structured?.serviceTier, agent.structured?.pendingServiceTier, agent.structured?.collaborationMode, agent.structured?.pendingCollaborationMode, agent.structured?.nativeCapabilities]);
   const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
-  const prompt = <Prompt id={agent.id} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  const prompt = <Prompt id={agent.id} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
@@ -9984,7 +10013,7 @@ type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string;
 // last lines with their count). Its full output and a script's source are read when it is opened.
 type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string; format?: 'native-add-content' | 'native-delete-content'; truncated?: true }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
 type TranscriptItem =
-  | { id: string; kind: 'message'; role: 'user' | 'assistant'; text: string; steer?: true; queued?: true; label?: PromptSender['label'] }
+  | { id: string; kind: 'message'; role: 'user' | 'assistant'; text: string; promptId?: string; steer?: true; queued?: true; label?: PromptSender['label'] }
   | { id: string; kind: 'thinking'; text: string; live?: true }
   | { id: string; kind: 'notice'; text: string; tone: 'info' | 'warning' | 'error'; detail?: string }
   | { id: string; kind: 'settled'; outcome: 'done' | 'cancelled' | 'failed'; cost?: number; toolCalls?: number }
@@ -10084,14 +10113,25 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
   const anchor = useRef<{ limit: number; fromBottom: number } | undefined>(undefined);
   // the terminal's font size, so a transcript reads at the size a terminal Agent's output does
   const fontSize = useTerminalFontSize();
+  const confirmingPrompt = usePendingOperation(`prompt:${agentId}`);
+  // retry pending presentation reads even when the final dashboard revision does not move
   useEffect(() => {
     let cancelled = false;
-    void request(`/api/agents/${encodeURIComponent(agentId)}/transcript?limit=${limit}`).then(response => response.ok ? response.json() : undefined).then((payload: Omit<TranscriptPage, 'agentId' | 'limit'> | undefined) => {
-      if (cancelled || !Array.isArray(payload?.items)) return;
-      setTranscript({ agentId, limit, revision: state?.revision, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
-    }).catch(() => { /* keep the last transcript; the next revision reads it again */ });
-    return () => { cancelled = true; };
-  }, [agentId, state?.revision, limit]);
+    // retain committed rows while a transient read is retried
+    const refresh = async () => {
+      try {
+        const response = await request(`/api/agents/${encodeURIComponent(agentId)}/transcript?limit=${limit}`);
+        const payload: Omit<TranscriptPage, 'agentId' | 'limit'> | undefined = response.ok ? await response.json() : undefined;
+        // stale or failed reads cannot replace the current transcript
+        if (cancelled || !Array.isArray(payload?.items)) return;
+        setTranscript({ agentId, limit, revision: state?.revision, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
+      } catch { /* keep the last transcript until revision refresh or confirmation retry */ }
+    };
+    const stop = confirmingPrompt ? pollWhileVisible(refresh, 2_000, true, 15_000) : undefined;
+    // idle transcripts need only their ordinary revision-driven read
+    if (!confirmingPrompt) void refresh();
+    return () => { cancelled = true; stop?.(); };
+  }, [agentId, state?.revision, limit, confirmingPrompt]);
   // follow new output and activity changes without moving readers in history
   useLayoutEffect(() => {
     const list = log.current;
@@ -10111,6 +10151,11 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
     return () => observer.disconnect();
   }, []);
   const current = transcript?.agentId === agentId ? transcript : undefined;
+  // correlate the receipt only after its real user row is present in the transcript
+  useLayoutEffect(() => {
+    const prompts = current?.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true) ?? [];
+    promptSubmissions.observe(agentId, 'transcript', prompts);
+  }, [agentId, current]);
   const selectionActions = useSelectionActions();
   // share the completed transcript response with the existing Notes action
   useEffect(() => {

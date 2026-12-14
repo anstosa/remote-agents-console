@@ -29,14 +29,18 @@ describe('PromptHistoryService', () => {
     const file = join(directory, 'history.json');
     try {
       const service = new PromptHistoryService(file);
-      const entry = await service.record('worktree:cora', 'Explain the change');
+      const promptId = 'queued-identity';
+      const entry = await service.record('worktree:cora', 'Explain the change', {}, undefined, promptId);
+      expect(entry?.id).not.toBe(promptId);
 
       await expect(service.recordAnswer('worktree:cora', entry!.id, 'The change is complete.')).resolves.toMatchObject({
         id: entry!.id,
+        promptId,
         answer: 'The change is complete.'
       });
       await expect(new PromptHistoryService(file).list('worktree:cora')).resolves.toMatchObject([{
         id: entry!.id,
+        promptId,
         text: 'Explain the change',
         answer: 'The change is complete.'
       }]);
@@ -62,6 +66,7 @@ describe('PromptHistoryService', () => {
     try {
       const service = new PromptHistoryService(file);
       await expect(service.record('worktree:cora', '')).resolves.toBeUndefined();
+      await expect(service.record('worktree:cora', 'Valid text', {}, undefined, 'invalid/receipt')).resolves.toBeUndefined();
       await expect(service.recordAnswer('worktree:cora', 'missing-entry', 'Answer')).resolves.toBeUndefined();
       await writeFile(file, JSON.stringify({ 'worktree:cora': [{ id: 'bad', text: 'Prompt', createdAt: 'not-a-date' }] }));
       await expect(service.list('worktree:cora')).rejects.toThrow('invalid prompt history file');

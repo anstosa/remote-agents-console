@@ -422,7 +422,13 @@ describe('a structured Agent over HTTP', () => {
 
     const prompted = await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt: 'Say hello', attachments: [] } });
     expect(prompted.statusCode).toBe(204);
+    const promptId = prompted.headers['x-rac-prompt-id'];
+    expect(promptId).toEqual(expect.any(String));
+    expect(prompted.headers['x-rac-prompt-handled']).toBeUndefined();
     expect(fake.delivered).toEqual(['Say hello']);
+    // transport acceptance alone does not fabricate a transcript item
+    expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().items).toEqual([]);
+    expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/prompt-history`, headers })).json().prompts).toMatchObject([{ text: 'Say hello', promptId }]);
 
     const before = (await dashboardAgent(id)).structured.revision;
     fake.emit({ type: 'turn', turn: { type: 'started' } });
@@ -433,6 +439,8 @@ describe('a structured Agent over HTTP', () => {
     expect(await dashboardAgent(id)).toMatchObject({ attention: 'working' });
 
     fake.emit({ type: 'transcript', item: { id: 't1', kind: 'tool', name: 'read', summary: 'README.md', state: 'done' } });
+    // a repeated user item must retain the original receipt
+    fake.emit({ type: 'transcript', item: { id: 'm1', kind: 'message', role: 'user', text: 'Say hello' } });
     fake.emit({ type: 'transcript', item: { id: 'm2', kind: 'message', role: 'assistant', text: 'Hello!' } });
     fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Hello!' } });
     expect(await dashboardAgent(id)).toMatchObject({ attention: 'finished' });
@@ -441,11 +449,76 @@ describe('a structured Agent over HTTP', () => {
     const transcript = await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers });
     expect(transcript.statusCode).toBe(200);
     expect(transcript.json().items).toEqual([
-      { id: 'm1', kind: 'message', role: 'user', text: 'Say hello' },
+      { id: 'm1', kind: 'message', role: 'user', text: 'Say hello', promptId },
       { id: 't1', kind: 'tool', name: 'read', summary: 'README.md', state: 'done' },
       { id: 'm2', kind: 'message', role: 'assistant', text: 'Hello!' }
     ]);
     await app.close();
+  });
+
+  // retain only the exact displayed prompt identity through a native history refresh
+  it('preserves a submission receipt on the same native user row across history replacement', async () => {
+    const fake = fakeAgent();
+    const { app, headers, dashboardAgent } = await consoleWith(fake);
+    const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    // submit the same text twice to keep proof independent of content
+    const submit = async () => await app.inject({ method: 'POST', url: `/api/agents/${id}/prompt`, headers, payload: { prompt: 'Repeated prompt' } });
+    // read only what the transcript exposes to the browser
+    const read = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().items;
+    const first = { id: 'user-1', kind: 'message', role: 'user', text: 'Repeated prompt' } as const;
+    const snapshotOnly = { ...first, id: 'history-only' };
+    const second = { ...first, id: 'user-2' };
+    try {
+      fake.emit({ type: 'conversation', id: 'conversation' });
+      const firstResponse = await submit();
+      expect(firstResponse.statusCode).toBe(204);
+      const firstId = firstResponse.headers['x-rac-prompt-id'];
+      expect(firstId).toEqual(expect.any(String));
+      fake.emit({ type: 'turn', turn: { type: 'started' } });
+      fake.emit({ type: 'transcript', item: first });
+      expect(await read()).toEqual([{ ...first, promptId: firstId }]);
+      fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Done' } });
+      await dashboardAgent(id);
+
+      const secondResponse = await submit();
+      expect(secondResponse.statusCode).toBe(204);
+      const secondId = secondResponse.headers['x-rac-prompt-id'];
+      expect(secondId).toEqual(expect.any(String));
+      expect(secondId).not.toBe(firstId);
+      expect(fake.delivered).toEqual([first.text, second.text]);
+      fake.emit({ type: 'history', conversationId: 'conversation', items: [first, snapshotOnly] });
+      expect(await read()).toEqual([{ ...first, promptId: firstId }, snapshotOnly]);
+      // uncorrelated history rows must not consume the next live prompt receipt
+      fake.emit({ type: 'transcript', item: second });
+      expect(await read()).toEqual([{ ...first, promptId: firstId }, snapshotOnly, { ...second, promptId: secondId }]);
+      // another conversation cannot inherit a receipt even if it reuses a native id
+      fake.emit({ type: 'conversation', id: 'replacement' });
+      fake.emit({ type: 'history', conversationId: 'replacement', items: [first] });
+      expect(await read()).toEqual([first]);
+    } finally { await app.close(); }
+  });
+
+  // pending presentation belongs to the exact conversation that accepted its dispatch
+  it('retires a pending receipt when the conversation changes before its user echo', async () => {
+    const fake = fakeAgent();
+    const { app, headers, structuredAgents } = await consoleWith(fake);
+    const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    // inspect the user rows actually offered to the browser
+    const read = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().items;
+    const unrelated = { id: 'new-conversation-user', kind: 'message', role: 'user', text: 'Repeated prompt' } as const;
+    const fresh = { ...unrelated, id: 'fresh-user' };
+    try {
+      fake.emit({ type: 'conversation', id: 'previous-conversation' });
+      expect(await structuredAgents.deliver(id, 'Repeated prompt', { queued: true, label: 'run', activityId: 'stale-prompt-00000001' })).toBe('started');
+      fake.emit({ type: 'conversation', id: 'replacement-conversation' });
+      fake.emit({ type: 'transcript', item: unrelated });
+      expect(await read()).toEqual([unrelated]);
+      fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Done' } });
+      // a genuinely fresh dispatch in the new conversation must still correlate normally
+      expect(await structuredAgents.deliver(id, 'Repeated prompt', { queued: true, label: 'event', activityId: 'fresh-prompt-00000001' })).toBe('started');
+      fake.emit({ type: 'transcript', item: fresh });
+      expect(await read()).toEqual([unrelated, { ...fresh, queued: true, label: 'event', promptId: 'fresh-prompt-00000001' }]);
+    } finally { await app.close(); }
   });
 
   it('keeps a structured Claude\'s permission choice and model when it resumes, and shows how its folder was launched', async () => {
@@ -674,7 +747,10 @@ describe('a structured Agent over HTTP', () => {
       expect((await send('/approve')).statusCode).toBe(409);
       expect((await send('/vim')).statusCode).toBe(409);
       expect((await send('/usage reset')).statusCode).toBe(400);
-      expect((await send('/usage')).statusCode).toBe(204);
+      const usage = await send('/usage');
+      expect(usage.statusCode).toBe(204);
+      expect(usage.headers['x-rac-prompt-handled']).toBe('true');
+      expect(usage.headers['x-rac-prompt-id']).toBeUndefined();
       const transcript = await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers });
       expect(transcript.json().items).toContainEqual(expect.objectContaining({ kind: 'notice', text: 'Primary usage: 12%' }));
       expect((await send('!echo hello')).statusCode).toBe(409);
@@ -689,7 +765,9 @@ describe('a structured Agent over HTTP', () => {
       expect(fake.operations).toContain('new');
       // an idle clear completes through the queue without becoming model text
       expect((await send('/clear extra')).statusCode).toBe(400);
-      expect((await send('/clear')).statusCode).toBe(204);
+      const clear = await send('/clear');
+      expect(clear.statusCode).toBe(204);
+      expect(clear.headers['x-rac-prompt-handled']).toBe('true');
       expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(2);
       // restoring a previous selection is still a new selection epoch
       fake.emit({ type: 'conversation', id: 'original' });
@@ -1608,11 +1686,16 @@ describe('a structured Agent over HTTP', () => {
     fake.emit({ type: 'history', items: [{ id: 'h1', kind: 'message', role: 'user', text: 'Earlier' }, { id: 'h2', kind: 'settled', outcome: 'done', cost: 0.01 }] });
     expect(await items()).toEqual([{ id: 'h1', kind: 'message', role: 'user', text: 'Earlier' }, { id: 'h2', kind: 'settled', outcome: 'done', cost: 0.01 }]);
 
-    expect(await structuredAgents.deliver(id, 'From the queue', { queued: true })).toBe('started');
+    expect(await structuredAgents.deliver(id, 'From the queue', { queued: true, label: 'run' })).toBe('started');
     fake.emit({ type: 'turn', turn: { type: 'started' } });
-    fake.emit({ type: 'transcript', item: { id: 'm2', kind: 'message', role: 'user', text: 'From the queue' } });
-    fake.emit({ type: 'transcript', item: { id: 'm3', kind: 'message', role: 'user', text: 'A steer', steer: true } });
-    expect((await items()).slice(2)).toEqual([{ id: 'm2', kind: 'message', role: 'user', text: 'From the queue', queued: true }, { id: 'm3', kind: 'message', role: 'user', text: 'A steer', steer: true }]);
+    const queued = { id: 'm2', kind: 'message', role: 'user', text: 'From the queue' } as const;
+    const steer = { id: 'm3', kind: 'message', role: 'user', text: 'A steer', steer: true } as const;
+    fake.emit({ type: 'transcript', item: queued });
+    fake.emit({ type: 'transcript', item: steer });
+    expect((await items()).slice(2)).toEqual([{ ...queued, queued: true, label: 'run' }, steer]);
+    // keep server-owned queue and sender presentation on the exact history row
+    fake.emit({ type: 'history', items: [queued, steer] });
+    expect(await items()).toEqual([{ ...queued, queued: true, label: 'run' }, steer]);
 
     // a prompt sent straight from the composer is not marked
     fake.emit({ type: 'turn', turn: { type: 'settled', message: '' } });
@@ -2275,9 +2358,13 @@ describe('a structured Agent\'s queued prompts', () => {
       expect((await send('/clear extra')).statusCode).toBe(400);
       expect((await send('/clear', selection, [{ name: 'context.txt', data: 'eA==' }])).statusCode).toBe(400);
       expect((await send('/clear', { ...selection, actionRevision: 'stale' })).statusCode).toBe(409);
-      expect((await send('  /clear\n', selection)).statusCode).toBe(204);
+      const clear = await send('  /clear\n', selection);
+      expect(clear.statusCode).toBe(204);
+      expect(clear.headers['x-rac-prompt-handled']).toBeUndefined();
+      const clearId = clear.headers['x-rac-prompt-id'];
+      expect(clearId).toEqual(expect.any(String));
       expect((await send('After clear')).statusCode).toBe(204);
-      expect(await queued()).toMatchObject([{ text: 'Before clear' }, { text: '/clear' }, { text: 'After clear' }]);
+      expect(await queued()).toMatchObject([{ text: 'Before clear' }, { id: clearId, text: '/clear' }, { text: 'After clear' }]);
       expect(fake.operations).not.toContain('new');
       expect(fake.delivered).toEqual(['First']);
 
@@ -2314,14 +2401,20 @@ describe('a structured Agent\'s queued prompts', () => {
     const fake = fakeAgent();
     const { app, headers, prompt, queued, history, dashboardAgent, id } = await working(fake);
 
-    expect((await prompt('Second')).statusCode).toBe(204);
+    fake.emit({ type: 'transcript', item: { id: 'first-message', kind: 'message', role: 'user', text: 'First' } });
+    const second = await prompt('Second');
+    expect(second.statusCode).toBe(204);
+    const promptId = second.headers['x-rac-prompt-id'];
+    expect(promptId).toEqual(expect.any(String));
     expect(fake.delivered).toEqual(['First']);
-    expect((await queued()).prompts).toMatchObject([{ text: 'Second' }]);
+    expect((await queued()).prompts).toMatchObject([{ id: promptId, text: 'Second' }]);
     expect(await dashboardAgent(id)).toMatchObject({ queuedPromptCount: 1 });
 
     fake.emit({ type: 'turn', turn: { type: 'settled', message: 'First answered' } });
     await dashboardAgent(id);
     expect(fake.delivered).toEqual(['First', 'Second']);
+    // a late replacement of an earlier item must not consume the pending receipt
+    fake.emit({ type: 'transcript', item: { id: 'first-message', kind: 'message', role: 'user', text: 'First' } });
     expect((await queued()).prompts).toEqual([]);
     expect(await history()).toMatchObject([{ text: 'Second' }, { text: 'First', answer: 'First answered' }]);
     // observed before its Turn starts, Second's Turn has not settled: First's answer is not Second's
@@ -2334,7 +2427,7 @@ describe('a structured Agent\'s queued prompts', () => {
     // the prompt that waited is marked as coming from the queue
     fake.emit({ type: 'transcript', item: { id: 'm9', kind: 'message', role: 'user', text: 'Second' } });
     const items = (await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().items;
-    expect(items).toContainEqual({ id: 'm9', kind: 'message', role: 'user', text: 'Second', queued: true });
+    expect(items).toContainEqual({ id: 'm9', kind: 'message', role: 'user', text: 'Second', queued: true, promptId });
     await app.close();
   });
 

@@ -361,11 +361,16 @@ test('swiping down unfocuses the prompt while a submission is pending', async ({
   let release!: () => void;
   const response = new Promise<void>(resolve => { release = resolve; });
   let submissions = 0;
+  let accepted = false;
+  const receipt = 'voice-prompt-00000001';
+  // publish the accepted ordinary prompt through its actual queue surface
+  await page.route('**/api/agents/agent-1/queued-prompts', route => route.fulfill({ json: { prompts: accepted ? [{ id: receipt, text: 'send first', createdAt: '2026-12-14T20:00:00Z' }] : [] } }));
   // hold the existing submission without sending anything to a real agent
   await page.route('**/api/agents/agent-1/prompt', async route => {
     submissions += 1;
     await response;
-    await route.fulfill({ status: 204 });
+    accepted = true;
+    await route.fulfill({ status: 204, headers: { 'x-rac-prompt-id': receipt } });
   });
   const prompt = page.getByRole('textbox', { name: 'Prompt' });
   try {
@@ -379,6 +384,7 @@ test('swiping down unfocuses the prompt while a submission is pending', async ({
     expect(submissions).toBe(1);
     expect(await voiceState(page)).toEqual({ speech: { starts: 0, aborts: 0 }, audio: [] });
   } finally { release(); }
+  await expect(page.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
   await expect(prompt).not.toBeFocused();
 });

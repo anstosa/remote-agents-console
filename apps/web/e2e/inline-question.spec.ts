@@ -243,6 +243,7 @@ test('renders inline questions from the pane stream and answers through one endp
   const textAnswers: Array<{ questionId: string; text: string }> = [];
   let rejectTextAnswer = true;
   const submittedPrompts: Array<{ prompt: string; attachments: unknown[] }> = [];
+  const promptReceipt = 'ordinary-prompt-00000001';
   await installPaneMock(page);
   await page.route('**/api/**', async route => {
     const request = route.request();
@@ -253,10 +254,12 @@ test('renders inline questions from the pane stream and answers through one endp
     if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'pane-ticket' } });
     if (/^\/api\/agents\/agent-[12]\/saved-prompts$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
     if (/^\/api\/agents\/agent-[12]\/prompt-history$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
+    // ordinary prompts need committed queue evidence before answers become available again
+    if (url.pathname === '/api/agents/agent-1/queued-prompts') return route.fulfill({ json: { prompts: submittedPrompts.map(entry => ({ id: promptReceipt, text: entry.prompt, createdAt: '2026-12-14T20:00:00Z' })) } });
     // capture notes and false-positive prompts
     if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST') {
       submittedPrompts.push(request.postDataJSON() as { prompt: string; attachments: unknown[] });
-      return route.fulfill({ status: 204 });
+      return route.fulfill({ status: 204, headers: { 'x-rac-prompt-id': promptReceipt } });
     }
     if (url.pathname === '/api/agents/agent-1/question' && request.method() === 'POST') {
       const body = request.postDataJSON() as { index: number; questionId: string; text?: string };
@@ -355,6 +358,8 @@ test('renders inline questions from the pane stream and answers through one endp
   await page.getByRole('button', { name: 'Queue', exact: true }).click();
   await expect.poll(() => submittedPrompts.length).toBe(1);
   expect(submittedPrompts[0]).toEqual({ prompt: 'Treat the detected question as ordinary output.', attachments: [] });
+  await expect(page.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Queueing', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: 'Switch to answer mode' }).click();
   await expect(page.getByRole('button', { name: 'Switch to normal prompt mode' })).toBeVisible();
 
