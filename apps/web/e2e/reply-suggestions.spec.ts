@@ -10,9 +10,10 @@ type MockAgent = {
   hasMessageQuestion?: true;
   messageReplySuggestionKey?: string;
 };
-type SuggestionResponse = { sourceKey?: string; suggestions?: unknown; status?: number; wait?: Promise<void>; abort?: true };
+type SuggestionResponse = { timedOut?: unknown; sourceKey?: string; suggestions?: unknown; status?: number; wait?: Promise<void>; abort?: true };
 type ConsoleState = {
   generation: number;
+  replySuggestions?: boolean;
   agents: MockAgent[];
   notes?: Array<{ id: string; text: string }>;
   promptPosts: Array<{ agentId: string; prompt: string; attachments: unknown[] }>;
@@ -38,7 +39,7 @@ async function mockConsole(page: Page, state: ConsoleState) {
     const url = new URL(request.url());
     const path = url.pathname;
     // authenticate the mocked console
-    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
+    if (path === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', replySuggestions: state.replySuggestions !== false } });
     // expose canonical suggestion metadata
     if (path === '/api/dashboard') {
       // shape both supported panel transports
@@ -87,7 +88,7 @@ async function mockConsole(page: Page, state: ConsoleState) {
       if (response?.abort === true) return route.abort('failed');
       // return configured provider failures without suggestions
       if (response?.status !== undefined) return route.fulfill({ status: response.status, json: { error: 'suggestions unavailable' } });
-      return route.fulfill({ json: { sourceKey: response?.sourceKey ?? sourceKey, suggestions: response?.suggestions ?? suggestions } });
+      return route.fulfill({ json: { sourceKey: response?.sourceKey ?? sourceKey, suggestions: response?.suggestions ?? suggestions, ...(response?.timedOut === undefined ? {} : { timedOut: response.timedOut }) } });
     }
     // capture explicit sends and clear commands
     if (/^\/api\/agents\/[^/]+\/prompt$/u.test(path) && request.method() === 'POST') {
@@ -173,6 +174,121 @@ async function editSuggestedPrompt(pill: Locator, page: Page) {
   await preview.getByRole('button', { name: 'Edit', exact: true }).click();
   await expect(preview).toHaveCount(0);
 }
+
+// keep the row stable from response observation through model completion
+test('idle responses hide the row without a source and show loading only during a request', async ({ page }) => {
+  const pending = deferred();
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished' }],
+    promptPosts: [], suggestionResponses: { 'response-source': { wait: pending.wait } }
+  };
+  await mockConsole(page, state);
+  try {
+    await page.goto('/#agent=agent-1');
+    await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeEditable();
+    const group = page.getByRole('group', { name: 'Suggested replies' });
+    await expect(group).toHaveCount(0);
+    expect(state.suggestionPosts ?? []).toEqual([]);
+
+    // an opaque source starts inference and exposes plain loading text
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: 'response-source' };
+    await refreshDashboard(page, state);
+    await expect.poll(() => state.suggestionPosts).toEqual([{ agentId: 'agent-1', body: { sourceKey: 'response-source' } }]);
+    await expect(group.getByRole('status')).toHaveText('Generating suggestions...');
+    await expect(group.getByRole('status')).toHaveCSS('border-radius', '0px');
+    await expect(group.getByRole('status')).toHaveCSS('border-top-width', '0px');
+    await expect(group.getByRole('status')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+    const loadingHeight = await group.evaluate(element => /* measure the stable row */ element.getBoundingClientRect().height);
+    pending.release();
+    await expect(group.getByRole('button', { name: 'Use PostgreSQL', exact: true })).toBeVisible();
+    await expect(group.getByRole('status')).toHaveCount(0);
+    expect(await group.evaluate(element => /* measure the stable row */ element.getBoundingClientRect().height)).toBe(loadingHeight);
+
+    // losing the usable source removes a previously visible row immediately
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: undefined };
+    await refreshDashboard(page, state);
+    await expect(group).toHaveCount(0);
+
+    // a new user message removes the response affordance even while the agent is idle
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: undefined };
+    await refreshDashboard(page, state);
+    await expect(group).toHaveCount(0);
+    expect(state.promptPosts).toEqual([]);
+  } finally {
+    pending.release();
+  }
+});
+
+// a completed empty generation removes the row rather than implying a timeout
+test('empty generation hides the row without showing No suggestions', async ({ page }) => {
+  const pending = deferred();
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'empty-source' }],
+    promptPosts: [], suggestionResponses: { 'empty-source': { wait: pending.wait, suggestions: [] } }
+  };
+  await mockConsole(page, state);
+  try {
+    await page.goto('/#agent=agent-1');
+    const group = page.getByRole('group', { name: 'Suggested replies' });
+    const status = group.getByRole('status');
+    await expect.poll(() => state.suggestionPosts?.length).toBe(1);
+    await expect(status).toHaveText('Generating suggestions...');
+    pending.release();
+    await expect(group).toHaveCount(0);
+    expect(state.promptPosts).toEqual([]);
+  } finally {
+    pending.release();
+  }
+});
+
+// a stalled optional request cannot leave the composer generating indefinitely
+test('stalled suggestions settle without retries and ignore a late response', async ({ page }) => {
+  const pending = deferred();
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'stalled-source' }],
+    promptPosts: [], suggestionResponses: { 'stalled-source': { wait: pending.wait } }
+  };
+  await page.clock.install();
+  await mockConsole(page, state);
+  try {
+    await page.goto('/#agent=agent-1');
+    const group = page.getByRole('group', { name: 'Suggested replies' });
+    const status = group.getByRole('status');
+    await expect.poll(() => state.suggestionPosts?.length).toBe(1);
+    await expect(status).toHaveText('Generating suggestions...');
+    await page.clock.fastForward(35_001);
+    await expect(status).toHaveText('No suggestions');
+    pending.release();
+    await page.clock.fastForward(35_001);
+    await expect(status).toHaveText('No suggestions');
+    await expect(group.getByRole('button')).toHaveCount(0);
+    expect(state.suggestionPosts).toHaveLength(1);
+
+    // the normal send path remains independent of the optional request
+    await page.getByRole('textbox', { name: 'Prompt' }).fill('Continue manually.');
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await expect.poll(() => state.promptPosts).toEqual([{ agentId: 'agent-1', prompt: 'Continue manually.', attachments: [] }]);
+  } finally {
+    pending.release();
+  }
+});
+
+// disabled preferences suppress both the placeholder and inference
+test('disabled suggestions never show a bar for idle responses', async ({ page }) => {
+  const state: ConsoleState = {
+    generation: 1, replySuggestions: false,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'response-source' }],
+    promptPosts: []
+  };
+  await mockConsole(page, state);
+  await page.goto('/#agent=agent-1');
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeEditable();
+  await expect(page.getByRole('group', { name: 'Suggested replies' })).toHaveCount(0);
+  expect(state.suggestionPosts ?? []).toEqual([]);
+});
 
 // a paused OMX goal does not need an assistant question or model generation
 test('paused OMX goals offer a standalone command without requesting AI suggestions', async ({ page }) => {
@@ -440,6 +556,7 @@ test('suggested replies scroll within the composer without widening a phone view
   const group = composer.getByRole('group', { name: 'Suggested replies' });
   const prompt = composer.getByRole('textbox', { name: 'Prompt' });
   await expect(group).toBeVisible();
+  await expect(group.getByRole('button')).toHaveCount(mobileSuggestions.length);
   // measure compact targets inside the scroll row
   const geometry = await group.evaluate(element => {
     const groupBox = element.getBoundingClientRect();
@@ -524,7 +641,7 @@ test('suggested replies scroll within the composer without widening a phone view
 });
 
 // verify canonical lifecycle and native-question precedence
-test('suggestions follow the selected finished prose question and clear for native or new conversations', async ({ page }) => {
+test('suggestions follow finished responses and clear for work, native questions or new conversations', async ({ page }) => {
   const state: ConsoleState = { generation: 1, agents: [
     { id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', hasMessageQuestion: true, messageReplySuggestionKey: 'source-1' },
     { id: 'agent-2', kind: 'codex', panel: 'terminal', attention: 'finished' }
@@ -539,10 +656,10 @@ test('suggestions follow the selected finished prose question and clear for nati
   state.agents[0] = { ...state.agents[0]!, attention: 'working' };
   await refreshDashboard(page, state);
   await expect(group).toHaveCount(0);
-  // a finished statement remains suggestion-free
+  // a finished statement still offers replies
   state.agents[0] = { ...state.agents[0]!, attention: 'finished', hasMessageQuestion: undefined };
   await refreshDashboard(page, state);
-  await expect(group).toHaveCount(0);
+  await expect(group).toBeVisible();
   // the canonical question restores its replies
   state.agents[0] = { ...state.agents[0]!, hasMessageQuestion: true };
   await refreshDashboard(page, state);
@@ -713,7 +830,7 @@ test('desktop expanded sibling waits to request suggestions until the agent pane
 });
 
 // discard delayed and invalid provider responses at the active agent and source boundary
-test('stale, failed, empty, and malformed suggestion responses stay hidden', async ({ page }) => {
+test('stale, failed, empty, and malformed suggestions hide the row', async ({ page }) => {
   const old = deferred();
   const state: ConsoleState = {
     generation: 1,
@@ -728,7 +845,9 @@ test('stale, failed, empty, and malformed suggestion responses stay hidden', asy
       'failed-source': { status: 503 },
       'empty-source': { suggestions: [] },
       'malformed-source': { suggestions: [{ label: 'More than three words', text: 'Reject this malformed reply.' }] },
-      'mismatched-source': { sourceKey: 'other-source', suggestions }
+      'mismatched-source': { sourceKey: 'other-source', suggestions },
+      'malformed-timeout': { timedOut: false, suggestions: [] },
+      'nonempty-timeout': { timedOut: true, suggestions }
     }
   };
   await mockConsole(page, state);
@@ -743,8 +862,8 @@ test('stale, failed, empty, and malformed suggestion responses stay hidden', asy
   old.release();
   await expect(page.getByRole('button', { name: 'Old stale', exact: true })).toHaveCount(0);
 
-  // each invalid result clears the row without affecting prompt submission state
-  for (const sourceKey of ['failed-source', 'empty-source', 'malformed-source', 'mismatched-source']) {
+  // unsuccessful results hide the row without affecting prompt submission state
+  for (const sourceKey of ['failed-source', 'empty-source', 'malformed-source', 'mismatched-source', 'malformed-timeout', 'nonempty-timeout']) {
     state.agents[1] = { ...state.agents[1]!, messageReplySuggestionKey: sourceKey };
     await refreshDashboard(page, state);
     await expect.poll(() => state.suggestionPosts?.at(-1)).toEqual({ agentId: 'agent-2', body: { sourceKey } });
@@ -788,7 +907,7 @@ for (const target of crossAgentPanels) {
   });
 }
 
-const failedSuggestionCases = ['pending', 'http', 'network', 'empty', 'malformed', 'stale', 'unsupported'] as const;
+const failedSuggestionCases = ['pending', 'http', 'network', 'empty', 'malformed', 'stale', 'unsupported', 'timeout'] as const;
 
 // optional generation never takes control of the normal send path
 for (const failure of failedSuggestionCases) {
@@ -796,6 +915,7 @@ for (const failure of failedSuggestionCases) {
   test(`normal Send remains usable while suggestions are ${failure}`, async ({ page }) => {
     const pending = deferred();
     const response: SuggestionResponse = failure === 'pending' ? { wait: pending.wait }
+      : failure === 'timeout' ? { timedOut: true, suggestions: [] }
       : failure === 'http' ? { status: 503 }
       : failure === 'network' ? { abort: true }
       : failure === 'malformed' ? { suggestions: [{ label: 'Invalid four word label', text: 'Ignore this malformed draft.' }] }
@@ -813,7 +933,10 @@ for (const failure of failedSuggestionCases) {
       await expect(prompt).toBeEditable();
       // unsupported sources must not dispatch an inference request
       if (failure !== 'unsupported') await expect.poll(() => state.suggestionPosts).toEqual([{ agentId: 'agent-1', body: { sourceKey: 'source-1' } }]);
-      await expect(page.getByRole('group', { name: 'Suggested replies' })).toHaveCount(0);
+      const group = page.getByRole('group', { name: 'Suggested replies' });
+      // only a pending attempt or a proven timeout keeps the row mounted
+      if (failure === 'pending' || failure === 'timeout') await expect(group.getByRole('status')).toHaveText(failure === 'pending' ? 'Generating suggestions...' : 'No suggestions');
+      else await expect(group).toHaveCount(0);
       await prompt.fill(`Continue manually during ${failure}.`);
       expect(state.promptPosts).toEqual([]);
       await page.getByRole('button', { name: 'Queue', exact: true }).click();

@@ -403,7 +403,7 @@ type ServerInfo = { name: string; url: string; icon?: string; remotes: RemoteSer
 type InstanceAttention = 'idle'|'working'|'question'|'completed'|'unavailable';
 type InstanceStatus = RemoteServer & { attention: InstanceAttention };
 type DavoSettings = { enabled: boolean; available: boolean; name: string; context: string };
-type SessionInfo = { csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; davo?: DavoSettings; server?: ServerInfo };
+type SessionInfo = { csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; replySuggestions?: boolean; davo?: DavoSettings; server?: ServerInfo };
 type CodexLimitWindow = { usedPercent: number; windowDurationMins?: number; resetsAt?: number };
 type ApiKeySpend = { status: 'available'; todayUsd: number; weekUsd: number; asOf: number } | { status: 'unconfigured' | 'unavailable' };
 type CodexAccount = { id: string; label: string; active: boolean; logoutVersion?: string; authMode?: 'apikey'; spend?: ApiKeySpend; email?: string; planType?: string; primary?: CodexLimitWindow; secondary?: CodexLimitWindow; resetCount?: number; error?: string };
@@ -949,15 +949,19 @@ const request = async (url: string, init: RequestInit = {}, observeReachability 
 };
 // keep an isolated recovery error from replacing the recovery screen
 const requestRecovery = (url: string, init?: RequestInit) => request(url, init, false);
+type ReplySuggestionResult = { suggestions: readonly ReplySuggestion[]; timedOut?: true };
+
 // accept only the bounded server reply shape before exposing model output to the composer
-function parseReplySuggestions(raw: string, sourceKey: string): ReplySuggestion[] | undefined {
+function parseReplySuggestions(raw: string, sourceKey: string): ReplySuggestionResult | undefined {
   // reject oversized responses before parsing them
   if (new TextEncoder().encode(raw).byteLength > 8_192) return undefined;
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return undefined; }
   // require the exact response envelope and current opaque key
-  if (value === null || typeof value !== 'object' || Object.keys(value).sort().join(',') !== 'sourceKey,suggestions') return undefined;
+  if (value === null || typeof value !== 'object' || !['sourceKey,suggestions', 'sourceKey,suggestions,timedOut'].includes(Object.keys(value).sort().join(','))) return undefined;
   if (!('sourceKey' in value) || value.sourceKey !== sourceKey || !('suggestions' in value) || !Array.isArray(value.suggestions) || value.suggestions.length > 4) return undefined;
+  // timeout metadata is valid only for an empty result with an explicit true flag
+  if ('timedOut' in value && (value.timedOut !== true || value.suggestions.length !== 0)) return undefined;
   const suggestions: ReplySuggestion[] = [];
   const drafts = new Set<string>();
   // validate the complete set instead of publishing partial model output
@@ -976,12 +980,12 @@ function parseReplySuggestions(raw: string, sourceKey: string): ReplySuggestion[
     drafts.add(key);
     suggestions.push({ label, text });
   }
-  return suggestions;
+  return { suggestions, ...('timedOut' in value ? { timedOut: true as const } : {}) };
 }
 // request suggestions only for the current visible eligible composer
-function useReplySuggestions(agentId: string, sourceKey: string | undefined, eligible: boolean): readonly ReplySuggestion[] | undefined {
+function useReplySuggestions(agentId: string, sourceKey: string | undefined, eligible: boolean): ReplySuggestionResult | undefined {
   const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
-  const [resolved, setResolved] = useState<{ agentId: string; sourceKey: string; suggestions: ReplySuggestion[] }>();
+  const [resolved, setResolved] = useState<{ agentId: string; sourceKey: string; result: ReplySuggestionResult }>();
   useEffect(() => {
     // mirror the page lifecycle without polling hidden panels
     const update = () => setVisible(document.visibilityState === 'visible');
@@ -995,19 +999,24 @@ function useReplySuggestions(agentId: string, sourceKey: string | undefined, eli
     if (!admitted || sourceKey === undefined) return;
     const controller = new AbortController();
     let current = true;
+    let timedOut = false;
+    // bound the whole request beyond the server's inference-only deadline
+    const timer = window.setTimeout(() => { /* distinguish the request deadline from source or panel cancellation */ timedOut = true; controller.abort(); }, 35_000);
     // keep suggestion failures silent and independent of console reachability state
     void request(`/api/agents/${encodeURIComponent(agentId)}/reply-suggestions`, { method: 'POST', cache: 'no-store', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sourceKey }), signal: controller.signal }, false).then(async response => {
-      // hide authorization, capacity, and generation failures
-      if (!response.ok) return undefined;
-      return parseReplySuggestions(await response.text(), sourceKey);
-    }).then(suggestions => {
-      // publish only the request still owned by this hook generation
-      if (current && suggestions !== undefined) setResolved({ agentId, sourceKey, suggestions });
-    }).catch(() => undefined);
-    return () => { current = false; controller.abort(); };
+      // settle unavailable or invalid results without leaving loading text behind
+      if (!response.ok) return { suggestions: [] };
+      return parseReplySuggestions(await response.text(), sourceKey) ?? { suggestions: [] };
+    }).catch((): ReplySuggestionResult => /* settle transport failures without implying a timeout */ ({ suggestions: [] })).then(result => {
+      // preserve an owned deadline even when the request wrapper normalizes aborts into responses
+      if (current) setResolved({ agentId, sourceKey, result: timedOut ? { suggestions: [], timedOut: true } : result });
+    }).finally(() => { /* release the deadline after any terminal result */ window.clearTimeout(timer); });
+    return () => { current = false; window.clearTimeout(timer); controller.abort(); };
   }, [admitted, agentId, sourceKey]);
+  // no admitted request means unavailable rather than still generating
+  if (!admitted) return { suggestions: [] };
   // dependency mismatches hide old results synchronously before effect cleanup
-  return admitted && resolved?.agentId === agentId && resolved.sourceKey === sourceKey ? resolved.suggestions : undefined;
+  return resolved?.agentId === agentId && resolved.sourceKey === sourceKey ? resolved.result : undefined;
 }
 // report only a composer that intersects the rendered viewport
 function useComposerInView(ref: React.RefObject<HTMLElement | null>): boolean {
@@ -3587,7 +3596,10 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const panelExpansion = usePanelExpand('agent');
   const composerVisibilityRef = useRef<HTMLElement | null>(null);
   const composerInView = useComposerInView(composerVisibilityRef);
-  const replyRequestSignature = replySuggestionEligible && replySuggestionKey !== undefined ? replySuggestionKey : undefined;
+  const { replySuggestions: replySuggestionsEnabled } = useServerPreferences();
+  // admit suggestions only for the eligible response and enabled preference
+  const showReplySuggestions = replySuggestionsEnabled && replySuggestionEligible;
+  const replyRequestSignature = showReplySuggestions && replySuggestionKey !== undefined ? replySuggestionKey : undefined;
   const [settledReplyRequest, setSettledReplyRequest] = useState<string>();
   useEffect(() => {
     // let retained panel layout settle before admitting a newly eligible key
@@ -3595,7 +3607,8 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   }, [replyRequestSignature]);
   // both carousel selection and sibling expansion hide mounted composers synchronously
   const panelVisible = promptInputMode && (panelExpansion === undefined || !panelExpansion.anyExpanded || panelExpansion.expanded) && composerInView;
-  const replySuggestions = useReplySuggestions(id, replySuggestionKey, replyRequestSignature !== undefined && settledReplyRequest === replyRequestSignature && panelVisible);
+  const replySuggestionResult = useReplySuggestions(id, replySuggestionKey, replyRequestSignature !== undefined && settledReplyRequest === replyRequestSignature && panelVisible);
+  const replySuggestions = replySuggestionResult?.suggestions;
   const [draftCommandToken, setCommandToken] = useState<CommandToken>();
   const [activeCommand, setActiveCommand] = useState(0);
   const [promptCommandCatalog, setPromptCommandCatalog] = useState<{ id: string; revision?: string; commands: PromptCommand[] }>();
@@ -4448,8 +4461,11 @@ function Prompt({ id, commandRevision, onLocalOperatorCommand, ready = true, sub
   const sendButton = <button className={`queue icon-button progress-icon-button${progressBorder(pending, 'blue')}`} aria-busy={pending || undefined} disabled={!ready || submissionDisabled || pending || (!value && attachments.length === 0)} aria-label={queueLabel} aria-description={submissionDisabled ? 'Restart the agent to send this draft through structured input.' : undefined} title={submissionDisabled ? 'Restart to enable structured prompt submission' : queueLabel} onClick={() => void submit()}><ProgressRing busy={pending} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.send} /></svg></button>;
   // keep every shortcut available before the editable prompt
   const proseReplies = replySuggestions?.filter(suggestion => /* prefer the live command over a duplicate model reply */ !goalResumeAvailable || suggestion.text !== goalResumeCommand);
-  const suggestedReplies = goalResumeAvailable || proseReplies?.length ? <div className="prompt-reply-suggestions" role="group" aria-label="Suggested replies">
+  // keep status text only for an admitted attempt or its proven timeout
+  const replySuggestionStatus = showReplySuggestions && (replySuggestionResult === undefined || replySuggestionResult.timedOut === true) ? <span className="reply-suggestion-status" role="status">{replySuggestionResult === undefined ? 'Generating suggestions...' : 'No suggestions'}</span> : null;
+  const suggestedReplies = goalResumeAvailable || proseReplies?.length || replySuggestionStatus !== null ? <div className="prompt-reply-suggestions" role="group" aria-label="Suggested replies">
     {goalResumeAvailable && <SuggestedReplyPill key={`${id}:goal-resume`} label={goalResumeCommand} text={goalResumeCommand} onFocusHandoff={handoffSuggestionFocus} disabled={!ready || pending || !canDraftGoalResume || !panelVisible} {...(!canDraftGoalResume ? { disabledReason: 'Clear the draft and attachments to insert /goal resume' } : {})} onEdit={() => { /* keep the command standalone */ selectSuggestedReply(goalResumeCommand, true); }} onSend={() => { /* queue the standalone command */ void submit(goalResumeCommand); }} />}
+    {replySuggestionStatus}
     {proseReplies?.map(suggestion => /* bind preview state to the current reply source */ <SuggestedReplyPill key={`${id}:${replySuggestionKey}:${suggestion.text}`} label={suggestion.label} text={suggestion.text} onFocusHandoff={handoffSuggestionFocus} disabled={!ready || pending} editDisabled={appendTextBlock(value, suggestion.text).length > 32_000} onEdit={() => { /* append the editable text */ selectSuggestedReply(suggestion.text); }} onSend={() => { /* queue only the suggested text */ void submit(suggestion.text); }} />)}
   </div> : null;
   return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt agent-composer" aria-label="Prompt composer" onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}>{suggestedReplies}{draggingAttachments && <div className="prompt-drop-overlay" role="status">Drop files to attach</div>}<div className="agent-composer-column" aria-label="Prompt shortcuts">{historyControl}{attachmentButton}</div><div className="prompt-content">{composer}{attachments.length > 0 && <div className="prompt-attachments" aria-label="Selected attachments">{attachments.map((file, index) => <span key={`${file.name}-${index}`} title={file.name}>{file.name}<button type="button" disabled={pending} aria-label={`Remove ${file.name}`} onClick={() => setAttachments(current => current.filter((_, candidate) => candidate !== index))}><PanelIcon path={panelIcons.close} /></button></span>)}</div>}{attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}{queuedPromptError && !queuedPromptsOpen && <p className="queued-prompt-error" role="alert">{queuedPromptError}</p>}<input ref={attachmentInput} className="attachment-input" type="file" multiple onChange={event => { chooseAttachments(event.target.files); event.target.value = ''; }} />{questionModeToggle && <div className="prompt-actions">{questionModeToggle}</div>}</div><div className="agent-composer-column" ref={queuedPromptAnchorRef} role="group" aria-label="Prompt submission controls">{queuedToggle}{sendButton}</div>{queuePanel}</section>;
@@ -9675,8 +9691,8 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const statusControls = modelChip === undefined && collaborationModeChip === undefined && agent.structured?.pendingCollaborationMode === undefined ? undefined : <>{collaborationModeChip}{agent.structured?.pendingCollaborationMode !== undefined && <span className="model-chip">Next mode · {agent.structured.pendingCollaborationMode}</span>}{modelChip}</>;
   // preserve terminal headers while transcript controls move beside context
   const header = (connection: string, menuContent?: (closeMenu: () => void) => ReactNode) => <PanelHeader panelKey="agent" label="agent output" menuContent={menuContent} title={<AgentPanelTitle kind={agent.kind} sandboxed={agent.sandboxed} title={title} switcher={switcher} state={panelState} connection={connection} chip={<>{agent.panel !== 'transcript' && statusControls}{agent.structured?.serviceTier !== undefined && <span className="model-chip">Tier · {agent.structured.serviceTier}</span>}{agent.structured?.pendingServiceTier !== undefined && <span className="model-chip">Next tier · {agent.structured.pendingServiceTier}</span>}{agent.structured?.pendingReasoningSummary !== undefined && <span className="model-chip" title="Staged for the next native turn">Next summary · {agent.structured.pendingReasoningSummary}</span>}{agent.structured?.observedReasoningSummary !== undefined && <span className="model-chip" title="Observed from native settings, not a settled or resumed readback">Observed summary · {agent.structured.observedReasoningSummary}</span>}{agent.structured?.goal !== undefined && <span className="model-chip" title={agent.structured.goal.objective}>Goal · {agent.structured.goal.status}</span>}{watchesButton}{agent.spawnedBy !== undefined && <PromptSenderChips sender={{ from: agent.spawnedBy }} />}</>} />} actions={<>{workspace.conversations.control}</>} close={<>{cancelButton}{power}<button type="button" className="panel-header-action pane-minimize" aria-label="Minimize agent output" title="Minimize agent (it keeps running)" onClick={() => { /* reject minimizing the last visible split */ workspace.minimizePanel('agent', () => setAgentSplitHidden(workspace.viewKey, true)); }}><PanelIcon path="M5 12h14" /></button></>} />;
-  // wait for retained split restoration before admitting the visible prose composer
-  const replySuggestionEligible = !manualInputOnly && workspace.notes.initialNotesSettled && !active && agent.attention === 'finished' && agent.hasMessageQuestion === true && dashboardQuestion === undefined && question === undefined && !startingNewTask;
+  // wait for retained split restoration before admitting any completed prose response
+  const replySuggestionEligible = !manualInputOnly && workspace.notes.initialNotesSettled && !active && agent.attention === 'finished' && agent.messageReplySuggestionKey !== undefined && dashboardQuestion === undefined && question === undefined && !startingNewTask;
   // leave questions inside manual-only terminals instead of exposing managed answer controls
   const managedQuestion = manualInputOnly ? undefined : dashboardQuestion ?? question;
   // copy completed native prose or download the bounded loaded conversation without a model request

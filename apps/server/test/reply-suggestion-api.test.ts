@@ -13,6 +13,7 @@ const directories: string[] = [];
 
 // keep test queues and application shutdown independent of operator state
 afterEach(async () => {
+  vi.useRealTimers();
   // shut down services before removing their temporary storage
   for (const app of opened.splice(0)) await app.close();
   vi.unstubAllEnvs();
@@ -75,6 +76,8 @@ describe('reply suggestion protected demand API', () => {
     const response = await app.inject({ method: 'POST', url: '/api/agents/pi-1/reply-suggestions', headers, payload: { sourceKey: 'disabled-source' } });
 
     expect(response.statusCode).toBe(404);
+    const session = await app.inject({ method: 'GET', url: '/api/auth/session', headers });
+    expect(session.json()).toMatchObject({ replySuggestions: false });
     expect(useReplySuggestions).not.toHaveBeenCalled();
     expect(dashboard).not.toHaveBeenCalled();
     expect(observe).not.toHaveBeenCalled();
@@ -86,6 +89,15 @@ describe('reply suggestion protected demand API', () => {
     await app.close();
     opened.splice(opened.indexOf(app), 1);
     expect(stop).not.toHaveBeenCalled();
+  });
+
+  // publish the configured preference before a response source becomes available
+  it('exposes enabled suggestions in the authenticated preferences without inference', async () => {
+    const { app, headers, generated } = await fixture();
+    const session = await app.inject({ method: 'GET', url: '/api/auth/session', headers });
+    expect(session.statusCode).toBe(200);
+    expect(session.json()).toMatchObject({ replySuggestions: true });
+    expect(generated).not.toHaveBeenCalled();
   });
 
   // auth errors must happen before any provider request
@@ -118,6 +130,33 @@ describe('reply suggestion protected demand API', () => {
     expect(response.json()).toEqual({ sourceKey, suggestions });
     expect((await post({ sourceKey })).json()).toEqual({ sourceKey, suggestions });
     expect(generated).toHaveBeenCalledTimes(1);
+  });
+
+  // the timeout marker appears only on a genuine deadline and survives cached reads
+  it('returns timedOut for an unresolved generation deadline', async () => {
+    const { app, headers, sourceKey, generated, setGenerate, suggestions } = await fixture();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let finish!: (value: typeof suggestions) => void;
+    let began!: () => void;
+    const started = new Promise<void>(resolve => { began = resolve; });
+    // keep this provider pending past the service deadline
+    setGenerate(async () => { began(); return await new Promise(resolve => { finish = resolve; }); });
+    // send the same source key to exercise its terminal cache
+    const post = () => app.inject({ method: 'POST', url: '/api/agents/pi-1/reply-suggestions', headers, payload: { sourceKey } });
+    const pending = post();
+    void pending.then(() => undefined);
+    await started;
+    const expected = { sourceKey, suggestions: [], timedOut: true };
+    try {
+      await vi.advanceTimersByTimeAsync(20_000);
+      const response = await pending;
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual(expected);
+      expect((await post()).json()).toEqual(expected);
+      expect(generated).toHaveBeenCalledTimes(1);
+    } finally {
+      finish(suggestions);
+    }
   });
 
   // displaced reservations cannot publish or regain control after a slow provider

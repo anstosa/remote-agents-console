@@ -123,16 +123,26 @@ describe('DiscoveryService reply source targets', () => {
     await expect(service.restartConversationId(agent!.id)).resolves.toBe(secondSession);
   });
 
-  it('publishes an observed source key for a tmux message question', async () => {
-    const latestMessage = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue('Should I deploy now?');
+  // observe idle responses without exposing an unavailable source or changing question badges
+  it.each([
+    { message: 'Should I deploy now?', question: true },
+    { message: 'The local test is complete.', question: undefined }
+  ])('publishes tmux response keys for "$message"', async ({ message, question }) => {
+    const latestMessage = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue(message);
     const service = new DiscoveryService(socketFinder(), paneLister([{
       paneId: '%3', sessionId: '$0', pid: 333, path: '/tmp', title: 'Ready', reportedAttention: 'finished'
     }]) as never, { recognizeAgent: async (pid: number) => ({ kind: 'codex' as const, pid, startTime: '300', wrapped: false }) });
-    const suggestions = { observe: vi.fn(async () => 'source-key'), invalidate: vi.fn(), refresh: vi.fn() };
+    const suggestions = { observe: vi.fn(async (): Promise<string | undefined> => 'source-key').mockResolvedValueOnce(undefined), invalidate: vi.fn(), refresh: vi.fn() };
     service.useReplySuggestions(suggestions as never);
     try {
+      const [unavailable] = (await service.dashboard(false, true)).agents;
+      expect(suggestions.observe).toHaveBeenCalledTimes(1);
+      expect(unavailable).not.toHaveProperty('messageReplySuggestionKey');
+      expect(unavailable?.hasMessageQuestion).toBe(question);
+
       const [agent] = (await service.dashboard(false, true)).agents;
-      expect(agent).toMatchObject({ hasMessageQuestion: true, messageReplySuggestionKey: 'source-key' });
+      expect(agent).toMatchObject({ messageReplySuggestionKey: 'source-key' });
+      expect(agent?.hasMessageQuestion).toBe(question);
       expect(suggestions.observe).toHaveBeenCalledWith(agent!.id);
     } finally {
       latestMessage.mockRestore();

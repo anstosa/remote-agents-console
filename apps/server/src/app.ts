@@ -685,6 +685,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       flyoutMarkers: config.flyoutMarkers,
       dynamicWorktrees: config.dynamicWorktrees,
       usagePace: config.usagePace,
+      replySuggestions: replySuggestionsEnabled,
       resourceMonitoring: resourceMonitoringEnabled,
       server
     };

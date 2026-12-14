@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { messageAsksQuestion } from '../adapters/attention.js';
 import type { ReplySuggestion } from '../domain/models.js';
 import type { ReplySuggestionSource } from './types.js';
 import { replySuggestionDiagnostics } from './diagnostics.js';
@@ -15,11 +14,12 @@ type Entry = {
   source: ReplySuggestionSource;
   route: string;
   result?: ReplySuggestion[];
+  timedOut?: true;
   task?: Promise<ReplySuggestion[]>;
   controller?: AbortController;
   settle?: (result: ReplySuggestion[]) => void;
 };
-export type ReplySuggestionResult = { status: 'ready'; sourceKey: string; suggestions: ReplySuggestion[] } | { status: 'stale' } | { status: 'denied' };
+export type ReplySuggestionResult = { status: 'ready'; sourceKey: string; suggestions: ReplySuggestion[]; timedOut?: true } | { status: 'stale' } | { status: 'denied' };
 const maximumAttemptReservations = 1_024;
 
 // retain no conversation content in the semantic spend ledger
@@ -64,7 +64,7 @@ export class ReplySuggestionService {
   private async read(id: string, epoch: symbol): Promise<string | undefined> {
     const source = await this.options.source(id);
     const latest = source?.messages.at(-1);
-    const route = source?.agentId === id && latest?.role === 'assistant' && messageAsksQuestion(latest.text)
+    const route = source?.agentId === id && latest?.role === 'assistant' && latest.text.trim() !== ''
       ? await this.options.routeFingerprint(source)
       : undefined;
     const current = route === undefined ? undefined : await this.options.source(id);
@@ -111,7 +111,7 @@ export class ReplySuggestionService {
     if (!authorized()) { replySuggestionDiagnostics.record('denied', entry.source); return { status: 'denied' }; }
     // ignore late output from a model, conversation, process or account change
     if (publishedKey !== key || this.entries.get(id) !== entry) { replySuggestionDiagnostics.record('stale', entry.source); return { status: 'stale' }; }
-    return { status: 'ready', sourceKey: key, suggestions };
+    return { status: 'ready', sourceKey: key, suggestions, ...(entry.timedOut === true ? { timedOut: true } : {}) };
   }
 
   // coalesce one bounded inference attempt and memoize even empty failures
@@ -148,10 +148,15 @@ export class ReplySuggestionService {
         resolve(result);
       };
     });
+    // distinguish a real deadline from an ordinary empty result
     const timer = setTimeout(() => {
+      const settle = entry.settle;
+      // an already settled or retired entry no longer owns this deadline
+      if (settle === undefined || this.entries.get(id) !== entry) return;
+      entry.timedOut = true;
       replySuggestionDiagnostics.record('timeout', entry.source);
       controller.abort();
-      entry.settle?.([]);
+      settle([]);
     }, 20_000);
     const work = Promise.resolve().then(async () => {
       // source retirement before dispatch must not spend another request

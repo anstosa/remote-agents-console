@@ -30,6 +30,6 @@ export function registerReplySuggestionRoutes(app: FastifyInstance, options: Opt
     // source transitions and authorization loss never return old output
     if (result.status === 'denied') return reply.code(403).send({ error: 'suggestion authority changed' });
     if (result.status === 'stale') return reply.code(409).send({ error: 'suggestion source changed' });
-    return { sourceKey: result.sourceKey, suggestions: result.suggestions };
+    return { sourceKey: result.sourceKey, suggestions: result.suggestions, ...(result.timedOut === true ? { timedOut: true } : {}) };
   });
 }
