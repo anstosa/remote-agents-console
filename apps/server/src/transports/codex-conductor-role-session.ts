@@ -386,8 +386,9 @@ export async function connectCodexConductorRoleSession(options: CodexConductorRo
       if (callback.request.id !== write.id || !current()) return false;
       const method = callback.request.method;
       if (method === refreshMethod) {
-        // cold restore spends the already prepared exact historical generation, never a generic launch-time grant
-        const state = head.inspect();
+        // only an exact cold resume callback may wait for the host's preceding acknowledgement
+        const cold = selection.kind === 'resume' && isObject(callback.request.params) && callback.request.params.turnId === null;
+        const state = head.inspect(cold ? 'cold-refresh' : undefined);
         if (!state.ok) return false;
         if (state.head.phase === 'boot-selection') {
           const prepared = owns(owner, state.head, 'boot-selection') && selection.kind === 'resume' ? compaction?.coldRefresh?.(owner, callback, write) : undefined;

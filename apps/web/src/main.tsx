@@ -6604,6 +6604,16 @@ function useProjectBrowser(homeUrl?: string, worktreeId?: string, projectProxied
     onOpen?.();
     return true;
   }, [homeUrl, worktreeId, onOpen]);
+  // toggle the retained browser without changing its location
+  const toggle = () => {
+    // ignore unavailable browser panes
+    if (homeUrl === undefined) return;
+    const next = !open;
+    saveBrowserSplit(worktreeId, next);
+    setOpen(next);
+    // closing a browser never redirects focus to its removed pane
+    if (next) onOpen?.();
+  };
   return {
     open: open && homeUrl !== undefined,
     homeUrl,
@@ -6612,14 +6622,12 @@ function useProjectBrowser(homeUrl?: string, worktreeId?: string, projectProxied
     navigate,
     navigationRequest,
     openUrl,
-    toggle: () => {
-      // ignore unavailable browser panes
-      if (homeUrl === undefined) return;
-      const next = !open;
-      saveBrowserSplit(worktreeId, next);
-      setOpen(next);
-      // closing a browser never redirects focus to its removed pane
-      if (next) onOpen?.();
+    toggle,
+    // open stack previews at the project homepage rather than a retained subpage
+    toggleHome: () => {
+      // reset the location only when opening from stack controls
+      if (!open && homeUrl !== undefined) navigate(homeUrl);
+      toggle();
     },
     close: () => { saveBrowserSplit(worktreeId, false); setOpen(false); }
   };
@@ -10759,7 +10767,7 @@ function WorkspaceToolbar({ workspace, agentCount = 0, launch, onOpenWorktreeSta
     {phone && workspace?.carousel !== undefined && workspace.carousel.panels.length > 1 ? <PanelDots carousel={workspace.carousel} /> : <span className="toolbar-spacer" aria-hidden="true" />}
     <ConfiguredButtonList slot="rightNav" className="configured-right-nav" buttonClassName="toolbar-button" />
     {workspace !== undefined && (hasGit ? <WorkspaceGitStatus workspace={workspace} actions={git} onToggle={onGitToggle} /> : place?.path !== undefined && <span className="toolbar-path" title={place.path}>{place.path}</span>)}
-    {workspace !== undefined && <ProjectOpen url={place?.projectUrl} title={stackPlaceName(worktreeId, projects)?.worktree} stack={place?.stack} browserOpen={workspace.browser.open} onBrowserToggle={workspace.browser.toggle} {...(worktreeId === undefined ? {} : stackHandlers(worktreeId))} onStackLog={worktreeId === undefined ? undefined : () => stackLog(worktreeId)} onOpenStackPanel={worktreeId === undefined ? undefined : workspace.openStackPanel} worktreeId={worktreeId} onOpenWorktree={onOpenWorktreeStack} onStartNoticeTarget={startNoticeProcess} menuRequested={stackMenuRequested} />}
+    {workspace !== undefined && <ProjectOpen url={place?.projectUrl} title={stackPlaceName(worktreeId, projects)?.worktree} stack={place?.stack} browserOpen={workspace.browser.open} onBrowserToggle={workspace.browser.toggleHome} {...(worktreeId === undefined ? {} : stackHandlers(worktreeId))} onStackLog={worktreeId === undefined ? undefined : () => stackLog(worktreeId)} onOpenStackPanel={worktreeId === undefined ? undefined : workspace.openStackPanel} worktreeId={worktreeId} onOpenWorktree={onOpenWorktreeStack} onStartNoticeTarget={startNoticeProcess} menuRequested={stackMenuRequested} />}
     {(menu !== undefined || cleanupControl !== undefined) && <PlaceMenu {...menu} panels={menuPanels} cleanup={cleanupControl} />}
   </div></section>;
 }
@@ -11228,14 +11236,19 @@ function useNotificationEnrollment(active: boolean) {
   const supported = 'Notification' in window;
   const [permission, setPermission] = useState<NotificationPermission | undefined>(() => active && supported ? Notification.permission : undefined);
   const [health, setHealth] = useState<PushEnrollmentHealth>(() => pushSubscriptionLifecycle.getHealth());
+  const [needsAttention, setNeedsAttention] = useState(pushSubscriptionLifecycle.getNeedsAttention);
+  const [retrying, setRetrying] = useState(false);
   useEffect(() => {
     // avoid starting enrollment before the authenticated view is available
     if (!active) return;
     // read the current permission once at the view boundary
     if (supported) setPermission(Notification.permission);
     setHealth(pushSubscriptionLifecycle.getHealth());
+    setNeedsAttention(pushSubscriptionLifecycle.getNeedsAttention());
+    // reflect enrollment and permission changes together
     const unsubscribe = pushSubscriptionLifecycle.onHealthChange(next => {
       setHealth(next);
+      setNeedsAttention(pushSubscriptionLifecycle.getNeedsAttention());
       // reflect permission changes discovered on lifecycle resume
       if ('Notification' in window) setPermission(Notification.permission);
     });
@@ -11254,25 +11267,41 @@ function useNotificationEnrollment(active: boolean) {
     // preserve the existing enable confirmation
     if (next === 'granted' && pushSubscriptionLifecycle.getHealth() === 'healthy') await showNotification('system', 'Alerts enabled', 'You will be notified when agents need attention and reviews or updates are ready.', 'rac-alerts-enabled');
   };
-  return { supported, permission, health, enable };
+  // show progress only for a user-initiated check
+  const retry = async () => {
+    // never reprompt for permission during recovery
+    if (!active || permission !== 'granted') return;
+    setRetrying(true);
+    try { await pushSubscriptionLifecycle.retry(); }
+    finally { setRetrying(false); }
+  };
+  return { supported, permission, health, enable, needsAttention: active && permission === 'granted' && needsAttention, retry, retrying };
 }
 
 // render enrollment state without restarting page-owned network work during a workspace remount
 function NotificationControl({ supported, permission, health, enable }: ReturnType<typeof useNotificationEnrollment>) {
-  // hide unsupported and checked healthy enrollment
-  if (!supported || permission === undefined || health === 'unsupported' || permission === 'granted' && health === 'healthy') return null;
+  // hide unsupported enrollment
+  if (!supported || permission === undefined || health === 'unsupported') return null;
+  // keep the browser permission guidance separate from subscription recovery
   if (permission === 'denied' || health === 'blocked') return <span className="notification-status" title="Enable notifications for this site in your browser settings">Alerts blocked</span>;
-  // keep automatic checks and retries in the background
-  if (permission === 'granted' && (health === 'idle' || health === 'syncing' || health === 'retrying')) return null;
-  // keep permanent and provider health visible for later lifecycle recovery
-  if (permission === 'granted' && health === 'attention') return <span className="notification-status" role="status">Alerts need attention</span>;
+  // move granted enrollment issues out of the tab bar
+  if (permission === 'granted') return null;
   return <button className="notification-control" type="button" onClick={() => void enable()}>Enable alerts</button>;
 }
 
 // the control-recovery screen owns its enrollment while the dashboard is not mounted
 function RecoveryNotificationControl() {
   const enrollment = useNotificationEnrollment(true);
-  return <NotificationControl {...enrollment} />;
+  return <><NotificationControl {...enrollment} /><ToastRegion alertEnrollment={enrollment} /></>;
+}
+
+// keep the recovery action visible without a dismiss control or expiration
+function AlertEnrollmentToast({ retrying, retry }: Pick<ReturnType<typeof useNotificationEnrollment>, 'retrying' | 'retry'>) {
+  return <section className="toast alert-enrollment-notice" role="status" aria-label="Alerts need attention" aria-busy={retrying || undefined}>
+    <span className="alert-enrollment-icon" aria-hidden="true">!</span>
+    <span className="alert-enrollment-copy"><strong>Alerts need attention</strong><span>Push alerts may not arrive.</span></span>
+    <button type="button" className={retrying ? 'progress-border progress-yellow' : undefined} disabled={retrying} aria-busy={retrying || undefined} onClick={() => { /* recheck without reloading the workspace */ void retry(); }}><ProgressRing busy={retrying} />{retrying ? 'Retrying alerts…' : 'Retry alerts'}</button>
+  </section>;
 }
 
 // resume the visual countdown from the same deadline used to dismiss the toast
@@ -11343,7 +11372,7 @@ function NoteFeedbackProvider({ children }: { children: ReactNode }) {
 }
 
 // overlay transient feedback and persistent notices without resizing split content
-function ToastRegion({ children, feedback, onDismissFeedback, updateError, onDismissUpdateError, launchErrorMessage, launchErrorExpires, reloadDeferred, restartDeferred, onDeferReload, onDeferRestart }: { children?: ReactNode; feedback?: OperationFeedback; onDismissFeedback: () => void; updateError?: string; onDismissUpdateError: () => void; launchErrorMessage?: string; launchErrorExpires?: number; reloadDeferred?: boolean; restartDeferred?: boolean; onDeferReload?: () => void; onDeferRestart?: () => void }) {
+function ToastRegion({ children, alertEnrollment, feedback, onDismissFeedback, updateError, onDismissUpdateError, launchErrorMessage, launchErrorExpires, reloadDeferred, restartDeferred, onDeferReload, onDeferRestart }: { children?: ReactNode; alertEnrollment?: ReturnType<typeof useNotificationEnrollment>; feedback?: OperationFeedback; onDismissFeedback?: () => void; updateError?: string; onDismissUpdateError?: () => void; launchErrorMessage?: string; launchErrorExpires?: number; reloadDeferred?: boolean; restartDeferred?: boolean; onDeferReload?: () => void; onDeferRestart?: () => void }) {
   const clientSettings = useContext(ClientSettingsContext);
   const noteFeedback = useContext(NoteFeedbackContext);
   const [reloadingClient, setReloadingClient] = useState(false);
@@ -11370,7 +11399,7 @@ function ToastRegion({ children, feedback, onDismissFeedback, updateError, onDis
   // the launch error is redundant while an error-tone operation toast already says the same thing
   const showLaunchError = Boolean(launchErrorMessage) && feedback?.tone !== 'error';
   // omit an empty stack when there is no persistent notice
-  if (children == null && feedback === undefined && !updateError && !showLaunchError && !showClientUpdate && !showSettingsRestart && !showTunnelHealth && !noteFeedback?.toasts.length) return null;
+  if (children == null && feedback === undefined && !updateError && !showLaunchError && !showClientUpdate && !showSettingsRestart && !showTunnelHealth && !alertEnrollment?.needsAttention && !noteFeedback?.toasts.length) return null;
   return createPortal(<div className="toast-region">
     {noteFeedback?.toasts}
     {showClientUpdate && <section className="toast client-update-notification" role="status" aria-label="UI update available"><div className="client-update-copy"><h2>UI update available</h2><span>{uiReloadBlocked ? 'Save or discard your unsaved work, then reload to update.' : 'Reload to use the latest version.'}</span></div><div className="maintenance-notice-actions"><button type="button" className="progress-border progress-loading progress-blue" data-fullscreen-focus-return="reload" disabled={reloadingClient} aria-busy={reloadingClient} onClick={() => {
@@ -11380,9 +11409,11 @@ function ToastRegion({ children, feedback, onDismissFeedback, updateError, onDis
     }}>{reloadingClient && <span className="update-progress-ring" aria-hidden="true" />}Reload UI</button>{onDeferReload !== undefined && <button type="button" disabled={reloadingClient} onClick={onDeferReload}>Reload UI when idle</button>}</div></section>}
     <SettingsRestartNotice deferred={restartDeferred} onDefer={onDeferRestart} />
     <TunnelHealthNotice />
-    {feedback && <OperationFeedbackToast key={feedback.id} feedback={feedback} onDismiss={onDismissFeedback} />}
+    {alertEnrollment?.needsAttention && <AlertEnrollmentToast retrying={alertEnrollment.retrying} retry={alertEnrollment.retry} />}
+    {/* keep dismissible operation feedback in the dashboard */}
+    {feedback && onDismissFeedback && <OperationFeedbackToast key={feedback.id} feedback={feedback} onDismiss={onDismissFeedback} />}
     {/* keep update failures independent from other operation feedback */}
-    {updateError && <OperationFeedbackToast ariaLabel="Agent update failed" feedback={{ id: 0, tone: 'error', message: 'Agent update failed', detail: updateError }} onDismiss={onDismissUpdateError} />}
+    {updateError && onDismissUpdateError && <OperationFeedbackToast ariaLabel="Agent update failed" feedback={{ id: 0, tone: 'error', message: 'Agent update failed', detail: updateError }} onDismiss={onDismissUpdateError} />}
     {showLaunchError && <p className="toast toast-error" role="alert">{launchErrorMessage}{launchErrorExpires !== undefined && <ToastTimerBar expires={launchErrorExpires} />}</p>}
     {children}
   </div>, document.body);
@@ -13794,7 +13825,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // offer one Scratch launch even before any Workspace has been opened
   const globalLaunch: ToolbarLaunch = { label: 'Scratch', resolution: data.scratchLaunch, target: { type: 'scratch' }, pending: creatingAgent, start: choice => createAgent(choice) };
   // share one toast stack while the active agent supplies its rebase action
-  const renderNotifications = (content: ReactNode = null) => <ToastRegion feedback={visibleOperationFeedback} onDismissFeedback={() => { /* dismiss only the visible record */ if (visibleOperationFeedback !== undefined) dismissOperationFeedback(visibleOperationFeedback.id); }} updateError={updateError} onDismissUpdateError={onDismissUpdateError} launchErrorMessage={launchErrorMessage} launchErrorExpires={launchErrorExpires} reloadDeferred={automaticScreensaver && reloadWhenIdle} restartDeferred={automaticScreensaver && restartAction !== undefined && restartWhenIdle} onDeferReload={automaticScreensaver && reloadAction !== undefined ? () => { /* wait for the next screensaver */ setReloadWhenIdle(true); } : undefined} onDeferRestart={automaticScreensaver && restartAction !== undefined ? () => { /* wait for the next screensaver */ setRestartWhenIdle(true); } : undefined}>{content}</ToastRegion>;
+  const renderNotifications = (content: ReactNode = null) => <ToastRegion alertEnrollment={notificationEnrollment} feedback={visibleOperationFeedback} onDismissFeedback={() => { /* dismiss only the visible record */ if (visibleOperationFeedback !== undefined) dismissOperationFeedback(visibleOperationFeedback.id); }} updateError={updateError} onDismissUpdateError={onDismissUpdateError} launchErrorMessage={launchErrorMessage} launchErrorExpires={launchErrorExpires} reloadDeferred={automaticScreensaver && reloadWhenIdle} restartDeferred={automaticScreensaver && restartAction !== undefined && restartWhenIdle} onDeferReload={automaticScreensaver && reloadAction !== undefined ? () => { /* wait for the next screensaver */ setReloadWhenIdle(true); } : undefined} onDeferRestart={automaticScreensaver && restartAction !== undefined ? () => { /* wait for the next screensaver */ setRestartWhenIdle(true); } : undefined}>{content}</ToastRegion>;
   // read an inactive workspace's retained splits without activating it
   const retainedSplits = (entry: DashboardItem): WorkspaceSplit[] => {
     const live = workspaceViews.get(entry.key);
@@ -14859,11 +14890,13 @@ function App() {
     window.addEventListener('focus', checkControl);
     return () => window.removeEventListener('focus', checkControl);
   }, [refreshSession, state]);
+  // share one toast region while this device is naming or awaiting control
+  const controlScreenVisible = (state === 'inactive' || state === 'naming') && sessionInfo !== undefined;
   const screen = state === 'checking'
       ? <LoadingScreen />
       : state === 'ready'
         ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
-        : (state === 'inactive' || state === 'naming') && sessionInfo !== undefined
+        : controlScreenVisible
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;
   // expose settings without a manual server update bypass
@@ -14873,7 +14906,7 @@ function App() {
   // share the current launch settings with every flyout
   // keep retry availability separate from provider and operation failures
   const agentLaunchSettings = useMemo(() => ({ statuses: agentUpdateStatuses, loading: agentVersionsLoading, updating: updatingAgent, versionCheckError: versionCheckError || undefined, refreshVersions: checkAgentVersions, retryVersions: versionCheckError ? checkAgentVersions : undefined, updateAgent: dispatchAgentUpdate }), [agentUpdateStatuses, agentVersionsLoading, updatingAgent, versionCheckError, checkAgentVersions, dispatchAgentUpdate]);
-  return <ServerPreferencesProvider value={runtimePreferences}><SettingsRuntimeProvider request={request} monitorRequest={monitorRequest} enabled={sessionInfo !== undefined} canMutate={state === 'ready'} beforeRestart={beforeRestart} onRestartSettled={onRestartSettled} beforeTunnelReconnect={beforeTunnelReconnect} onTunnelReconnectSettled={onTunnelReconnectSettled}><ServerContext.Provider value={serverInfo}><ServerStatusContext.Provider value={serverStatuses}><ClientSettingsContext.Provider value={clientSettings}><AgentLaunchSettingsContext.Provider value={agentLaunchSettings}>{screen}{state !== 'ready' && sessionInfo !== undefined && <><StandaloneSettingsRestartNotice /><StandaloneTunnelHealthNotice /></>}<ContextMenuHost /><ContextFlyoutEvents />{piUpdateTarget !== undefined && <PiUpdateDialog target={piUpdateTarget} request={request} onClose={closePiUpdate} onSubmitted={submittedPiUpdate} />}<ServerUpdateDialog open={serverUpdateOpen} minimized={serverUpdateMinimized} onMinimize={minimizeServerUpdate} onClose={closeServerUpdate} onUpdateFailed={refreshServerUpdateAfterFailure} /><ConsoleFullscreenLoader action={action} reconnecting={reconnecting} checkingRestartUi={checkingRestartUi} serverPower={serverPowerCoverAction === undefined ? undefined : { action: serverPowerCoverAction, ...(serverPowerIdentity.current?.tracked !== undefined && serverPowerStatus?.operation?.id === serverPowerIdentity.current.tracked ? { operation: serverPowerStatus.operation } : {}) }} onEntered={fullscreenActionEntered} /></AgentLaunchSettingsContext.Provider></ClientSettingsContext.Provider></ServerStatusContext.Provider></ServerContext.Provider></SettingsRuntimeProvider></ServerPreferencesProvider>;
+  return <ServerPreferencesProvider value={runtimePreferences}><SettingsRuntimeProvider request={request} monitorRequest={monitorRequest} enabled={sessionInfo !== undefined} canMutate={state === 'ready'} beforeRestart={beforeRestart} onRestartSettled={onRestartSettled} beforeTunnelReconnect={beforeTunnelReconnect} onTunnelReconnectSettled={onTunnelReconnectSettled}><ServerContext.Provider value={serverInfo}><ServerStatusContext.Provider value={serverStatuses}><ClientSettingsContext.Provider value={clientSettings}><AgentLaunchSettingsContext.Provider value={agentLaunchSettings}>{screen}{state !== 'ready' && !controlScreenVisible && sessionInfo !== undefined && <><StandaloneSettingsRestartNotice /><StandaloneTunnelHealthNotice /></>}<ContextMenuHost /><ContextFlyoutEvents />{piUpdateTarget !== undefined && <PiUpdateDialog target={piUpdateTarget} request={request} onClose={closePiUpdate} onSubmitted={submittedPiUpdate} />}<ServerUpdateDialog open={serverUpdateOpen} minimized={serverUpdateMinimized} onMinimize={minimizeServerUpdate} onClose={closeServerUpdate} onUpdateFailed={refreshServerUpdateAfterFailure} /><ConsoleFullscreenLoader action={action} reconnecting={reconnecting} checkingRestartUi={checkingRestartUi} serverPower={serverPowerCoverAction === undefined ? undefined : { action: serverPowerCoverAction, ...(serverPowerIdentity.current?.tracked !== undefined && serverPowerStatus?.operation?.id === serverPowerIdentity.current.tracked ? { operation: serverPowerStatus.operation } : {}) }} onEntered={fullscreenActionEntered} /></AgentLaunchSettingsContext.Provider></ClientSettingsContext.Provider></ServerStatusContext.Provider></ServerContext.Provider></SettingsRuntimeProvider></ServerPreferencesProvider>;
 }
 // register without surfacing legacy or private-mode failures as unhandled rejections
 if ('serviceWorker' in navigator) void navigator.serviceWorker.register('/sw.js').catch(() => undefined);
