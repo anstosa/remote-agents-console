@@ -1,17 +1,19 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { constants, existsSync, readFileSync } from 'node:fs';
-import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join, normalize } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import ts from 'typescript';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
+import { copyCodexConductorFixtureNode } from './helpers/codex-conductor-private-node.js';
 
 const run = promisify(execFile);
 const repository = new URL('../src/', import.meta.url);
 const roots: string[] = [];
 let base: string;
+let fixtureNode: string;
 
 const sentFixture = String.raw`
 import {createHash} from 'node:crypto';
@@ -144,11 +146,11 @@ async function stage(root: string, entryPresent: boolean, mutation?: 'socket' | 
   await writeFile(join(root, 'driver.mjs'), sentFixture);
 }
 
-// prepare two exact fixture closures without touching any live build or package
+// stage exact fixture closures beside an owned host image
 beforeAll(async () => {
   base = await mkdtemp('/tmp/rac-persist-launch-');
-  await Promise.all([stage(join(base, 'yes'), true), stage(join(base, 'no'), false), stage(join(base, 'replace'), true, 'socket'),
-    stage(join(base, 'wrong-root'), true, 'launch')]);
+  [fixtureNode] = await Promise.all([copyCodexConductorFixtureNode(join(base, 'node')), stage(join(base, 'yes'), true),
+    stage(join(base, 'no'), false), stage(join(base, 'replace'), true, 'socket'), stage(join(base, 'wrong-root'), true, 'launch')]);
 }, 10000);
 
 // only inspect or remove the paths and tmux servers allocated by this suite
@@ -192,14 +194,12 @@ async function fixture(mode: string) {
   if (mode === 'occupied') await writeFile(join(root, 'launch/existing'), 'owned retained evidence');
   // the substitution helper is private to this fixture and outside the empty launch allocation
   if (mode === 'replacement') await writeFile(join(root, 'swap.py'), replaceEndpoint, { mode: 0o600, flag: 'wx' });
-  let executable = process.execPath;
+  let executable = fixtureNode;
   // use a real same-path private image whose full command exceeds the old launcher cap
   if (mode === 'sealed') {
     const images = join(root, 'private-node-images-'.padEnd(190, 'a'));
     await mkdir(images, { mode: 0o700 });
-    executable = join(images, 'node');
-    await copyFile(await realpath(process.execPath), executable, constants.COPYFILE_EXCL);
-    await chmod(executable, 0o500);
+    executable = await copyCodexConductorFixtureNode(join(images, 'node'));
   }
   await run('/usr/bin/tmux', ['-f', '/dev/null', '-S', join(root, 'tmux/default'), 'new-session', '-d', '-s', 'fixture', 'sleep 60']);
   const stageName = mode === 'absent' ? 'no' : mode === 'replacement' ? 'replace' : mode === 'wrong-root' ? 'wrong-root' : 'yes';

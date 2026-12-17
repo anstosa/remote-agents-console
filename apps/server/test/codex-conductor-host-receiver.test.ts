@@ -12,6 +12,7 @@ import { openCodexConductorAdmissionRac } from '../src/transports/codex-conducto
 import { bindCodexConductorHostBootstrapDescriptor, type CodexConductorBootstrapDescriptor } from '../src/transports/codex-conductor-host-bootstrap.js';
 import { codexConductorCatalogFingerprint } from '../src/transports/codex-conductor-holder.js';
 import { codexConductorRuntimeScope } from '../src/transports/codex-conductor-runtime-receipts.js';
+import { copyCodexConductorFixtureNode } from './helpers/codex-conductor-private-node.js';
 
 const source = new URL('../src/', import.meta.url);
 const controllerKey = Buffer.alloc(32, 41);
@@ -366,7 +367,8 @@ async function sealedFixture(wrongPackage: boolean) {
   await command('/usr/bin/tmux', ['-f', '/dev/null', '-S', socket, 'new-session', '-d', '-s', 'receiver-fixture', '/usr/bin/sleep 50']);
   disposable.push(async () => { await command('/usr/bin/tmux', ['-S', socket, 'kill-server']).catch(() => undefined); });
   disposable.push(() => stopFixtureHost(f));
-  const child = spawn(process.execPath, [driver, input], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const executable = await copyCodexConductorFixtureNode(join(f.root, 'node'));
+  const child = spawn(executable, [driver, input], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   let stderr = '';
   // keep only bounded fixture diagnostics

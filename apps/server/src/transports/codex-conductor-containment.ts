@@ -24,9 +24,17 @@ const maximumTransition = 128 * 1024;
 const transitionName = 'rac-codex-sandbox-transition';
 const namespaces = ['mnt', 'pid', 'user', 'ipc', 'uts', 'net'] as const;
 const fixedRoots = ['/usr', '/etc', '/proc', '/dev', '/sys', '/run', '/mnt', '/role', '/runtime', '/bin', '/sbin', '/lib', '/lib64'];
+// close ambient inherited descriptors before announcing readiness
+const closeStagingDescriptors = [
+  'keep={0,1,2,*map(int,sys.argv.pop(1).split(","))}',
+  'fds=os.listdir("/proc/self/fd")',
+  'len(fds)<=1024 or os._exit(75)',
+  '[os.closerange(fd,fd+1) for fd in map(int,fds) if fd not in keep]',
+].join(';');
 // bwrap's block fd also releases on eof, so an isolated shim requires an explicit byte
 const gateScript = [
   'import os,sys',
+  closeStagingDescriptors,
   'fd,ready=map(int,sys.argv[1:3])',
   'os.write(ready,bytes((1,)))',
   'os.close(ready)',
@@ -37,6 +45,7 @@ const gateScript = [
 // replace the source slot with a sealed read-only capability before readiness
 const transitionGateScript = [
   'import fcntl,hashlib,os,sys',
+  closeStagingDescriptors,
   'fd,ready,source=map(int,sys.argv[1:4])',
   `payload=os.pread(source,${maximumTransition + 1},0)`,
   `(0<len(payload)<=${maximumTransition} and hashlib.sha256(payload).hexdigest()==sys.argv[4]) or os._exit(75)`,
@@ -1013,9 +1022,11 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
       : { fd: stdio.push(transition.fd) - 1, sha256: spec.sandboxTransition!.sha256 };
     // native accepts only a dedicated bounded capability slot
     if (transitionProof !== undefined && transitionProof.fd > 1024) throw new Error('Conductor transition descriptor unavailable');
+    // preserve only the actual gate channels and selected capability slots
+    const stagingFds = [gateFd, readyFd, ...inherited.keys(), ...(transitionProof === undefined ? [] : [transitionProof.fd])];
     const command = [interpreter, '-I', '-S', '-B', '-c',
-      ...(transitionProof === undefined ? [gateScript, String(gateFd), String(readyFd)]
-        : [transitionGateScript, String(gateFd), String(readyFd), String(transitionProof.fd), transitionProof.sha256]),
+      ...(transitionProof === undefined ? [gateScript, stagingFds.join(','), String(gateFd), String(readyFd)]
+        : [transitionGateScript, stagingFds.join(','), String(gateFd), String(readyFd), String(transitionProof.fd), transitionProof.sha256]),
       programPath, ...spec.args];
     args.push('--chdir', spec.cwd, '--json-status-fd', String(statusFd), '--', ...command);
     const interpreterIdentity = statSync(interpreter, { bigint: true });

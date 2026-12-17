@@ -119,6 +119,37 @@ afterEach(async () => {
 });
 
 describe.runIf(canIsolate)('real Codex Conductor containment', () => {
+  // inherit a harmless extra descriptor without changing the production launcher
+  it.each(['ordinary', 'transition'] as const)('closes ambient descriptors before %s staging and release', async kind => {
+    const f = await fixture();
+    const sandboxTransition = kind === 'transition'
+      ? await transitionSource(join(f.path, 'sandbox-transition'), '{"fixture":"no effect"}') : undefined;
+    const script = `
+      import assert from 'node:assert/strict';
+      import { readdirSync } from 'node:fs';
+      const [source, spec, extra] = process.argv.slice(1);
+      assert(readdirSync('/proc/self/fd').includes(extra), 'fixture descriptor did not reach the launcher');
+      const { prepareCodexConductorContainment } = await import(source);
+      // independently observe the exact process before and after native exec
+      const check = ({ birth }) => assert(!readdirSync('/proc/' + birth.pid + '/fd').includes(extra));
+      const attempt = await prepareCodexConductorContainment(JSON.parse(spec), async prepared => check(prepared.init));
+      try { check(await attempt.release()); }
+      finally { await attempt.retire(); }
+    `;
+    const unexpected = 127;
+    const extra = await open('/dev/null', 'r');
+    try {
+      const stdio = Array<'pipe' | 'ignore' | number>(unexpected + 1).fill('ignore').fill('pipe', 0, 3);
+      stdio[unexpected] = extra.fd;
+      const source = new URL('../src/transports/codex-conductor-containment.ts', import.meta.url);
+      const result = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script,
+        source.href, JSON.stringify({ ...f.spec, sandboxTransition }), String(unexpected)],
+      { stdio, timeout: 8000, encoding: 'utf8' });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(0);
+    } finally { await extra.close(); }
+  }, 10_000);
+
   // exercise an actual paused shim and controlled native exec without model work
   it('attests an immutable anonymous transition before one-shot native exec', async () => {
     const f = await fixture();

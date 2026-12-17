@@ -358,16 +358,29 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('the holder in a W
   // pane removal is not proof that the direct native child honored its hangup
   it('holds the Conductor after its pane disappears until the exact surviving child exits', async () => {
     const fixture = await workspace();
-    const spec = { ...echo(0), args: ['-e', `process.on('SIGHUP', () => {}); process.on('SIGTERM', () => {}); setTimeout(() => process.exit(0), 4100); console.log('ready');`] };
+    const exit = join(fixture.root, 'allow-child-exit');
+    // keep the child alive through revocation and retain a bounded cleanup fallback
+    const spec = { ...echo(0), args: ['-e', [
+      "const fs = require('node:fs'); process.on('SIGHUP', () => {}); process.on('SIGTERM', () => {});",
+      'setInterval(() => { if (fs.existsSync(process.argv[1])) process.exit(0); }, 10);',
+      "setTimeout(() => process.exit(0), 12000); console.log('ready')",
+    ].join(' '), exit] };
     const f = await predecessor(fixture, spec);
     const ready = await connect(f.holder.socket);
-    expect(await nextLine(ready.lines, ready.channel)).toBe('ready');
-    expect(await f.agents.close(f.holder.agentId, { retired: true, requireConductorRetirement: true })).toBe(false);
-    expect((await run(tmux, ['-S', fixture.socketPath, 'list-panes', '-a', '-F', '#{pane_id}'])).stdout.trim()).toBe('%0');
-    expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject([{ holder: f.holder, conductorRetirement: expect.any(Object) }]);
     const restarted = new StructuredAgents(f.processes, { file: f.file });
-    await restarted.reattach();
-    // the fixture has a bounded lifetime; use the durable proof to observe its later retirement
+    try {
+      expect(await nextLine(ready.lines, ready.channel)).toBe('ready');
+      expect(await f.agents.close(f.holder.agentId, { retired: true, requireConductorRetirement: true })).toBe(false);
+      expect((await run(tmux, ['-S', fixture.socketPath, 'list-panes', '-a', '-F', '#{pane_id}'])).stdout.trim()).toBe('%0');
+      expect(JSON.parse(await readFile(f.file, 'utf8'))).toMatchObject([{ holder: f.holder, conductorRetirement: expect.any(Object) }]);
+      await restarted.reattach();
+      expect(existsSync(`/proc/${f.holder.pid}`)).toBe(true);
+    } finally {
+      await writeFile(exit, '');
+    }
+    // observe the actual exit before retrying the durable retirement
+    await ready.closed;
+    await vi.waitFor(() => expect(existsSync(`/proc/${f.holder.pid}`)).toBe(false));
     expect(await restarted.close(f.holder.agentId, { retired: true })).toBe(true);
     expect(JSON.parse(await readFile(f.file, 'utf8'))).toEqual([]);
   }, 8_000);
