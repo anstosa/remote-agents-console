@@ -46,6 +46,11 @@ test('loads direct external previews without managed proxy endpoints', async ({ 
   page.on('request', request => { requestPaths.push(new URL(request.url()).pathname); });
   await page.setViewportSize({ width: 1400, height: 850 });
   await installPaneMock(page);
+  // keep a previously visited admin page out of stack defaults
+  await page.addInitScript(() => {
+    localStorage.setItem('rac.worktree-id-reset:v1', '1');
+    localStorage.setItem('rac.browser-url:external-preview', 'https://external-preview.example/admin');
+  });
   // serve the portable external target
   await page.context().route('https://external-preview.example/**', async route => {
     projectRequests.push(route.request().url());
@@ -133,6 +138,20 @@ test('loads direct external previews without managed proxy endpoints', async ({ 
   await expect(address).toHaveValue('https://external-preview.example/admin');
   await expect(page.frameLocator('iframe[title="Project browser"]').getByText('Direct external preview')).toBeVisible();
   expect(splitPopupOpened).toBe(false);
+  // preserve the last page when reopening the ordinary browser panel
+  const browserToggle = page.getByRole('button', { name: 'Browser', exact: true });
+  await browserToggle.click();
+  await expect(browser).toBeHidden();
+  await browserToggle.click();
+  await expect(frame).toHaveAttribute('src', 'https://external-preview.example/admin');
+  // return to the configured dashboard only when reopening from stack controls
+  await stackControls.click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(browser).toBeHidden();
+  await stackControls.click();
+  await page.getByRole('button', { name: 'Split', exact: true }).click();
+  await expect(frame).toHaveAttribute('src', directUrl);
+  await expect(address).toHaveValue(directUrl);
 });
 
 // verify managed browser chrome and safe external address navigation
@@ -585,9 +604,22 @@ test('opens the configured project in desktop and mobile split views', async ({ 
   await browser.getByRole('button', { name: 'Close browser' }).click();
 
   await page.getByRole('tab', { name: 'Cora — Prompt done' }).click();
-  await projectControls.getByRole('button', { name: 'Stack controls: healthy' }).click();
-  await page.getByRole('button', { name: 'Split', exact: true }).click();
+  // restore the retained page through the browser rather than the stack homepage shortcut
+  await page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Browser', exact: true }).click();
   await expect(browser.locator('.browser-frame-shell')).toHaveClass(/mobile/u);
+  await expect(preview.locator('main')).toHaveAttribute('data-location', '/spa');
+
+  // reset the managed homepage through stack controls without losing mobile routing
+  await stackControls.click();
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect(browser).toBeHidden();
+  await stackControls.click();
+  await page.getByRole('button', { name: 'Split', exact: true }).click();
+  await expect(preview.locator('main')).toHaveAttribute('data-location', '/');
+  await expect(browser.locator('.browser-frame-shell')).toHaveClass(/mobile/u);
+  expect(requestedDevices.at(-1)).toBe('mobile');
+  // restore the retained subpage for the remaining resize and refresh checks
+  await preview.getByRole('link', { name: 'Open SPA page' }).click();
   await expect(preview.locator('main')).toHaveAttribute('data-location', '/spa');
 
   await page.getByRole('tab', { name: 'Delta — Agent closed' }).click();

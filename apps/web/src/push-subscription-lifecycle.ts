@@ -1,5 +1,5 @@
 export type PushEnrollmentHealth = 'idle' | 'syncing' | 'retrying' | 'healthy' | 'blocked' | 'attention' | 'unsupported';
-type PushEnrollmentTrigger = 'load' | 'permission' | 'pageshow' | 'visible' | 'controllerchange' | 'online' | 'pushsubscriptionchange';
+type PushEnrollmentTrigger = 'load' | 'permission' | 'pageshow' | 'visible' | 'controllerchange' | 'online' | 'pushsubscriptionchange' | 'manual';
 
 type LifecycleRequest = (url: string, init?: RequestInit) => Promise<Response>;
 type LifecycleDependencies = {
@@ -66,6 +66,7 @@ const classifyPost = (response: EnrollmentResponse): SubscriptionPostResult => {
 // coordinate checked push enrollment across page lifecycle triggers
 export class PushSubscriptionLifecycle {
   private health: PushEnrollmentHealth = 'idle';
+  private needsAttention = false;
   private listeners = new Set<(health: PushEnrollmentHealth) => void>();
   private running: { generation: number; promise: Promise<void> } | undefined;
   private queued = false;
@@ -81,6 +82,9 @@ export class PushSubscriptionLifecycle {
   // expose the current compact health state
   getHealth = (): PushEnrollmentHealth => this.health;
 
+  // retain a known failure while another check is in progress
+  getNeedsAttention = (): boolean => this.needsAttention;
+
   // subscribe one notification control
   onHealthChange = (listener: (health: PushEnrollmentHealth) => void): (() => void) => {
     this.listeners.add(listener);
@@ -94,6 +98,8 @@ export class PushSubscriptionLifecycle {
     // suppress redundant renders
     if (health === this.health) return;
     this.health = health;
+    // clear the warning only after recovery or loss of enrollment eligibility
+    if (health !== 'syncing' && health !== 'retrying') this.needsAttention = health === 'attention';
     // update every mounted compact control
     for (const listener of this.listeners) listener(health);
   };
@@ -232,6 +238,9 @@ export class PushSubscriptionLifecycle {
     if (permission === 'granted') await this.trigger('permission', true);
     return permission;
   };
+
+  // recheck without prompting for permission or duplicating an active check
+  retry = (): Promise<void> => this.running?.promise ?? this.trigger('manual', true);
 
   // coalesce one lifecycle synchronization intent
   trigger = async (_reason: PushEnrollmentTrigger, force = false): Promise<void> => {
