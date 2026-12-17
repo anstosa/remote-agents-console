@@ -884,6 +884,60 @@ describe('durable Codex Conductor admission head', () => {
     expect(writes).toEqual(['admitted']);
   });
 
+  // exact cold callbacks may wait for short independent host receipt transactions
+  it.each(['inspect', 'grant'] as const)('waits for a cold %s without replaying an effect', async operation => {
+    const f = await fixture({ method: 'thread/resume', threadId: selectedThread });
+    const boot = f.ready();
+    const message = f.request(51, null);
+    const held = await otherProcessLock(f.state, 200);
+    expect(f.rac.inspect()).toEqual({ ok: false, reason: 'busy' });
+    // both admission points use fresh state after the same bounded host lock
+    const found = operation === 'inspect' ? f.rac.inspect('cold-refresh')
+      : f.rac.recordBootRefreshDispatchUnknown(boot.revision, preparedRefresh(message));
+    const state = ok(found);
+    await held.gone;
+    expect(state.phase).toBe('boot-selection');
+    // read-only waiting never creates a grant or advances a revision
+    if (operation === 'inspect') {
+      expect(state.revision).toBe(boot.revision);
+      expect(state.grants).toEqual([]);
+    } else {
+      let writes = 0;
+      // the exact grant still permits only one physical enqueue
+      const enqueue = () => { writes += 1; return undefined; };
+      expect(f.host.withNativeWrite(message, lease.cut, enqueue)).toBe(true);
+      expect(f.host.withNativeWrite(message, lease.cut, enqueue)).toBe(false);
+      expect(writes).toBe(1);
+    }
+  });
+
+  // longer contention remains a refusal rather than an unbounded or repeated effect
+  it.each(['inspect', 'grant'] as const)('bounds a cold %s when a host lock does not release promptly', async operation => {
+    const f = await fixture({ method: 'thread/resume', threadId: selectedThread });
+    const boot = f.ready();
+    const held = await otherProcessLock(f.state, 800);
+    // neither bounded admission path may manufacture a result while locked
+    const found = operation === 'inspect' ? f.rac.inspect('cold-refresh')
+      : f.rac.recordBootRefreshDispatchUnknown(boot.revision, preparedRefresh(f.request(51, null)));
+    expect(found).toEqual({ ok: false, reason: 'busy' });
+    await held.gone;
+    expect(ok(f.rac.inspect())).toMatchObject({ revision: boot.revision, grants: [] });
+  });
+
+  // waiting cannot renew an old revision or a revoked caller's authority
+  it.each(['revision', 'authority'] as const)('rechecks cold admission %s after lock acquisition', async drift => {
+    const f = await fixture({ method: 'thread/resume', threadId: selectedThread });
+    const boot = f.ready();
+    // retire the exact prior revision or revoke the configured local caller
+    if (drift === 'revision') ok(f.rac.revoke(boot.revision, lease));
+    else f.approved.current = false;
+    const held = await otherProcessLock(f.state, 200);
+    expect(f.rac.recordBootRefreshDispatchUnknown(boot.revision, preparedRefresh(f.request(51, null))))
+      .toEqual({ ok: false, reason: drift === 'revision' ? 'stale' : 'refused' });
+    await held.gone;
+    expect(ok(f.rac.inspect()).grants).toEqual([]);
+  });
+
   // one cold reply is a boot restoration decision, not a native applied receipt
   it('binds exact cold refresh source, thread, window, generation, id and serialized reply', async () => {
     const f = await fixture({ method: 'thread/resume', threadId: selectedThread });

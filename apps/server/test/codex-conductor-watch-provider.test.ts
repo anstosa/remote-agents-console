@@ -201,9 +201,13 @@ it('drains persisted old stdout exactly once before reserving a fresh cold Watch
   await vi.waitFor(async () => expect((await row()).read).toBe(3));
   expect((await row()).protectedCommand.attempt).toEqual(previous);
   expect(f.order.filter(op => op === 'watch.start')).toHaveLength(1);
-  await vi.waitFor(() => expect(submit.mock.calls.filter(([, line]) => line.includes('pending old line one'))).toHaveLength(1));
+  // normal polls observe the successor only after durable eof delivery settles
+  await vi.waitFor(async () => {
+    await replacement.check();
+    expect((await row()).protectedCommand.attempt.binding.ownerBirth).toBe(next.store.scope.generation);
+  });
+  expect(submit.mock.calls.filter(([, line]) => line.includes('pending old line one'))).toHaveLength(1);
   expect(submit.mock.calls.filter(([, line]) => line.includes('already reported'))).toHaveLength(1);
-  await replacement.check();
   const saved = await row();
   expect(saved.read).toBe(0);
   expect(saved.protectedCommand.attempt.binding.ownerBirth).toBe(next.store.scope.generation);

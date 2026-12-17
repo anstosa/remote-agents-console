@@ -112,7 +112,7 @@ export type CodexConductorAdmissionRacOptions = CodexConductorAdmissionHostOptio
   dispatchSidecar?(head: CodexConductorAdmissionSnapshot, frame: CodexConductorSidecarMutation): string | undefined;
 }>;
 export type CodexConductorAdmissionRac = Readonly<{
-  inspect(mode?: 'tool-callback'): Outcome;
+  inspect(mode?: 'tool-callback' | 'cold-refresh'): Outcome;
   initialize(): Outcome;
   /** record a prepared restoration for the independently observed exact cold refresh callback */
   recordBootRefreshDispatchUnknown(expectedRevision: number, refresh: CodexConductorAdmissionBootRefresh): Outcome;
@@ -609,23 +609,23 @@ export function openCodexConductorAdmissionRac(options: CodexConductorAdmissionR
   catch { head.close(); throw new Error(refused); }
 
   // centralized cas reads never infer a new head from a bad or missing record
-  const change = (expected: number, use: (prior: HeadFile, lock: Locked) => Outcome, mode?: 'tool-callback'): Outcome => head.locked(lock => {
+  const change = (expected: number, use: (prior: HeadFile, lock: Locked) => Outcome, mode?: 'tool-callback' | 'cold-refresh'): Outcome => head.locked(lock => {
     if (!head.racCurrent()) return failure('refused');
     const prior = head.read(lock);
     if (prior === undefined || !isDeepStrictEqual(prior.state.rac, head.rac)) return failure('refused');
     return expected === prior.state.revision ? use(prior, lock) : failure('stale');
-  }, mode === 'tool-callback' ? 'host-metadata' : 'try');
+  }, mode === 'tool-callback' || mode === 'cold-refresh' ? 'host-metadata' : 'try');
   // external approval callbacks cannot continue after admission or reentry changes
   const admissible = (lock: Locked) => !lock.marker.reentered && current(head.scope) === true
     && !lock.marker.reentered && head.racCurrent();
 
   return Object.freeze({
-    // exact tool callbacks may wait for a sibling's short host receipt transaction
+    // exact tool and cold callbacks may wait for a short host receipt transaction
     inspect: mode => head.locked(lock => {
       if (!head.racCurrent()) return failure('refused');
       const prior = head.read(lock);
       return prior === undefined || !isDeepStrictEqual(prior.state.rac, head.rac) ? failure('refused') : { ok: true, head: snapshot(prior.state) };
-    }, mode === 'tool-callback' ? 'host-metadata' : 'try'),
+    }, mode === 'tool-callback' || mode === 'cold-refresh' ? 'host-metadata' : 'try'),
     // explicitly initialize only an independently allocated fresh private directory
     initialize: () => head.locked(lock => {
       if (!admissible(lock) || head.read(lock) !== undefined || !empty(lock)) return failure('refused');
@@ -645,7 +645,7 @@ export function openCodexConductorAdmissionRac(options: CodexConductorAdmissionR
           || !admissible(lock) || !head.holderCurrent(state.holder, false)) return failure('refused');
       return head.publish(lock, prior, { ...state, grants: [{ method: null, id: requestId,
         lineCommitment: head.commitment({ method: null, id: requestId, lineSha256: reply.lineSha256 }, state.lease, state.holder), lease: state.lease, decisionSha256: prepared.decisionSha256, status: 'dispatch-unknown', refresh: prepared }] });
-    }),
+    }, 'cold-refresh'),
     // only the independently verified exact selection can open the effect phase
     releaseEffects: (expected, threadId) => change(expected, (prior, lock) => {
       const state = prior.state;
