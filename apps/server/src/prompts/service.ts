@@ -21,6 +21,7 @@ export { maxPromptAttachmentBytes, promptAttachmentBytes, validPromptAttachments
 export { promptScope } from './queue.js';
 import type { AttachmentStagingWorkspace } from './attachments.js';
 import type { MaintenanceGate, MaintenanceGateLease } from '../maintenance/gate.js';
+import type { CodexConductorBrowserPromptOrigin, CodexConductorQueuedPromptProof } from '../transports/codex-conductor-prompt-provenance.js';
 export type { AttachmentStagingWorkspace } from './attachments.js';
 export type { AgentActivitySnapshot, PromptOperationIdentity, PromptOperationRecord } from './operations.js';
 
@@ -63,7 +64,8 @@ export interface TurnTransport extends Pick<AgentTransport, 'answer' | 'interrup
 }
 type TurnDelivery = Delivery | { status: 'busy' };
 // how a prompt is delivered (`waited`: it waited in the queue behind earlier work)
-type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: { agent: Agent }; waited?: true; sender?: PromptSender; identity?: StablePromptIdentity; operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease };
+type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: { agent: Agent }; waited?: true; sender?: PromptSender; identity?: StablePromptIdentity;
+  operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease; operatorPrompt?: CodexConductorQueuedPromptProof };
 /** The structured Agents' Transport, which says which Agents are its own. */
 export type StructuredTurnTransport = TurnTransport & {
   owns(agentId: string): Promise<boolean>;
@@ -577,8 +579,9 @@ export class PromptService {
   }
 
   // expose the durable prompt identity without changing untracked dispatch policy
-  async submitWithReceipt(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number): Promise<SubmitRequestResult> {
-    return await this.runPromptSource<SubmitRequestResult>(agentId, () => this.submitRequest(agentId, prompt, attachments, resetAt, false), result => result.accepted, { accepted: false });
+  async submitWithReceipt(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number, browserOrigin?: CodexConductorBrowserPromptOrigin): Promise<SubmitRequestResult> {
+    return await this.runPromptSource<SubmitRequestResult>(agentId, () => this.submitRequest(agentId, prompt, attachments, resetAt, false,
+      {}, undefined, undefined, undefined, browserOrigin), result => result.accepted, { accepted: false });
   }
 
   // queue only a validated native clear action without granting controls to ordinary prompt text
@@ -609,7 +612,8 @@ export class PromptService {
   }
 
   // share ordinary and tracked prompt admission without changing legacy results
-  private async submitRequest(agentId: string, prompt: string, attachments: PromptAttachment[], resetAt: number | undefined, tracked: boolean, sender: PromptSender = {}, identity?: StablePromptIdentity, terminalOperation?: PromptOperationIdentity, operatorAction?: QueuedPrompt['operatorAction']): Promise<SubmitRequestResult> {
+  private async submitRequest(agentId: string, prompt: string, attachments: PromptAttachment[], resetAt: number | undefined, tracked: boolean, sender: PromptSender = {}, identity?: StablePromptIdentity, terminalOperation?: PromptOperationIdentity, operatorAction?: QueuedPrompt['operatorAction'],
+    browserOrigin?: CodexConductorBrowserPromptOrigin): Promise<SubmitRequestResult> {
     // reject invalid content before any durable effect
     if (!validPrompt(prompt, attachments)) return { accepted: false, failure: 'invalid' };
     const scope = promptScope(agentId);
@@ -636,7 +640,7 @@ export class PromptService {
       const stable = identity === undefined ? undefined : await queued.putIfAbsent(scope, prompt, attachments, origin, identity);
       if (stable?.kind === 'conflict') queueFailure = 'queue-conflict';
       else if (stable !== undefined && stable.kind !== 'inserted' && stable.kind !== 'existing') queueFailure = 'queue-rejected';
-      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
+      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction, browserOrigin) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
       if (added === undefined) return undefined;
       // a record that cannot be kept loses only the report: the prompt is queued
       if (sender.from !== undefined) await this.dispatchHooks?.queued(agentId, added.id, senderOf(sender)).catch(error => { console.error('[prompts] a dispatch could not be recorded:', error); });
@@ -1444,7 +1448,11 @@ export class PromptService {
         if (lease !== undefined && !lease.ok) return;
         try {
           const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
-          const delivery = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt), ...(identity === undefined ? {} : { identity }), ...(prompt.operatorAction === undefined ? {} : { operatorAction: prompt.operatorAction, ...(lease?.ok ? { maintenanceDispatch: lease } : {}) }), ...(waited ? { waited: true as const } : {}) });
+          // only the structured protected transport can redeem this durable accepted queue proof
+          const operatorPrompt = transport === this.structured && prompt.browserProof !== undefined ? { promptId: prompt.id, proof: prompt.browserProof } : undefined;
+          const delivery = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt),
+            ...(operatorPrompt === undefined ? {} : { operatorPrompt }), ...(identity === undefined ? {} : { identity }),
+            ...(prompt.operatorAction === undefined ? {} : { operatorAction: prompt.operatorAction, ...(lease?.ok ? { maintenanceDispatch: lease } : {}) }), ...(waited ? { waited: true as const } : {}) });
           // exact tracked failures halt instead of replaying on a later observation; a busy Agent
           // keeps the prompt queued for its next settle
           if (delivery.status !== 'submitted' && delivery.status !== 'busy' && this.trackedRequests.has(prompt.id)) {

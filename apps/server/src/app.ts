@@ -12,6 +12,7 @@ import type { ValidatedConfig } from './config/schema.js';
 import { registerHealthRoute } from './settings/health-proof.js';
 import { AuthService, type Session } from './auth/service.js';
 import { ControlService } from './auth/control.js';
+import { createCodexConductorBrowserAuthority, matchesCodexConductorBrowserIssuer, type CodexConductorBrowserIssuer } from './auth/codex-conductor-answer.js';
 import { DeviceService } from './auth/devices.js';
 import { TicketStore } from './auth/tickets.js';
 import { DiscoveryService } from './discovery/service.js';
@@ -42,7 +43,7 @@ import { NativeHookTrustError } from './agent-compatibility/hook-trust.js';
 import { NativeStructuredLaunchError } from './transports/native-launch-error.js';
 import { nativeCodexBackgroundTerminalSelection } from './transports/native-codex-contracts.js';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec } from './adapters/native-codex-launch.js';
-import { Conductor, handoffStateText } from './conductor/service.js';
+import { Conductor, handoffStateText, type HandoffState } from './conductor/service.js';
 import { Dispatches, reviewReportText } from './conductor/dispatches.js';
 import { redactIntegrationText } from './integrations/text.js';
 import { promptAttachmentBytes, promptAttachmentData, promptAttachmentName, validPrompt, validPromptAttachments } from './prompts/validation.js';
@@ -66,6 +67,11 @@ import { WorktreeManagementService, type AddInput, type CreatedWorktree } from '
 import { agentAttentionState, AgentNotificationCoordinator, pushNotifications, type AgentNotificationContext } from './notifications.js';
 import { ConsoleEvents } from './events.js';
 import { Watches, type CommandWindows } from './watches/service.js';
+import type { CodexCommandWatchProvider } from './watches/codex-command.js';
+import type { CodexConductorRoleProvider } from './transports/codex-conductor-provider-contract.js';
+import { buildCodexConductorApplicationRuntime, buildCodexConductorRetirementRuntime, deferCodexConductorApplicationRuntime,
+  type CodexConductorApplicationRuntimeOptions, type CodexConductorApplicationRuntime } from './transports/codex-conductor-application-runtime.js';
+import { createCodexConductorBrowserPromptIssuer } from './transports/codex-conductor-prompt-provenance.js';
 import { githubNodeId, GithubRequestError, originRepository, type GithubRepository, type Request as GithubRequest } from './github/github.js';
 import { GithubWatchReader } from './watches/github.js';
 import { commandWindows } from './watches/commands.js';
@@ -202,7 +208,17 @@ export const waitForResourceDrain = async (response: FastifyReply['raw'], signal
   });
 };
 
-export type Dependencies = { maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
+/** explicit trusted in-process composition only; no route or environment field calls the operator collector */
+export type CodexConductorQualificationPorts = Readonly<{
+  options: CodexConductorApplicationRuntimeOptions;
+  install(runtime: CodexConductorApplicationRuntime): boolean;
+  structured: StructuredAgents;
+  prompts: PromptService;
+  notes: WorktreeNoteService;
+  watches: Watches;
+}>;
+type CodexConductorQualificationHook = (ports: CodexConductorQualificationPorts) => void;
+export type Dependencies = { codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
 // buildApp decorates the returned instance with the Schedule scheduler, so index.ts can start it and
 // the HTTP-seam tests can drive its `tick(now)` over the same fakes the Run routes use, and with the
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
@@ -285,11 +301,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     hostWorkspace: serverCheckoutOnHost(config.projects, process.env.RAC_HOST_REPOSITORY?.trim() || process.env.RAC_HOST_WORKSPACE)
   };
   const auth = deps.auth ?? new AuthService(process.env.RAC_PASSWORD_HASH ?? '', process.env.RAC_SESSION_SECRET ?? ''); const control = deps.control ?? new ControlService(); const devices = deps.devices ?? new DeviceService(); const tmux = deps.tmux ?? new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = deps.worktreeStore ?? new WorktreeLaunchStore(); const openedFolders = deps.openedFolders ?? new OpenedFolderStore(); const github: GithubService = deps.github ?? new GithubService({ request: deps.githubRequest, projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow() }); const discovery = deps.discovery ?? new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const tickets = deps.tickets ?? new TicketStore(); const launch: LaunchService = deps.launch ?? new LaunchService(config, undefined, tmux, undefined, worktreeStore, () => discovery.worktreesNow(), () => paneStream.openPaneKeys(), async placeId => await placeAgentSession(placeId), undefined, async (place, kind, options) => await structuredAgents.launch(place, kind, options) !== undefined, deps.maintenance);
+  // compose one browser issuer for the actual app lifetime
+  const codexConductorBrowser = deps.codexConductorBrowser ?? createCodexConductorBrowserAuthority(auth, control, config.publicOrigin);
+  // a precomposed provider must use the same real browser authority as this application
+  if (!matchesCodexConductorBrowserIssuer(codexConductorBrowser, auth, control, config.publicOrigin)) throw new Error('Codex Conductor browser authority does not match this app');
+  // retain protected ports before the actual application tools and watches exist
+  const codexConductorRuntime = deferCodexConductorApplicationRuntime();
+  const codexConductorBrowserPrompts = createCodexConductorBrowserPromptIssuer(process.env.RAC_SESSION_SECRET ?? '', config.publicOrigin.origin);
   // opt in only after the host launch owner is available
-  const nativeCodexRuntime = deps.nativeCodexRuntime ?? await buildProductionNativeRuntime(launch, config.adapters, deps.enableStockOmx === true);
+  const nativeCodexRuntime = deps.nativeCodexRuntime ?? (deps.codexConductorQualification === undefined
+    ? await buildProductionNativeRuntime(launch, config.adapters, deps.enableStockOmx === true) : undefined);
   // report preview registration without exposing profile details
   if (deps.enableStockOmx === true) process.stderr.write(nativeCodexRuntime?.stockOmx === undefined ? '[stock-omx] Preview provider unavailable; new OMX admission remains closed.\n' : '[stock-omx] Contained preview provider registered; native admission required.\n');
-  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
+  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
     // reviews share model enforcement but never manual security
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
@@ -368,14 +392,22 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }),
     events,
     github: new GithubWatchReader(github),
-    commands: deps.watchCommands ?? commandWindows(launch, config.adapters, kind => launch.adapterFiles(kind)),
+    commands: deps.watchCommands ?? commandWindows(launch, config.adapters, kind => launch.adapterFiles(kind), deps.codexConductorWatchProvider ?? codexConductorRuntime.watches),
     submit: (agentId, text) => prompts.submitFrom(agentId, text, { label: 'event' }),
     sent: async agentId => [...(await queuedPrompts.list(promptScope(agentId)) ?? []).map(prompt => prompt.text), ...(await promptHistory.list(promptScope(agentId)) ?? []).map(entry => entry.text)],
-    // a command runs under its owner's sandbox, in its Workspace
+    // command watches follow their owner's selected mode, never an ordinary unsandboxed agent
     sandboxOf: async agentId => {
       const agent = await structuredAgents.agent(agentId);
-      const place = agent?.sandboxed !== true || agent.placeId === undefined || agent.kind === undefined ? undefined : await resolvePlace(agent.placeId);
-      return place === undefined ? undefined : { place, kind: agent!.kind! };
+      const explicitConductorOff = config.conductor?.sandbox === false && agent?.kind === config.conductor.kind
+        && agent.structured?.role === 'conductor' && agent.structured.lifecycle === 'live' && agent.sandboxed !== true;
+      const place = agent === undefined || agent.sandboxed !== true && !explicitConductorOff
+        || agent.placeId === undefined || agent.kind === undefined ? undefined : await resolvePlace(agent.placeId);
+      // an opt-out belongs only to the configured conductor at its actual project
+      if (explicitConductorOff && place?.projectId !== config.conductor?.projectId) return undefined;
+      // this marker selects the protected route only; the dedicated provider independently proves the exact owner
+      return place === undefined ? undefined : { place, kind: agent!.kind!, ...(explicitConductorOff ? { sandboxed: false } : {}),
+        ...(agent?.kind === 'codex' && agent.structured?.role === 'conductor' && agent.structured.lifecycle === 'live'
+          ? { commandWatchRuntime: 'codex-conductor' as const } : {}) };
     },
     logPath: async (worktreeId, process) => (await stackCommands.processLog(worktreeId, process))?.path,
     // Davo liveness follows its controlling browser, independently of voice activity
@@ -879,7 +911,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return spawning;
   };
   // the Agents a Conductor sees through its MCP tools, set once those are served
-  let conductorAgents: ((conductorId: string) => Promise<AgentStatusV1[]>) | undefined;
+  let conductorAgents: ((conductorId: string) => Promise<Pick<AgentStatusV1, 'id' | 'worktreeId' | 'attention'>[]>) | undefined;
+  let codexConductorGateway: Readonly<{ gateway: IntegrationGateway; principal(id: string): IntegrationPrincipal }> | undefined;
   // expose the same shared services through remote transports: the integrations' (OAuth, Realtime,
   // federation) when enabled, `/mcp` for the Conductor whenever one is configured (ADR 0018), and
   // ordinary structured Agents' tools over their own protocol while Agents are switched on
@@ -962,6 +995,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     };
     currentConductorPlaces = conductorPlaces;
     const conductorPrincipal = (id: string): IntegrationPrincipal => ({ authentication: 'conductor', subjectId: id, clientId: 'conductor', audience: resource, places: conductorPlaces() });
+    // this exact gateway becomes the sole protected conductor tool route after its catalogue is assembled
+    codexConductorGateway = Object.freeze({ gateway: integrationGateway, principal: conductorPrincipal });
     // an ordinary Agent acts as itself on its own Place alone, decided afresh on every call
     const agentPrincipal = (agent: { id: string; placeId: string }): IntegrationPrincipal => ({ authentication: 'agent', subjectId: agent.id, clientId: 'agent', audience: resource, places: worktree => worktree.id === agent.placeId });
     const consoleTokens = conductorConfig === undefined && !config.agentsEnabled ? undefined : {
@@ -975,9 +1010,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         return config.agentsEnabled ? agentPrincipal(holder) : undefined;
       }
     };
-    conductorAgents = async conductorId => {
-      const listed = await orchestration.scoped(conductorPlaces(), conductorId).listAgents();
-      return listed.ok ? listed.value : [];
+    conductorAgents = async () => {
+      // dashboard dispatch awaits this capture, so read discovery without another effectful dashboard refresh
+      const listed = await discovery.dashboard(true);
+      const admits = conductorPlaces();
+      return listed.agents.filter(agent => admits({ id: agent.worktreeId ?? agent.placeId ?? '',
+        projectId: agent.projectId ?? projectIdOf(agent.placeId ?? '') }));
     };
     // OAuth and per-lease Realtime authentication remain separate credentials
     const integrationAuth = integrationConfig.enabled ? new IntegrationAuthService({ issuer: config.publicOrigin.origin, resource, stateFile: process.env.RAC_INTEGRATION_AUTH_FILE ?? '.data/integration-auth.json', realtimeAuthenticator: token => integrationControl.authenticateRealtimeBearer(token) }) : undefined;
@@ -1628,19 +1666,22 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const conductorPlaceId = conductorProject === undefined ? undefined : worktreeWireId(conductorProject.id, conductorProject.identity);
   // what the console appends to the Conductor's summary when it compacts: its workers, open
   // dispatches and Watches, and what else in its scope is busy
-  const conductorHandoff = async (conductorId: string): Promise<string> => {
+  const captureConductorHandoff = async (conductorId: string): Promise<HandoffState> => {
     const workers = (await structuredAgents.agents()).filter(agent => agent.spawnedBy === conductorId);
     const listed = await conductorAgents?.(conductorId) ?? [];
     const worktreeOf = (id: string) => { const worktreeId = listed.find(agent => agent.id === id)?.worktreeId; return worktreeId === undefined ? {} : { worktreeId }; };
-    return handoffStateText({
+    return {
       at: new Date(),
       workers: workers.map(worker => ({ id: worker.id, ...worktreeOf(worker.id), state: worker.structured?.lifecycle === 'live' ? worker.attention : worker.structured?.lifecycle ?? worker.attention, ...(worker.structured?.model === undefined ? {} : { model: worker.structured.model.id }) })),
       dispatches: await dispatches.open(conductorId),
       watches: await watches.list(conductorId),
       busy: listed.filter(agent => agent.id !== conductorId && agent.attention !== 'finished' && !workers.some(worker => worker.id === agent.id)).map(agent => ({ id: agent.id, ...worktreeOf(agent.id), state: agent.attention }))
-    });
+    };
   };
-  const conductor = new Conductor(config.conductor, structuredAgents, conductorPlaceId, async () => conductorPlaceId === undefined ? undefined : await resolvePlace(conductorPlaceId), message => { void push.notify(message).catch(() => undefined); }, conductorHandoff, undefined, maintenance);
+  // legacy providers retain their prose while codex consumes the same bounded native state
+  const conductorHandoff = async (conductorId: string): Promise<string> => handoffStateText(await captureConductorHandoff(conductorId));
+  // route sole predecessor selectors to private preflight without assuming they prove retirement
+  const conductor = new Conductor(config.conductor, structuredAgents, conductorPlaceId, async () => conductorPlaceId === undefined ? undefined : await resolvePlace(conductorPlaceId), message => { void push.notify(message).catch(() => undefined); }, conductorHandoff, undefined, maintenance, (kind, predecessor) => kind === 'codex' ? codexConductorRuntime.readyForCutover(predecessor) : true);
   // bind configured actions to existing host, prompt and normal-launch engines
   const buttonActions = deps.buttonActions ?? new ButtonActionService(buttonCatalog, {
     resolvePlace,
@@ -3237,7 +3278,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return reply.code(202).send(outcome);
   });
   app.post('/api/agents/:id/prompt', { bodyLimit: Math.ceil(maxPromptAttachmentBytes * 1.4) }, async (request, reply) => {
-    controlled(request, true);
+    const operator = controlled(request, true);
+    // legacy prompt controls need only connect; absent reservation capability yields no protected provenance
+    const operatorGeneration = control.reservationGeneration?.(operator.id);
     const data = body(request);
     const attachments = promptAttachments(data.attachments);
     if (typeof data.prompt !== 'string' || attachments === undefined || !validPrompt(data.prompt, attachments)) return reply.code(400).send({ error: 'invalid prompt' });
@@ -3435,7 +3478,16 @@ Tokens used: ${goal.tokensUsed}`;
     const source = config.autoDeleteSentNotes && typeof data.noteId === 'string'
       ? await sentNoteSource(id, data.noteId, data.prompt, attachments).catch(() => undefined)
       : undefined;
-    const receipt = await prompts.submitWithReceipt(id, data.prompt, attachments);
+    // only this accepted controlled-browser route can mark plain input to the protected role
+    const receipt = operatorGeneration !== undefined && structured?.kind === 'codex' && structured.structured?.role === 'conductor' && attachments.length === 0
+      ? await prompts.submitWithReceipt(id, data.prompt, attachments, undefined, codexConductorBrowserPrompts.origin(id, data.prompt, operator.id, () => {
+        // a queued proof cannot be minted after cookie, csrf or exact browser control withdrawal
+        const live = auth.get(auth.unsign(request.cookies[cookieName]));
+        return live?.id === operator.id && live.csrf === operator.csrf
+          && auth.csrf(live, request.headers['x-csrf-token'] as string | undefined)
+          && control.reservationGeneration?.(operator.id) === operatorGeneration && control.ownerSessionId?.() === operator.id;
+      }))
+      : await prompts.submitWithReceipt(id, data.prompt, attachments);
     // distinguish a retired terminal agent from a missing target
     if (!receipt.accepted) {
       if ((await discovery.target(id).catch(() => undefined))?.agent.manualInputOnly === true) return reply.code(409).send({ error: 'Use terminal Input mode or restart this agent to resume with the native protocol.' });
@@ -3466,17 +3518,17 @@ Tokens used: ${goal.tokensUsed}`;
     if (!await structuredAgents.has(id)) return reply.code(404).send({ error: 'target unavailable' });
     return await prompts.withExternalActivity(id, async () => await structuredAgents.resume(id), result => result === true) ? reply.code(204).send() : reply.code(409).send({ error: 'The agent could not be resumed.' });
   });
-  // reconnect one exact surviving native holder without stopping or replacing its process
+  // reconnect the exact selection or safely restart protected Conductor on its retained conversation
   app.post('/api/agents/:id/reconnect-holder', async (request, reply) => {
     controlled(request, true);
     const id = (request.params as { id: string }).id;
     const recoveryProcessKey = body(request).recoveryProcessKey;
     // require the server-minted process-generation key shown with this disconnected row
     if (typeof recoveryProcessKey !== 'string' || !/^[A-Za-z0-9_-]{43}$/u.test(recoveryProcessKey)) return reply.code(400).send({ error: 'invalid recovery process key' });
-    // reconnecting transport ownership is not a new prompt, turn or other durable external activity
+    // recovery never submits or replays a prompt, including after a verified cold resume
     const reconnected = await structuredAgents.reconnectHolder(id, recoveryProcessKey);
     if (reconnected) await dashboardUpdates.refresh().catch(() => undefined);
-    return reconnected ? reply.code(204).send() : reply.code(409).send({ error: 'The existing native holder could not be reconnected. It was not stopped or restarted.' });
+    return reconnected ? reply.code(204).send() : reply.code(409).send({ error: 'The agent could not reconnect or safely resume. Recovery requires the exact holder, retained conversation and settled effects.' });
   });
   // what a structured Agent's transcript Panel shows
   // the latest `limit` lines of the transcript, or one item in full (`item`)
@@ -3945,7 +3997,8 @@ Tokens used: ${goal.tokensUsed}`;
   });
   // deliver either a numbered choice or free text to the active question
   app.post('/api/agents/:id/question', async (request, reply) => {
-    controlled(request, true);
+    const browserSession = controlled(request, true);
+    const browserGeneration = control.reservationGeneration?.(browserSession.id);
     const data = body(request);
     // an ordered native question set is submitted as one explicitly authorized operation
     if (data.answers !== undefined) {
@@ -3953,7 +4006,18 @@ Tokens used: ${goal.tokensUsed}`;
       const id = (request.params as { id: string }).id;
       // reject mixed or malformed answer shapes before invoking the structured connection
       if (typeof data.questionId !== 'string' || data.dismiss !== undefined || data.index !== undefined || data.text !== undefined || typeof answers !== 'object' || answers === null || Array.isArray(answers) || Object.keys(answers).length > 3 || Object.values(answers).some(value => typeof value !== 'string' || value.length > 8192)) return reply.code(404).send({ error: 'question unavailable' });
-      const accepted = await prompts.withExternalActivity(id, () => structuredAgents.answerNative(id, data.questionId as string, answers as Record<string, string>, true), result => result, true);
+      const route = { agentId: id, questionId: data.questionId, answers: answers as Record<string, string> };
+      const selected = await structuredAgents.agent(id);
+      // only the controlled browser route can mint this one-use protected-role authorization
+      const authorization = selected?.kind === 'codex' && selected.structured?.role === 'conductor' && browserGeneration !== undefined
+        && control.reservationGeneration?.(browserSession.id) === browserGeneration ? codexConductorBrowser.authorize(browserSession, {
+        host: request.headers.host, origin: request.headers.origin, cookie: request.cookies[cookieName],
+        csrf: typeof request.headers['x-csrf-token'] === 'string' ? request.headers['x-csrf-token'] : undefined,
+      }, route) : undefined;
+      // preserve the legacy answer call shape; the selected protected connection still refuses absent authorization
+      const accepted = await prompts.withExternalActivity(id, () => authorization === undefined
+        ? structuredAgents.answerNative(id, route.questionId, route.answers, true)
+        : structuredAgents.answerNative(id, route.questionId, route.answers, true, authorization), result => result, true);
       return accepted ? reply.code(204).send() : reply.code(404).send({ error: 'question unavailable' });
     }
     const answer = data.dismiss === true && data.text === undefined && data.index === undefined ? { dismiss: true as const }
@@ -4216,8 +4280,13 @@ Tokens used: ${goal.tokensUsed}`;
       && receipt.agentId === agentId && current.id === agentId
       && receipt.before.conversationId === beforeConversation && receipt.before.processKey === beforeProcess
       && receipt.after.conversationId === current.conversationId && receipt.after.processKey === current.recoveryProcessKey;
-    // only a proved exact stock replacement may relax the ordinary same-process fence
-    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess && !replacedOwner) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
+    const replacedConductor = prior.kind === 'codex' && current?.kind === 'codex' && prior.structured?.role === 'conductor'
+      && current.structured?.role === 'conductor' && prior.placeId === current.placeId && receipt?.mode === 'codex-conductor-owner-replacement'
+      && receipt.agentId === agentId && current.id === agentId
+      && receipt.before.conversationId === beforeConversation && receipt.before.processKey === beforeProcess
+      && receipt.after.conversationId === current.conversationId && receipt.after.processKey === current.recoveryProcessKey;
+    // only exact protected replacements may relax the ordinary same-process fence
+    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess && !replacedOwner && !replacedConductor) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
     if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId };
     return { status: 'launched', agentId };
   };
@@ -6296,9 +6365,61 @@ Tokens used: ${goal.tokensUsed}`;
     });
     developerTools = [...createAgentTools(agentPorts), ...workspaceTools, ...createWorkerTools({ config, structured: structuredAgents, resolvePlace: developerPlace, close: id => prompts.close(id), createWorktree: (projectId, input, open, issue) => createWorktree(projectId, input, open, issue) }), ...davoToolDefinitions];
   }
+  // assemble once after the real gateway catalogue and live handoff services are complete
+  if (process.env.RAC_CODEX_CONDUCTOR_INSTALLATION_FILE !== undefined && deps.codexConductorRoleProvider === undefined
+      && deps.codexConductorWatchProvider === undefined) {
+    // the isolated qualification collector deliberately uses the incumbent's configured workspace
+    const place = String(config.conductor?.kind) !== 'codex' && deps.codexConductorQualification === undefined
+      || config.conductor?.unavailable !== undefined || conductorPlaceId === undefined
+      ? undefined : await resolvePlace(conductorPlaceId).catch(() => undefined);
+    let runtime: ReturnType<typeof buildCodexConductorRetirementRuntime>;
+    // never borrow a worker workspace or another directory for the protected role
+    if (place?.kind === 'directory' && codexConductorGateway !== undefined) {
+      const tools = codexConductorGateway;
+      const options: CodexConductorApplicationRuntimeOptions = { instanceOrigin: config.publicOrigin.origin, place,
+        // the configured role must still select the exact protected workspace and operator model
+        configModel: () => config.conductor === undefined ? undefined : { model: config.conductor.model,
+          ...(config.conductor.effort === undefined ? {} : { effort: config.conductor.effort }) },
+        // absent explicit model filters still require the reviewed installation and authenticated native selection
+        allowModel: model => config.adapters.codex !== undefined
+          && (config.adapters.codex.allowedModels?.some(entry => entry.model === model) ?? true),
+        configured: scope => String(config.conductor?.kind) === 'codex' && config.conductor?.unavailable === undefined
+          && config.conductor?.projectId === place.projectId && scope.current(),
+        principal: tools.principal,
+        scope: () => ({ projectIds: config.projects.map(project => project.id),
+          placeIds: [...new Set([place.id, ...discovery.workspacePlaces()])] }),
+        gateway: tools.gateway, browserAuthority: codexConductorBrowser.authority,
+        verifyBrowserPrompt: codexConductorBrowserPrompts.verify,
+        sandbox: () => launch.sandboxSettings('codex'),
+        sandboxed: () => config.conductor?.sandbox !== false,
+        sandboxBoundary: () => launch.sandboxBoundary(),
+        // protect package sources even from other configured workspaces and future worktree destinations
+        writeRoots: [...config.projects.flatMap(project => [project.hostPath ?? project.identity, project.worktreesDirectory]),
+          ...(config.scratchDirectory === undefined ? [] : [config.scratchDirectory])],
+        commandEnvironment: () => config.adapters.codex?.env ?? {},
+        async capture(id, signal) {
+          if (signal.aborted) throw new Error('Conductor application context unavailable');
+          return await captureConductorHandoff(id);
+        },
+      };
+      // the collector must explicitly install its verified isolated trial after observing target metadata
+      if (deps.codexConductorQualification !== undefined) {
+        deps.codexConductorQualification(Object.freeze({ options: Object.freeze(options), install: codexConductorRuntime.install,
+          structured: structuredAgents, prompts, notes, watches }));
+      } else {
+        runtime = await buildCodexConductorApplicationRuntime(options);
+      }
+    }
+    // disabled or moved conductors still require exact retirement without productive services
+    if (deps.codexConductorQualification === undefined) {
+      runtime ??= buildCodexConductorRetirementRuntime(config.publicOrigin.origin);
+      // a refused installation leaves predecessor ownership untouched
+      if (runtime !== undefined) codexConductorRuntime.install(runtime);
+    }
+  }
   // close owned Files transport and existing background services on shutdown
   // close both viewer-owned streams and server-owned dashboard connections
-  app.addHook('onClose', async () => { await watches.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
+  app.addHook('onClose', async () => { await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
   // expose the scheduler on the instance (index.ts starts it; the HTTP-seam tests tick it)
   app.decorate('scheduler', scheduler);
   app.decorate('structuredAgents', structuredAgents);

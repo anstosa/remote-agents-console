@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import type { NativeQuestionField, PromptCommand, QuestionField } from '../adapters/types.js';
 import type { QuestionAnswer, TurnEvent } from './transport.js';
 import type { PromptLabel } from '../prompts/queue.js';
+import type { CodexConductorBrowserAnswer } from '../auth/codex-conductor-answer.js';
 
 /**
  * The structured Transport (ADR 0015): the protocol-neutral interface a protocol client offers
@@ -335,7 +336,8 @@ export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
  */
 export interface StructuredConnection {
   /** Deliver a prompt as a Turn; an Agent already working answers `busy`. */
-  deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string }>): Promise<PromptDisposition>;
+  deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string;
+    operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof }>): Promise<PromptDisposition>;
   newConversation(): Promise<boolean>;
   /**
    * Switch to a Conversation by the reference its kind's store located; absent when the process
@@ -420,6 +422,8 @@ export interface StructuredConnection {
   answer(questionId: string, answer: QuestionAnswer, operator?: boolean): Promise<boolean>;
   /** Submit one complete native app-server question set; authoritative resolution closes it. */
   answerNative?(questionId: string, answers: Record<string, string>, operator?: boolean): Promise<boolean>;
+  /** Settle a protected Codex Conductor question only with an exact browser acceptance capability. */
+  answerConductorNative?(questionId: string, answers: Readonly<Record<string, string>>, capability: CodexConductorBrowserAnswer): Promise<boolean>;
   /**
    * Give the Agent the console's MCP endpoint and its token over the protocol itself, to be held
    * by the Agent's process and kept out of its commands (ADR 0018), with what an ordinary Agent is
@@ -448,7 +452,8 @@ export interface LineChannel {
  * may use.
  */
 export type StockOmxForkBoundary = Readonly<{ sourceThreadId: string; lastTurnId: string }>;
-export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
+// the process owner supplies the mode that a sealed conductor client must verify
+export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; sandboxed?: boolean; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
 /**
  * The console's tools an Agent may call, as the console decides them for that Agent: what the
  * Agent is told of them (its own identifiers), the MCP descriptors of those it may call now, and a

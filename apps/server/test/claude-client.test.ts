@@ -66,15 +66,22 @@ const confinedSettings = () => ({
   served_settings_state: 'ineligible',
   applied: { model: 'claude-haiku-4-5', outsideFileToolReadsBlocked: true, outsideFileToolWritesBlocked: true }
 });
+// an explicit opt-out must still come from the sealed source and be applied
+const sandboxOffSettings = () => ({
+  effective: { sandbox: { enabled: false } },
+  sources: [{ source: 'flagSettings', settings: { sandbox: { enabled: false } } }],
+  applied: { outsideFileToolReadsBlocked: false, outsideFileToolWritesBlocked: false }
+});
 const answer = (subtype: string, response: Record<string, unknown>) => ({ type: 'control_response', response: { subtype: 'success', request_id: subtype, response } });
 const refused = (subtype: string) => ({ type: 'control_response', response: { subtype: 'error', request_id: subtype, error: `Unknown subtype: ${subtype}` } });
 // a client that has reported in, its launch's handshake played; a Conductor's settings confirmed
 const launched = async (context?: Partial<ClientContext>) => {
   const client = claudeOverChannel(context);
   client.play(fixture('launch.jsonl'));
+  // simulate the same selected mode at the startup readback
   if (context?.role === 'conductor') {
     await vi.waitFor(() => expect(client.sent.at(-1)?.request?.subtype).toBe('get_settings'));
-    client.claude(answer('get_settings', confinedSettings()));
+    client.claude(answer('get_settings', context.sandboxed === false ? sandboxOffSettings() : confinedSettings()));
   }
   await vi.waitFor(() => expect(client.of('report')).toHaveLength(1));
   return client;
@@ -197,6 +204,54 @@ describe('the Claude client', () => {
   });
 
   const settings = confinedSettings();
+  // an explicitly unsandboxed conductor still earns tools through both sealed readbacks
+  it('reports off and serves the conductor tools only after verifying the explicit opt-out again', async () => {
+    const client = await launched({ role: 'conductor', sandboxed: false, tools: consoleTools() });
+    expect(client.of('report')[0]!.report.sandbox).toEqual({ engaged: false, reason: 'Sandbox Conductor is off' });
+    const granted = client.connection.consoleAccess!();
+    await vi.waitFor(() => expect(client.sent.filter(line => line.request?.subtype === 'get_settings')).toHaveLength(2));
+    rpc(client, 'l0', 'rac', { method: 'tools/list', id: 0 });
+    expect(mcpReply(client, 'l0').result.tools).toEqual([]);
+    client.claude(answer('get_settings', sandboxOffSettings()));
+    await vi.waitFor(() => expect(client.sent.at(-1).request).toEqual(listChanged));
+    client.claude(answer('mcp_message', {}));
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([stackStatus]);
+    expect(await granted).toBe(true);
+  });
+
+  // reject drift, missing proof and an extra settings source even with sandbox off
+  it.each([
+    confinedSettings(),
+    { ...sandboxOffSettings(), effective: {} },
+    { ...sandboxOffSettings(), sources: [{ source: 'userSettings', settings: {} }, ...sandboxOffSettings().sources] },
+    { ...sandboxOffSettings(), applied: { outsideFileToolReadsBlocked: true, outsideFileToolWritesBlocked: false } }
+  ])('withholds the conductor tools when an off-mode recheck disagrees with the launch', async readback => {
+    const client = await launched({ role: 'conductor', sandboxed: false, tools: consoleTools() });
+    const granted = client.connection.consoleAccess!();
+    await vi.waitFor(() => expect(client.sent.filter(line => line.request?.subtype === 'get_settings')).toHaveLength(2));
+    client.claude(answer('get_settings', readback));
+    expect(await granted).toBe(false);
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([]);
+  });
+
+  // a reconnect with sandbox off must reverify the selected mode before relisting
+  it('confirms an unsandboxed conductor again when reattached', async () => {
+    const client = claudeOverChannel({ role: 'conductor', sandboxed: false, tools: consoleTools(), attached: { dropped: 0, conversation: session } });
+    client.play(fixture('initialize-again.jsonl'));
+    await vi.waitFor(() => expect(client.sent.at(-1).request.subtype).toBe('get_settings'));
+    expect(await client.connection.deliver('wait until the mode is confirmed')).toBe('busy');
+    rpc(client, 'l0', 'rac', { method: 'tools/list', id: 0 });
+    expect(mcpReply(client, 'l0').result.tools).toEqual([]);
+    client.claude(answer('get_settings', sandboxOffSettings()));
+    await vi.waitFor(() => expect(client.sent.at(-1).request).toEqual(listChanged));
+    rpc(client, 'l1', 'rac', { method: 'tools/list', id: 1 });
+    expect(mcpReply(client, 'l1').result.tools).toEqual([stackStatus]);
+    client.claude(answer('mcp_message', {}));
+    expect(await client.connection.deliver('mode is now confirmed')).toBe('started');
+  });
+
   const says = (answered: Record<string, unknown>) => answer('get_settings', answered);
   it.each([
     ['loaded the operator\'s settings too', says({ ...settings, sources: [{ source: 'userSettings', settings: {} }, ...settings.sources] }), 'other than the console\'s (userSettings, flagSettings)'],

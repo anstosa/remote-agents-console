@@ -12,6 +12,7 @@ type ConductorFixtureOptions = {
   model?: string;
   allowedModels?: AllowedModel[];
   enabled?: boolean;
+  sandbox?: boolean;
   conductorAbsent?: boolean;
   saveSuccessfully?: boolean;
   catalogFailures?: number;
@@ -53,6 +54,7 @@ async function setupConductorSettings(page: Page, options: ConductorFixtureOptio
     project: 'conductor-home',
     model: options.model ?? 'openai/gpt-5.1-codex',
     ...(options.enabled === undefined ? {} : { enabled: options.enabled }),
+    ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }),
     ...(options.effort === undefined ? {} : { effort: options.effort }),
     maxWorkers: 4,
     maxSelfStartedTurnsPerHour: 30,
@@ -138,9 +140,9 @@ test('uses the full API model catalog and fixed controls without dirtying on dis
   await expect(settings).toContainText('configured directory Project');
   await expect(settings.getByRole('switch', { name: 'Conductor enabled', exact: true })).toBeChecked();
   await expect(settings.getByRole('button', { name: /Remove Conductor|Remove section/u })).toHaveCount(0);
-  const kind = settings.getByRole('switch', { name: 'Kind', exact: true });
+  const kind = settings.getByRole('combobox', { name: 'Kind', exact: true });
   await expect(kind).toHaveAttribute('data-value', 'pi');
-  await expect(kind).toHaveText(/Claude.*Pi/u);
+  await expect(kind).toContainText('Pi');
 
   const model = settings.getByRole('combobox', { name: 'Model', exact: true });
   await expect(model).toBeEnabled();
@@ -157,7 +159,7 @@ test('uses the full API model catalog and fixed controls without dirtying on dis
   const effort = settings.getByRole('combobox', { name: 'Effort', exact: true });
   await expect(effort).toHaveAttribute('data-value', '');
   await expect(effort.locator('.settings-select-current-label')).toHaveText('Default');
-  // the caller matrix on the MCP page is the Conductor's only permission control
+  // tool grants remain separate from the conductor command sandbox
   await expect(settings.locator('[data-settings-path="conductor.scopes"]')).toHaveCount(0);
   await expect(settings.locator('.settings-mcp-table')).toHaveCount(0);
   await settings.locator('[data-settings-path="conductor.maxWorkers"] input').fill('3');
@@ -165,6 +167,26 @@ test('uses the full API model catalog and fixed controls without dirtying on dis
   await expect.poll(() => validationRequests.length).toBe(1);
   expect(validationRequests[0]!.changes.flatMap(change => change.patches ?? []).find(patch => patch.path.join('.') === 'conductor.maxWorkers')).toMatchObject({ op: 'set', value: 3 });
   expect(saves).toEqual([]);
+});
+
+// keep omission enabled without writing a hidden default, and persist only the explicit opt-out
+test('defaults Sandbox Conductor on and stages an explicit off selection', async ({ page }) => {
+  const { settings, validationRequests } = await setupConductorSettings(page);
+  await openConductor(settings);
+  const sandbox = settings.getByRole('switch', { name: 'Sandbox Conductor', exact: true });
+  await expect(sandbox).toBeChecked();
+  await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
+  await sandbox.uncheck();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => validationRequests.length).toBe(1);
+  expect(validationRequests[0]!.changes.flatMap(change => change.patches ?? [])).toEqual([{ op: 'set', path: ['conductor', 'sandbox'], value: false }]);
+});
+
+// an authored off value never falls back to the enabled default
+test('shows an authored Sandbox Conductor off value', async ({ page }) => {
+  const { settings } = await setupConductorSettings(page, { sandbox: false });
+  await openConductor(settings);
+  await expect(settings.getByRole('switch', { name: 'Sandbox Conductor', exact: true })).not.toBeChecked();
 });
 
 test('retries catalog failures without changing settings', async ({ page }) => {
@@ -250,6 +272,7 @@ test('honors raw and read-only locks', async ({ page }) => {
   await chooseOption(section, 'conductor');
   await expect(settings.getByRole('note').filter({ hasText: 'whole-source draft' })).toBeVisible();
   await expect(settings.getByRole('switch', { name: 'Conductor enabled', exact: true })).toBeDisabled();
+  await expect(settings.getByRole('switch', { name: 'Sandbox Conductor', exact: true })).toBeDisabled();
   await expect(settings.getByRole('combobox', { name: 'Model', exact: true })).toBeDisabled();
 });
 
@@ -257,6 +280,7 @@ test('disables every Conductor control in read-only catalogs', async ({ page }) 
   const { settings } = await setupConductorSettings(page, { writable: false });
   await openConductor(settings);
   await expect(settings.getByRole('switch', { name: 'Conductor enabled', exact: true })).toBeDisabled();
+  await expect(settings.getByRole('switch', { name: 'Sandbox Conductor', exact: true })).toBeDisabled();
   await expect(settings.getByRole('combobox', { name: 'Model', exact: true })).toBeDisabled();
   await expect(settings.getByRole('combobox', { name: 'Effort', exact: true })).toBeDisabled();
   await expect(settings.getByRole('note').filter({ hasText: 'Conductor settings are read-only' })).toBeVisible();
@@ -268,7 +292,10 @@ test('says only Pi workers carry the console\'s sandbox guarantee, and stages Cl
   await expect(settings.locator('[data-settings-path="conductor.spawnKinds"]')).toContainText('Only Sandboxed Pi workers carry the console’s sandbox guarantee');
   const kinds = settings.getByRole('group', { name: 'Worker kinds', exact: true });
   await expect(kinds.getByRole('checkbox', { name: /^Pi Sandboxed by the console/u })).toBeChecked();
-  for (const kind of ['Claude', 'Codex']) await expect(kinds.getByRole('checkbox', { name: new RegExp(`^${kind} Runs under your own ${kind} configuration`, 'u') })).not.toBeChecked();
+  // worker warnings must explicitly distinguish the protected conductor role
+  for (const kind of ['Claude', 'Codex']) await expect(kinds.getByRole('checkbox', { name: new RegExp(`^${kind} ${kind} workers run under your own ${kind} configuration`, 'u') })).not.toBeChecked();
+  await expect(settings.locator('[data-settings-path="conductor.spawnKinds"]')).toContainText('not the agent running Conductor itself');
+  await expect(kinds).toContainText('Codex running Conductor itself follows the separate Sandbox Conductor setting (on by default).');
   await expect(kinds.locator('.settings-enum-detail.caution')).toHaveCount(2);
   await kinds.getByRole('checkbox', { name: /^Claude/u }).check();
   await settings.getByRole('button', { name: 'Save changes' }).click();
@@ -318,7 +345,7 @@ test('says a Claude Conductor needs an Allowed model first', async ({ page }) =>
 test('switches the model field to Claude\'s Allowed models when Kind changes in the draft', async ({ page }) => {
   const { settings, validationRequests } = await setupConductorSettings(page, { claudeAllowedModels: ['claude-opus-5-5'] });
   await openConductor(settings);
-  await settings.getByRole('switch', { name: 'Kind', exact: true }).click();
+  await chooseOption(settings.getByRole('combobox', { name: 'Kind', exact: true }), 'claude');
   const model = settings.getByRole('combobox', { name: 'Model', exact: true });
   await expect(model.locator('.settings-select-current-label')).toContainText('openai/gpt-5.1-codex (not allowed)');
   await chooseOption(model, 'claude-opus-5-5');

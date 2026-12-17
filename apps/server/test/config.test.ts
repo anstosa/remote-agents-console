@@ -874,10 +874,18 @@ describe('Conductor configuration', () => {
 
   it('runs Pi in a directory Project on an Allowed model', async () => {
     const config = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openrouter/z/glm' }));
-    expect(config.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openrouter/z/glm', spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10 });
+    expect(config.conductor).toEqual({ sandbox: true, kind: 'pi', projectId: 'home', model: 'openrouter/z/glm', spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10 });
     const chosen = await validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', effort: 'high', spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 }, { ...pi, claude: { program: '/bin/echo' } }));
-    expect(chosen.conductor).toEqual({ kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', effort: 'high', spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 });
+    expect(chosen.conductor).toEqual({ sandbox: true, kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', effort: 'high', spawnKinds: ['pi', 'claude'], maxWorkers: 2, maxSelfStartedTurnsPerHour: 5, scriptDeadlineMinutes: 3 });
     expect((await validateConfig({ publicOrigin: 'https://agents.example.com' })).conductor).toBeUndefined();
+  });
+
+  // explicit sandbox opt-out is distinct from turning the conductor or its workers off
+  it('keeps an explicit sandbox opt-out while defaulting the conductor to sandboxed', async () => {
+    const source = await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', sandbox: false });
+    expect((await validateConfig(source)).conductor).toMatchObject({ sandbox: false, kind: 'pi', spawnKinds: ['pi'] });
+    expect(source.conductor.sandbox).toBe(false);
+    await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6', sandbox: 'off' }))).rejects.toThrow();
   });
 
   // disabling keeps authored settings while withholding every runtime capability
@@ -897,6 +905,16 @@ describe('Conductor configuration', () => {
     await expect(validateConfig(await configured({ kind: 'claude', project: 'home', model: 'claude-opus-5-5' }, pi))).rejects.toThrow(/adapters\.claude/u);
   });
 
+  // codex shares the same model, effort and directory-project configuration contract
+  it('accepts Codex as a Conductor kind without enabling OMX or bypassing Allowed models', async () => {
+    const codex = { codex: { program: '/bin/echo', allowedModels: [{ model: 'gpt-5.6', effort: 'high' }] } };
+    const source = await configured({ kind: 'codex', project: 'home', model: 'gpt-5.6', effort: 'high' }, { ...pi, ...codex });
+    expect((await validateConfig(source)).conductor).toMatchObject({ kind: 'codex', model: 'gpt-5.6', effort: 'high', spawnKinds: ['pi'] });
+    expect((await validateConfig({ ...source, conductor: { ...source.conductor, sandbox: false } })).conductor?.sandbox).toBe(false);
+    await expect(validateConfig({ ...source, conductor: { ...source.conductor, model: 'not-allowed' } })).rejects.toThrow(/Allowed model/u);
+    await expect(validateConfig({ ...source, conductor: { ...source.conductor, effort: 'off' } })).rejects.toThrow(/Effort codex takes/u);
+  });
+
   it('refuses a Claude Conductor under the host bridge, where its confinement is unproven, but not a Pi one', async () => {
     const source = await configured({ kind: 'claude', project: 'home', model: 'claude-opus-5-5' }, { claude: { program: '/bin/echo', allowedModels: [{ model: 'claude-opus-5-5' }] } });
     const piSource = await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-5.6' });
@@ -908,7 +926,7 @@ describe('Conductor configuration', () => {
   });
 
   it('refuses a kind that cannot host it, a model that is not Allowed, a repository or unknown Project, a replaced scope list, and Pi left unconfigured', async () => {
-    await expect(validateConfig(await configured({ kind: 'codex', project: 'home', model: 'openai/gpt-5.6' }, { ...pi, codex: { program: '/bin/echo' } }))).rejects.toThrow(/Expected 'claude' \| 'pi', received 'codex'/u);
+    await expect(validateConfig(await configured({ kind: 'omx', project: 'home', model: 'gpt-5.6' }, { ...pi, omx: { program: '/bin/echo' } }))).rejects.toThrow(/received 'omx'/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'home', model: 'openai/gpt-4' }))).rejects.toThrow(/Allowed model/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'code', model: 'openai/gpt-5.6' }))).rejects.toThrow(/directory Project/u);
     await expect(validateConfig(await configured({ kind: 'pi', project: 'nowhere', model: 'openai/gpt-5.6' }))).rejects.toThrow(/directory Project/u);

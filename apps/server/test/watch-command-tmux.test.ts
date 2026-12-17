@@ -1,8 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LaunchService } from '../src/launch/service.js';
 import { TmuxAdapter } from '../src/tmux/adapter.js';
@@ -17,6 +19,26 @@ import { testConfig } from './helpers/config.js';
 
 // stale command holders must be closed before any replay or continued execution
 describe('bridged command Watch generations', () => {
+  // the direct launcher is reachable only by an explicit supported conductor opt-out
+  it('does not render sandbox files or use the sandbox runner for an explicit opt-out', async () => {
+    const holder = { agentId: 'watch-1', socket: '/scope/watch.sock', pane: '%1' };
+    const openHolderWindow = vi.fn(async () => holder);
+    const files = vi.fn(async () => undefined);
+    const windows = commandWindows({
+      openHolderWindow, captureHolder: async () => undefined, holderRunning: async () => true, closeHolder: async () => {},
+      holderStatus: async () => ({ dead: false })
+    }, {}, files);
+    const place = adhocScratchPlace('/scope');
+    const off = { sandboxed: false };
+    expect(await windows.open(place, 'watch-1', 'printf fixture', 'claude', 'conductor', off)).toEqual(holder);
+    expect(openHolderWindow).toHaveBeenCalledExactlyOnceWith(place, 'watch-1', {
+      kind: 'claude', program: '/bin/bash', args: ['--noprofile', '--norc', '-c', 'printf fixture'], env: { BASH_ENV: '', ENV: '' }
+    });
+    expect(await windows.open(place, 'watch-1', 'printf fixture', 'codex', 'conductor', off)).toBeUndefined();
+    expect(await windows.open(place, 'watch-1', 'printf fixture', 'claude', undefined, off)).toBeUndefined();
+    expect(files).not.toHaveBeenCalled();
+  });
+
   // rotate old and legacy holders but retain an unchanged verified generation
   it.each([undefined, 'a'.repeat(64), 'b'.repeat(64)])('checks the persisted sandbox generation %s', async sandboxGeneration => {
     const closeHolder = vi.fn(async () => {});
@@ -91,6 +113,10 @@ async function workspace(env: Record<string, string> = {}) {
   roots.push({ root, socket: socketPath });
   const place = adhocScratchPlace(home);
   expect((await run(tmux, ['-f', '/dev/null', '-S', socketPath, 'new-session', '-d', '-s', 'work', '-x', '80', '-y', '24', '-c', home, 'cat', '-'])).code).toBe(0);
+  // keep interactive shell startup and source-module resolution local to this fixture
+  for (const [key, value] of [
+    ['ZDOTDIR', root], ['NO_AUTO_ZSH', '1'], ['NODE_OPTIONS', `--import=${pathToFileURL(createRequire(import.meta.url).resolve('tsx')).href}`]
+  ]) expect((await run(tmux, ['-S', socketPath, 'set-environment', '-t', 'work', key!, value!])).code).toBe(0);
   expect((await run(tmux, ['-S', socketPath, 'set-option', '-t', 'work', '@rac_place', place.id])).code).toBe(0);
   const socket: SocketRef = { fingerprint: 'work', path: socketPath, device: 0, inode: 0 };
   const launch = new LaunchService(testConfig(), socketFinder([socket]), new TmuxAdapter(), undefined, undefined, () => [], () => new Set(), async () => ({ socket, session: 'work' }), join(root, 'private'));
@@ -133,6 +159,30 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined || !sandboxRuns)('a
 
     await windows.close(holder!);
     expect(await windows.status(holder!)).toBeUndefined();
+  });
+
+  // exercise the explicit shell route without weakening the sandboxed fixture
+  it('runs an explicit opt-out under the same holder and reads its exit status', async () => {
+    const { root, place, windows } = await workspace();
+    const off = { sandboxed: false };
+    const holder = await windows.open(place, 'watch-off', 'touch ../outside-off.txt && echo wrote outside; sleep 0.5; exit 4', 'pi', 'conductor', off);
+    expect(holder).toBeDefined();
+    expect(await read((await windows.connect(holder!, 0))!, 1)).toEqual(['wrote outside']);
+    expect(existsSync(join(root, 'outside-off.txt'))).toBe(true);
+    await vi.waitFor(async () => expect(await windows.status(holder!, off)).toEqual({ dead: true, status: 4 }), { timeout: 10_000 });
+    await windows.close(holder!);
+  });
+
+  // test positive retirement using a real watch child and pane rather than absence alone
+  it('proves an explicit opt-out holder terminal before replacing its mode', async () => {
+    const { place, windows } = await workspace();
+    const holder = await windows.open(place, 'watch-mode', 'echo started; exec sleep 60', 'pi', 'conductor', { sandboxed: false });
+    expect(holder).toBeDefined();
+    expect(await read((await windows.connect(holder!, 0))!, 1)).toEqual(['started']);
+    const retirement = await windows.prepareModeRetirement?.(holder!);
+    expect(retirement).toBeDefined();
+    expect(await windows.retireModeHolder?.(holder!, retirement!)).toBe(true);
+    expect(await windows.retireModeHolder?.(holder!, retirement!)).toBe(true);
   });
 
   it('replays the lines a later connection has not read, as after a deploy', async () => {

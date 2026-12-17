@@ -1,6 +1,8 @@
-import { lstat, mkdir, open, readFile, realpath, unlink } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, open, opendir, readFile, realpath, unlink } from 'node:fs/promises';
+import { constants as fsConstants, readlinkSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { resolveAgentProgram, type ValidatedConfig } from '../config/schema.js';
 import { run, tmuxFormatLiteral, tmuxLiteralArg } from '../tmux/command.js';
@@ -22,7 +24,8 @@ import { WorktreeLaunchStore, scratchLaunchKey } from '../worktrees/store.js';
 import type { Pane, SocketRef, Worktree } from '../domain/models.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
 import { holderArgv, type ModelSetting } from '../transports/structured.js';
-import type { HolderLaunch, HolderRef, HolderStatus, HolderWindows } from '../transports/structured-agents.js';
+import type { ConductorHolderRetirement, HolderLaunch, HolderRef, HolderStatus, HolderWindows } from '../transports/structured-agents.js';
+import { snapshotCodexConductorHostSelf } from '../transports/codex-conductor-host-self.js';
 import { nativeOmxHostModules, prepareNativeOmxHolderLaunch } from '../adapters/native-omx-launch.js';
 import { createStockOmxHolderEndpoint, materializeStockOmxEnvironment, stockOmxContainedHolderArguments, stockOmxHolderArguments, writeStockOmxContainedHolderLaunchDescriptor } from '../transports/stock-omx-holder-control.js';
 import {
@@ -96,6 +99,116 @@ const reviewRunIdPattern = /^[A-Za-z0-9_-]{8,64}$/u;
 type AdapterFileRender = { ok: true; files?: Record<string, string>; key: string } | { ok: false; key: string };
 type AdapterFileCache = { promise: Promise<AdapterFileRender> };
 const stockOmxAttemptGenerationOption = '@rac_stock_omx_attempt_generation';
+const conductorPaneFormat = `#{pane_id}\t#{pid}\t#{pane_pid}\t#{@rac_role}\t#{${holderAgentOption}}\t#{pane_dead}\t#{pane_tty}\t#{pane_dead_time}`;
+const conductorPaneTty = /^\/dev\/pts\/\d{1,10}$/u;
+type ConductorProcessBirth = ConductorHolderRetirement['server'];
+type ConductorProc = { root: string; bootId: string; pidNamespace: string };
+type ConductorSocketRoute = Pick<ConductorHolderRetirement, 'device' | 'inode' | 'hostSocket'>;
+
+// a socket coordinate must be a bounded absolute literal, never an alias normalization
+function conductorSocketPath(value: unknown): value is string {
+  return typeof value === 'string' && isAbsolute(value) && resolve(value) === value && Buffer.byteLength(value) <= 107 && !/[\x00-\x1f\x7f]/u.test(value);
+}
+
+// validate a persisted selector without treating it as process authority
+export function validConductorHolderRetirement(value: unknown, holder: HolderRef): value is ConductorHolderRetirement {
+  const proof = value as Partial<ConductorHolderRetirement> | null;
+  // require exact bounded birth pairs before using them as proc selectors
+  const birth = (item: unknown): item is ConductorHolderRetirement['server'] => {
+    const row = item as Partial<ConductorHolderRetirement['server']> | null;
+    return row !== null && typeof row === 'object' && Object.keys(row).sort().join(',') === 'pid,startTime'
+      && Number.isSafeInteger(row.pid) && row.pid! > 1 && row.pid! <= 0x7fffffff
+      && typeof row.startTime === 'string' && /^\d{1,32}$/u.test(row.startTime);
+  };
+  const bridged = holder.host === true;
+  const host = proof?.hostSocket;
+  const keys = bridged ? ['ancestry', 'bootId', 'device', 'hostSocket', 'inode', 'pidNamespace', 'server', 'socket']
+    : ['ancestry', 'bootId', 'device', 'inode', 'pidNamespace', 'server', 'socket'];
+  // older in-progress retirements never acquire a new session selector
+  if (proof?.paneSession !== undefined) keys.push('paneSession', 'paneTty');
+  return proof !== null && typeof proof === 'object'
+    && Object.keys(proof).sort().join(',') === keys.sort().join(',')
+    && typeof proof.bootId === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/u.test(proof.bootId)
+    && typeof proof.pidNamespace === 'string' && /^pid:\[[1-9]\d{0,19}\]$/u.test(proof.pidNamespace)
+    && conductorSocketPath(proof.socket)
+    && (holder.tmuxSocket === undefined || holder.tmuxSocket === proof.socket)
+    && typeof proof.device === 'string' && /^\d{1,24}$/u.test(proof.device)
+    && typeof proof.inode === 'string' && /^[1-9]\d{0,23}$/u.test(proof.inode)
+    && (!bridged || host !== undefined && host !== null && typeof host === 'object' && Object.keys(host).sort().join(',') === 'device,inode,path'
+      && conductorSocketPath(host.path) && host.device === proof.device && host.inode === proof.inode)
+    && birth(proof.server) && Array.isArray(proof.ancestry) && proof.ancestry.length >= 2 && proof.ancestry.length <= 8
+    && proof.ancestry.every(birth) && new Set([proof.server.pid, ...proof.ancestry.map(item => item.pid)]).size === proof.ancestry.length + 1
+    && proof.ancestry[0]!.pid === holder.pid && proof.ancestry[0]!.startTime === holder.startTime
+    && (proof.paneSession === undefined || proof.paneSession === proof.ancestry.at(-1)!.pid
+      && typeof proof.paneTty === 'string' && conductorPaneTty.test(proof.paneTty));
+}
+
+// read the selected process from a verified procfs namespace without inspecting its arguments
+async function conductorProcess(proc: ConductorProc, pid: number): Promise<(ConductorProcessBirth & { parentPid: number; session: number; threads: number; state: string }) | undefined> {
+  // bounded numeric selectors cannot leave the original process view
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0x7fffffff) throw new Error('Conductor process selector unavailable');
+  let raw: string;
+  try { raw = await readFile(join(proc.root, String(pid), 'stat'), 'utf8'); }
+  catch (error) {
+    // inaccessible or malformed evidence is not a terminal birth
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+  const opening = raw.indexOf('(');
+  const closing = raw.lastIndexOf(')');
+  const fields = raw.slice(closing + 2).trim().split(/\s+/u);
+  const [state, parent] = fields;
+  const session = fields[3];
+  const threads = fields[17];
+  const startTime = fields[19];
+  // require the kernel row's actual pid, state, parent and birth
+  if (opening < 1 || closing <= opening || Number(raw.slice(0, opening).trim()) !== pid
+    || !/^[A-Za-z]$/u.test(state ?? '') || !/^\d{1,10}$/u.test(parent ?? '') || !/^\d{1,32}$/u.test(startTime ?? '')
+    || !/^\d{1,10}$/u.test(session ?? '') || !/^\d{1,10}$/u.test(threads ?? '')) throw new Error('Conductor process birth unavailable');
+  return { pid, startTime: startTime!, parentPid: Number(parent), session: Number(session), threads: Number(threads), state: state! };
+}
+
+// a kernel zombie or dead task has no remaining execution
+function terminalConductorProcess(process: Awaited<ReturnType<typeof conductorProcess>>, expected: ConductorProcessBirth): boolean {
+  return process === undefined || process.startTime !== expected.startTime || process.threads <= 1 && /^[ZxX]$/u.test(process.state);
+}
+
+// a retained pane cannot settle while any task in its original terminal session survives
+async function terminalConductorSession(proc: ConductorProc, proof: ConductorHolderRetirement): Promise<boolean> {
+  const session = proof.paneSession;
+  // do not infer absence from partial or pid-filtered proc mounts
+  if (session === undefined) return false;
+  const root = await open(proc.root, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
+  try {
+    const mountId = (await readFile(`/proc/self/fdinfo/${root.fd}`, 'utf8')).match(/^mnt_id:\s+(\d+)$/mu)?.[1];
+    const mounts = await readFile('/proc/self/mountinfo', 'utf8');
+    const mount = mounts.trimEnd().split('\n').find(line => line.startsWith(`${mountId} `))?.split(' - ');
+    // the opened mount must be an unfiltered proc root even when mounts share a path
+    if (mount?.[0]?.split(' ')[3] !== '/' || mount[1]?.startsWith('proc ') !== true
+        || mount[1].split(' ')[2]?.split(',').some(option => option.startsWith('hidepid=') && option !== 'hidepid=0')) return false;
+    // hold one kernel directory across the complete census and birth checks
+    const view = { ...proc, root: `/proc/self/fd/${root.fd}` };
+    // a known pid reused for another birth is drift, not proof of this terminal transition
+    for (const birth of proof.ancestry) {
+      const process = await conductorProcess(view, birth.pid);
+      // a zombie leader with live threads cannot settle either
+      if (process !== undefined && (process.startTime !== birth.startTime || !terminalConductorProcess(process, birth))) return false;
+    }
+    const directory = await opendir(view.root);
+    let scanned = 0;
+    // inspect only numeric process rows in the verified namespace
+    for await (const entry of directory) {
+      // non-process files cannot establish or consume the process bound
+      if (!/^[1-9]\d{0,9}$/u.test(entry.name)) continue;
+      // refuse an incomplete census rather than treating it as no survivor
+      if (++scanned > 32_768) return false;
+      const process = await conductorProcess(view, Number(entry.name));
+      // any still-executing member of the retained session blocks its release
+      if (process?.session === session && !terminalConductorProcess(process, process)) return false;
+    }
+    return true;
+  } finally { await root.close(); }
+}
 
 // Drop the replaced flags from the operator's arguments, each with its value (a following
 // token that is not itself a flag, or an attached `--flag=value`/`-fvalue`), so a run's own flag
@@ -323,12 +436,8 @@ export class LaunchService implements HolderWindows {
     }
   }
 
-  /**
-   * A kind's sandbox settings as its sandbox takes them: the operator's lists, with the console's own
-   * state kept from its commands (its private directory of holder sockets, `.data`, `.env` and config
-   * file), and its network listener and public origin denied, so no command reaches `/mcp` (ADR 0018).
-   */
-  sandboxSettings(kind: AgentKind): SandboxSettings {
+  // separate mandatory console state, runtime and listener boundaries from authored sandbox rules
+  sandboxBoundary(): { deniedDomains: string[]; denyRead: string[]; denyWrite: string[] } {
     const checkout = serverCheckout();
     const hostCheckout = hostVisibleRepoRoot();
     const configured = process.env.RAC_CONFIG === undefined ? undefined : resolve(process.env.RAC_CONFIG);
@@ -341,9 +450,17 @@ export class LaunchService implements HolderWindows {
     // deny the executable and its directory so writable Places cannot replace host launch code
     const consoleRuntime = hostCheckout === undefined ? [] : [join(hostCheckout, 'apps/server/dist'), join(hostCheckout, 'node_modules'), join(hostCheckout, 'apps/server/node_modules'), ...(hostNode === undefined || !isAbsolute(hostNode) ? [] : [hostNode, dirname(hostNode)])];
     const consoleHosts = [this.config.publicOrigin?.hostname, this.config.listen?.host].filter((host): host is string => host !== undefined);
+    return { deniedDomains: consoleHosts, denyRead: consoleState, denyWrite: [...consoleState, ...consoleRuntime] };
+  }
+
+  // combine authored rules with independently mandatory console boundaries without changing their order
+  sandboxSettings(kind: AgentKind): SandboxSettings {
+    const checkout = serverCheckout();
+    const hostCheckout = hostVisibleRepoRoot();
+    const boundary = this.sandboxBoundary();
     const settings = this.config.adapters[kind]?.sandbox ?? { allowedDomains: [], deniedDomains: [], allowWrite: [], denyWrite: [], denyRead: [], env: [] };
     const repositories = [checkout, ...(hostCheckout === undefined ? [] : [hostCheckout]), ...this.config.projects.flatMap(project => [project.path, project.worktreesDirectory, ...(project.hostPath === undefined ? [] : [project.hostPath])])];
-    return { ...settings, deniedDomains: [...settings.deniedDomains, ...consoleHosts], denyRead: [...settings.denyRead, ...consoleState], denyWrite: [...settings.denyWrite, ...consoleState, ...consoleRuntime], repositories };
+    return { ...settings, deniedDomains: [...settings.deniedDomains, ...boundary.deniedDomains], denyRead: [...settings.denyRead, ...boundary.denyRead], denyWrite: [...settings.denyWrite, ...boundary.denyWrite], repositories };
   }
 
   // bind bridged holders to the policy and trusted runtime they actually loaded
@@ -1381,6 +1498,194 @@ export class LaunchService implements HolderWindows {
     if (socketArgs === undefined) return undefined;
     const captured = await run(this.tmux, [...socketArgs, 'capture-pane', '-p', '-J', '-t', holder.pane, '-S', `-${lines}`]);
     return captured.code === 0 ? captured.stdout.trim() : undefined;
+  }
+
+  // select an actual local or mounted host procfs, never infer a missing host view
+  private async conductorProc(holder: HolderRef, serverPid: number): Promise<ConductorProc> {
+    const bridged = this.hostSocket !== undefined;
+    const root = bridged ? process.env.RAC_HOST_PROC : '/proc';
+    // only the recorded topology can supply retirement coordinates
+    if ((holder.host === true) !== bridged || root === undefined || !Number.isSafeInteger(serverPid) || serverPid <= 1 || serverPid > 0x7fffffff) throw new Error('Conductor proc view unavailable');
+    const actual = snapshotCodexConductorHostSelf(root);
+    const server = join(root, String(serverPid));
+    const status = await readFile(join(server, 'status'), 'utf8');
+    // the tmux server must use the PID numbers returned by the selected proc mount
+    if (status.match(/^NSpid:[\t ]+(\d+)[\t ]*$/mu)?.[1] !== String(serverPid)) throw new Error('Conductor tmux namespace unavailable');
+    return { root, bootId: actual.bootId, pidNamespace: readlinkSync(join(server, 'ns/pid')) };
+  }
+
+  // derive the two configured spellings without using an address reported by tmux
+  private conductorHostSocket(holder: HolderRef, socket: string | undefined): string | undefined {
+    // only the configured topology can select a socket
+    if ((holder.host === true) !== (this.hostSocket !== undefined) || socket !== undefined && !conductorSocketPath(socket)) throw new Error('Conductor socket route unavailable');
+    // a native installation uses its one local socket spelling
+    if (this.hostSocket === undefined) return undefined;
+    const source = process.env.RAC_HOST_TMUX_SOURCE;
+    // bridge routes may use only a direct entry in the configured mount and its source
+    if (!conductorSocketPath(source) || source === '/' || socket === undefined || dirname(socket) !== dirname(this.hostSocket)
+      || !/^[A-Za-z0-9_.-]{1,80}$/u.test(basename(socket))) throw new Error('Conductor host socket route unavailable');
+    const hostSocket = join(source, basename(socket));
+    // a matching leaf still needs independent inode proof in the actual host view
+    if (!conductorSocketPath(hostSocket)) throw new Error('Conductor host socket route unavailable');
+    return hostSocket;
+  }
+
+  // query one original pane and refuse replacement tags or fallback pane selection
+  private async conductorPane(holder: HolderRef, socket?: string): Promise<{ pid?: number; server: number; dead: boolean; tty: string; deadTime: string; socket: string } | undefined> {
+    const reported = this.conductorHostSocket(holder, socket) ?? socket;
+    const socketArgs = socket === undefined ? [] : ['-S', socket];
+    const marks = await run(this.tmux, [...socketArgs, 'display-message', '-p', '-t', holder.pane, `${conductorPaneFormat}\t#{socket_path}`]);
+    const [pane, server, pid, role, owner, dead, tty, deadTime, actual, ...extra] = marks.stdout.trimEnd().split('\t');
+    // tmux may print a different current pane when the requested pane is gone
+    if (marks.code !== 0 || marks.timedOut === true || marks.stdoutTruncated === true || pane !== holder.pane) return undefined;
+    // a pane that still exists with changed ownership must stay indeterminate
+    if (role !== holderPaneRole || owner !== holder.agentId || !/^[01]$/u.test(dead ?? '') || !(dead === '1' && pid === '' || /^\d{1,10}$/u.test(pid ?? ''))
+      || tty === undefined || deadTime === undefined || !/^\d{0,16}$/u.test(deadTime)
+      || !/^\d{1,10}$/u.test(server ?? '') || !conductorSocketPath(actual)
+      || reported !== undefined && reported !== actual || extra.length !== 0) throw new Error('Conductor pane identity changed');
+    return { ...(pid === '' ? {} : { pid: Number(pid) }), server: Number(server), dead: dead === '1', tty, deadTime, socket: socket ?? actual };
+  }
+
+  // bind the observed tmux server to its actual private socket entry
+  private async conductorSocket(socket: string): Promise<{ device: string; inode: string }> {
+    const stat = await lstat(socket, { bigint: true });
+    // a link, missing path, or foreign socket is not the retained server
+    if (!stat.isSocket() || Number(stat.uid) !== process.getuid?.()) throw new Error('Conductor tmux socket unavailable');
+    return { device: String(stat.dev), inode: String(stat.ino) };
+  }
+
+  // prove both configured names denote one live socket entry in the relevant namespaces
+  private async conductorSocketRoute(holder: HolderRef, socket: string, serverPid: number, proc: ConductorProc): Promise<ConductorSocketRoute> {
+    const host = this.conductorHostSocket(holder, socket);
+    const client = await this.conductorSocket(socket);
+    // a native installation has no host alias to verify
+    if (host === undefined) return client;
+    const visible = await this.conductorSocket(`${proc.root}/${serverPid}/root${host}`);
+    // compare actual socket identities through the verified tmux server's root view
+    if (!isDeepStrictEqual(visible, client)) throw new Error('Conductor tmux socket alias changed');
+    return { ...client, hostSocket: Object.freeze({ path: host, ...visible }) };
+  }
+
+  // establish exact live agent-to-holder-to-pane ancestry before any predecessor stop
+  async prepareConductorRetirement(holder: HolderRef): Promise<ConductorHolderRetirement | undefined> {
+    try {
+      // no stock or ordinary native controller is retired through this legacy route
+      if (holder.stockOmx !== undefined || holder.stockOmxAttempt !== undefined || holder.nativeOmx !== undefined || holder.nativeProof !== undefined
+        || !/^%\d{1,10}$/u.test(holder.pane) || !/^[A-Za-z0-9_.:-]{1,160}$/u.test(holder.agentId) || holder.pid === undefined) return undefined;
+      const pane = await this.conductorPane(holder, holder.tmuxSocket ?? this.hostSocket);
+      // a dead, absent, or indistinguishable pane cannot supply an initial birth proof
+      if (pane === undefined || pane.dead || pane.pid === undefined) return undefined;
+      const proc = await this.conductorProc(holder, pane.server);
+      const socket = await this.conductorSocketRoute(holder, pane.socket, pane.server, proc);
+      const server = await conductorProcess(proc, pane.server);
+      // the exact live tmux server must be in the namespace naming its pane PID
+      if (server === undefined || terminalConductorProcess(server, server)) return undefined;
+      const ancestry: ConductorProcessBirth[] = [];
+      let exactSession = true;
+      let pid = holder.pid;
+      // follow only bounded direct parents, not the host process inventory
+      while (ancestry.length < 8) {
+        const observed = await conductorProcess(proc, pid);
+        // do not trace descendants of a recycled or terminal selector
+        if (observed === undefined || terminalConductorProcess(observed, observed) || ancestry.length === 0 && observed.startTime !== holder.startTime) return undefined;
+        exactSession &&= observed.session === pane.pid;
+        ancestry.push(Object.freeze({ pid: observed.pid, startTime: observed.startTime }));
+        // the exact pane leader is tmux's child, not merely a process with the same tag
+        if (observed.pid === pane.pid) {
+          // require the actual pane-to-server parent edge
+          if (observed.parentPid !== server.pid) return undefined;
+          break;
+        }
+        pid = observed.parentPid;
+      }
+      const proof = Object.freeze({ bootId: proc.bootId, pidNamespace: proc.pidNamespace, socket: pane.socket, ...socket,
+        server: Object.freeze({ pid: server.pid, startTime: server.startTime }), ancestry: Object.freeze(ancestry),
+        ...(exactSession && conductorPaneTty.test(pane.tty) ? { paneSession: pane.pid, paneTty: pane.tty } : {}) });
+      // neither a changed socket nor a label without its live ancestry can authorize retirement
+      return ancestry.at(-1)?.pid === pane.pid && validConductorHolderRetirement(proof, holder)
+        && isDeepStrictEqual(await this.conductorPane(holder, pane.socket), pane)
+        && isDeepStrictEqual(await this.conductorSocketRoute(holder, pane.socket, pane.server, proc), socket)
+        && isDeepStrictEqual(await this.conductorProc(holder, pane.server), proc) ? proof : undefined;
+    } catch { return undefined; }
+  }
+
+  // prove that the same kernel view and exact tmux server still admit observations
+  private async conductorRetirementCurrent(holder: HolderRef, proof: ConductorHolderRetirement, proc: ConductorProc): Promise<boolean> {
+    const server = await conductorProcess(proc, proof.server.pid);
+    // require the same alive server and namespace before reading its host socket view
+    if (terminalConductorProcess(server, proof.server) || proc.bootId !== proof.bootId || proc.pidNamespace !== proof.pidNamespace
+      || !isDeepStrictEqual(await this.conductorProc(holder, proof.server.pid), proc)) return false;
+    const socket = await this.conductorSocketRoute(holder, proof.socket, proof.server.pid, proc);
+    return socket.device === proof.device && socket.inode === proof.inode && isDeepStrictEqual(socket.hostSocket, proof.hostSocket);
+  }
+
+  // establish a natural exit without revoking or stopping any live actor
+  async verifyExitedConductor(holder: HolderRef, proof: ConductorHolderRetirement): Promise<boolean> {
+    try {
+      // the initial dead-pane proof must originate from a live terminal session
+      if (!validConductorHolderRetirement(proof, holder) || proof.paneSession === undefined || !/^%\d{1,10}$/u.test(holder.pane)
+          || !/^[A-Za-z0-9_.:-]{1,160}$/u.test(holder.agentId)) return false;
+      const proc = await this.conductorProc(holder, proof.server.pid);
+      // only a present, exact, dead pane can introduce a natural retirement
+      if (!await this.conductorRetirementCurrent(holder, proof, proc)) return false;
+      const pane = await this.conductorPane(holder, proof.socket);
+      return pane?.dead === true && pane.tty === proof.paneTty && pane.deadTime !== ''
+        && (pane.pid === undefined || pane.pid === proof.paneSession) && pane.server === proof.server.pid
+        && await terminalConductorSession(proc, proof) && await this.conductorRetirementCurrent(holder, proof, proc)
+        && isDeepStrictEqual(await this.conductorPane(holder, proof.socket), pane);
+    } catch { return false; }
+  }
+
+  // target only the retained pane and wait for both pane absence and exact process termination
+  async retireConductor(holder: HolderRef, proof: ConductorHolderRetirement): Promise<boolean> {
+    try {
+      // a persisted selector is never a substitute for matching the current server and child
+      if (!validConductorHolderRetirement(proof, holder) || !/^%\d{1,10}$/u.test(holder.pane)
+        || !/^[A-Za-z0-9_.:-]{1,160}$/u.test(holder.agentId)) return false;
+      const proc = await this.conductorProc(holder, proof.server.pid);
+      // recheck the same server and proc view at each observation boundary
+      const current = async (): Promise<boolean> => await this.conductorRetirementCurrent(holder, proof, proc);
+      // a mismatched server/socket or another boot is not an observed retirement
+      if (!await current()) return false;
+      const pane = await this.conductorPane(holder, proof.socket);
+      const panePid = proof.ancestry.at(-1)!.pid;
+      // only the selected generation's exact process chain can satisfy retirement
+      const terminal = async (): Promise<boolean> => proof.paneSession !== undefined ? await terminalConductorSession(proc, proof)
+        : (await Promise.all(proof.ancestry.map(async birth => terminalConductorProcess(await conductorProcess(proc, birth.pid), birth)))).every(Boolean);
+      const args = ['-S', proof.socket];
+      // an already killed pane is checked read-only on the original server
+      if (pane !== undefined) {
+        // remeasure live births without changing the selector of an existing retirement
+        const observed = pane.dead ? undefined : await this.prepareConductorRetirement(holder);
+        const { paneSession: _session, paneTty: _tty, ...legacyProof } = proof;
+        const { paneSession: _observedSession, paneTty: _observedTty, ...legacyObserved } = observed ?? {};
+        // older tmux builds may retain the pid, but a dead pane without one needs the live tty receipt
+        const exactDeadPane = pane.dead && proof.paneSession !== undefined && pane.tty === proof.paneTty
+          && pane.deadTime !== '' && (pane.pid === undefined || pane.pid === panePid);
+        // live targets must still have the same exact original ancestry
+        if (pane.pid !== panePid && !exactDeadPane || pane.server !== proof.server.pid
+          || pane.dead && proof.paneSession !== undefined && !exactDeadPane
+          || (pane.dead ? !await terminal() : proof.paneSession === undefined ? !isDeepStrictEqual(legacyObserved, legacyProof) : !isDeepStrictEqual(observed, proof))
+          || !await current()) return false;
+        const tuple = [holder.pane, proof.server.pid, pane.pid ?? '', holderPaneRole, holder.agentId, pane.dead ? '1' : '0', pane.tty, pane.deadTime].join('|');
+        const format = conductorPaneFormat.replaceAll('\t', '|');
+        // check the pane identity again in tmux's own command queue before applying its action
+        const result = await run(this.tmux, [...args, 'if-shell', '-F', '-t', holder.pane, `#{==:${format},${tuple}}`, `kill-pane -t ${holder.pane}`]);
+        // command acceptance is not evidence that the physical process exited
+        if (result.code !== 0 || result.timedOut === true) return false;
+      }
+      const deadline = Date.now() + 2500;
+      // a failed or partial hangup retains the original holder for exact retry
+      do {
+        const absent = await run(this.tmux, [...args, 'list-panes', '-a', '-f', `#{==:#{pane_id},${holder.pane}}`, '-F', '#{pane_id}']);
+        // inventory is an exact filtered check on the retained server, never a discovered sibling
+        if (absent.code !== 0 || absent.timedOut === true || absent.stdoutTruncated === true || !await current()) return false;
+        // neither an exited pane alone nor a dead process with its pane still present releases cutover
+        if (absent.stdout === '' && await terminal() && await current()) return true;
+        await delay(25);
+      } while (Date.now() < deadline);
+      return false;
+    } catch { return false; }
   }
 
   // remove a holder's window, which hangs up the holder and its child

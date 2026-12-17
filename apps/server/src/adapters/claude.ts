@@ -148,15 +148,15 @@ const untrustedNotice = 'This folder isn\'t trusted by Claude yet, so its projec
 export const claudeStructuredAdapter = {
   kind: 'claude',
   // A Conductor's launch is sealed (ADR 0022): it loads no setting sources and no MCP server but its
-  // own, has only the tools it needs, and runs on settings the console writes whole
-  launch: ({ cwd, nonce = '', responseOrigin, resume, role, sandbox, stateDirectory = claudeConfigDir() }) => {
+  // own, has only the tools it needs, and uses the requested mode on console-authored settings
+  launch: ({ cwd, nonce = '', responseOrigin, resume, role, sandbox, sandboxed = true, stateDirectory = claudeConfigDir() }) => {
     const conductor = role === 'conductor';
     return {
       args: [
         '-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--replay-user-messages', '--permission-prompts', 'host', '--permission-prompt-tool', 'stdio',
         ...(conductor ? ['--setting-sources', '', '--strict-mcp-config', '--tools', conductorTools] : []),
         '--mcp-config', JSON.stringify({ mcpServers: Object.fromEntries(claudeMcpServers(role).map(server => [server, { type: 'sdk', name: server }])) }),
-        '--settings', conductor ? claudeConductorSettings({ cwd, stateDirectory, ...(sandbox === undefined ? {} : { sandbox }) }) : claudeStructuredSettings,
+        '--settings', conductor ? claudeConductorSettings({ cwd, stateDirectory, sandboxed, ...(sandbox === undefined ? {} : { sandbox }) }) : claudeStructuredSettings,
         ...(resume === undefined ? [] : ['--resume', resume])
       ],
       env: { RAC_LAUNCH_NONCE: nonce, ...responseUrlEnvironment(responseOrigin) },

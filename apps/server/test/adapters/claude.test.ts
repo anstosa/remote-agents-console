@@ -74,7 +74,7 @@ describe('structured claude launch', () => {
     let opened: HolderLaunch | undefined;
     const windows: HolderWindows = { openHolderWindow: async (_place, _id, holder) => { opened = holder; return undefined; }, captureHolder: async () => undefined, holderRunning: async () => false, closeHolder: async () => {} };
     const claude: AdapterLaunchConfig = { program: '/usr/local/bin/claude', args: [], env: { SOME: '1', CLAUDE_CONFIG_DIR: config, RAC_RESPONSE_URL_INSTRUCTIONS: 'stale' }, launchable: true, transport: 'structured', ...configured };
-    await holderProcesses(windows, { claude }, async () => files, undefined, () => sandbox).start({ id: 'a', kind: 'claude', place: at, sandboxed: false, nonce: 'n0nce', ...launch }, () => {});
+    await holderProcesses(windows, { claude }, async () => files, undefined, () => sandbox).start({ id: 'a', kind: 'claude', place: at, sandboxed: launch.role === 'conductor', nonce: 'n0nce', ...launch }, () => {});
     return opened!;
   }
   const argsIn = async (home: string) => (await launched({}, {}, { ...place, home })).args;
@@ -212,6 +212,24 @@ describe('structured claude launch', () => {
     // its file tools may still edit the sandbox's writable paths
     expect(confined.permissions.allow).toEqual(['mcp__rac', 'mcp__operator__ask_user', 'Edit(~/.cache/pnpm)', 'Edit(~/.cache/pnpm/**)']);
     expect(confined.permissions.deny).toContain(`Edit(/${work}/**)`);
+  });
+
+  // opt out of command sandboxing without falling back to the ordinary launch
+  it('keeps a Claude Conductor with sandbox off sealed to the console role', async () => {
+    const args = ['--settings', '/outside.json', '--permission-mode', 'bypassPermissions'];
+    const sandbox: SandboxSettings = { allowedDomains: [], deniedDomains: [], allowWrite: [], denyWrite: ['/srv/rac/.data'], denyRead: ['/srv/rac/.data'], env: [] };
+    const opened = await launched({ role: 'conductor', sandboxed: false }, { args }, place, sandbox);
+    const settings = JSON.parse(opened.args[opened.args.indexOf('--settings') + 1]!);
+    expect(opened.args).toEqual(expect.arrayContaining(['--setting-sources', '', '--strict-mcp-config', '--tools', 'Bash,Read,Edit,Write,Grep,Glob']));
+    expect(opened.args).not.toContain('/outside.json');
+    expect(opened.args).not.toContain('bypassPermissions');
+    expect(settings.hooks).toEqual(JSON.parse(claudeStructuredSettings).hooks);
+    expect(settings.sandbox).toEqual({ enabled: false });
+    expect(settings.permissions).toMatchObject({
+      defaultMode: 'dontAsk', allow: ['mcp__rac', 'mcp__operator__ask_user', 'Bash', 'Edit', 'Write'],
+      deny: expect.arrayContaining(['AskUserQuestion', 'Read(//srv/rac/.data/**)', 'Read(~/.claude/.credentials.json)', 'Edit(//srv/rac/.data/**)']),
+      blockFileToolReadsOutsideWorkingDirectories: false, blockWritesOutsideWorkingDirectories: false
+    });
   });
 
   it('routes structured Claude to a kind-specific generic holder under the host bridge', async () => {

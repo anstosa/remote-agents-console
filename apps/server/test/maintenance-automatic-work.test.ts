@@ -54,9 +54,11 @@ describe('automatic work maintenance admission', () => {
       if (!draining.ok) throw new Error(draining.reason);
       const restart = vi.fn(async () => true);
       const close = vi.fn(async () => true);
-      const kept = { id: 'kept', placeId: 'place', kind: 'pi', structured: { role: 'conductor', lifecycle: 'exited' } };
-      const extra = { id: 'extra', placeId: 'other', kind: 'pi', structured: { role: 'conductor', lifecycle: 'live' } };
-      const base = { onChange: vi.fn(), launch: vi.fn(), restart, close, stop: vi.fn(), contextTokens: () => 0 };
+      const kept = { id: 'kept', placeId: 'place', kind: 'pi', sandboxed: true, structured: { role: 'conductor', lifecycle: 'exited' } };
+      const extra = { id: 'extra', placeId: 'other', kind: 'pi', sandboxed: true, structured: { role: 'conductor', lifecycle: 'live' } };
+      // unchanged confinement must not enter a sandbox migration
+      const setConductorSandbox = vi.fn(async () => false);
+      const base = { onChange: vi.fn(), launch: vi.fn(), restart, close, stop: vi.fn(), setConductorSandbox, contextTokens: () => 0 };
       const restarting = new Conductor({ kind: 'pi', projectId: 'proj' } as never, { ...base, agents: async () => [kept] } as never, 'place', async () => undefined, vi.fn(), async () => '', undefined, gate);
       const retiring = new Conductor({ kind: 'pi', projectId: 'proj' } as never, { ...base, agents: async () => [{ ...kept, structured: { ...kept.structured, lifecycle: 'live' } }, extra] } as never, 'place', async () => undefined, vi.fn(), async () => '', undefined, gate);
 
@@ -71,6 +73,7 @@ describe('automatic work maintenance admission', () => {
       await retiring.start();
       expect(restart).toHaveBeenCalledWith('kept');
       expect(close).toHaveBeenCalledWith('extra', { retired: true });
+      expect(setConductorSandbox).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
     }

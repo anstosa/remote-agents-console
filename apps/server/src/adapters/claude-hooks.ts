@@ -132,34 +132,38 @@ const rules = (tool: string, paths: readonly string[]): string[] => paths.flatMa
 const noSandbox: SandboxSettings = { allowedDomains: [], deniedDomains: [], allowWrite: [], denyWrite: [], denyRead: [], env: [] };
 
 /**
- * A Claude Conductor's settings (ADR 0022), the only ones it loads: the launch's hooks; a sandbox
+ * A Claude Conductor's settings (ADR 0022), the only ones it loads: the launch's hooks; by default a sandbox
  * that fails closed and lets no command out, on the kind's lists (the console's own hosts and paths
  * denied), with the operator's credentials, the account's Claude state and Pi's unreadable and, as
  * for a Sandboxed Pi, its folder unwritable where it holds the home directory or a console
  * repository; and, asking no one, the console's MCP tools, `ask_user` and edits allowed, the file
  * tools kept to its folder and the paths the sandbox lets commands write and, since they follow
- * permission rules rather than the sandbox's lists, denied the same paths. `stateDirectory` is the launch account's Claude config directory.
+ * permission rules rather than the sandbox's lists, denied the same paths. With an explicit opt-out
+ * the shell runs with the launch account's permissions; file-tool deny rules and the sealed role
+ * remain. `stateDirectory` is the launch account's Claude config directory.
  */
-export function claudeConductorSettings({ cwd, stateDirectory, sandbox = noSandbox }: { cwd: string; stateDirectory: string; sandbox?: SandboxSettings }): string {
+export function claudeConductorSettings({ cwd, stateDirectory, sandbox = noSandbox, sandboxed = true }: { cwd: string; stateDirectory: string; sandbox?: SandboxSettings; sandboxed?: boolean }): string {
   const { network, filesystem } = staticPolicy(sandbox);
-  const writable = folderWritable(cwd, sandbox.repositories ?? []);
+  const writable = !sandboxed || folderWritable(cwd, sandbox.repositories ?? []);
   const secrets = [...filesystem.denyRead, ...homeSecrets.map(name => `~/${name}`), ...claudeSecrets.map(name => join(stateDirectory, name)), '~/.claude.json', ...piSecrets.map(name => join(piStateDir(process.env), name))];
   const denyWrite = [...filesystem.denyWrite, ...(writable ? [] : [cwd])];
   return JSON.stringify({
     hooks: structuredHooks,
-    sandbox: {
+    // opt out only for the explicitly selected conductor launch
+    sandbox: sandboxed ? {
       enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false, autoAllowBashIfSandboxed: true,
       network,
       // other Conversations' transcripts are kept from commands only: the file tools read the large
       // results Claude saves beside its own
       filesystem: { allowWrite: filesystem.allowWrite, denyWrite, denyRead: [...secrets, join(stateDirectory, claudeTranscripts)] }
-    },
+    } : { enabled: false },
     permissions: {
-      defaultMode: 'dontAsk', allow: ['mcp__rac', claudeConductorAskUserTool, ...(writable ? ['Edit', 'Write'] : rules('Edit', filesystem.allowWrite))],
+      // without sandbox auto-approval the sealed role must allow its shell directly
+      defaultMode: 'dontAsk', allow: ['mcp__rac', claudeConductorAskUserTool, ...(!sandboxed ? ['Bash'] : []), ...(writable ? ['Edit', 'Write'] : rules('Edit', filesystem.allowWrite))],
       deny: ['AskUserQuestion', ...rules('Read', secrets), ...rules('Edit', denyWrite)],
       // the file tools may reach the paths the sandbox lets commands write
       additionalDirectories: filesystem.allowWrite.map(expandHome),
-      blockFileToolReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true
+      blockFileToolReadsOutsideWorkingDirectories: sandboxed, blockWritesOutsideWorkingDirectories: sandboxed
     }
   });
 }

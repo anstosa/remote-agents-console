@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { claudeArguments, codexCachedCatalog, codexConfig, nativeConversation, supportsClaudeReplyVersion, supportsCodexReplyVersion } from '../src/reply-suggestions/native-policy.js';
 import type { NativeReplySuggestionSource, NativeReplyScope } from '../src/reply-suggestions/types.js';
 import { claudeSessionPersistence, claudeSessionPostflight, CodexAudit, codexGenerationPolicy, codexMetadataStderr, codexStartupStderr, parseClaudeStream } from '../src/reply-suggestions/native-worker.js';
+import { CodexAudit as PureCodexAudit, NativeWorkerError } from '../src/transports/codex-audit.js';
 import { tmpdir } from 'node:os';
 
 const roots: string[] = [];
@@ -152,15 +153,23 @@ describe('native worker policies', () => {
     expect(() => audit.consume({ method: 'turn/completed', params: { turn: { status: 'completed' } } })).toThrow('codex_duplicate_terminal');
   });
 
+  // the compatibility export and both workers retain the same audit and diagnostic identity
+  it('reexports the standalone audit without translating its errors', () => {
+    expect(CodexAudit).toBe(PureCodexAudit);
+    expect(() => new PureCodexAudit().consume({ method: 'item/tool/call', id: 1 })).toThrow(NativeWorkerError);
+  });
+
   // unknown notifications and native callbacks fail before any effect handler
   it.each([
-    { method: 'totally/new-effect', params: {} },
-    { method: 'item/new-capability', params: {} },
-    { method: 'item/started', params: { item: { type: 'commandExecution' } } },
-    { method: 'permission/request', id: 10, params: {} },
-    { method: 'turn/completed', params: { turn: { status: 'failed', error: {} } } }
-  ])('rejects unproved Codex event $method', event => {
-    expect(() => new CodexAudit().consume(event)).toThrow();
+    [{ method: 'totally/new-effect', params: {} }, 'codex_unknown_event'],
+    [{ method: 'item/new-capability', params: {} }, 'codex_unknown_event'],
+    [{ method: 'item/started', params: { item: { type: 'commandExecution' } } }, 'codex_tool_event'],
+    [{ method: 'permission/request', id: 10, params: {} }, 'codex_server_request'],
+    [{ method: 'turn/completed', params: { turn: { status: 'failed', error: {} } } }, 'codex_turn_failed'],
+    [{ method: 'model/rerouted', params: {} }, 'codex_model_rerouted'],
+    [{ method: 'error', params: {} }, 'codex_turn_error']
+  ] as const)('rejects unproved Codex event %j with %s', (event, code) => {
+    expect(() => new CodexAudit().consume(event)).toThrow(expect.objectContaining({ code, message: code }));
   });
 
   it('accepts one exact Claude final result while discarding private thinking', () => {

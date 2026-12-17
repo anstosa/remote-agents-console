@@ -1,5 +1,5 @@
 import type { ConductorConfig } from '../config/schema.js';
-import type { AttentionState } from '../adapters/types.js';
+import type { AgentKind, AttentionState } from '../adapters/types.js';
 import type { AgentLifecycle } from '../domain/models.js';
 import type { PushMessage } from '../notifications.js';
 import type { Place } from '../places/places.js';
@@ -10,6 +10,8 @@ import type { MaintenanceGate } from '../maintenance/gate.js';
 const maxExits = 3;
 const exitWindowMs = 10 * 60_000;
 const down = (lifecycle: AgentLifecycle | undefined): boolean => lifecycle === 'exited' || lifecycle === 'failed';
+// codex cutovers require physical predecessor proof without changing other kinds' stop protocol
+const requiresExactRetirement = (current: AgentKind, next: AgentKind | undefined): boolean => current === 'codex' || next === 'codex';
 // compacted between Turns once its context holds this many tokens, well before any model's limit, so
 // the summary is written with room to spare; a compaction that failed is not retried for a while
 const compactAtTokens = 150_000;
@@ -28,6 +30,9 @@ export type HandoffState = {
   watches: Array<{ id: string; kind: string; description: string }>;
   busy: Array<{ id: string; worktreeId?: string; state: AttentionState }>;
 };
+
+// route metadata preflight for the sole protected predecessor, without granting retirement
+export type ConductorCutoverPredecessor = Readonly<{ agentId: string; placeId: string }>;
 const stateText: Record<AttentionState | AgentLifecycle, string> = { working: 'working', finished: 'idle', question: 'asking the operator a question', live: 'idle', starting: 'starting', exited: 'exited', failed: 'failed to start' };
 
 /** The console's state for the Conductor's summary, said to be a snapshot that goes stale. */
@@ -62,12 +67,14 @@ export class Conductor {
   private seen?: AgentLifecycle;
   private running?: Promise<void>;
   private again = false;
-  // the Conductors' ids, Places and lifecycles as last reconciled: most changes (a transcript line) touch none
+  // the conductors' ids places lifecycles and launch modes last reconciled
   private fingerprint?: string;
   // the Conductor kept, as last reconciled
   private id?: string;
   private compacting = false;
   private compactFailedAt?: number;
+  // report unavailable protected startup once without exposing private diagnostics
+  private qualificationNotice = false;
 
   constructor(
     private readonly config: ConductorConfig | undefined,
@@ -78,7 +85,9 @@ export class Conductor {
     // the console's state for the Conductor's summary when it compacts
     private readonly handoff: (conductorId: string) => Promise<string>,
     private readonly now: () => number = () => Date.now(),
-    private readonly maintenance?: MaintenanceGate
+    private readonly maintenance?: MaintenanceGate,
+    // the concrete protected provider must qualify before retiring a working predecessor
+    private readonly canReplace?: (kind: AgentKind, predecessor?: ConductorCutoverPredecessor) => boolean | Promise<boolean>
   ) {}
 
   // retain one exact admission through a complete automatic lifecycle effect
@@ -139,15 +148,44 @@ export class Conductor {
   private async reconcile(): Promise<void> {
     const config = this.config;
     const conductors = (await this.agents.agents()).filter(agent => agent.structured?.role === 'conductor');
-    const fingerprint = conductors.map(agent => `${agent.id} ${agent.placeId} ${agent.structured?.lifecycle}`).join('\n');
+    const targetKind = config?.kind as AgentKind | undefined;
+    const kept = conductors.find(agent => agent.placeId === this.placeId && agent.kind === config?.kind);
+    const replacing = kept === undefined || conductors.some(agent => agent !== kept);
+    const sole = conductors.length === 1 ? conductors[0] : undefined;
+    // a codex place move can qualify while the exact departing holder still owns its charge
+    const predecessor = sole?.kind === 'codex' && sole.placeId !== undefined && sole !== kept ? { agentId: sole.id, placeId: sole.placeId } : undefined;
+    // unavailable codex must not close pi or claude merely because configuration changed
+    if (targetKind === 'codex' && replacing && (config?.unavailable !== undefined || await this.canReplace?.(targetKind, predecessor) !== true)) {
+      // preserve normal service for the one retained owner while replacement is unavailable
+      this.id = kept?.id ?? (conductors.length === 1 ? conductors[0]?.id : undefined);
+      this.fingerprint = undefined;
+      // project failures already have their own actionable startup notification
+      if (config?.unavailable === undefined && !this.qualificationNotice) {
+        this.qualificationNotice = true;
+        this.notify({ kind: 'conductor', title: 'Codex Conductor could not start',
+          body: 'Verify the private Codex installation, existing account and selected Allowed model, then restart the console. Any previous Conductor remains unchanged.',
+          tag: 'conductor-codex-unavailable', url: '/' });
+      }
+      return;
+    }
+    // a successful admission permits a later distinct failure notification
+    this.qualificationNotice = false;
+    const sandboxed = config?.sandbox !== false;
+    // mode changes are independent of kind and place cutovers
+    const fingerprint = `${sandboxed}\n${conductors.map(agent => `${agent.id} ${agent.placeId} ${agent.structured?.lifecycle} ${agent.sandboxed === true}`).join('\n')}`;
     if (fingerprint === this.fingerprint) return;
     this.fingerprint = fingerprint;
     // at most one, at the configured Project; any other is turned off
-    const kept = conductors.find(agent => agent.placeId === this.placeId && agent.kind === config?.kind);
     this.id = config === undefined ? undefined : kept?.id;
+    // every predecessor must confirm retirement before any successor can run
     for (const agent of conductors) {
-      // refuse retirement without stopping the existing holder
-      if (agent !== kept && !(await this.withMaintenanceAdmission(async () => await this.agents.close(agent.id, { retired: true }))).admitted) { this.fingerprint = undefined; return; }
+      // the retained role does not need a cutover
+      if (agent === kept) continue;
+      const exact = requiresExactRetirement(agent.kind, config?.kind);
+      const retired = await this.withMaintenanceAdmission(async () => await this.agents.close(agent.id,
+        { retired: true, ...(exact ? { requireConductorRetirement: true as const } : {}) }));
+      // admitted work can still refuse while the exact holder remains busy or unreconciled
+      if (!retired.admitted || retired.value !== true) { this.fingerprint = undefined; return; }
     }
     if (config === undefined) return;
     const lifecycle = kept?.structured?.lifecycle;
@@ -164,6 +202,13 @@ export class Conductor {
     }
     const before = this.seen;
     this.seen = lifecycle;
+    // qualify and retire the retained idle owner without replacing its actor or thread
+    if (kept !== undefined && (kept.sandboxed === true) !== sandboxed) {
+      const changed = await this.withMaintenanceAdmission(async () => await this.agents.setConductorSandbox(kept.id, sandboxed));
+      // a busy turn or an unproved replacement can be retried on the next observed change
+      if (!changed.admitted || !changed.value) this.fingerprint = undefined;
+      return;
+    }
     if (kept !== undefined && !down(lifecycle)) {
       // started again, as the operator resumed it: it is kept up once more
       if (this.stopped) { this.stopped = false; this.exits = []; }
@@ -186,7 +231,7 @@ export class Conductor {
     const place = kept === undefined ? await this.place() : undefined;
     const started = await this.withMaintenanceAdmission(async () => {
       // launch a missing Conductor or restart the retained exited one
-      if (place !== undefined) return await this.agents.launch(place, config.kind, { sandboxed: true, role: 'conductor' });
+      if (place !== undefined) return await this.agents.launch(place, config.kind, { sandboxed, role: 'conductor' });
       return kept === undefined ? undefined : await this.agents.restart(kept.id);
     });
     // leave reconciliation due when maintenance refused the lifecycle effect

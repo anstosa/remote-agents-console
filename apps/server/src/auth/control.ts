@@ -86,6 +86,15 @@ export class ControlService {
   // bind oauth transactions to the reservation rather than its short live lease
   reservationGeneration(sessionId: string): string | undefined { return this.owner?.sessionId === sessionId ? this.owner.generation : undefined; }
 
+  // order an exact question settlement with durable takeovers and logout
+  async answerSettlement(sessionId: string, generation: string, settle: () => boolean): Promise<boolean> {
+    return await this.mutate(async () => {
+      // stale reservations never reach the synchronous acceptance boundary
+      if (this.reservationGeneration(sessionId) !== generation) return false;
+      return settle();
+    });
+  }
+
   // restore only the unchanged reserved owner without permitting takeover
   renewReservation(sessionId: string, generation: string): boolean {
     // reject retired or displaced reservations even after later lease expiry

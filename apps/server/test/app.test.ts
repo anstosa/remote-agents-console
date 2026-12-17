@@ -82,8 +82,8 @@ it('reports an actionable native trust refusal when resuming a structured agent'
   } finally { await nativeApp.close(); }
 });
 
-// reconnect requires one exact displayed holder identity and never falls through to restart
-it('reconnects only the exact surviving native holder identity', async () => {
+// reconnect or guarded resume still requires the exact displayed recovery key
+it('guards reconnect or safe resume with the exact displayed holder identity', async () => {
   const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
   try {
     const reconnect = vi.spyOn(nativeApp.structuredAgents, 'reconnectHolder').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
@@ -94,7 +94,7 @@ it('reconnects only the exact surviving native holder identity', async () => {
     const recoveryProcessKey = 'A'.repeat(43);
     const refused = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey } });
     expect(refused.statusCode).toBe(409);
-    expect(refused.json()).toEqual({ error: 'The existing native holder could not be reconnected. It was not stopped or restarted.' });
+    expect(refused.json()).toEqual({ error: 'The agent could not reconnect or safely resume. Recovery requires the exact holder, retained conversation and settled effects.' });
     const response = await nativeApp.inject({ method: 'POST', url: '/api/agents/native/reconnect-holder', headers, payload: { recoveryProcessKey } });
     expect(response.statusCode).toBe(204);
     expect(reconnect).toHaveBeenCalledTimes(2);

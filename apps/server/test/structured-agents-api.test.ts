@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
+import { ControlService } from '../src/auth/control.js';
+import { createCodexConductorBrowserAuthority } from '../src/auth/codex-conductor-answer.js';
+import { CodexConductorAcceptedAnswers, codexConductorQuestionPresentation, type CodexConductorAnswerObservation } from '../src/transports/codex-conductor-accepted-answers.js';
+import type { CodexConductorHolderRef } from '../src/transports/codex-conductor-provider-contract.js';
+import type { CodexServerRequest } from '../src/transports/codex.js';
 import { DiscoveryService } from '../src/discovery/service.js';
 import { WorktreeLaunchStore } from '../src/worktrees/store.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
@@ -2563,6 +2568,123 @@ describe('a structured Agent\'s queued prompts', () => {
     fake.emit({ type: 'question-closed', id: 'native-set' });
     expect((await dashboardAgent(id)).question).toBeUndefined();
     await app.close();
+  });
+
+  // exercise the real guarded http route and structured role dispatch with an isolated native observation
+  it('carries only the controlling browser decision to the protected Codex Conductor journal', async () => {
+    const auth = await testAuthService();
+    const control = new ControlService();
+    const codexConductorBrowser = createCodexConductorBrowserAuthority(auth, control, testConfig().publicOrigin);
+    const fake = fakeAgent({ version: '1.0.0' });
+    const native = { pid: 1234, startTime: '5678', bootId: '10bb98dc-dc57-4e79-accc-1eac26249ee7' };
+    let emitRole: (event: StructuredEvent) => void;
+    const answers = { reason: 'one explicit decision' };
+    const fields = [{ id: 'reason', header: 'Reason', question: 'Explain', options: [], isOther: true, isSecret: true }];
+    const request: CodexServerRequest = { kind: 'request', method: 'item/tool/requestUserInput', id: 5,
+      params: { threadId: 'thread', turnId: 'turn', itemId: 'item', isBlocking: true, questions: fields } };
+    let journal: CodexConductorAcceptedAnswers;
+    let observation: CodexConductorAnswerObservation;
+    let delay: Promise<void> | undefined;
+    const enqueue = vi.fn(() => undefined);
+    // wait in the synthetic role connection just as the provider may wait for live holder proof
+    const roleAnswer = vi.fn<NonNullable<StructuredConnection['answerConductorNative']>>(async (questionId, supplied, cap) => {
+      await delay;
+      return questionId === observation.questionId && await journal.acceptAndDispatch(cap, observation, request, supplied, () => true, enqueue);
+    });
+    // isolate role transport admission while preserving the real auth, control and journal boundaries
+    const legacyAnswer = vi.fn(async () => false);
+    fake.processes.codexConductor = {
+      recover: async scope => !scope.current() || scope.intent === undefined || scope.holder !== undefined
+        ? { state: 'unknown' } : { state: 'no-effect', attemptId: scope.intent.attemptId },
+      // model the exact role callbacks, never opening an ordinary codex fixture holder
+      start: async (input, emit) => {
+        const { agentId, placeId, intent } = input.scope;
+        const id = 'e'.repeat(32);
+        const path = `/tmp/rac-browser-role-fixture/${id}`;
+        const holder: CodexConductorHolderRef = { schema: 'rac-codex-conductor-holder-ref/v1', agentId, placeId, attemptId: intent.attemptId,
+          holderId: 'fixture-holder', generation: 'one', allocation: { id, path, device: '1', inode: '2', uid: 1000 },
+          endpoint: { path: `${path}/controller.sock`, device: '1', inode: '3' }, native, host: { ...native, pid: 1235 },
+          descriptorSha256: 'a'.repeat(64), evidenceSha256: 'b'.repeat(64), selectionSha256: 'c'.repeat(64), read: 0 };
+        expect(await input.bindIntent({ holderId: holder.holderId, generation: holder.generation, allocationId: id, descriptorSha256: holder.descriptorSha256 })).toBe(true);
+        expect(await input.stageHolder(holder)).toBe(true);
+        emitRole = emit;
+        emit({ type: 'conversation', id: 'thread' });
+        emit({ type: 'model', current: input.model });
+        emit({ type: 'report', report: { loaded: true, version: '1.0.0', sandbox: { engaged: true }, nonce: input.nonce } });
+        return { holder, connection: { deliver: async () => 'refused', newConversation: async () => false, renameConversation: async () => false,
+          compact: async () => undefined, models: async () => [], setModel: async () => false, steer: async () => false,
+          cancel: async () => undefined, answer: async () => false, answerNative: legacyAnswer, answerConductorNative: roleAnswer,
+          consoleAccess: async () => true, close: () => undefined } };
+      },
+      attach: async () => undefined, status: async () => 'unknown', prepareRetirement: async () => undefined,
+      retire: async () => false, locateConversation: async () => false,
+    };
+    const { app, headers, root, dashboardAgent, structuredAgents } = await consoleWith(fake, { deps: { auth, control, codexConductorBrowser } });
+    try {
+      const place = { id: `repo:${root}`, kind: 'directory' as const, projectId: 'repo', home: root, label: 'Isolated Codex role' };
+      structuredAgents.useConductor({ endpoint: 'https://agents.example.com/mcp', model: { model: 'fixture' }, scriptDeadlineMs: 60_000 });
+      const id = (await structuredAgents.launch(place, 'codex', { role: 'conductor', sandboxed: true, nativeDefaultValidated: true }))!;
+      expect(await structuredAgents.agent(id)).toMatchObject({ structured: { lifecycle: 'live', role: 'conductor' } });
+      const path = join(root, 'accepted');
+      await mkdir(path, { mode: 0o700 });
+      const file = await stat(path, { bigint: true });
+      const scope = { ownerAgentId: id, placeId: place.id, projectId: place.projectId, holderId: 'fixture-holder', generation: 'one', native };
+      journal = new CodexConductorAcceptedAnswers({ path, device: String(file.dev), inode: String(file.ino), uid: Number(file.uid) },
+        Buffer.alloc(32, 24), scope, codexConductorBrowser.authority);
+      const display = { ...scope, epoch: 1, cut: 3, frame: 4 };
+      const questionId = codexConductorQuestionPresentation(display, request)!;
+      observation = { ...display, questionId };
+      // a synthetic published event is used only to exercise the actual manager and route
+      const show = () => emitRole({ type: 'question', question: { id: questionId, text: 'Explain', field: { kind: 'text', multiline: true }, nativeFields: fields } });
+      show();
+      expect(await dashboardAgent(id)).toMatchObject({ question: { id: questionId, nativeFields: fields } });
+      // post only through the actual controlled route
+      const post = (client = headers, supplied: Record<string, string> = answers) => app.inject({
+        method: 'POST', url: `/api/agents/${id}/question`, headers: client, payload: { questionId, answers: supplied },
+      });
+      await expect(structuredAgents.answerNative(id, questionId, answers, true)).resolves.toBe(false);
+      expect((await post({ ...headers, origin: 'https://wrong.example.com' })).statusCode).toBe(403);
+      expect((await post({ ...headers, 'x-csrf-token': 'not-the-token' })).statusCode).toBe(403);
+      expect((await post(headers, {})).statusCode).toBe(404);
+      expect(roleAnswer).not.toHaveBeenCalled();
+
+      const other = await authenticatedHeaders(app);
+      expect((await post(other)).statusCode).toBe(423);
+      let openGate!: () => void;
+      delay = new Promise<void>(resolve => { openGate = resolve; });
+      const stale = post();
+      await vi.waitFor(() => expect(roleAnswer).toHaveBeenCalledTimes(1));
+      await control.take(auth.unsign(other.cookie.slice(other.cookie.indexOf('=') + 1))!.id);
+      delay = undefined;
+      openGate();
+      expect((await stale).statusCode).toBe(404);
+
+      let openChanged!: () => void;
+      delay = new Promise<void>(resolve => { openChanged = resolve; });
+      const replaced = post(other);
+      await vi.waitFor(() => expect(roleAnswer).toHaveBeenCalledTimes(2));
+      show();
+      delay = undefined;
+      openChanged();
+      expect((await replaced).statusCode).toBe(404);
+      expect(enqueue).not.toHaveBeenCalled();
+      expect(await readdir(path)).toEqual([]);
+
+      expect((await post(other)).statusCode).toBe(204);
+      expect((await post(other)).statusCode).toBe(404);
+      expect(enqueue).toHaveBeenCalledTimes(1);
+      expect(legacyAnswer).not.toHaveBeenCalled();
+      expect(fake.launches).toEqual([]);
+      expect(fake.nativeAnswers).toEqual([]);
+      // read the dashboard using the browser that now owns its reservation
+      const currentDashboard = async () => (await app.inject({ method: 'GET', url: '/api/dashboard', headers: other }))
+        .json().agents.find((agent: { id: string }) => agent.id === id);
+      expect(await currentDashboard()).toMatchObject({ question: { id: questionId } });
+      expect(journal.resolve(observation, request, { sequence: 8, message: { kind: 'notification',
+        method: 'serverRequest/resolved', params: { threadId: 'thread', requestId: 5 } } }, () => true)).toBe(true);
+      emitRole({ type: 'question-closed', id: questionId });
+      expect((await currentDashboard()).question).toBeUndefined();
+    } finally { await app.close(); }
   });
 
   it('lets only the operator, answering in the console, grant a permission question, and shows what it grants', async () => {
