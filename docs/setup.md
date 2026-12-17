@@ -86,7 +86,10 @@ Set **Flyout markers** on **Interface**, **Dynamic worktrees** on **Projects**,
 on **Agents**. These are application settings and take effect after restart; old
 browser overrides no longer apply. When reply suggestions are enabled, an idle
 Agent with a latest assistant response can show suggestions, including for
-statements. The row stays hidden without a usable source. It shows plain
+statements. The server generates and caches drafts when it observes the completed
+response, even with no clients connected. Returning clients share that result
+instead of starting another model request. The cache lasts until the response,
+process, or account changes, or the server restarts. The row stays hidden without a usable source. It shows plain
 **Generating suggestions...** text during generation and **No suggestions** only
 when an attempted generation times out. Empty or failed results hide the row.
 A stalled browser request stops loading after 35 seconds without automatically

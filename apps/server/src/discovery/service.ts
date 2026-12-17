@@ -280,7 +280,7 @@ export class DiscoveryService {
   private structuredAnswer: (agentId: string) => Promise<string | undefined> = async () => undefined;
   // distinguish a current structured response from any historical assistant message
   private structuredHasResponse: (agentId: string, conversationId: string | undefined) => boolean = () => false;
-  // inference remains demand-only and separate from question attention
+  // precompute completed responses independently of browser visibility
   private replySuggestions?: ReplySuggestionService;
   private static readonly refreshCacheMs = 2_000;
   private static readonly gitMetadataCacheMs = 30_000;
@@ -297,7 +297,7 @@ export class DiscoveryService {
     this.structuredHasResponse = (agentId, conversationId) => source.hasMessageResponse(agentId, conversationId);
     source.onChange(() => { this.dashboardSnapshot = undefined; this.replySuggestions?.refresh(); });
   }
-  // attach only the source-key projection and invalidation boundary
+  // attach response precomputation and source invalidation
   useReplySuggestions(source: ReplySuggestionService): void { this.replySuggestions = source; this.dashboardSnapshot = undefined; }
   // every Project the console knows right now; the list may change between calls, so callers
   // read it each time rather than keeping it
@@ -1238,7 +1238,10 @@ export class DiscoveryService {
       const hasResponse = () => agent.transport === 'structured'
         ? agent.structured?.lifecycle === 'live' && this.structuredHasResponse(agent.id, agent.conversationId)
         : state?.hasResponse === true;
-      const sourceKey = hasResponse() ? await this.replySuggestions?.observe(agent.id) : undefined;
+      // manual-only panes retain source discovery without spending on unusable drafts
+      const sourceKey = hasResponse() ? await (agent.manualInputOnly === true
+        ? this.replySuggestions?.observe(agent.id)
+        : this.replySuggestions?.prepare(agent.id)) : undefined;
       // preserve the question badge independently of the suggestion source
       const withQuestion = state?.hasQuestion === true ? { ...agent, hasMessageQuestion: true as const } : agent;
       // a user message or an invalidated read cannot publish a response or key

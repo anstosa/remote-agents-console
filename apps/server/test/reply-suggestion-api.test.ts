@@ -27,6 +27,7 @@ async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'rac-reply-api-'));
   directories.push(directory);
   vi.stubEnv('RAC_QUEUED_PROMPTS_FILE', join(directory, 'queue.json'));
+  vi.stubEnv('RAC_DEVICE_NAMES_FILE', join(directory, 'device-names.json'));
   const auth = await testAuthService();
   const control = new ControlService();
   const source = {
@@ -51,6 +52,23 @@ async function fixture() {
 }
 
 describe('reply suggestion protected demand API', () => {
+  // server-prepared drafts are shared by later authenticated clients
+  it('serves the prepared result after switching clients without another inference', async () => {
+    const { app, service, headers, sourceKey, generated, suggestions } = await fixture();
+    expect(await service.prepare('pi-1')).toBe(sourceKey);
+    await vi.waitFor(() => expect(generated).toHaveBeenCalledTimes(1));
+    const first = await app.inject({ method: 'POST', url: '/api/agents/pi-1/reply-suggestions', headers, payload: { sourceKey } });
+    expect(first.statusCode).toBe(200);
+    expect(first.json()).toEqual({ sourceKey, suggestions });
+    const nextClient = await authenticatedHeaders(app);
+    const takeover = await app.inject({ method: 'POST', url: '/api/auth/take-control', headers: nextClient, payload: { deviceName: 'Second client' } });
+    expect(takeover.statusCode).toBe(200);
+    const second = await app.inject({ method: 'POST', url: '/api/agents/pi-1/reply-suggestions', headers: nextClient, payload: { sourceKey } });
+    expect(second.statusCode).toBe(200);
+    expect(second.json()).toEqual({ sourceKey, suggestions });
+    expect(generated).toHaveBeenCalledTimes(1);
+  });
+
   // disabled mode cannot observe sources or spend through an injected service
   it('hides the endpoint without source, route, validation or generation work when disabled', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-reply-api-disabled-'));

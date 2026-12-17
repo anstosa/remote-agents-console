@@ -130,20 +130,20 @@ describe('DiscoveryService reply source targets', () => {
   ])('publishes tmux response keys for "$message"', async ({ message, question }) => {
     const latestMessage = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue(message);
     const service = new DiscoveryService(socketFinder(), paneLister([{
-      paneId: '%3', sessionId: '$0', pid: 333, path: '/tmp', title: 'Ready', reportedAttention: 'finished'
+      paneId: '%3', sessionId: '$0', pid: 333, path: '/tmp', title: 'Ready', reportedAttention: 'finished', reviewRun: 'smoke'
     }]) as never, { recognizeAgent: async (pid: number) => ({ kind: 'codex' as const, pid, startTime: '300', wrapped: false }) });
-    const suggestions = { observe: vi.fn(async (): Promise<string | undefined> => 'source-key').mockResolvedValueOnce(undefined), invalidate: vi.fn(), refresh: vi.fn() };
+    const suggestions = { prepare: vi.fn(async (): Promise<string | undefined> => 'source-key').mockResolvedValueOnce(undefined), invalidate: vi.fn(), refresh: vi.fn() };
     service.useReplySuggestions(suggestions as never);
     try {
       const [unavailable] = (await service.dashboard(false, true)).agents;
-      expect(suggestions.observe).toHaveBeenCalledTimes(1);
+      expect(suggestions.prepare).toHaveBeenCalledTimes(1);
       expect(unavailable).not.toHaveProperty('messageReplySuggestionKey');
       expect(unavailable?.hasMessageQuestion).toBe(question);
 
       const [agent] = (await service.dashboard(false, true)).agents;
       expect(agent).toMatchObject({ messageReplySuggestionKey: 'source-key' });
       expect(agent?.hasMessageQuestion).toBe(question);
-      expect(suggestions.observe).toHaveBeenCalledWith(agent!.id);
+      expect(suggestions.prepare).toHaveBeenCalledWith(agent!.id);
     } finally {
       latestMessage.mockRestore();
     }
