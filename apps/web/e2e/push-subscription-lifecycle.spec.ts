@@ -113,6 +113,10 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
         replace: () => { generation += 1; currentSubscription = makeSubscription(currentKey, generation); },
         // make a missing registration available for a later lifecycle edge
         register: () => { activeRegistration = registration; serviceWorkers.getRegistration = async () => activeRegistration; serviceWorkers.dispatchEvent(new Event('controllerchange')); },
+        // revoke permission before the next lifecycle check
+        deny: () => { NotificationFixture.permission = 'denied'; window.dispatchEvent(new Event('pageshow')); },
+        // remove push support before the next lifecycle check
+        unsupported: () => { Object.defineProperty(registration, 'pushManager', { value: undefined }); window.dispatchEvent(new Event('pageshow')); },
         // release a stalled page request for the next lifecycle edge
         recover: () => { stalledPath = undefined; window.dispatchEvent(new Event('pageshow')); }
       }
@@ -125,6 +129,7 @@ async function serveLifecycle(page: Page, options: {
   subscriptionResponses?: Array<{ status: number; error?: string }>;
   publicKeyResponses?: Array<{ status: number; publicKey?: string }>;
   active?: boolean;
+  deviceName?: string | null;
   agents?: unknown[];
   onSubscriptionRequest?: (count: number) => Promise<void>;
 } = {}) {
@@ -138,7 +143,7 @@ async function serveLifecycle(page: Page, options: {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     // restore one signed active or inactive session
-    if (path === '/api/auth/session') { sessionRequests += 1; return route.fulfill({ json: { csrfToken: `csrf-${sessionRequests}`, active, deviceName: 'Lifecycle fixture' } }); }
+    if (path === '/api/auth/session') { sessionRequests += 1; return route.fulfill({ json: { csrfToken: `csrf-${sessionRequests}`, active, deviceName: options.deviceName === null ? undefined : options.deviceName ?? 'Lifecycle fixture' } }); }
     // render an empty authenticated console
     if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, serverStartedAt: 100, agents: options.agents ?? [], projects: [] } });
     // return each configured fresh key result
@@ -179,7 +184,7 @@ async function serveLifecycle(page: Page, options: {
 const pushStats = (page: Page): Promise<PushStats> => page.evaluate(() => (window as typeof window & { __pushStats: PushStats }).__pushStats);
 
 // emit one named lifecycle trigger
-const trigger = (page: Page, name: 'controllerchange' | 'online' | 'pageshow' | 'visible' | 'register' | 'recover') => page.evaluate(name => (window as typeof window & { __pushLifecycle: Record<string, () => void> }).__pushLifecycle[name]!(), name);
+const trigger = (page: Page, name: 'controllerchange' | 'online' | 'pageshow' | 'visible' | 'register' | 'recover' | 'deny' | 'unsupported') => page.evaluate(name => (window as typeof window & { __pushLifecycle: Record<string, () => void> }).__pushLifecycle[name]!(), name);
 
 // switching dashboard workspaces must not cancel or restart the authenticated enrollment
 test('keeps a pending push enrollment alive across workspace switches', async ({ page }) => {
@@ -240,6 +245,85 @@ test('surfaces provider authentication health without same-key churn', async ({ 
   await expect.poll(() => pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
   await expect(page.getByText('Alerts need attention')).toBeVisible();
 });
+
+// cover each enrollment owner independently of its responsive layout
+for (const { screen, phone } of [
+  { screen: 'dashboard', phone: false },
+  { screen: 'dashboard', phone: true },
+  { screen: 'inactive', phone: false },
+  { screen: 'inactive', phone: true },
+  { screen: 'naming', phone: false },
+  { screen: 'naming', phone: true }
+]) {
+  // keep the warning until a checked subscription succeeds
+  test(`keeps the alerts recovery toast until recovery succeeds on ${screen} ${phone ? 'phone' : 'desktop'}`, async ({ page }) => {
+    await page.setViewportSize(phone ? { width: 390, height: 844 } : { width: 1280, height: 800 });
+    await page.clock.install();
+    await installPushBrowser(page, { existingKey: currentKey });
+    let finishRetry!: () => void;
+    const heldRetry = new Promise<void>(resolve => { /* control when the failed retry completes */ finishRetry = resolve; });
+    const server = await serveLifecycle(page, {
+      active: screen !== 'inactive',
+      deviceName: screen === 'naming' ? null : 'Lifecycle fixture',
+      subscriptionResponses: [{ status: 409, error: 'push_provider_auth_rejected' }, { status: 409, error: 'push_provider_auth_rejected' }, { status: 204 }],
+      // leave the toast pending long enough to verify its interaction state
+      onSubscriptionRequest: async count => {
+        // hold only the first manual retry
+        if (count === 2) await heldRetry;
+      }
+    });
+    await page.goto('/');
+    const notice = page.locator('.toast-region').getByRole('status', { name: 'Alerts need attention', exact: true });
+    const retry = notice.getByRole('button', { name: 'Retry alerts' });
+    await expect(notice).toBeVisible();
+    await expect(page.locator('.toast-region')).toHaveCount(1);
+    // ensure the naming case actually uses the device setup screen
+    if (screen === 'naming') await expect(page.getByText('Name this device.', { exact: true })).toBeVisible();
+    // keep the notice and action inside each viewport
+    const bounds = await notice.boundingBox();
+    expect(bounds).not.toBeNull();
+    expect(bounds!.x).toBeGreaterThanOrEqual(0);
+    expect(bounds!.x + bounds!.width).toBeLessThanOrEqual(page.viewportSize()!.width);
+    await expect(notice.getByText('Push alerts may not arrive.')).toBeVisible();
+    await expect(notice.getByRole('button')).toHaveCount(1);
+    await expect(notice.locator('.toast-timer-bar')).toHaveCount(0);
+    await expect(page.locator('.notification-status').filter({ hasText: 'Alerts need attention' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.clock.runFor(6_000);
+    await expect(retry).toBeEnabled();
+    expect(server.counters().subscriptionRequests).toBe(1);
+    // deliver duplicate input before react can paint the disabled button
+    await retry.evaluate((button: HTMLButtonElement) => { button.click(); button.click(); });
+    await expect(notice.getByRole('button', { name: 'Retrying alerts…' })).toBeDisabled();
+    await expect.poll(() => server.counters().subscriptionRequests).toBe(2);
+    finishRetry();
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    await expect.poll(() => server.counters().subscriptionRequests).toBe(3);
+    await expect(notice).toHaveCount(0);
+    expect(server.counters().controlRequests).toBe(0);
+    expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
+  });
+}
+
+// clear a retained failure when push enrollment no longer applies
+for (const terminal of ['deny', 'unsupported'] as const) {
+  // begin with attention so terminal transitions cannot leave a stuck toast
+  test(`clears the alerts recovery toast after ${terminal}`, async ({ page }) => {
+    await installPushBrowser(page, { existingKey: currentKey });
+    const server = await serveLifecycle(page, { subscriptionResponses: [{ status: 409, error: 'push_provider_auth_rejected' }] });
+    await page.goto('/');
+    const notice = page.getByRole('status', { name: 'Alerts need attention', exact: true });
+    await expect(notice).toBeVisible();
+    const before = server.counters();
+    await trigger(page, terminal);
+    await expect(notice).toHaveCount(0);
+    await expect(page.getByText('Alerts blocked', { exact: true })).toHaveCount(terminal === 'deny' ? 1 : 0);
+    expect(server.counters().subscriptionRequests).toBe(before.subscriptionRequests);
+    expect(server.counters().controlRequests).toBe(0);
+    expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
+  });
+}
 
 test('reposts a replacement generation after delayed expired advice for the old tuple', async ({ page }) => {
   await installPushBrowser(page, { existingKey: currentKey });
@@ -307,14 +391,31 @@ test('uses bounded one and five second retries without a fourth request at thirt
   await expect(page.getByText('Alerts need attention')).toBeVisible();
 });
 
-test('recovers on resume after the initial public-key response is invalid', async ({ page }) => {
+// retain the warning through an offline retry and automatic recovery
+test('keeps the toast through an offline retry and a pending resume check', async ({ page }) => {
   await installPushBrowser(page, { existingKey: currentKey });
-  const server = await serveLifecycle(page, { publicKeyResponses: [{ status: 200 }, { status: 200, publicKey: encodedCurrentKey }] });
+  let finishCheck!: () => void;
+  const heldCheck = new Promise<void>(resolve => { /* control when automatic recovery completes */ finishCheck = resolve; });
+  const server = await serveLifecycle(page, {
+    publicKeyResponses: [{ status: 200 }, { status: 200, publicKey: encodedCurrentKey }],
+    // hold the first valid enrollment check
+    onSubscriptionRequest: () => heldCheck
+  });
   await page.goto('/');
-  await expect(page.getByText('Alerts need attention')).toBeVisible();
-  await trigger(page, 'pageshow');
+  const toast = page.locator('.toast-region').getByRole('status', { name: 'Alerts need attention', exact: true });
+  const retry = toast.getByRole('button', { name: 'Retry alerts' });
+  await expect(retry).toBeEnabled();
+  // simulate connectivity loss without disturbing the mocked http endpoints
+  await page.evaluate(() => Object.defineProperty(navigator, 'onLine', { configurable: true, value: false }));
+  await retry.click();
+  await expect(retry).toBeEnabled();
+  expect(server.counters()).toMatchObject({ publicKeyRequests: 1, subscriptionRequests: 0 });
+  await trigger(page, 'online');
   await expect.poll(() => server.counters().subscriptionRequests).toBe(1);
-  await expect(page.getByText('Alerts need attention')).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(retry).toBeEnabled();
+  finishCheck();
+  await expect(toast).toHaveCount(0);
 });
 
 test('does not retry denied permission or take control for an inactive session', async ({ page }) => {
