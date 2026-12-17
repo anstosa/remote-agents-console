@@ -7,6 +7,9 @@ import type { ValidatedConfig } from '../src/config/schema.js';
 import { DeviceService } from '../src/auth/devices.js';
 import { MaintenanceGate } from '../src/maintenance/gate.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import { NativeReplySuggestionRuntime } from '../src/reply-suggestions/native-runtime.js';
+import type { NativeReplySuggestionSource } from '../src/reply-suggestions/types.js';
+import type { ReplySuggestionService } from '../src/reply-suggestions/service.js';
 import { StructuredAgents } from '../src/transports/structured-agents.js';
 import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
@@ -72,4 +75,125 @@ it('holds an admitted API operation through drain and preserves only explicit pe
     await app.close();
     await rm(directory, { recursive: true, force: true });
   }
+});
+
+
+const suggestedReplies = [{ label: 'Run local test', text: 'Run the local test.' }];
+
+// exercise production suggestion composition while replacing only the native boundary
+async function replyFixture() {
+  const directory = await mkdtemp(join(tmpdir(), 'rac-maintenance-replies-'));
+  const gate = await MaintenanceGate.load(join(directory, 'gate.json'));
+  const agents = new StructuredAgents({} as never, { file: join(directory, 'agents.json'), maintenance: gate });
+  const source = vi.spyOn(agents, 'replySuggestionSource').mockImplementation(async agentId => ({
+    kind: 'codex', transport: 'structured', agentId, identity: `response-${agentId}`,
+    sourceGeneration: 1, processGeneration: 1, runtimeGeneration: 'fixture-runtime', conversationId: agentId,
+    model: { model: 'test-model', effort: 'high' }, nativeModel: { provider: 'openai', id: 'test-model' },
+    nativeScope: { kind: 'codex', program: '/fixture/codex', home: directory, configDir: directory, process: { pid: 1, startTime: '1' }, fingerprint: 'fixture' },
+    messages: [{ id: 'assistant-1', role: 'assistant', text: 'The local test is ready.' }]
+  } satisfies NativeReplySuggestionSource));
+  const route = vi.spyOn(NativeReplySuggestionRuntime.prototype, 'routeFingerprint').mockResolvedValue('fixture-route');
+  const generate = vi.spyOn(NativeReplySuggestionRuntime.prototype, 'generate').mockResolvedValue(suggestedReplies);
+  let service!: ReplySuggestionService;
+  const discovery = {
+    projectsNow: () => [], worktreesNow: () => [],
+    dashboard: async () => ({ agents: [], projects: [], places: [] }),
+    // capture the real app-owned coordinator rather than replacing its admission callback
+    useReplySuggestions: (value: ReplySuggestionService) => { service = value; }
+  };
+  const app = await buildApp({ ...config, replySuggestions: true }, {
+    maintenance: gate, auth: await testAuthService(), devices: new DeviceService(join(directory, 'devices.json')),
+    nativeCodexRuntime: nativeReadinessFixture(), queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')),
+    structuredAgents: agents, discovery: discovery as never
+  });
+  // release app-owned resources and restore only this fixture's runtime replacements
+  const close = async () => {
+    await app.close();
+    source.mockRestore(); route.mockRestore(); generate.mockRestore();
+    await rm(directory, { recursive: true, force: true });
+  };
+  return { gate, service, generate, close };
+}
+
+// refused work remains due even when a live caller context predates the drain
+it('retries an unchanged response after maintenance refusal and reopening', async () => {
+  const f = await replyFixture();
+  let epoch = '';
+  try {
+    await f.gate.withAdmission(async () => {
+      const drain = await f.gate.beginDrain('fixture-controller');
+      if (!drain.ok) throw new Error(drain.reason);
+      epoch = drain.epoch;
+      const key = (await f.service.prepare('codex-1'))!;
+      await f.service.request('codex-1', key, () => true);
+      expect(f.generate).not.toHaveBeenCalled();
+      expect(f.gate.snapshot()).toMatchObject({ activeAdmissions: 1, phase: 'draining' });
+    });
+    expect((await f.gate.abortDrain(epoch, 'fixture-controller')).ok).toBe(true);
+    const key = (await f.service.prepare('codex-1'))!;
+    expect(await f.service.request('codex-1', key, () => true)).toMatchObject({ status: 'ready', suggestions: suggestedReplies });
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(f.gate.snapshot().activeAdmissions).toBe(0);
+  } finally { await f.close(); }
+});
+
+// queued refusal must not consume a model attempt when maintenance interrupts dispatch
+it('retries pre-drain queued suggestions after reopening', async () => {
+  const f = await replyFixture();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  f.generate.mockImplementation(async current => {
+    // hold the two admitted providers while the third response waits for capacity
+    if (current.agentId !== 'codex-3') await held;
+    return suggestedReplies;
+  });
+  try {
+    const keys = await Promise.all(['codex-1', 'codex-2', 'codex-3'].map(id => /* schedule independent completed responses */ f.service.prepare(id)));
+    await vi.waitFor(() => expect(f.generate).toHaveBeenCalledTimes(2));
+    const drain = await f.gate.beginDrain('fixture-controller');
+    if (!drain.ok) throw new Error(drain.reason);
+    const waiting = f.service.request('codex-3', keys[2]!, () => true);
+    release();
+    expect(await waiting).toEqual({ status: 'stale' });
+    expect(f.generate).toHaveBeenCalledTimes(2);
+    expect(f.gate.snapshot().activeAdmissions).toBe(0);
+    expect((await f.gate.abortDrain(drain.epoch, 'fixture-controller')).ok).toBe(true);
+    const key = (await f.service.prepare('codex-3'))!;
+    expect(await f.service.request('codex-3', key, () => true)).toMatchObject({ status: 'ready', suggestions: suggestedReplies });
+    expect(f.generate).toHaveBeenCalledTimes(3);
+  } finally { release(); await f.close(); }
+});
+
+// timeout settles readers but the provider still owns its lease until actual settlement
+it.each(['success', 'failure'] as const)('holds maintenance admission through ignored abort and provider %s', async outcome => {
+  const f = await replyFixture();
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  let signal: AbortSignal | undefined;
+  f.generate.mockImplementation(async (_current, abort) => {
+    signal = abort;
+    await held;
+    // a rejected provider must release the same lease as a successful provider
+    if (outcome === 'failure') throw new Error('fixture provider failure');
+    return suggestedReplies;
+  });
+  try {
+    vi.useFakeTimers();
+    const key = (await f.service.prepare('codex-1'))!;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.generate).toHaveBeenCalledTimes(1);
+    expect(f.gate.snapshot().activeAdmissions).toBe(1);
+    const drain = await f.gate.beginDrain('fixture-controller');
+    if (!drain.ok) throw new Error(drain.reason);
+    const waiting = f.service.request('codex-1', key, () => true);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(await waiting).toMatchObject({ status: 'ready', suggestions: [], timedOut: true });
+    expect(signal?.aborted).toBe(true);
+    expect(f.gate.snapshot().activeAdmissions).toBe(1);
+    expect((await f.gate.freezeQueue(drain.epoch, 'fixture-controller', () => [])).ok).toBe(false);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(f.gate.snapshot().activeAdmissions).toBe(0);
+    expect((await f.gate.freezeQueue(drain.epoch, 'fixture-controller', () => [])).ok).toBe(true);
+  } finally { release(); vi.useRealTimers(); await f.close(); }
 });

@@ -24,6 +24,140 @@ const replies = [{ label: 'Run local test', text: 'Run the local test without pu
 // restore deadline controls after each isolated coordinator test
 afterEach(() => { vi.useRealTimers(); });
 
+// server preparation depends on a current response and not a viewing client
+describe('reply suggestion preparation', () => {
+  // clients share the result without controlling or repeating background work
+  it('prepares the current response without a client and shares it across authorized requests', async () => {
+    const began = deferred<void>();
+    const held = deferred<typeof replies>();
+    const generate = vi.fn(() => { /* hold inference after the server dispatches it */ began.resolve(); return held.promise; });
+    const service = new ReplySuggestionService({ source: async () => source(), routeFingerprint: async () => 'own-login-1', generate });
+    const key = (await service.prepare('pi-1'))!;
+    await began.promise;
+    expect(await service.prepare('pi-1')).toBe(key);
+    expect(await service.request('pi-1', key, () => false)).toEqual({ status: 'denied' });
+    const authorizeFirst = vi.fn(() => true);
+    const first = service.request('pi-1', key, authorizeFirst);
+    // let the first client join the held task before it loses control
+    await vi.waitFor(() => expect(authorizeFirst).toHaveBeenCalledTimes(2));
+    authorizeFirst.mockReturnValue(false);
+    held.resolve(replies);
+    const expected = { status: 'ready', sourceKey: key, suggestions: replies };
+    expect(await first).toEqual({ status: 'denied' });
+    expect(await service.request('pi-1', key, () => true)).toEqual(expected);
+    expect(generate).toHaveBeenCalledTimes(1);
+    service.stop();
+  });
+
+  // simultaneous completions share two running slots without dropping a queued source
+  it('dispatches queued preparation when an underlying operation finishes', async () => {
+    const held = deferred<typeof replies>();
+    const later = deferred<typeof replies>();
+    vi.useFakeTimers();
+    const generate = vi.fn(async (current: ReplySuggestionSource) => /* hold both sets of work relative to their dispatch time */ current.agentId === 'pi-3' ? await later.promise : await held.promise);
+    const service = new ReplySuggestionService({ source: async id => source(id), routeFingerprint: async () => 'own-login-1', generate });
+    const [, , key] = await Promise.all(['pi-1', 'pi-2', 'pi-3'].map(id => /* schedule one completion per agent */ service.prepare(id)));
+    expect(generate).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(19_000);
+    held.resolve(replies);
+    const waiting = service.request('pi-3', key!, () => true);
+    await vi.advanceTimersByTimeAsync(19_000);
+    later.resolve(replies);
+    expect(await waiting).toEqual({ status: 'ready', sourceKey: key, suggestions: replies });
+    expect(generate).toHaveBeenCalledTimes(3);
+    service.stop();
+  });
+
+  // a timed-out reader does not discard a result that can be prepared later
+  it('bounds a queued read even when both providers ignore cancellation', async () => {
+    vi.useFakeTimers();
+    const held = deferred<typeof replies>();
+    const generate = vi.fn(async (current: ReplySuggestionSource) => /* ignore cancellation in both occupied slots */ current.agentId === 'pi-3' ? replies : await held.promise);
+    const service = new ReplySuggestionService({ source: async id => source(id), routeFingerprint: async () => 'own-login-1', generate });
+    const [, , key] = await Promise.all(['pi-1', 'pi-2', 'pi-3'].map(id => /* queue the third completion */ service.prepare(id)));
+    const waiting = service.request('pi-3', key!, () => true);
+    await vi.advanceTimersByTimeAsync(25_000);
+    expect(await waiting).toEqual({ status: 'ready', sourceKey: key, suggestions: [], timedOut: true });
+    expect(generate).toHaveBeenCalledTimes(2);
+    held.resolve(replies);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await service.request('pi-3', key!, () => true)).toEqual({ status: 'ready', sourceKey: key, suggestions: replies });
+    expect(generate).toHaveBeenCalledTimes(3);
+    service.stop();
+  });
+
+  // a full queue limits retained work but does not spend an attempt on overflow
+  it('admits an overflowed response when a later scan finds capacity', async () => {
+    const held = deferred<typeof replies>();
+    const generate = vi.fn(() => held.promise);
+    const service = new ReplySuggestionService({ source: async id => source(id), routeFingerprint: async () => 'own-login-1', generate });
+    const keys = await Promise.all(Array.from({ length: 19 }, (_, index) => /* offer one more source than running and queued capacity */ service.prepare(`pi-${index + 1}`)));
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(keys.slice(0, 18).every(key => key !== undefined)).toBe(true);
+    expect(keys[18]).toBeUndefined();
+    held.resolve(replies);
+    await vi.waitFor(() => expect(generate).toHaveBeenCalledTimes(18));
+    const key = (await service.prepare('pi-19'))!;
+    expect(await service.request('pi-19', key, () => true)).toEqual({ status: 'ready', sourceKey: key, suggestions: replies });
+    expect(generate).toHaveBeenCalledTimes(19);
+    service.stop();
+  });
+
+  // dropping queued or active work never dispatches an obsolete response
+  it('retires waiting preparations and aborts active work on shutdown', async () => {
+    const held = deferred<typeof replies>();
+    const signals: AbortSignal[] = [];
+    const generate = vi.fn(async (_current: ReplySuggestionSource, signal: AbortSignal) => {
+      // keep operations active even after their signals are aborted
+      signals.push(signal);
+      return await held.promise;
+    });
+    const service = new ReplySuggestionService({ source: async id => source(id), routeFingerprint: async () => 'own-login-1', generate });
+    const [, , key] = await Promise.all(['pi-1', 'pi-2', 'pi-3', 'pi-4'].map(id => /* fill both active slots and leave pending work */ service.prepare(id)));
+    expect(generate).toHaveBeenCalledTimes(2);
+    service.invalidate('pi-3');
+    expect(await service.request('pi-3', key!, () => true)).toEqual({ status: 'stale' });
+    service.stop();
+    expect(signals.every(signal => /* only the isolated inference is cancelled */ signal.aborted)).toBe(true);
+    held.resolve(replies);
+    await expect(service.prepare('pi-5')).resolves.toBeUndefined();
+    expect(generate).toHaveBeenCalledTimes(2);
+  });
+
+  // a queued response must still have the original account and conversation at dispatch
+  it('does not dispatch a queued response after its route changes', async () => {
+    const held = deferred<typeof replies>();
+    let route = 'own-login-1';
+    const generate = vi.fn(async (current: ReplySuggestionSource) => /* keep the first two operations in flight */ current.agentId === 'pi-3' ? replies : await held.promise);
+    const routeFingerprint = vi.fn(async (_current: ReplySuggestionSource) => route);
+    const service = new ReplySuggestionService({ source: async id => source(id), routeFingerprint, generate });
+    const [, , key] = await Promise.all(['pi-1', 'pi-2', 'pi-3'].map(id => /* schedule one completion per agent */ service.prepare(id)));
+    route = 'own-login-2';
+    held.resolve(replies);
+    // wait until draining has checked the account route and invalidated the old key
+    await vi.waitFor(() => expect(routeFingerprint.mock.calls.filter(([current]) => current.agentId === 'pi-3')).toHaveLength(2));
+    expect(generate).toHaveBeenCalledTimes(2);
+    expect(await service.request('pi-3', key!, () => true)).toEqual({ status: 'stale' });
+    service.stop();
+  });
+
+  // publication is independently fenced even if no client ever requests a result
+  it('retains no output if the account changed during background inference', async () => {
+    const held = deferred<typeof replies>();
+    let route = 'own-login-1';
+    const routeFingerprint = vi.fn(async () => route);
+    const service = new ReplySuggestionService({ source: async () => source(), routeFingerprint, generate: async () => await held.promise });
+    const key = await service.prepare('pi-1');
+    route = 'own-login-2';
+    held.resolve(replies);
+    // observe the background publication read before using client APIs at all
+    await vi.waitFor(() => expect(routeFingerprint).toHaveBeenCalledTimes(2));
+    route = 'own-login-1';
+    expect(await service.observe('pi-1')).not.toBe(key);
+    service.stop();
+  });
+});
+
 describe('reply suggestion demand coordinator', () => {
   // temporary source loss retires pills without buying the same source again
   it.each(['success', 'empty', 'throw'] as const)('does not repeat a %s attempt after source recovery', async outcome => {

@@ -22,7 +22,7 @@ export function applicationSettingsSchema(presentation: ApplicationSettingsPrese
   // explain the additional request cost at the source setting
   Object.assign(schema.properties!.replySuggestions!, {
     label: 'Reply suggestions',
-    description: 'Show tailored, editable suggestion pills using each Agent\'s current model and account. Warning: this makes additional agent requests, increases agent usage, and may incur extra cost.'
+    description: 'Show tailored, editable suggestion pills using each Agent\'s current model and account. Drafts are generated on the server after responses, even with no client connected. Warning: this makes additional agent requests, increases agent usage, and may incur extra cost.'
   });
   // preserve the former browser preference presentation at server scope
   Object.assign(schema.properties!.fileOpenAction!, {

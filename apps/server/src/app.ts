@@ -340,7 +340,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     : undefined;
   // unavailable native policy suppresses only its affordance rather than application readiness
   if (claudeReplyPolicy !== undefined) await claudeReplyPolicy.initialize().catch(() => false);
-  // source observation never starts inference or selects another account
+  // completed responses precompute through their own account and capability route
   const replyRuntime = replySuggestionsEnabled && deps.replySuggestions === undefined && config.adapters.pi !== undefined ? new PiReplySuggestionRuntime(config.adapters.pi, config.launchHome ?? undefined) : undefined;
   const nativeReplyRuntime = replySuggestionsEnabled && deps.replySuggestions === undefined ? new NativeReplySuggestionRuntime() : undefined;
   const tmuxReplySources = replySuggestionsEnabled && deps.replySuggestions === undefined && typeof discovery.replySuggestionTarget === 'function'
@@ -355,6 +355,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       validate: async (source, signal) => source.kind === 'pi' ? true : source.transport === 'tmux'
         ? await tmuxReplySources?.validate(source, signal) ?? false
         : (await structuredAgents.replySuggestionSource(source.agentId))?.identity === source.identity,
+      // maintenance refusal defers an unattempted response instead of caching failure
+      ...(deps.maintenance === undefined ? {} : { admit: () => {
+        // queued inference must acquire its own lease even inside an older caller context
+        const admission = deps.maintenance!.enterAdmission();
+        return admission.ok ? admission : undefined;
+      } }),
       // an unavailable runner never falls through to another vendor or pi login
       generate: async (source, signal, fingerprint) => source.kind === 'pi'
         ? await replyRuntime?.generate(source, signal, fingerprint) ?? []

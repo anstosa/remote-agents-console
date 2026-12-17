@@ -51,7 +51,9 @@ requests and may consume paid usage; run them only after choosing to do so.
 5. **Verify reply suggestions.** On an installation where **Agents → Reply
    suggestions** has deliberately been enabled and restarted, finish a turn with
    `End your reply with one direct question asking which smoke step to repeat.`
-   Confirm reply chips appear. Select one and confirm it previews the full prompt
+   Leave the conversation before the response completes, then reopen it after
+   generation settles (including from a second client). Confirm reply chips are
+   ready without another inference request. Select one and confirm it previews the full prompt
    without altering the composer or submitting the text. Select Edit, confirm the
    text appears in the composer, then discard the draft. Reopen a suggestion and
    select Send to verify it reaches the candidate through normal prompt submission.

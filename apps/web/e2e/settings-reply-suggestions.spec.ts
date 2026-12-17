@@ -120,7 +120,7 @@ async function reloadSettings(page: Page) {
   return settings;
 }
 
-// verify placement default copy and search ownership
+// verify placement background-generation cost copy and search ownership
 test('places omitted reply suggestions on Agents with an agent-usage warning', async ({ page }) => {
   const { settings, state } = await setupReplySuggestionSettings(page);
   await openPage(settings, 'Application');
@@ -129,7 +129,7 @@ test('places omitted reply suggestions on Agents with an agent-usage warning', a
   const setting = settings.locator('[data-settings-path="replySuggestions"]');
   const toggle = setting.getByRole('switch', { name: 'Reply suggestions', exact: true });
   await expect(toggle).not.toBeChecked();
-  await expect(setting).toContainText(/current model and account\. Warning:.*increases agent usage/u);
+  await expect(setting).toContainText(/current model and account\..*server after responses.*no client connected.*Warning:.*increases agent usage/u);
   await expect(setting).not.toContainText('Off by default.');
   await expect(settings.getByRole('button', { name: 'Save changes' })).toHaveCount(0);
   expect(state.value).not.toHaveProperty('replySuggestions');

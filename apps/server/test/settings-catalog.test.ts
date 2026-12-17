@@ -300,7 +300,7 @@ describe('settings schema metadata', () => {
       default: false,
       label: 'Reply suggestions',
       apply: 'rac-restart',
-      description: expect.stringMatching(/suggestion pills.*current model and account\. Warning:.*additional agent requests.*increases agent usage.*extra cost/u)
+      description: expect.stringMatching(/suggestion pills.*current model and account\..*server after responses.*no client connected.*Warning:.*additional agent requests.*increases agent usage.*extra cost/u)
     });
   });
 
