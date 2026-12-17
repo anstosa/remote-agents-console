@@ -1,17 +1,23 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { AgentKind } from '../adapters/types.js';
 import type { StackProcessState } from '../domain/models.js';
 import type { ConsoleEvents } from '../events.js';
 import { fenced, redactIntegrationText } from '../integrations/text.js';
-import type { Place } from '../places/places.js';
+import { placeHostRoot, type Place } from '../places/places.js';
 import type { GithubRepository } from '../github/github.js';
-import type { HolderRef, HolderStatus } from '../transports/structured-agents.js';
-import type { LineChannel } from '../transports/structured.js';
+import { validConductorHolderRetirement } from '../launch/service.js';
+import type { ConductorHolderRetirement, HolderRef, HolderStatus } from '../transports/structured-agents.js';
+import { isObject, type LineChannel } from '../transports/structured.js';
 import { standInRequest, type PullRequestState, type ReviewRequest, type WatchGithub } from './github.js';
 import { setAside } from '../set-aside.js';
 import type { MaintenanceGate } from '../maintenance/gate.js';
+import { codexCommandWatchAttempt, codexCommandWatchOpened, codexCommandWatchRetirement, codexCommandWatchRuntime,
+  type CodexCommandWatchAttempt, type CodexCommandWatchBinding, type CodexCommandWatchOpened,
+  type CodexCommandWatchRetirement, type CodexCommandWatchWindows } from './codex-command.js';
+import { writePrivate } from '../settings/files.js';
 
 export type WatchOwner = { kind: 'agent'; agentId: string } | { kind: 'davo-local'; principalOwnerKey: string } | { kind: 'davo-remote'; principalOwnerKey: string; originInstanceId: string; originStableOwnerId: string };
 export type DavoWatchOwner = Exclude<WatchOwner, { kind: 'agent' }>;
@@ -20,7 +26,10 @@ type PullRequestWatch = Base & { kind: 'pull_request'; repository: GithubReposit
 type ProcessWatch = Base & { kind: 'process'; worktreeId: string; process: string; seen?: StackProcessState['state'] };
 type ReviewRequestsWatch = Base & { kind: 'review_requests'; repository: GithubRepository; seen: Record<string, string> };
 // `read`: how many of the holder's lines its events have taken, which a reconnection replays from
-type CommandWatch = Base & { kind: 'command'; command: string; placeId: string; agentKind: AgentKind; holder?: HolderRef; read: number };
+type CommandModeRetirement = { pid: number; startTime: string; proof: ConductorHolderRetirement };
+type CommandWatch = Base & { kind: 'command'; command: string; placeId: string; agentKind: AgentKind; holder?: HolderRef; read: number;
+  holderSandboxed?: false; modeRetirement?: CommandModeRetirement;
+  protectedCommand?: { runtime: typeof codexCommandWatchRuntime; attempt?: CodexCommandWatchAttempt; retirements: CodexCommandWatchRetirement[] } };
 /**
  * A Watch (ADR 0019) with the last state it saw, and the events it has yet to queue to its owner
  * (`outbox`), each numbered by `sequence`. An `ended` Watch goes once its outbox is empty.
@@ -32,11 +41,16 @@ export type WatchSummary = { id: string; kind: WatchKind; description: string; c
 
 /** The windows command Watches run in: opened under the holder at a Place, reconnected to, and read for their exit. */
 export interface CommandWindows {
-  open(place: Place, watchId: string, command: string, kind: AgentKind): Promise<HolderRef | undefined>;
+  open(place: Place, watchId: string, command: string, kind: AgentKind, ownerAgentId?: string, options?: { sandboxed?: boolean }): Promise<HolderRef | undefined>;
   connect(holder: HolderRef, from: number): Promise<{ channel: LineChannel; from: number } | undefined>;
   /** Whether its process has exited, with its status; undefined once the window is gone. */
-  status(holder: HolderRef): Promise<HolderStatus | undefined>;
+  status(holder: HolderRef, options?: { sandboxed?: boolean }): Promise<HolderStatus | undefined>;
   close(holder: HolderRef): Promise<void>;
+  /** a mode change waits for exact retirement, never ordinary transport loss */
+  prepareModeRetirement?(holder: HolderRef): Promise<CommandModeRetirement | undefined>;
+  retireModeHolder?(holder: HolderRef, retirement: CommandModeRetirement): Promise<boolean>;
+  /** dedicated command watches never borrow the legacy holder transport */
+  codexConductor?: CodexCommandWatchWindows;
 }
 
 export type WatchOptions = {
@@ -48,8 +62,8 @@ export type WatchOptions = {
   submit: (agentId: string, text: string) => Promise<string | undefined>;
   /** The texts in an Agent's queue and history, so an event queued just before a crash is not queued again. */
   sent: (agentId: string) => Promise<string[]>;
-  /** The Place and kind of an Agent that may own a command Watch: only a Sandboxed one, whose sandbox the command runs under. */
-  sandboxOf: (agentId: string) => Promise<{ place: Place; kind: AgentKind } | undefined>;
+  /** The exact owner authorized to run a command Watch; only an explicit Conductor opt-out may select false. */
+  sandboxOf: (agentId: string) => Promise<{ place: Place; kind: AgentKind; sandboxed?: boolean; commandWatchRuntime?: typeof codexCommandWatchRuntime } | undefined>;
   /** Where a Worktree's Stack process writes its log. */
   logPath: (worktreeId: string, process: string) => Promise<string | undefined>;
   now?: () => number;
@@ -70,13 +84,18 @@ const maxEventsPerMinute = 20;
 const maxWaiting = 20;
 // each command runs its own processes (the holder, the sandbox runner and its proxies)
 const maxCommands = 5;
+// retained predecessor evidence is never evicted to create another protected birth
+const maxCodexRetirements = 16;
 const maxBatchBytes = 64 * 1024;
+const unconfinedCommand = Object.freeze({ sandboxed: false });
 const maxDavoEventBytes = 8 * 1024;
 const davoTokenTtlMs = 5 * 60_000;
 // an owner missing from the dashboard this long is gone, and its Watches with it
 const goneAfterMs = 30_000;
 // a command's connection: its Watch, the line it was read from, the lines its events took since, those waiting (their size, and how many more were not kept), lines the holder no longer had, and when its last events went
-type Run = { watch: CommandWatch; channel: LineChannel; base: number; taken: number; lines: string[]; bytes: number; skipped: number; lost: number; timer?: NodeJS.Timeout; recent: number[] };
+type CommandConnection = { channel: Pick<LineChannel, 'onLine' | 'onClose' | 'close'>; from: number };
+type Run = { watch: CommandWatch; channel: CommandConnection['channel']; nativeAttempt?: CodexCommandWatchAttempt; base: number; taken: number;
+  lines: string[]; bytes: number; skipped: number; lost: number; timer?: NodeJS.Timeout; recent: number[] };
 export type WatchRefusal = { refused: string; code?: 'owner_presence_capacity' | 'owner_presence_unavailable' };
 type DavoAckResult = { watch_id: string; acknowledged_through: number; ended: boolean; removed: boolean };
 type VerifiedPageToken = { first: number; last: number; count: number; digest: string; expiresAt: number; finalResult?: DavoAckResult };
@@ -92,6 +111,59 @@ const summary = ({ id, kind, description, createdAt }: Watch): WatchSummary => (
 const isStandIn = (request: string) => request.startsWith(standInRequest);
 const agentOwner = (agentId: string): WatchOwner => ({ kind: 'agent', agentId });
 const ownerKey = (owner: WatchOwner): string => owner.kind === 'agent' ? `agent:${owner.agentId}` : `davo:${owner.principalOwnerKey}`;
+
+// marker presence fences legacy routing even when a protected record is corrupt
+function protectedCommand(watch: Watch): watch is CommandWatch & { protectedCommand: NonNullable<CommandWatch['protectedCommand']> } {
+  return watch.kind === 'command' && Object.hasOwn(watch, 'protectedCommand');
+}
+
+// keep stored diagnostics bound to the original watch record rather than a replacement agent at its place
+function matchesCommandBinding(watch: CommandWatch, binding: CodexCommandWatchBinding): boolean {
+  return watch.owner.kind === 'agent' && binding.ownerAgentId === watch.owner.agentId && binding.watchId === watch.id && binding.placeId === watch.placeId;
+}
+
+// load only a bounded exact native diagnostic, never treating it as permission or retirement proof
+function protectedState(watch: CommandWatch): CommandWatch['protectedCommand'] {
+  const value: unknown = watch.protectedCommand;
+  if (watch.agentKind !== 'codex' || watch.holder !== undefined || !isObject(value) || value.runtime !== codexCommandWatchRuntime
+    || Object.keys(value).some(key => !['runtime', 'attempt', 'retirements'].includes(key)) || !Array.isArray(value.retirements)
+    || value.retirements.length > maxCodexRetirements) return undefined;
+  const attempt = codexCommandWatchAttempt(value.attempt);
+  const retirements: CodexCommandWatchRetirement[] = [];
+  const births = new Set<string>();
+  const receipts = new Set<string>();
+  // validate the bounded predecessor trail before accepting any new watch state
+  for (const raw of value.retirements) {
+    const receipt = codexCommandWatchRetirement(raw);
+    // an old birth or receipt cannot be recycled as the current attempt
+    if (receipt === undefined || !matchesCommandBinding(watch, receipt.binding) || births.has(receipt.binding.watchBirth)
+      || receipts.has(receipt.receiptId)) return undefined;
+    births.add(receipt.binding.watchBirth);
+    receipts.add(receipt.receiptId);
+    retirements.push(receipt);
+  }
+  // missing origin is uncertainty, whereas a malformed or foreign attempt holds the whole record
+  if (value.attempt !== undefined && attempt === undefined || attempt !== undefined && (!matchesCommandBinding(watch, attempt.binding)
+    || births.has(attempt.binding.watchBirth))) return undefined;
+  return { runtime: codexCommandWatchRuntime, retirements, ...(attempt === undefined ? {} : { attempt }) };
+}
+
+// an unresolved or malformed native record cannot be swept or bypass its owner's quota
+function retainsProtectedCommand(watch: Watch): boolean {
+  if (!protectedCommand(watch)) return false;
+  const state = protectedState(watch);
+  return state === undefined || state.attempt !== undefined;
+}
+
+// retain exact cleanup selectors through watch removal and store publication
+function retainsCommandCleanup(watch: Watch): boolean {
+  return retainsProtectedCommand(watch) || watch.kind === 'command' && watch.modeRetirement !== undefined;
+}
+
+// selected modes and their terminal markers always use durable publication
+function durableCommandMode(watch: Watch): boolean {
+  return protectedCommand(watch) || watch.kind === 'command' && (watch.holderSandboxed === false || watch.modeRetirement !== undefined);
+}
 
 // validate one persisted discriminated owner
 function validWatchOwner(value: unknown): value is WatchOwner {
@@ -435,11 +507,24 @@ export class Watches {
   private async watchCommandAdmitted(owner: string, command: string, description: string): Promise<{ watch_id: string } | WatchRefusal> {
     const full = await this.full(owner);
     if (full !== undefined) return full;
-    if ((await this.list(owner)).filter(watch => watch.kind === 'command').length >= maxCommands) return { refused: `An Agent may run at most ${maxCommands} command Watches; remove one with unwatch first.` };
+    const available = (records: Watch[]): boolean => records.filter(watch => watch.kind === 'command' && watch.owner.kind === 'agent'
+      && watch.owner.agentId === owner && (watch.ended !== true || retainsCommandCleanup(watch))).length < maxCommands;
+    const noCapacity = { refused: `An Agent may run at most ${maxCommands} command Watches; remove one with unwatch first.` };
+    // unresolved native attempts still occupy capacity after unwatch
+    if (!available(await this.load())) return noCapacity;
     const sandbox = await this.options.sandboxOf(owner);
     if (sandbox === undefined) return { refused: 'A command Watch runs under its owner\'s sandbox, and this Agent has none.' };
-    const watch = await this.add({ owner: agentOwner(owner), kind: 'command', description: oneLine(description), command, placeId: sandbox.place.id, agentKind: sandbox.kind, read: 0 });
+    const native = sandbox.commandWatchRuntime === codexCommandWatchRuntime;
+    // a selected protected role never falls back when its provider is unavailable
+    if (native && (sandbox.kind !== 'codex' || this.options.commands.codexConductor === undefined)) return { refused: 'The Codex Conductor command Watch runtime is unavailable.' };
+    const watch = await this.add({ owner: agentOwner(owner), kind: 'command', description: oneLine(description), command,
+      placeId: sandbox.place.id, agentKind: sandbox.kind, read: 0,
+      ...(native ? { protectedCommand: { runtime: codexCommandWatchRuntime, retirements: [] } } : {}) }, native ? available : undefined);
+    // recheck the protected quota under the same serialized publication
+    if (watch === undefined) return noCapacity;
     if (!await this.arm(watch.id)) {
+      // a previously reserved native attempt is held and discoverable, not an invitation to create a duplicate
+      if (retainsProtectedCommand(watch)) return { refused: `The command Watch is held pending native proof (${watch.id}).` };
       await this.drop(watch);
       return { refused: 'The command\'s window could not be opened.' };
     }
@@ -448,7 +533,9 @@ export class Watches {
 
   // a refusal once `owner` has as many Watches as it may
   private async full(owner: string): Promise<WatchRefusal | undefined> {
-    return (await this.list(owner)).length >= maxWatches ? { refused: `An Agent may keep at most ${maxWatches} Watches; remove one with unwatch first.` } : undefined;
+    return (await this.load()).filter(watch => watch.owner.kind === 'agent' && watch.owner.agentId === owner
+      && (watch.ended !== true || retainsCommandCleanup(watch))).length >= maxWatches
+      ? { refused: `An Agent may keep at most ${maxWatches} Watches; remove one with unwatch first.` } : undefined;
   }
 
   // require live browser control and retained-record capacity for one Davo owner
@@ -459,10 +546,20 @@ export class Watches {
     return undefined;
   }
 
-  private async add<T extends Omit<Watch, keyof Base>>(fields: T & { owner: WatchOwner; description: string }): Promise<Watch> {
+  private add<T extends Omit<Watch, keyof Base>>(fields: T & { owner: WatchOwner; description: string }): Promise<Watch>;
+  private add<T extends Omit<Watch, keyof Base>>(fields: T & { owner: WatchOwner; description: string },
+    available: ((watches: Watch[]) => boolean) | undefined): Promise<Watch | undefined>;
+  // publish one new watch and its protected quota check under the same store mutation
+  private async add<T extends Omit<Watch, keyof Base>>(fields: T & { owner: WatchOwner; description: string },
+    available?: (watches: Watch[]) => boolean): Promise<Watch | undefined> {
     const watch = { id: `watch-${randomBytes(6).toString('hex')}`, createdAt: new Date(this.now()).toISOString(), sequence: 0, outbox: [], ...fields } as unknown as Watch;
-    await this.mutate(watches => { watches.push(watch); });
-    return watch;
+    const added = await this.mutate(watches => {
+      // no change means this claimant did not receive a position
+      if (available !== undefined && !available(watches)) return false;
+      watches.push(watch);
+      return true;
+    });
+    return added ? watch : undefined;
   }
 
   // atomically enforce the retained Davo quota with the Watch-file write
@@ -492,7 +589,33 @@ export class Watches {
   // stop reading a command Watch's command and close its window
   private async stop(watch: Watch): Promise<void> {
     this.unread(watch.id);
+    // protected shutdown uses exact recorded native coordinates, not legacy window closure
+    if (protectedCommand(watch)) {
+      const attempt = protectedState(watch)?.attempt;
+      const provider = this.options.commands.codexConductor;
+      // a missing proof leaves the attempted launch durably held
+      if (provider === undefined || attempt === undefined) return;
+      const retirement = await provider.retire(attempt).catch(() => undefined);
+      await this.clearRetiredCommand(watch, attempt, retirement);
+      return;
+    }
+    // a pending mode rotation uses its exact retained proof even when the watch ends
+    if (watch.kind === 'command' && watch.modeRetirement !== undefined) { await this.retireCommandMode(watch); return; }
     if (watch.kind === 'command' && watch.holder !== undefined) await this.options.commands.close(watch.holder);
+  }
+
+  // clear an ended launch only after fresh, exact host retirement of its retained attempt
+  private async clearRetiredCommand(watch: CommandWatch, attempt: CodexCommandWatchAttempt, supplied: unknown): Promise<void> {
+    const retirement = codexCommandWatchRetirement(supplied, attempt);
+    // transport unwinds and persisted diagnostics cannot retire a process by themselves
+    if (retirement === undefined || this.closed) return;
+    await this.mutate(records => {
+      const state = protectedState(watch);
+      // do not erase a different attempt or a watch still active after asynchronous observation
+      if (this.closed || !records.includes(watch) || watch.ended !== true || state === undefined || !isDeepStrictEqual(state.attempt, attempt)) return false;
+      watch.protectedCommand = { runtime: codexCommandWatchRuntime, retirements: state.retirements };
+      return true;
+    });
   }
 
   private unread(id: string): void {
@@ -557,7 +680,15 @@ export class Watches {
       this.missingSince.set(owner, since);
       if (now - since < goneAfterMs) continue;
       // nobody is left to tell: its Watches go, events and all
-      for (const watch of (await this.load()).filter(candidate => candidate.owner.kind === 'agent' && candidate.owner.agentId === owner)) { watch.ended = true; await this.stop(watch); }
+      for (const watch of (await this.load()).filter(candidate => candidate.owner.kind === 'agent' && candidate.owner.agentId === owner)) {
+        // preserve protected launch history before requesting native retirement
+        if (protectedCommand(watch)) {
+          // an already requested native retirement is observed rather than automatically requested again
+          if (watch.ended === true) continue;
+          await this.mutate(() => { watch.ended = true; });
+        } else watch.ended = true;
+        await this.stop(watch);
+      }
       // defer cleanup when shutdown began during command closure
       if (this.closed) return;
       await this.mutate(watches => {
@@ -566,6 +697,8 @@ export class Watches {
           const candidate = watches[index]!;
           // leave Davo and other Agent records untouched
           if (candidate.owner.kind !== 'agent' || candidate.owner.agentId !== owner) continue;
+          // dashboard absence alone cannot retire a dedicated native process
+          if (retainsCommandCleanup(candidate)) continue;
           watches.splice(index, 1);
         }
       });
@@ -580,7 +713,27 @@ export class Watches {
     this.polling ??= (async () => {
       for (const watch of [...await this.load()]) {
         if (this.closed) return;
-        if (watch.ended === true) continue;
+        if (watch.ended === true) {
+          // an ended protected watch can only collect a fresh exact retirement, not launch
+          if (protectedCommand(watch)) {
+            const attempt = protectedState(watch)?.attempt;
+            const provider = this.options.commands.codexConductor;
+            if (attempt !== undefined && provider !== undefined) {
+              const status = await provider.status(attempt).catch(() => undefined);
+              // observation can release retained diagnostics only when native retirement is proved
+              if (status?.kind === 'retired') {
+                const { outputEnd: _outputEnd, ...receipt } = status;
+                await this.clearRetiredCommand(watch, attempt, receipt).catch(() => undefined);
+              } else if (status?.kind === 'exited' || status?.kind === 'unknown') {
+                // a physically cleaned old exit or uncertain dispatch can be forgotten only after unwatch
+                await this.clearRetiredCommand(watch, attempt, status.cleanup).catch(() => undefined);
+              }
+            }
+          }
+          // an interrupted generic mode rotation keeps its terminal proof until it settles
+          else if (watch.kind === 'command' && watch.modeRetirement !== undefined) await this.retireCommandMode(watch).catch(() => undefined);
+          continue;
+        }
         try {
           if (watch.kind === 'pull_request') await this.comparePullRequest(watch, await this.options.github.pullRequest(watch.repository, watch.number));
           else if (watch.kind === 'review_requests') await this.compareReviewRequests(watch, await this.options.github.reviewRequests(watch.repository));
@@ -631,19 +784,76 @@ export class Watches {
     });
   }
 
-  // open (or find again) a command's window and read its lines from where its events stopped; false when it could not be opened
+  // select mode only through the enrolled owner and the watch's exact place and kind
+  private async commandMode(watch: CommandWatch) {
+    // failed lookup cannot keep an explicitly opted-out owner authorized
+    const owner = watch.owner.kind === 'agent' ? await this.options.sandboxOf(watch.owner.agentId).catch(() => undefined) : undefined;
+    return owner?.kind === watch.agentKind && owner.place.id === watch.placeId && owner.commandWatchRuntime !== codexCommandWatchRuntime ? owner : undefined;
+  }
+
+  // settle the old mode before a successor can start or reuse its output cursor
+  private async retireCommandMode(watch: CommandWatch): Promise<boolean> {
+    const { commands } = this.options;
+    const holder = watch.holder;
+    const prior = watch.modeRetirement;
+    // the terminal selector must still belong to the exact retained watch
+    if (holder?.agentId !== watch.id || commands.retireModeHolder === undefined || this.closed) return false;
+    const retirement = prior === undefined ? await commands.prepareModeRetirement?.(holder) : prior;
+    // an incomplete or inconsistent birth cannot admit a stop
+    if (retirement === undefined || !isObject(retirement) || !validConductorHolderRetirement(retirement.proof, {
+      ...holder, pid: retirement.pid, startTime: retirement.startTime
+    })) return false;
+    // publish before any stop request so an ambiguous termination can be verified after restart
+    if (prior === undefined && !await this.mutate(records => {
+      // asynchronous observation cannot nominate a different holder or withdrawn record
+      if (this.closed || !records.includes(watch) || watch.holder !== holder || watch.modeRetirement !== prior || watch.ended === true) return false;
+      watch.modeRetirement = retirement;
+      return true;
+    })) return false;
+    // after an ambiguous result retain the existing selector; never use a fresh mode
+    if (this.closed || watch.modeRetirement !== retirement || watch.holder !== holder || !await commands.retireModeHolder(holder, retirement)) return false;
+    return await this.mutate(records => {
+      // retain proof across shutdown or a competing publication
+      if (this.closed || !records.includes(watch) || watch.holder !== holder || watch.modeRetirement !== retirement) return false;
+      delete watch.holder;
+      delete watch.holderSandboxed;
+      delete watch.modeRetirement;
+      return true;
+    });
+  }
+
+  // open or reattach a command only after resolving any generic mode transition
   private async arm(id: string): Promise<boolean> {
-    if (this.runs.has(id) || this.arming.has(id) || this.closed) return true;
+    if (this.arming.has(id) || this.closed) return true;
     this.arming.add(id);
     try {
       const watch = (await this.load()).find(candidate => candidate.id === id);
       // stop when loading crossed the shutdown boundary
       if (this.closed) return true;
       if (watch?.kind !== 'command' || watch.ended === true) return true;
+      // marker presence always fences the legacy adapter and pi runtime
+      if (protectedCommand(watch)) return this.runs.has(id) || await this.armCodex(watch);
       const { commands } = this.options;
       let holder = watch.holder;
+      const selected = await this.commandMode(watch);
+      // do not interpret a retired connection during shutdown as launch authority
+      if (this.closed) return true;
+      const off = watch.holderSandboxed === false;
+      // refuse an off holder when current authorization disappears, and do not switch on-to-off in place
+      const rotate = holder !== undefined && (watch.modeRetirement !== undefined || off !== (selected?.sandboxed === false));
+      const running = this.runs.get(id);
+      // leave unchanged readers and their cursors intact
+      if (running !== undefined && !rotate) return true;
+      // stop reading only after any already buffered lines have been published
+      if (running !== undefined) { await this.batch(watch, running); this.unread(id); }
+      // ambiguous termination must keep the retained mode rather than spawn another process
+      if (rotate) {
+        // retain the unchanged holder and its cursor for an exact retry
+        if (!await this.retireCommandMode(watch)) return false;
+        holder = undefined;
+      }
       if (holder !== undefined) {
-        const status = await commands.status(holder);
+        const status = off ? await commands.status(holder, unconfinedCommand) : await commands.status(holder);
         // preserve the durable holder when status crossed shutdown
         if (this.closed) return true;
         // its window is gone (a reboot, or closed by hand): it runs afresh
@@ -652,10 +862,14 @@ export class Watches {
       }
       if (holder === undefined) {
         const opened = await this.withMaintenanceAdmission<HolderRef | undefined>(undefined, async () => {
-          const sandbox = watch.owner.kind === 'agent' ? await this.options.sandboxOf(watch.owner.agentId) : undefined;
-          // never open a holder after sandbox lookup crossed shutdown
-          if (this.closed) return undefined;
-          const created = sandbox === undefined ? undefined : await commands.open(sandbox.place, watch.id, watch.command, sandbox.kind);
+          const ownerAgentId = watch.owner.kind === 'agent' ? watch.owner.agentId : undefined;
+          const sandbox = ownerAgentId === undefined ? undefined : await this.commandMode(watch);
+          // a removed watch or shutting-down console cannot start a successor
+          if (this.closed || watch.ended === true) return undefined;
+          // an ordinary launch keeps its original call and cannot fall back to an unconfined command
+          const created = sandbox === undefined ? undefined : sandbox.sandboxed === false
+            ? await commands.open(sandbox.place, watch.id, watch.command, sandbox.kind, ownerAgentId, unconfinedCommand)
+            : await commands.open(sandbox.place, watch.id, watch.command, sandbox.kind, ownerAgentId);
           // dispose only an unpersisted holder opened after shutdown
           if (this.closed) {
             if (created !== undefined) await commands.close(created);
@@ -664,7 +878,19 @@ export class Watches {
           if (created === undefined) return undefined;
           // removed while its window opened: nothing may keep running for it
           if (watch.ended === true) { await commands.close(created); return undefined; }
-          await this.mutate(() => { watch.holder = created; watch.read = 0; });
+          try {
+            await this.mutate(() => {
+              watch.holder = created;
+              watch.read = 0;
+              // persist the actual holder mode, not the most recent requested setting
+              if (sandbox?.sandboxed === false) watch.holderSandboxed = false;
+              else delete watch.holderSandboxed;
+            });
+          } catch (error) {
+            // never leave an unrecorded command writer after a failed publication
+            await commands.close(created);
+            throw error;
+          }
           return created;
         });
         if (opened === undefined) { console.warn(`[watches] ${watch.id}: its command's window could not be opened; trying again at the next check`); return false; }
@@ -680,25 +906,165 @@ export class Watches {
       }
       if (connected === undefined) return false;
       if (watch.ended === true) { connected.channel.close(); await commands.close(holder); return true; }
-      const run: Run = { watch, channel: connected.channel, base: connected.from, taken: 0, lines: [], bytes: 0, skipped: 0, lost: Math.max(0, connected.from - watch.read), recent: [] };
-      this.runs.set(id, run);
-      const failed = (error: unknown) => { console.error(`[watches] ${watch.id}:`, error); };
-      connected.channel.onLine(line => {
-        // one event keeps at most this much of a flood; the rest is counted, and read past
-        if (run.bytes + line.length > maxBatchBytes) run.skipped += 1;
-        else { run.lines.push(line); run.bytes += line.length; }
-        run.timer ??= setTimeout(() => { void this.batch(watch, run).catch(failed); }, this.options.batchMs ?? 200);
-      });
-      connected.channel.onClose(() => { void this.batch(watch, run).then(() => this.ended(watch, run)).catch(failed); });
+      this.readCommand(watch, connected);
       return true;
     } finally { this.arming.delete(id); }
+  }
+
+  // bind a protected watch to its exact originating command or hold it for independent lifecycle proof
+  private async armCodex(watch: CommandWatch): Promise<boolean> {
+    const provider = this.options.commands.codexConductor;
+    const state = protectedState(watch);
+    // an invalid marker, absent provider or missing agent owner cannot reach any legacy operation
+    if (provider === undefined || state === undefined || watch.owner.kind !== 'agent') return false;
+    const ownerAgentId = watch.owner.agentId;
+    const previous = state.attempt;
+    let marker = watch.protectedCommand;
+    // asynchronous host proof cannot follow unwatch, shutdown or a changed native attempt
+    const current = (): boolean => !this.closed && watch.ended !== true && watch.protectedCommand === marker
+      && watch.owner.kind === 'agent' && watch.owner.agentId === ownerAgentId;
+    // queued arming must see a still-open gate when it is finally able to grant command execution
+    const mayStart = (): boolean => {
+      const maintenance = this.options.maintenance?.snapshot();
+      return current() && (maintenance === undefined || maintenance.phase === 'open' && !maintenance.transitioning);
+    };
+    let opened: CodexCommandWatchOpened | undefined;
+    let predecessor: CodexCommandWatchRetirement | undefined;
+    // a surviving native attempt must be reconciled before a new launch is even prepared
+    if (previous !== undefined) {
+      let status = await provider.status(previous).catch(() => undefined);
+      if (!current()) return true;
+      // only the active arming path can resume a positively paused, already-committed native origin
+      if (status?.kind === 'unknown' && previous.origin !== undefined && mayStart()) {
+        status = await this.withMaintenanceAdmission(undefined, async () => {
+          const sandbox = await this.options.sandboxOf(ownerAgentId);
+          if (!mayStart() || sandbox?.commandWatchRuntime !== codexCommandWatchRuntime || sandbox.kind !== 'codex'
+              || sandbox.place.id !== previous.binding.placeId || placeHostRoot(sandbox.place) !== previous.binding.cwd) return undefined;
+          return await provider.status(previous, mayStart);
+        }).catch(() => undefined);
+        if (!current()) return true;
+      }
+      // absent or unknown status is never retirement
+      if (status === undefined || status.kind === 'unknown') return false;
+      // drain the original durable cursor and outbox before ending or replacing a cold terminal stream
+      if ('outputEnd' in status && status.outputEnd !== undefined) {
+        const terminal = status.kind === 'exited' ? status.opened
+          : previous.origin === undefined ? undefined : codexCommandWatchOpened(previous, previous);
+        if (terminal === undefined || !Number.isSafeInteger(status.outputEnd) || watch.read > status.outputEnd) return false;
+        if (watch.read < status.outputEnd) return await this.connectCodex(watch, terminal, ownerAgentId, current);
+      }
+      if (status.kind === 'retired') {
+        const { outputEnd: _outputEnd, ...receipt } = status;
+        predecessor = codexCommandWatchRetirement(receipt, previous);
+        // retain bounded retirement history without reusing or evicting a prior receipt
+        if (predecessor === undefined || state.retirements.length >= maxCodexRetirements
+          || state.retirements.some(receipt => receipt.receiptId === predecessor!.receiptId)) return false;
+      } else {
+        // an undocumented launch is never automatically adopted after restart
+        if (previous.origin === undefined) return false;
+        opened = codexCommandWatchOpened(status.opened, previous);
+        if (opened === undefined) return false;
+        // actual command exit is a terminal event, never a new allocation request
+        if (status.kind === 'exited') { await this.exited(watch, status.status); return true; }
+      }
+    }
+    // only an initial launch or exact retired predecessor may allocate a new watch birth
+    if (opened === undefined) {
+      const retirements = predecessor === undefined ? state.retirements : [...state.retirements, predecessor];
+      let reserved: CodexCommandWatchAttempt | undefined;
+      opened = await this.withMaintenanceAdmission<CodexCommandWatchOpened | undefined>(undefined, async () => {
+        const sandbox = await this.options.sandboxOf(ownerAgentId);
+        // future deployments must still select the same agent, exact place and protected role
+        if (!current() || sandbox?.commandWatchRuntime !== codexCommandWatchRuntime || sandbox.kind !== 'codex' || sandbox.place.id !== watch.placeId) return undefined;
+        return await provider.open({ ownerAgentId, place: sandbox.place, watchId: watch.id, command: watch.command,
+          ...(predecessor === undefined ? {} : { predecessor }) }, async binding => {
+          // reserve exactly one fresh binding and retain its predecessor evidence before native opening
+          if (reserved !== undefined || !current() || !matchesCommandBinding(watch, binding) || binding.cwd !== placeHostRoot(sandbox.place)
+            || retirements.some(receipt => receipt.binding.watchBirth === binding.watchBirth)) return false;
+          const attempt = codexCommandWatchAttempt({ binding });
+          if (attempt === undefined) return false;
+          const saved = await this.mutate(records => {
+            // never publish an attempt that crossed a stop or changed owner during this write
+            if (!current() || !records.includes(watch)) return false;
+            reserved = attempt;
+            marker = watch.protectedCommand = { runtime: codexCommandWatchRuntime, attempt, retirements };
+            watch.read = 0;
+            return true;
+          });
+          return saved && current();
+        }, mayStart, async opened => {
+          const exact = reserved === undefined ? undefined : codexCommandWatchOpened(opened, reserved);
+          // staged origins cannot inherit any predecessor's retired output stream
+          if (exact === undefined || !current() || retirements.some(receipt => receipt.origin !== undefined
+              && (receipt.origin.holderGeneration === exact.origin.holderGeneration || receipt.origin.stdoutOrigin === exact.origin.stdoutOrigin))) return false;
+          const saved = await this.mutate(records => {
+            // persist the independently staged origin before any command start grant
+            if (!current() || !records.includes(watch)) return false;
+            marker = watch.protectedCommand = { runtime: codexCommandWatchRuntime, attempt: exact, retirements };
+            return true;
+          });
+          return saved && current();
+        });
+      }).catch(() => undefined);
+      if (!current()) return true;
+      // an ambiguous or mismatched launch retains the reserved attempt without reopening it
+      const exact = reserved === undefined ? undefined : codexCommandWatchOpened(opened, reserved);
+      if (exact === undefined || retirements.some(receipt => receipt.origin !== undefined
+        && (receipt.origin.holderGeneration === exact.origin.holderGeneration || receipt.origin.stdoutOrigin === exact.origin.stdoutOrigin))) return false;
+      const saved = await this.mutate(records => {
+        // persist the exact origin before attaching any read cursor to it
+        if (!current() || !records.includes(watch)) return false;
+        marker = watch.protectedCommand = { runtime: codexCommandWatchRuntime, attempt: exact, retirements };
+        return true;
+      });
+      if (!saved || !current()) return true;
+      opened = exact;
+    }
+    return await this.connectCodex(watch, opened, ownerAgentId, current);
+  }
+
+  // attach only the exactly committed origin and its already published durable cursor
+  private async connectCodex(watch: CommandWatch, opened: CodexCommandWatchOpened, ownerAgentId: string, current: () => boolean): Promise<boolean> {
+    const provider = this.options.commands.codexConductor;
+    if (provider === undefined) return false;
+    // independently check the product owner is still routed to this exact native place before reading
+    const sandbox = await this.options.sandboxOf(ownerAgentId).catch(() => undefined);
+    if (!current() || sandbox?.commandWatchRuntime !== codexCommandWatchRuntime || sandbox.kind !== 'codex'
+      || sandbox.place.id !== opened.binding.placeId || placeHostRoot(sandbox.place) !== opened.binding.cwd) return false;
+    const from = watch.read;
+    const connected = await provider.connect(opened, from).catch(() => undefined);
+    // an unknown reader never authorizes a new birth
+    if (connected === undefined) return false;
+    if (!current() || !Number.isSafeInteger(connected.from) || connected.from < from || !isDeepStrictEqual(connected.origin, opened.origin)) {
+      connected.channel.close();
+      return !current();
+    }
+    this.readCommand(watch, connected, opened);
+    return true;
+  }
+
+  // share batching and durable cursors without sharing protected and legacy transport authority
+  private readCommand(watch: CommandWatch, connected: CommandConnection, nativeAttempt?: CodexCommandWatchAttempt): void {
+    const run: Run = { watch, channel: connected.channel, nativeAttempt, base: connected.from, taken: 0, lines: [], bytes: 0,
+      skipped: 0, lost: Math.max(0, connected.from - watch.read), recent: [] };
+    this.runs.set(watch.id, run);
+    // failed event delivery never starts a different command origin
+    const failed = (error: unknown) => { console.error(`[watches] ${watch.id}:`, error); };
+    connected.channel.onLine(line => {
+      // one event keeps at most this much of a flood; the rest is counted, and read past
+      if (run.bytes + line.length > maxBatchBytes) run.skipped += 1;
+      else { run.lines.push(line); run.bytes += line.length; }
+      run.timer ??= setTimeout(() => { void this.batch(watch, run).catch(failed); }, this.options.batchMs ?? 200);
+    });
+    connected.channel.onClose(() => { void this.batch(watch, run).then(() => this.ended(watch, run)).catch(failed); });
   }
 
   // the lines a command printed since its last event are one event; past the rate it is stopped instead
   private async batch(watch: CommandWatch, run: Run): Promise<void> {
     clearTimeout(run.timer);
     run.timer = undefined;
-    if (run.lines.length + run.skipped === 0 || this.runs.get(watch.id) !== run) return;
+    // a completely evicted terminal prefix must still advance the durable cursor with an explicit loss notice
+    if (run.lines.length + run.skipped + run.lost === 0 || this.runs.get(watch.id) !== run) return;
     const lines = run.lines.splice(0);
     const { skipped, lost } = run;
     run.taken += lines.length + skipped;
@@ -726,14 +1092,40 @@ export class Watches {
 
   // its connection closed: the command exited (the final event), its window went (it runs afresh), or the console is closing
   private async ended(watch: CommandWatch, run: Run): Promise<void> {
-    if (this.runs.get(watch.id) !== run || this.closed || watch.holder === undefined) return;
+    if (this.runs.get(watch.id) !== run || this.closed) return;
     this.runs.delete(watch.id);
-    let status = await this.options.commands.status(watch.holder);
+    // EOF on a protected read stream is not proof that its native sidecar died
+    if (protectedCommand(watch)) {
+      const original = watch.protectedCommand;
+      const attempt = protectedState(watch)?.attempt;
+      const provider = this.options.commands.codexConductor;
+      // a changed origin cannot inherit the retired reader's observation
+      if (attempt === undefined || provider === undefined || !isDeepStrictEqual(attempt, run.nativeAttempt)) return;
+      const status = await provider.status(attempt).catch(() => undefined);
+      // a replacement record or ended watch owns none of the previous reader's authority
+      if (this.closed || watch.ended === true || watch.protectedCommand !== original) return;
+      // only an exact native exit emits the ordinary exit report
+      if (status?.kind === 'exited' && codexCommandWatchOpened(status.opened, attempt) !== undefined
+          && (status.outputEnd === undefined || watch.read === status.outputEnd)) await this.exited(watch, status.status);
+      // the normal poll independently rechecks retirement and a fresh owner before opening anything
+      return;
+    }
+    // a pending rotation, not the old reader, owns the terminal decision
+    if (watch.holder === undefined || watch.modeRetirement !== undefined) return;
+    // the current live mode cannot be inferred from the latest owner setting
+    const { holder } = watch;
+    const readStatus = () => watch.holderSandboxed === false
+      ? this.options.commands.status(holder, unconfinedCommand) : this.options.commands.status(holder);
+    let status = await readStatus();
     // the holder ends the connection just before it exits
     for (let attempt = 0; status?.dead === false && attempt < 20; attempt += 1) {
       await new Promise(resolve => setTimeout(resolve, 100));
-      status = await this.options.commands.status(watch.holder);
+      // old eof must not publish or stop a replacement mode
+      if (this.closed || watch.holder !== holder || watch.modeRetirement !== undefined) return;
+      status = await readStatus();
     }
+    // a completed observation can settle only the same concrete holder
+    if (this.closed || watch.holder !== holder || watch.modeRetirement !== undefined || watch.ended === true) return;
     if (status?.dead === true) await this.exited(watch, status.status);
     else if (status === undefined) await this.arm(watch.id);
   }
@@ -859,7 +1251,8 @@ export class Watches {
           }
         }
         await this.mutate(watches => {
-          const gone = watches.filter(watch => watch.owner.kind === 'agent' && watch.ended === true && watch.outbox.length === 0);
+          const gone = watches.filter(watch => watch.owner.kind === 'agent' && watch.ended === true && watch.outbox.length === 0
+            && !retainsCommandCleanup(watch));
           for (const watch of gone) watches.splice(watches.indexOf(watch), 1);
           return gone.length > 0;
         });
@@ -907,10 +1300,14 @@ export class Watches {
       const result = change(watches);
       if (result === false) return result;
       try {
-        await mkdir(dirname(this.file), { recursive: true });
-        const next = `${this.file}.next`;
-        await writeFile(next, JSON.stringify(watches), { mode: 0o600 });
-        await rename(next, this.file);
+        // once any protected diagnostic is at stake, subsequent whole-store publications cannot weaken its durability
+        if (watches.some(durableCommandMode) || before.some(durableCommandMode)) await writePrivate(this.file, JSON.stringify(watches));
+        else {
+          await mkdir(dirname(this.file), { recursive: true });
+          const next = `${this.file}.next`;
+          await writeFile(next, JSON.stringify(watches), { mode: 0o600 });
+          await rename(next, this.file);
+        }
       } catch (error) {
         watches.splice(0, watches.length);
         // restore the exact snapshot while retaining existing Watch references

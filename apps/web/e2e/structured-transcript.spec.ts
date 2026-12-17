@@ -919,8 +919,8 @@ test('a disconnected native holder can reconnect or close but cannot resume', as
   await expect(panel.getByRole('textbox')).toHaveCount(0);
   await expect(panel.getByText('The agent failed to start.', { exact: true })).toHaveCount(0);
   await expect(panel.getByRole('button', { name: 'Cancel agent' })).toHaveCount(0);
-  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect existing holder', 'Open holder window', 'Close']);
-  await disconnected.getByRole('button', { name: 'Reconnect existing holder' }).click();
+  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect', 'Open holder window', 'Close']);
+  await disconnected.getByRole('button', { name: 'Reconnect', exact: true }).click();
   await expect.poll(() => reconnected).toEqual(['A'.repeat(43)]);
 });
 
@@ -929,8 +929,26 @@ test('a disconnected Conductor offers reconnect without Close', async ({ page })
   await mockPi(page, { items: [] }, { kind: 'omx', lifecycle: 'failed', attention: 'working', watches: [], reconnected: () => { /* not needed for the visibility check */ } });
   await page.goto('/');
   const disconnected = page.locator('.transcript-disconnected');
-  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect existing holder', 'Open holder window']);
+  await expect(disconnected.getByRole('button')).toHaveText(['Reconnect', 'Open holder window']);
 });
+
+// codex recovery keeps the displayed key and never exposes an unguarded resume or close
+for (const mobile of [false, true]) {
+  // exercise the protected action at each viewport
+  test(`a disconnected Codex Conductor offers guarded reconnect on ${mobile ? 'mobile' : 'desktop'}`, async ({ page }) => {
+    await page.setViewportSize(mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 });
+    const reconnected: string[] = [];
+    // retain only the key received by the fixture endpoint
+    await mockPi(page, { items: [] }, { kind: 'codex', lifecycle: 'failed', attention: 'working', watches: [], reconnected: key => { reconnected.push(key); } });
+    await page.goto('/');
+    const disconnected = page.locator('.transcript-disconnected');
+    await expect(disconnected).toContainText('safely restarts and resumes this conversation');
+    await expect(disconnected.getByRole('button')).toHaveText(['Reconnect', 'Open holder window']);
+    await disconnected.getByRole('button', { name: 'Reconnect', exact: true }).click();
+    // wait for the correlated request rather than the click
+    await expect.poll(() => reconnected).toEqual(['A'.repeat(43)]);
+  });
+}
 
 // tab shutdown must reject the protected Conductor before mutating its workspace
 test('a disconnected Conductor prevents workspace shutdown preflight', async ({ page }) => {

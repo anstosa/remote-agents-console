@@ -828,11 +828,11 @@ function EnumChecklist({ label, options, value, fallback, disabled, onChange, de
 
 // what a choice in an EnumChecklist shows: its name and, below it, what choosing it means
 type EnumChoice = { label: string; detail?: string; caution?: true };
-// the Conductor's kinds, as its host and its workers: only Pi workers carry the console's sandbox guarantee (ADR 0018)
+// describe spawned workers only; the conductor kind selector reuses their labels, not these policies
 const conductorSpawnKindChoices: Record<string, EnumChoice> = {
-  pi: { label: 'Pi', detail: 'Sandboxed by the console, which arms and confirms the sandbox itself. The only kind with that guarantee.' },
-  claude: { label: 'Claude', detail: 'Runs under your own Claude configuration. The console neither sandboxes nor checks it: make sure its permissions and sandbox settings restrict a worker as you want.', caution: true },
-  codex: { label: 'Codex', detail: 'Runs under your own Codex configuration. The console neither sandboxes nor checks it: make sure its approval and sandbox settings restrict a worker as you want.', caution: true }
+  pi: { label: 'Pi', detail: 'Sandboxed by the console, which arms and confirms the sandbox itself. Pi is the only worker kind with that guarantee.' },
+  claude: { label: 'Claude', detail: 'Claude workers run under your own Claude configuration; the console does not sandbox or verify workers. Claude running Conductor itself follows the separate Sandbox Conductor setting (on by default).', caution: true },
+  codex: { label: 'Codex', detail: 'Codex workers run under your own Codex configuration; the console does not sandbox or verify workers. Codex running Conductor itself follows the separate Sandbox Conductor setting (on by default).', caution: true }
 };
 
 // accept only the public model catalog shape

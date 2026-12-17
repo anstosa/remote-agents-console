@@ -37,6 +37,73 @@ afterEach(async () => {
 });
 
 describe('Watch shutdown publication barrier', () => {
+  // persist the actual open mode and prove terminal before opening a different mode
+  it('reuses an opted-out holder and preserves the exact mode-switch proof after an ambiguous stop', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-watch-mode-'));
+    directories.push(directory);
+    const file = join(directory, 'watches.json');
+    const place = { id: 'place-a', kind: 'directory' as const, projectId: 'project', label: 'fixture', home: directory };
+    let sandboxed = false;
+    let terminal = false;
+    const proof = { pid: 42, startTime: '123', proof: {
+      bootId: '12345678-1234-1234-1234-123456789abc', pidNamespace: 'pid:[10]', socket: '/tmp/rac-mode-tmux', device: '1', inode: '2',
+      server: { pid: 33, startTime: '100' }, ancestry: [{ pid: 42, startTime: '123' }, { pid: 40, startTime: '110' }]
+    } };
+    let generation = 0;
+    const open = vi.fn<CommandWindows['open']>(async (_place, id) => ({ agentId: id, socket: '/tmp/rac-mode.sock', pane: `%${++generation}` }));
+    const prepareModeRetirement = vi.fn<NonNullable<CommandWindows['prepareModeRetirement']>>(async () => proof);
+    const retireModeHolder = vi.fn<NonNullable<CommandWindows['retireModeHolder']>>(async () => terminal);
+    const status = vi.fn<CommandWindows['status']>(async () => ({ dead: false }));
+    const connect = vi.fn<CommandWindows['connect']>(async (_holder, from) => ({ from, channel: {
+      send() {}, onLine() {}, onClose() {}, close() {}
+    } }));
+    // build each replacement controller against the same durable watch store
+    const create = () => new Watches({
+      file, events: new ConsoleEvents(), commands: { open, prepareModeRetirement, retireModeHolder, status, connect, close: async () => {} },
+      github: { pullRequest: async () => { throw new Error('unused'); }, reviewRequests: async () => [] },
+      submit: async () => undefined, sent: async () => [],
+      sandboxOf: async () => ({ place, kind: 'claude', ...(sandboxed ? {} : { sandboxed: false }) }), logPath: async () => undefined
+    });
+    const first = create();
+    const watched = await first.watchCommand('conductor', 'printf fixture', 'mode');
+    expect(watched).toHaveProperty('watch_id');
+    const id = 'watch_id' in watched ? watched.watch_id : undefined;
+    const original = { agentId: id, socket: '/tmp/rac-mode.sock', pane: '%1' };
+    expect(open).toHaveBeenCalledExactlyOnceWith(place, id, 'printf fixture', 'claude', 'conductor', { sandboxed: false });
+    await first.close();
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject([{ holder: original, holderSandboxed: false }]);
+
+    const same = create();
+    await same.start();
+    expect(status).toHaveBeenLastCalledWith(original, { sandboxed: false });
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledOnce();
+    await same.close();
+
+    sandboxed = true;
+    const changing = create();
+    await changing.start();
+    expect(prepareModeRetirement).toHaveBeenCalledExactlyOnceWith(original);
+    expect(retireModeHolder).toHaveBeenCalledExactlyOnceWith(original, proof);
+    expect(connect).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledOnce();
+    await changing.close();
+    expect(JSON.parse(await readFile(file, 'utf8'))).toMatchObject([{ holder: original, modeRetirement: proof }]);
+
+    terminal = true;
+    const restarted = create();
+    await restarted.start();
+    expect(prepareModeRetirement).toHaveBeenCalledOnce();
+    expect(retireModeHolder).toHaveBeenNthCalledWith(2, original, proof);
+    expect(open).toHaveBeenNthCalledWith(2, place, id, 'printf fixture', 'claude', 'conductor');
+    expect(connect).toHaveBeenCalledTimes(3);
+    const [retained] = JSON.parse(await readFile(file, 'utf8'));
+    expect(retained).toMatchObject({ id, holder: { pane: '%2' }, read: 0 });
+    expect(retained).not.toHaveProperty('holderSandboxed');
+    expect(retained).not.toHaveProperty('modeRetirement');
+    await restarted.close();
+  });
+
   // cancel each delayed re-arm seam without changing its durable holder or cursor
   it.each(['status', 'open', 'connect'] as const)('cancels a delayed %s continuation after close', async seam => {
     const directory = await mkdtemp(join(tmpdir(), `rac-watch-shutdown-${seam}-`));

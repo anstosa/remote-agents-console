@@ -15,6 +15,7 @@
     "parity:interim": "apps/server/node_modules/.bin/tsx apps/server/src/commands/native-parity-ledger.ts",
     "parity:final": "apps/server/node_modules/.bin/tsx apps/server/src/commands/native-parity-ledger.ts --final",
     "test:scripts": "node --test --test-concurrency=1 scripts/settings/*.test.mjs",
+    "test:codex-conductor": "node scripts/generate-codex-conductor-probe-resources.mjs --check && python3 -B -m unittest discover -s scripts -p 'test_*codex_conductor*.py'",
     "test:stock-omx:node": "node --test --test-concurrency=1 scripts/stock-omx-*.test.mjs",
     "test:stock-omx:python": "python3 -B -m unittest discover -s scripts -p 'test_*stock_omx*.py'",
     "test:stock-omx": "pnpm test:stock-omx:node && pnpm test:stock-omx:python",

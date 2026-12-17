@@ -79,6 +79,7 @@ type NativeWorkerProcessRunnerOptions = {
 // share only the emitted worker dependency closure with candidate deployment checks
 export const nativeReplyWorkerModules = [
   'reply-suggestions/native-worker.js', 'reply-suggestions/native-policy.js', 'reply-suggestions/native-scope.js',
+  'transports/codex-audit.js', 'transports/codex-capability-neutral.js',
   'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
   'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js', 'adapters/stock-omx-bootstrap-hook.js'
 ] as const;

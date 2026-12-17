@@ -9869,9 +9869,9 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       <button type="button" className="panel-header-action panel-header-row" onClick={() => setDebugView('holder')}><span>Open holder window</span></button>
     </>;
     const openDiff = agent.worktreeId === undefined ? undefined : (path: string) => workspace.code.openChanges('working', path.startsWith(`${agent.home}/`) ? path.slice(agent.home.length + 1) : path);
-    // a disconnected native holder reconnects in place and must never expose process-replacing Resume
+    // disconnected recovery owns any verified restart rather than exposing an unguarded resume
     const disconnected = hasDisconnectedNativeHolder(agent) ? <DisconnectedNativeHolder agent={agent} closing={deleting || deactivating} {...(conductor ? {} : { onClose: turnOff })} onOpenHolder={() => setDebugView('holder')} onOperationFeedback={onOperationFeedback} /> : undefined;
-    // only a proved Exited Agent offers process replacement in place of the composer
+    // reserve the separate resume control for a positively exited agent
     const exited = disconnected === undefined && agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={() => setDebugView('holder')} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
     // keep background tasks and native question controls outside optional status preferences
     const statusSettings = statusSettingsOpen && <section className="native-transcript-status-settings" aria-label="Status line settings">
@@ -10284,9 +10284,11 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
   </div>;
 }
 
-// What a disconnected native holder shows: an exact in-place reconnect, never a restart
+// reconnect a native holder or safely resume a protected conductor after exact retirement
 function DisconnectedNativeHolder({ agent, closing, onClose, onOpenHolder, onOperationFeedback }: { agent: Agent; closing: boolean; onClose?: () => void; onOpenHolder: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {
   const [reconnecting, setReconnecting] = useState(false);
+  const protectedConductor = agent.kind === 'codex' && agent.structured?.role === 'conductor';
+  // keep one recovery request bound to the displayed holder
   const reconnect = async () => {
     // one operator action owns the exact process-generation key at a time
     if (reconnecting || closing) return;
@@ -10297,16 +10299,16 @@ function DisconnectedNativeHolder({ agent, closing, onClose, onOpenHolder, onOpe
       if (recoveryProcessKey === undefined) throw new Error('The holder identity is unavailable.');
       const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/reconnect-holder`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ recoveryProcessKey }) });
       // preserve the server's bounded refusal when the holder changed or cannot be reconciled
-      if (!response.ok) onOperationFeedback({ tone: 'error', message: 'The existing holder could not reconnect', detail: await launchError(response), worktreeId: agent.worktreeId });
+      if (!response.ok) onOperationFeedback({ tone: 'error', message: 'The agent could not reconnect or resume', detail: await launchError(response), worktreeId: agent.worktreeId });
     } catch (error) {
-      onOperationFeedback({ tone: 'error', message: 'The existing holder could not reconnect', detail: error instanceof Error ? error.message : 'The console could not be reached.', worktreeId: agent.worktreeId });
+      onOperationFeedback({ tone: 'error', message: 'The agent could not reconnect or resume', detail: error instanceof Error ? error.message : 'The console could not be reached.', worktreeId: agent.worktreeId });
     } finally { setReconnecting(false); }
   };
   return <div className="transcript-exited transcript-disconnected" role="alert">
-    <p>The native process is still running, but its console connection was lost. Reconnect keeps this exact holder and does not restart it.</p>
+    <p>{protectedConductor ? 'The console connection was lost. Reconnect tries the existing holder first, then safely restarts and resumes this conversation if needed. Unresolved effects block recovery.' : 'The native process is still running, but its console connection was lost. Reconnect keeps this exact holder and does not restart it.'}</p>
     {onClose !== undefined && <p>Close stops this holder, including any unfinished work.</p>}
     <div className="transcript-exited-actions">
-      <button type="button" className={progressBorder(reconnecting, 'blue')} aria-busy={reconnecting || undefined} disabled={reconnecting || closing || agent.recoveryProcessKey === undefined} onClick={() => void reconnect()}><ProgressRing busy={reconnecting} />{reconnecting ? 'Reconnecting…' : 'Reconnect existing holder'}</button>
+      <button type="button" className={progressBorder(reconnecting, 'blue')} aria-busy={reconnecting || undefined} disabled={reconnecting || closing || agent.recoveryProcessKey === undefined} onClick={() => void reconnect()}><ProgressRing busy={reconnecting} />{reconnecting ? 'Reconnecting…' : 'Reconnect'}</button>
       <button type="button" onClick={onOpenHolder}>Open holder window</button>
       {/* explicit close retires this exact holder rather than resuming unresolved work */}
       {onClose !== undefined && <button type="button" className={progressBorder(closing, 'red')} aria-busy={closing || undefined} disabled={closing || reconnecting} title="Stop this holder, including any unfinished work" onClick={() => { /* do not pass the click event as an agent target */ onClose(); }}><ProgressRing busy={closing} />{closing ? 'Closing…' : 'Close'}</button>}

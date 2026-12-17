@@ -119,10 +119,12 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
     } finally { await server.close(); }
   }, 15_000);
 
-  // retain in-process resets and exact stock owner replacements without consulting a pane
-  it.each(['codex', 'omx'] as const)('reuses the remembered structured %s agent without consulting a pane composer', async kind => {
-    const before = { ...codexPane, kind, pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false } } as Agent;
-    const after = { ...before, conversationId: 'conversation-new', recoveryProcessKey: kind === 'omx' ? 'process-two' : before.recoveryProcessKey, structured: { ...before.structured!, revision: 2 } } as Agent;
+  // retain in-process resets and exact protected replacements without consulting a pane
+  it.each(['codex', 'omx', 'codex-conductor'] as const)('reuses the remembered structured %s agent without consulting a pane composer', async provider => {
+    const protectedConductor = provider === 'codex-conductor';
+    const kind = protectedConductor ? 'codex' : provider;
+    const before = { ...codexPane, kind, pane: undefined, transport: 'structured', panel: 'structured', attention: 'finished', placeId: worktree.id, conversationId: 'conversation-old', recoveryProcessKey: 'process-one', structured: { lifecycle: 'live', revision: 1, switchable: false, ...(protectedConductor ? { role: 'conductor' } : {}) } } as Agent;
+    const after = { ...before, conversationId: 'conversation-new', recoveryProcessKey: kind === 'omx' || protectedConductor ? 'process-two' : before.recoveryProcessKey, structured: { ...before.structured!, revision: 2 } } as Agent;
     let current = before;
     const structuredAgents = new StructuredAgents({} as never, { file: '/nonexistent/rac-scheduled-structured.json' });
     vi.spyOn(structuredAgents, 'agent').mockImplementation(async id => id === before.id ? current : undefined);
@@ -130,7 +132,7 @@ describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
       // switch only the selected Agent fixture
       if (id !== before.id) return 'unavailable';
       current = after;
-      settled?.({ agentId: id, mode: kind === 'omx' ? 'stock-owner-replacement' : 'in-process',
+      settled?.({ agentId: id, mode: protectedConductor ? 'codex-conductor-owner-replacement' : kind === 'omx' ? 'stock-owner-replacement' : 'in-process',
         before: { conversationId: before.conversationId!, processKey: before.recoveryProcessKey! },
         after: { conversationId: after.conversationId!, processKey: after.recoveryProcessKey! } });
       return 'ok';

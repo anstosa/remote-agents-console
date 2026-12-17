@@ -1,0 +1,2180 @@
+{
+  "actualApplicationSmoke": {
+    "commandExitCode": 0,
+    "liveAdapterCutover": false,
+    "modelTurnsStarted": 0,
+    "nativeCandidate": "Native8",
+    "notExercisedAgainstRealAccount": [
+      "effectiveSandbox",
+      "accountContinuity",
+      "toolChannel",
+      "commandWatches",
+      "compaction"
+    ],
+    "resultSha256": "4312a700eae2371e80fdd7594f9c982662fb92bd8b8a998d48eb600c679095ad",
+    "rootArtifactSha256": "e27cee4f57a1b802abdc0f58ebf0df3b706bdaafb2297a24aef5fd580b605261",
+    "status": "passed",
+    "targetHolder": {
+      "active": {
+        "accountDigest": "0df0c82969b321b30762473c3f83c34187e528c40447fe6eb6230f7576d2df75",
+        "agentId": "d8f08dd2-527d-471d-9bbd-0b5f01faaa47",
+        "catalogSha256": "1572f5433146f8c6d4eb0f0ecca0afbdd7b182007e3d31f75c4c6d0d44d993db",
+        "descriptorSha256": "b116dcec090214c40e8f813b46f6245d3ccc588a04e1dce5b778e0409d6708c3",
+        "effectivePolicySha256": "b58277ea57e0c1139845bef9deafef3f68edc02020dc286d1460c625bd31a8b8",
+        "evidenceSha256": "a5e165ab8f38611aa51b3ff1366063aed8d1cdd2dfc3abb112559f6926655291",
+        "holderSha256": "4813584cdb00a646eea3260c3e1a23f27188da0988aaff5ab2b38593361198ca",
+        "nativeThreadIdSha256": "30bf2a8738bcc3d99fe993e21bc5f6a0f1760e529f1f816a6c6f8304ac9294c4",
+        "packagedPolicySha256": "da2305f1924ab7008bd73984b4a3fe68bc45108cc24fc1b31cb7740385315a96",
+        "phase": "active"
+      },
+      "retired": {
+        "accountDigest": "0df0c82969b321b30762473c3f83c34187e528c40447fe6eb6230f7576d2df75",
+        "agentId": "d8f08dd2-527d-471d-9bbd-0b5f01faaa47",
+        "catalogSha256": "1572f5433146f8c6d4eb0f0ecca0afbdd7b182007e3d31f75c4c6d0d44d993db",
+        "descriptorSha256": "b116dcec090214c40e8f813b46f6245d3ccc588a04e1dce5b778e0409d6708c3",
+        "effectivePolicySha256": "b58277ea57e0c1139845bef9deafef3f68edc02020dc286d1460c625bd31a8b8",
+        "evidenceSha256": "e0b102de1fc9aa0af4e3f970a915139b42479aca5641d2e80c4de21a535537dc",
+        "holderSha256": "4813584cdb00a646eea3260c3e1a23f27188da0988aaff5ab2b38593361198ca",
+        "nativeThreadIdSha256": "30bf2a8738bcc3d99fe993e21bc5f6a0f1760e529f1f816a6c6f8304ac9294c4",
+        "packagedPolicySha256": "da2305f1924ab7008bd73984b4a3fe68bc45108cc24fc1b31cb7740385315a96",
+        "phase": "retired"
+      }
+    }
+  },
+  "base": "openai/codex@50c90d2e9294930c2a5ee77eb106498f1e2a096e",
+  "baselineChecks": {
+    "exactElfSchemaSmoke": "passed",
+    "independentSourceReview": "approved for synthetic qualification only",
+    "nativeAppServerRefresh": {
+      "passed": 5
+    },
+    "nativeBuild": "passed",
+    "nativeCheck": {
+      "command": "cargo check --locked -p codex-app-server -p codex-cli --tests",
+      "status": "passed"
+    },
+    "nativeCoreRefresh": {
+      "passed": 7
+    },
+    "nativeCredentialFd": {
+      "passed": 4
+    },
+    "nativeHttpClient": {
+      "ignoredSubprocessDriverExercised": 1,
+      "passed": 133
+    },
+    "nativeProtocol": {
+      "ignoredGeneratorOnly": 1,
+      "passed": 344
+    },
+    "nativeWebSocketClient": {
+      "ignoredSubprocessDriverExercised": 1,
+      "passed": 19
+    },
+    "racPython": {
+      "passed": 92
+    },
+    "scope": "historical initial native baseline, not a new fourth-ELF test claim"
+  },
+  "build": {
+    "appServerLeafPathsFinalizedBeforeLeafCompile": [
+      "codex-rs/app-server/src/rac_sandbox_transition.rs"
+    ],
+    "artifactStageMethod": "independent-byte-copy",
+    "baselineTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+    "canEnableConductor": false,
+    "candidateLinkCount": 1,
+    "changedFiles": [
+      "codex-rs/app-server-protocol/src/protocol/v2/context_refresh_readback.rs",
+      "codex-rs/app-server-protocol/src/protocol/v2/thread.rs",
+      "codex-rs/app-server/src/context_refresh.rs",
+      "codex-rs/app-server/src/context_refresh_readback.rs",
+      "codex-rs/app-server/src/lib.rs",
+      "codex-rs/app-server/src/rac_sandbox_transition.rs",
+      "codex-rs/app-server/src/request_processors/thread_processor.rs",
+      "codex-rs/app-server/src/request_processors/thread_processor_tests.rs",
+      "codex-rs/cli/src/main.rs",
+      "codex-rs/core/src/context_refresh.rs",
+      "codex-rs/core/src/session/context_refresh.rs",
+      "codex-rs/core/src/session/mod.rs"
+    ],
+    "compileStartSourceEvidenceSha256": "90ef42e8425e2ff99d774d8bfa5bb8570ffe2b5c429bf4b25fd0e8f09ea0e624",
+    "compileStartSourceTree": "b76bf4685dae4e255e4b6b00ceab1128e5690052",
+    "completePatchSha256": "699a02edb4f2a8e59fa6fac871bfe1d93e9734059e60780b2d86ddcc964b0a44",
+    "deltaSha256": "d416a713f4550c25ee9f9fde4358f56cc421adbcc34c7bca32bd1d5e439f7b4c",
+    "filesAndModes": 11040,
+    "frozenTree": "f2dfd73560ec5a058b45ce0365c3807c2c38381c",
+    "globalCliSha256": "fd1a66f8a2b9da897fab5da8918ed8fa34c821e16ab15c1ecf3dc82dce89d3f4",
+    "globalHelperSha256": "306aa18f40b8c03bf9198300eba0bc9f19c59db4303c68a469dfe4fcf4541f31",
+    "guardCeilingBytes": 40802189312,
+    "guardFloorFreeBytesOnC": 21474836480,
+    "guardLogSha256": "28ce62af5c6d74ad238435f2522f17d1cf1698b2c64e69e13a092f11806f6d56",
+    "guardPeakBytes": 39554625536,
+    "nativeBytes": 345115912,
+    "nativeSha256": "13f4ec55b2be0e7501368457d219066b90ebb40c7649425e8b6568fc15c1debc",
+    "nativeVersion": "codex-cli 0.177.4",
+    "previousNativeSha256": "72deeb35d907dce8697d864307f1af8b63a041b8900fe2980efa58e2321ac291",
+    "releaseArguments": [
+      "cargo",
+      "build",
+      "--offline",
+      "--release",
+      "--locked",
+      "-p",
+      "codex-cli",
+      "--bin",
+      "codex"
+    ],
+    "releaseLogSha256": "2a7f939c7151d2b06842792d06fe2afb3f3f4fa7992cd193224b018158e92b08",
+    "reviewDeltaBaselineTree": "eb245a0d0eb6b12d880b9fb9ca0af1124828e2c9",
+    "schema": "rac-codex-conductor-frozen-native-build/v1",
+    "scope": "workspace-only-unpromoted-native-build",
+    "sourceEvidenceSha256": "918f279c1b6ec917a88e26ca57d9c241ecea71f2b614fc2ffc1bb967b21cc06f",
+    "sourceManifestSha256": "38ff0821a48db7f5973454024f046316f419f77d4ea5dce4cb53f34e75b46fdb",
+    "testOnlyFixturePathsChangedWhileCompiling": [
+      "codex-rs/app-server/src/request_processors/thread_processor_tests.rs"
+    ]
+  },
+  "canEnableConductor": false,
+  "candidate": {
+    "canEnableConductor": false,
+    "completeSourcePatchSha256": "699a02edb4f2a8e59fa6fac871bfe1d93e9734059e60780b2d86ddcc964b0a44",
+    "nativeBytes": 345115912,
+    "nativeSha256": "13f4ec55b2be0e7501368457d219066b90ebb40c7649425e8b6568fc15c1debc",
+    "scope": "private-native9",
+    "version": "0.177.4"
+  },
+  "candidateBinaryBytes": 345115912,
+  "candidateBinarySha256": "13f4ec55b2be0e7501368457d219066b90ebb40c7649425e8b6568fc15c1debc",
+  "checks": {
+    "currentColdCompaction": {
+      "passed": 199,
+      "scope": "focused component and actual UDS/namespace fixtures; not real account",
+      "skipped": 1
+    },
+    "currentColdWatches": {
+      "passed": 105,
+      "scope": "signed retired stdout, cursor drain, fresh birth, natural exit and uncertainty fences",
+      "skipped": 3
+    },
+    "currentConfiguration": {
+      "passed": 221,
+      "scope": "config, Settings catalog, adapter capabilities and predecessor retirement"
+    },
+    "currentHostLauncher": {
+      "passed": 7,
+      "scope": "sealed persistent owner and actual socket substitution; test-only command size repair"
+    },
+    "currentRenderedSettings": {
+      "scope": "actual Settings schema rendered with intercepted APIs; Codex model/effort and one explicit Save PATCH",
+      "status": "passed"
+    },
+    "currentSharedBehavior": {
+      "passed": 5,
+      "scope": "existing report delivery, Notes/Schedules and manual/automatic compaction API tests"
+    },
+    "currentV3ParentReceiverComponents": {
+      "filesPassed": 41,
+      "filesSkipped": 2,
+      "productionGate": false,
+      "scope": "historical v3 component run; superseded by v5 source, not production qualification",
+      "skipped": 23,
+      "status": "passed",
+      "tests": 690
+    },
+    "exactElfSyntheticStages": "passed",
+    "existingHostsCurrent": {
+      "logSha256": "93357f512668ca643b996a9b45bba3a177215450e6add48a9ad1e674f28cea65",
+      "ordinaryRun": {
+        "failed": 4,
+        "passed": 614,
+        "reason": "legacy tmux Watch uses inherited interactive Brew zsh compinit prompt"
+      },
+      "productionGate": false,
+      "status": "passed-with-explicit-test-shell-override",
+      "suites": 22,
+      "uniqueTests": 618,
+      "watchRerun": {
+        "environment": "test process RAC_INTERACTIVE_SHELL=/usr/bin/zsh; no profile or production setting changed",
+        "passed": 8
+      }
+    },
+    "fifthSourceReview": {
+      "productionGate": false,
+      "repairsInProgress": [
+        "actual runtime workspace roots",
+        "successful catalog endpoint provenance and redirect-free protected route",
+        "final live auth check after durable marker validation",
+        "authenticated cloud bundle content commitment",
+        "full command environment commitment"
+      ],
+      "scope": "historical fifth pre-build source review; successors were subsequently built without replacing retained fourth",
+      "status": "changes_requested"
+    },
+    "focusedContextLogSha256": {
+      "app-server": "26aea47548d40680a7afe61da64dbebd29e18298aa92f235a75abaf5e83fec55",
+      "core": "6d84cafdec45887bbe0aace00d7b9b465b258cfab668e12b2aaf3962e3224563",
+      "protocol": "596ed25f8fbb055fdf9a1146b8bcaa79aaf7c1df0c717a24ff048c8559405469"
+    },
+    "hostBootstrapCurrent": {
+      "optionalNativeNotRun": 2,
+      "passed": 8,
+      "scope": "required opaque controller hooks/observerRead threaded through owning write, physical kernel peer preserved, same-inode source changes refused before staging"
+    },
+    "hostSystemSourceClosure": {
+      "passed": 10,
+      "scope": "host-local actual absence/identity closure only; cloud and package effective policy unresolved"
+    },
+    "immutableSealedPackage": {
+      "productionGate": false,
+      "scope": "sealed matching package boots and retires; wrong signed closure cannot stage; compiled closure separately loaded, no account qualification",
+      "skips": 4,
+      "status": "passed",
+      "tests": 62
+    },
+    "independentSourceReview": "0 HIGH; approved for guarded build and synthetic qualification only",
+    "initialCacheReadiness": {
+      "productionGate": false,
+      "scope": "readback plus Parent retirement/negative checks; bounded exact-unavailable-only initial polling, no model priming or metadata reload",
+      "skippedNative": 3,
+      "status": "passed",
+      "tests": 72
+    },
+    "localFoundationDeployment": {
+      "composeHealth": "healthy",
+      "composeUpBuild": "passed",
+      "configuredConductor": "pi unchanged",
+      "deployLogSha256": "1af9baf69bbfb462f2bbef72c5e9f2b1a05e64b6e0b5d13d0248bfaaedc2e972",
+      "healthz": 200,
+      "mountRoundTrip": "passed; temporary proof removed; no role key published",
+      "preDeployRegression": {
+        "files": 9,
+        "passed": 284
+      },
+      "privateDirectoryMode": "0700",
+      "scope": "inert role foundations and approved private same-path bind mount only; not production Codex Conductor qualification",
+      "status": "passed",
+      "verificationSha256": "0c93e0206a9f63287f1a30b180dd5bbcf61774a9c9420970bcad57f0f7d947ce"
+    },
+    "nativeAppServerRefresh": {
+      "passed": 6,
+      "scope": "fresh frozen fourth source"
+    },
+    "nativeBuild": "passed",
+    "nativeCheck": {
+      "command": "cargo check --locked -p codex-login -p codex-app-server -p codex-cli --tests",
+      "status": "passed"
+    },
+    "nativeCoreRefresh": {
+      "passed": 12,
+      "scope": "fresh frozen fourth source"
+    },
+    "nativeFocusedProtocol": {
+      "passed": 5,
+      "scope": "fresh frozen fourth source"
+    },
+    "nativeManagedLogin": {
+      "ignoredSubprocessDriverExercised": 1,
+      "passed": 278
+    },
+    "nativePhysicalResponseWriter": {
+      "passed": 1
+    },
+    "nativeProtocol": {
+      "ignoredGeneratorOnly": 1,
+      "passed": 347
+    },
+    "nativeStrictManagedRefreshStdio": {
+      "passed": 1
+    },
+    "ordinaryNativeAccountRead": {
+      "passed": 4
+    },
+    "privateBootstrapChannel": {
+      "passed": 17,
+      "scope": "real AF_UNIX opaque peer, strict READY/descriptor/separatekeys/FINISH/EOF, local FD closed and buffers erased; cross-namespace producer integration in progress"
+    },
+    "privatePool": {
+      "passed": 15,
+      "scope": "actual cross-process aggregate reservation and retained accounting, no kernel streaming byte cap claim"
+    },
+    "protectedRoleProviderRouting": {
+      "files": 4,
+      "passed": 234,
+      "scope": "dedicated lifecycle contract/owner union and actual browser cap regression with explicit fixture provider; production factory still absent",
+      "serverTypecheck": "passed"
+    },
+    "pureCachedActorVerifier": {
+      "productionGate": false,
+      "scope": "strict synthetic native actor projections, real credential inode generation, package/cloud source pins, environment commitments and conservative helper metadata; actual fifth ELF not yet built",
+      "skippedNativeCandidate": 3,
+      "status": "passed",
+      "testsWithLaunchCompiler": 99
+    },
+    "racLegacyCommandWatch": {
+      "cleanup": "exact owned tmux sockets stopped, four temporary directories removed and observed children gone",
+      "defaultEnvironmentLimitation": "inherited Brew zsh interactive compinit prompt blocks fixture holder startup; no profile or permission changes",
+      "evidence": "tool sessions58579/61331/37430; no retained log file",
+      "passed": 8,
+      "reportedBy": "independent operator-acceptance executor",
+      "scope": "unchanged legacy tmux Watch suite; test-process-only RAC_INTERACTIVE_SHELL=/usr/bin/zsh"
+    },
+    "racPython": {
+      "logSha256": "da81add3c80439c1f65b2774f30631f5499d5aefa895964ebac73ed35e2ddc53",
+      "passed": 93
+    },
+    "racRoleTs": {
+      "scope": "current complete frozen v5 regression pending; historical counts do not qualify production",
+      "status": "not_run"
+    },
+    "racRoleTsHistoricalBeforeV3": {
+      "files": 31,
+      "logSha256": "38c208e3eeeeb320e8dcd165a3daf5ef46347b6ef9e4856f235c460a69310eea",
+      "manifestSha256": "3f2ac94406f95a15cbdd6123d696c83dde9ea27f352523f959764b7855d2203f",
+      "narrowTestTypecheck": "passed",
+      "passed": 574,
+      "scope": "fresh fourth ELF after terminal host-peer-loss fix; all server src/test TypeScript hashes unchanged during run",
+      "serverBuild": "passed",
+      "skipped": 0,
+      "sourceManifestEncoding": "sorted repository-relative TS paths NUL file bytes NUL",
+      "sourceManifestSha256": "65808ae058f3a5c6a9213151b1e838731b3737fcb340d2deb99dcfc34caede91",
+      "status": "passed"
+    },
+    "racTerminalLifecycleReview": {
+      "focusedRegressionAfterFix": {
+        "passed": 4
+      },
+      "regressionBeforeFix": "post-enqueue host proof loss: terminal callback expected once, observed zero; durable head already held and exactly one native error",
+      "remainingFindings": 0,
+      "reviewedBy": "independent native actor reviewer",
+      "scope": "stale promise retirement; terminal refusal ordering and post-enqueue host peer loss; exact positive compaction settlement",
+      "status": "approved"
+    },
+    "sealedReceiverIntegration": {
+      "productionGate": false,
+      "scope": "actual tmux, persistent supervisor, sealed node and unchanged closed module graph; key fd absent before synthetic native exec, boot selection and exact signed retirement after disconnect",
+      "sourceSha256": "b71d8259f11dca70924cee1bfc011be3dd5a1625e54e4bad462e4a4c947882fd",
+      "status": "passed",
+      "tests": 11
+    },
+    "sourceMatchedDebugColdStdio": {
+      "debugBinaryIdentitySha256": "b9e57a5c2fea0eaaa7fc50935684fa43d5e267ddeab33c4a8d45b65e55bdbcc9",
+      "logSha256": "66d89576c890632eaff2792de0bfaebe4154154f203d1ede6ba704e6358dc33c",
+      "passed": 2
+    },
+    "stableNativeGatewayCatalog": {
+      "passed": 38,
+      "scope": "stable permitted potential descriptors withcurrentper-callmatrix gating and lossless unreachable outputdefs pruning"
+    },
+    "v3RecoveryBoundary": {
+      "files": 7,
+      "passed": 149,
+      "review": "initial reviewer HIGH account/read observer removed; model/config/features also refused after source audit; cached native extension required for attach verification",
+      "scope": "actual same-live kernel observer/RAC-death transfer, spent settlement across gap, terminal refusal reentrant loss, observer side-effecting reads refused; not production gate",
+      "status": "passed"
+    }
+  },
+  "currentNative8": {
+    "fullCatalog": {
+      "firstReadMilliseconds": 21,
+      "modelSamples": 0,
+      "racVerifier": "passed",
+      "refreshPosts": 0,
+      "snapshotBytes": 393749,
+      "toolCatalogSha256": "1572f5433146f8c6d4eb0f0ecca0afbdd7b182007e3d31f75c4c6d0d44d993db",
+      "tools": 109,
+      "unexpectedRequests": 0
+    },
+    "goldens": {
+      "actualProviderEffects": false,
+      "canEnableConductor": false,
+      "fixtureHashes": {
+        "fifth-native-golden-verifier.mts": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+        "seventh-native-fullstamp-golden-driver.py": "2c371ac6244a17f9f8381767472593ade8332d4dc49e233bc93b3066cc3bc7ee",
+        "seventh-native-fullstamp-golden-runner.py": "3e73e12626ca4b064fb32206e7991c6a745bb1dde810cd35c1dede45da149a08",
+        "seventh-native-no-prime-fullstamp-golden-driver.py": "da0f3b02c6a35387dada64f4bed68458409be01012909ceeea68d39d801adb03",
+        "seventh-native-no-prime-fullstamp-golden-runner.py": "38a6bdeaba37be6866489df1191416a2a81d6df4a3a0c9f328f0b6a7bce65a76"
+      },
+      "nativeBuildManifestSha256": "8dd23c94d32cbb7b43c24305ad2a0a0442e23c15996a14aa55466a59b2da9e8a",
+      "nativeSha256": "72deeb35d907dce8697d864307f1af8b63a041b8900fe2980efa58e2321ac291",
+      "nativeSourcePatchSha256": "7d4feb40d97687d218b471b0b3c88f899f672a200d987a08ad61916a0df3e533",
+      "nativeSourceTree": "eb245a0d0eb6b12d880b9fb9ca0af1124828e2c9",
+      "racImportClosureSha256": "844784c4bd9048c55b6558709d82d9733b10c74d1f80818696a32c5768a785d8",
+      "reviewedFixtureReceiptSha256": "64d6aa35f0852dbd7109f1590c5313a434fb71d980f44de05fbb7e3965b5303e",
+      "schema": "rac-codex-conductor-eighth-synthetic-goldens/v1",
+      "stages": {
+        "fullstamp": "passed",
+        "noPrimeFullstamp": "passed"
+      },
+      "stockHelperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052"
+    },
+    "goldensSha256": "34349b04ce70c269cde651847c738a6f9b0290c91acb9abe60b6616bd2a948b3"
+  },
+  "currentNative9": {
+    "actualAccountOrLiveCutoverInSyntheticProbe": false,
+    "coldTransition": {
+      "phases": [
+        "unchanged",
+        "changed-ordinary",
+        "unoffered",
+        "wrong-profile",
+        "wrong-generation",
+        "sealed-on-off",
+        "sealed-off-on"
+      ],
+      "result": "passed",
+      "resultSha256": "e4edf867c06f1c66a02767b77aa06ee36182da78fef821e91947323413c1fd33",
+      "rolloutPrefixPreserved": true,
+      "syntheticOnly": true
+    },
+    "fullCatalog": {
+      "canEnableConductor": false,
+      "catalogFileSha256": "17807b32ee89c0b9b33f1da64c96e430dfb766247a5e9a80486a22769b438424",
+      "catalogInputBytes": 276952,
+      "initialPureObservations": {
+        "attempts": 1,
+        "commandChecks": {
+          "directNetwork": true,
+          "nativeOwnerProcHidden": true,
+          "privateHomeDenied": true,
+          "scratchWrite": true,
+          "workspaceWrite": true
+        },
+        "compatibility": {
+          "excludeSlashTmp": true,
+          "excludeTmpdirEnvVar": true,
+          "networkAccess": true,
+          "type": "workspaceWrite",
+          "writableRoots": [
+            "roleTemp",
+            "other"
+          ]
+        },
+        "elapsedMs": 17,
+        "nativePureAvailability": true
+      },
+      "modelSamples": 0,
+      "nativeReadbackStatus": "available",
+      "nativeSelections": 1,
+      "nativeSha256": "13f4ec55b2be0e7501368457d219066b90ebb40c7649425e8b6568fc15c1debc",
+      "racResult": {
+        "catalogSha256": "1572f5433146f8c6d4eb0f0ecca0afbdd7b182007e3d31f75c4c6d0d44d993db",
+        "cloudCommitment": true,
+        "exactManagedPermissionWire": true,
+        "nativeCatalogBytes": 274663,
+        "nativeSnapshotBytes": 397480,
+        "nativeToolCount": 109,
+        "redacted": true,
+        "verified": true
+      },
+      "refreshPosts": 0,
+      "requestedTools": 109,
+      "status": "expected",
+      "syntheticOnly": true,
+      "unexpectedRequests": 0,
+      "variant": "green",
+      "verifierStages": {
+        "initial": {
+          "verified": true
+        }
+      }
+    },
+    "precomputedProtocolFixtures": "unchanged; actual Linux capability measured via protected cached readback"
+  },
+  "earlierRetainedCandidates": [
+    {
+      "binarySha256": "06855fd6e1a0b77fc502cf31603035fe8081336a86673db9511e65d2cfcfba05",
+      "outcome": "synthetic-qualified-only; superseded by actor-serialized candidate",
+      "patchSha256": "53cd463b27ae27cc58226f9b9fd4953348c88ec174ffdfc5d7afe5f37a80ead8"
+    }
+  ],
+  "experimentalSuccessors": {
+    "seventh": {
+      "completePatchSha256": "9e048c5087a5fea0d10ae6f870a09468f62b6920cf607d0e6b0da2ff6062f088",
+      "finalTestOnlyDeltaSha256": "1caa497b19e84fbc36fdc070fbfb96d30373f555c0989917ced4cec3b2cac59a",
+      "fixtureChange": "follow advertised tool_search and correlated native question declaration; verifier and bundled model row unchanged; old direct-only golden remains failed/incomplete",
+      "goldenFixtureDeltaSha256": "d3ac80d0c4235cdc71a1fbc5116a31470f78cb4e99b13457960414c226203a91",
+      "productionGate": false,
+      "repair": "protected roles omit generated private arg0 aliases from workload readable roots; denied or nonabsolute fallback fails closed",
+      "reviewDeltaSha256": "eeb52ea459fd0f44e948b3cdb9c6f9329eb9e899e5237a3b01cda4b14e7cd524",
+      "selected": false,
+      "sourceBomSha256": "fccd1aa549dda5f62d2f7af8ac6aaadfab180c1c1e55f75eac2e64721c301d01",
+      "sourceTree": "a77cf4067c0c3dd7de3704567b8561c61b722700",
+      "status": "source independently reviewed for guarded tests/build; no binary qualification claimed"
+    },
+    "sixth": {
+      "actualCredentialUse": false,
+      "afterProbeReceiptSha256": "b4ed9103d849b113b79368d3d65ca72db6099ad0912fd4955abca290d43c50eb",
+      "completePatchSha256": "b57c5b2d6b92e4cc23bb66bc72e70412dbb8c373b1448b555e2432744f2c1462",
+      "goldenStatus": "native available; exact RAC policy comparison rejects one extra generated helper-directory read rule under denied HOME",
+      "nativeBytes": 344707208,
+      "nativeSha256": "f22e6aa9bf132e1756a98c39fbfc6ce365df81a2ccfe5a1adafcd1a02aa201c1",
+      "pairedEvidenceSha256": "64dafc7c58c959ae83752f7f2c2afaf43a46bdb73d1073062088d5de15b5d66e",
+      "physicalAliasNote": "reported extra rule alone is not proof of a physical leak; differential protected tool smoke denied the exact live alias",
+      "productionGate": false,
+      "selected": false,
+      "sourceTree": "0aae19b890daedf60fac2614c9cd99fb24ebca68"
+    }
+  },
+  "finalVerification": {
+    "completeSharedApi": {
+      "passed": 210
+    },
+    "composeDeployment": "passed",
+    "diffCheck": "passed",
+    "focusedStartupAndSharedRun": {
+      "files": 4,
+      "passed": 300
+    },
+    "fullServerSuite": "not rerun; earlier unrelated terminal-color/TTY failure remains a validation gap",
+    "generatedProbeResources": "unchanged",
+    "healthRoute": "passed",
+    "minimalParity": {
+      "files": 4,
+      "passed": 21,
+      "unrelatedFilteredCases": 230
+    },
+    "renderedSettings": "passed with intercepted APIs; no live settings write",
+    "retirementProvider": {
+      "passed": 8
+    },
+    "sealedCompiledModuleLoader": "passed",
+    "serverBuild": "passed",
+    "serverTypecheck": "passed"
+  },
+  "historicalAdditionalSyntheticIntegration": {
+    "directToolPipeline": {
+      "passed": 2,
+      "scope": "actual native holder, exact kernel peer, synthetic HTTPS provider, gateway/durable intent, same-turn lower-trust result, same-live observer recovery"
+    },
+    "focusedHandoffHelper": {
+      "scope": "exact native isolated helper; test-owned endpoint, synthetic ChatGPT account; no production-provider claim",
+      "status": "passed"
+    },
+    "hostPeerBridge": {
+      "scope": "running Compose /workspace host dist, read-only peer wrapper, not deployed /app",
+      "status": "passed"
+    },
+    "scope": "earlier third artifact; fourth role integration run pending"
+  },
+  "historicalFourthBuild": {
+    "cargo": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "command": "cargo build --offline --release --locked -p codex-cli --bin codex",
+    "elfBuildId": "e7975b8b609ac7e100c3a75793e3902ff6780df3",
+    "interruptedCacheProfileAttempts": [
+      {
+        "guard": {
+          "exit": -15,
+          "peakBytes": 28164112384
+        },
+        "guardLogSha256": "30b12c04fcabf67196650112010569312788407c04c50ae184f529b45448996d",
+        "logSha256": "972acec29a3ffd261786993d54e916188a4a45bbeee48a837cf722d73fbcbade",
+        "reason": "cache_profile_mismatch",
+        "releaseLto": "thin (workspace default)"
+      },
+      {
+        "guard": {
+          "exit": -15,
+          "peakBytes": 28719558656
+        },
+        "guardLogSha256": "1ea3554396a45536a2d24fef6bd2cbebd563209f946b0df4b1b8dc4ed28e345b",
+        "logSha256": "798cad073ab56f8623722ca5b4b82f2889133fb117587261e0dc4309dac758e0",
+        "reason": "cache_profile_mismatch",
+        "releaseLto": "false (crate-local thin)"
+      }
+    ],
+    "lockAlignment": "180 workspace versions only; all 1342 external records unchanged",
+    "manifestSha256": "fb1f35aa8557ee7e756e4cd68ed89b14c0357b8c538d9a9b53f1d6df47e43abd",
+    "openssl": "static",
+    "profile": "release; opt-level=2; lto=off; debug=0; incremental=false; strip=symbols",
+    "recipeSha256": "660e292af1d46aaeb9c24ec1a1b4347b4f19d1c39f97966ee3831c495cf0b92a",
+    "toolchain": "rustc 1.99.1 (58cf8f9c3 2026-10-13)"
+  },
+  "historicalFourthCandidate": {
+    "canEnableConductor": false,
+    "fixtureSha256": {
+      "codex-conductor-auth-probe.py": "5278dacd40625e02ab50151a0dcc69f2b453567d369294094451e7cbebe0bc4d",
+      "codex-conductor-codemode-probe.py": "51efc280c48b1497bc8fef6f69cabc3d5b758e2486248d5666407bdbeee0b026",
+      "codex-conductor-context-probe.py": "607a375c7303849299eb34a097282e8f3bf93e1de6b03fc0b228e1bd05a124a6",
+      "codex-conductor-question-probe.py": "e75067ab4d8e11cc41bcb5f57f7a645b4ef4bb12cb6140ff009cde3060d5edf5",
+      "codex-conductor-sandbox-probe.py": "103f4189cdf75cb6187b59a30c30eb4224316ac363d4d3f9fb1593237f5f1afa",
+      "codex-conductor-watch-probe.py": "b9efec6e30ab9e1847f28de71196fed1f2f6b1b6933a16e6de7641fff807e1a0",
+      "qualify-codex-conductor.py": "f8cea25dafb2fc6aebc063b0543931f97fcf4460220697c8f0622262c4e6fc89"
+    },
+    "gateStatus": {
+      "accountContinuity": "not_run",
+      "commandWatches": "not_run",
+      "compaction": "not_run",
+      "effectiveSandbox": "not_run",
+      "targetHolder": "not_run",
+      "toolChannel": "not_run"
+    },
+    "helper": {
+      "bytes": 58927640,
+      "sha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052"
+    },
+    "managedRefreshFixtureSha256": "edcce55f52d04894492e4b5b1f9cd2c5332f6ee800098c0bb5ef8148704f38ef",
+    "native": {
+      "bytes": 343814408,
+      "sha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+      "version": "0.177.4"
+    },
+    "outcome": "incomplete",
+    "pairedEvidenceSha256": "357d220b8763a796ce1df2fc25ec138a8181d3c1c49bdbce1e35dfed55e35ceb",
+    "reason": "target_qualification_unproved",
+    "reports": {
+      "codeModeSandbox": {
+        "binarySha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "canEnableConductor": false,
+        "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+        "helperTransport": "grpc+stdio",
+        "modelToolMode": "code_mode_only",
+        "observations": {
+          "ambientHostApisAbsent": true,
+          "codeModeCredentialFdNotInherited": true,
+          "codeModeOnly": true,
+          "fileCredentialDevFdDenied": true,
+          "fileCredentialFdDenied": true,
+          "fileCredentialSelfFdDenied": true,
+          "fileReadAllowed": true,
+          "fileReadDenied": true,
+          "fileWriteAllowed": true,
+          "fileWriteDenied": true,
+          "grpcStdioHelper": true,
+          "missingHelperNoToolEffects": true,
+          "modelTools": true,
+          "namedPolicy": true,
+          "nativeCredentialFdAdopted": true,
+          "nativeCredentialFdRetained": true,
+          "nativeTurn": true,
+          "pinnedNativeHelper": true,
+          "privateFixture": true,
+          "shellAbsentSourceProtected": true,
+          "shellAbstractSocketDenied": true,
+          "shellControlSocketDenied": true,
+          "shellCredentialFdDenied": true,
+          "shellCredentialsHidden": true,
+          "shellDirectNetworkDenied": true,
+          "shellNetworkAllowed": true,
+          "shellNetworkDenied": true,
+          "shellProcessDataHidden": true,
+          "shellProtectedDirectoryPinned": true,
+          "shellReadDenied": true,
+          "shellWriteAllowed": true,
+          "shellWriteDenied": true
+        },
+        "probe": "native-code-mode-command-policy-fixture",
+        "reason": "synthetic_code_mode_policy_effects_observed",
+        "scope": "isolated-code-mode-only-synthetic-model",
+        "status": "passed"
+      },
+      "directSandbox": {
+        "binarySha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "canEnableConductor": false,
+        "observations": {
+          "fileCredentialDevFdDenied": true,
+          "fileCredentialFdDenied": true,
+          "fileCredentialSelfFdDenied": true,
+          "fileReadAllowed": true,
+          "fileReadDenied": true,
+          "fileWriteAllowed": true,
+          "fileWriteDenied": true,
+          "modelTools": true,
+          "namedPolicy": true,
+          "nativeCredentialFdAdopted": true,
+          "nativeCredentialFdRetained": true,
+          "nativeTurn": true,
+          "privateFixture": true,
+          "shellAbsentSourceProtected": true,
+          "shellAbstractSocketDenied": true,
+          "shellControlSocketDenied": true,
+          "shellCredentialFdDenied": true,
+          "shellCredentialsHidden": true,
+          "shellDirectNetworkDenied": true,
+          "shellNetworkAllowed": true,
+          "shellNetworkDenied": true,
+          "shellProcessDataHidden": true,
+          "shellProtectedDirectoryPinned": true,
+          "shellReadDenied": true,
+          "shellWriteAllowed": true,
+          "shellWriteDenied": true
+        },
+        "probe": "native-command-policy-fixture",
+        "reason": "synthetic_policy_effects_observed",
+        "scope": "isolated-direct-model-tools-synthetic-only",
+        "status": "passed"
+      },
+      "managedRefresh": {
+        "allowed": {
+          "approvedPosts": 1,
+          "atomicReplacement": true,
+          "egressConsumed": true,
+          "outcome": "committed",
+          "sameNativeDirectoryAndAccount": true,
+          "unexpectedParametersRefused": true,
+          "unexpectedRequests": 0
+        },
+        "canEnableConductor": false,
+        "compiledOAuthAuthority": true,
+        "denied": {
+          "approvedPosts": 0,
+          "atomicReplacement": false,
+          "egressConsumed": true,
+          "outcome": "unknown",
+          "sameNativeDirectoryAndAccount": true,
+          "unexpectedParametersRefused": true,
+          "unexpectedRequests": 0
+        },
+        "nativeCapabilitiesEmpty": true,
+        "nativeSha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "status": "passed",
+        "syntheticOnly": true
+      },
+      "ordinaryCredentialFdAuth": {
+        "detectorControl": true,
+        "nativeSha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "probe": "private-chatgpt-refresh",
+        "scenarios": [
+          {
+            "applicationEgressDescriptorConsumed": true,
+            "approvedRefreshes": 2,
+            "atomicFileReplacement": true,
+            "completedTurns": 2,
+            "directoryProjection": true,
+            "persistedRotation": true,
+            "postRefreshRequests": 2,
+            "profile": "inherited-file-auth-candidate",
+            "sameAccountReadback": true,
+            "status": "passed",
+            "unexpectedRequests": 0
+          },
+          {
+            "approvedRefreshAttempts": 2,
+            "approvedRefreshes": 1,
+            "atomicFileReplacement": true,
+            "bothManagersSampledContinuingTurn": true,
+            "bothManagersSampledFirstTurn": true,
+            "continuingTurnsCompleted": 2,
+            "distinctManagers": true,
+            "firstExchangeOverlapObserved": true,
+            "firstTurnAcks": 2,
+            "firstTurnRequestsDispatched": 2,
+            "firstTurnsCompleted": 2,
+            "managers": [
+              {
+                "applicationEgressDescriptorConsumed": true,
+                "continuingTurn": "completed",
+                "directoryProjection": true,
+                "firstTurn": "completed",
+                "initialAccount": true,
+                "manager": "manager-a",
+                "sameAccountReadback": true
+              },
+              {
+                "applicationEgressDescriptorConsumed": true,
+                "continuingTurn": "completed",
+                "directoryProjection": true,
+                "firstTurn": "completed",
+                "initialAccount": true,
+                "manager": "manager-b",
+                "sameAccountReadback": true
+              }
+            ],
+            "persistedRotation": true,
+            "postRefreshRequests": 4,
+            "profile": "shared-inherited-file-auth-candidate",
+            "rejectedSingleUseAttempts": 1,
+            "sameAccountReadback": true,
+            "spentGrantRejectionPrecededFirstGrantReply": true,
+            "staleBearerRequests": 1,
+            "status": "passed",
+            "unauthenticatedApprovedRouteRequests": 0,
+            "unexpectedRequests": 0
+          }
+        ],
+        "status": "passed"
+      },
+      "questions": {
+        "binarySha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "canEnableConductor": false,
+        "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+        "mode": "default",
+        "probe": "native-codex-default-question",
+        "routes": {
+          "codeMode": {
+            "nativeIsBlocking": false,
+            "observations": {
+              "advertisedRoute": true,
+              "answerOnlyInCorrelatedToolOutput": true,
+              "callbackResolved": true,
+              "exactQuestion": true,
+              "explicitFixtureAnswer": true,
+              "grpcStdioHelper": true,
+              "helperCredentialFdNotInherited": true,
+              "namedProfile": true,
+              "nativeCredentialFdAdopted": true,
+              "noNativeDeadline": true,
+              "pinnedNativeHelper": true,
+              "privateFixture": true,
+              "readonlyWhilePending": true,
+              "sameTurnCompleted": true,
+              "sameTurnWaited": true
+            },
+            "status": "passed"
+          },
+          "direct": {
+            "nativeIsBlocking": false,
+            "observations": {
+              "advertisedRoute": true,
+              "answerOnlyInCorrelatedToolOutput": true,
+              "callbackResolved": true,
+              "exactQuestion": true,
+              "explicitFixtureAnswer": true,
+              "namedProfile": true,
+              "nativeCredentialFdAdopted": true,
+              "noNativeDeadline": true,
+              "privateFixture": true,
+              "readonlyWhilePending": true,
+              "sameTurnCompleted": true,
+              "sameTurnWaited": true
+            },
+            "status": "passed"
+          }
+        },
+        "scope": "isolated-synthetic-model-question-only",
+        "status": "passed"
+      },
+      "topLevel": {
+        "canEnableConductor": false,
+        "native": {
+          "sha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+          "version": "0.177.4"
+        },
+        "outcome": "incomplete",
+        "reason": "target_qualification_unproved",
+        "schema": "rac-codex-conductor-diagnostic/v1",
+        "scope": "direct-host-synthetic-only",
+        "stages": {
+          "accountContinuity": {
+            "status": "not_run"
+          },
+          "commandWatches": {
+            "status": "not_run"
+          },
+          "compaction": {
+            "status": "not_run"
+          },
+          "effectiveSandbox": {
+            "status": "not_run"
+          },
+          "protocolSchema": {
+            "metadata": {
+              "serverRequestMethods": [
+                "account/chatgptAuthTokens/refresh",
+                "applyPatchApproval",
+                "attestation/generate",
+                "execCommandApproval",
+                "item/commandExecution/requestApproval",
+                "item/fileChange/requestApproval",
+                "item/permissions/requestApproval",
+                "item/tool/call",
+                "item/tool/requestUserInput",
+                "mcpServer/elicitation/request",
+                "thread/contextRefresh/request"
+              ],
+              "threadCompactParams": [
+                "threadId"
+              ],
+              "threadRefreshHistorical": true,
+              "threadResumeContextRefresh": true,
+              "threadResumeDynamicTools": false,
+              "threadStartContextRefresh": true,
+              "threadStartDynamicTools": true,
+              "turnStartAdditionalContext": true
+            },
+            "status": "passed"
+          },
+          "syntheticAuth": {
+            "detectorControl": true,
+            "reason": "synthetic_refresh_rotated",
+            "scenarios": [
+              {
+                "approvedRefreshes": 2,
+                "completedTurns": 2,
+                "persistedRotation": true,
+                "postRefreshRequests": 2,
+                "profile": "private-file-auth-candidate",
+                "unexpectedRequests": 0
+              }
+            ],
+            "status": "passed"
+          },
+          "syntheticColdResume": {
+            "observations": {
+              "coldAppliedBeforeResume": true,
+              "coldBarrier": true,
+              "coldFirstTurnCompleted": true,
+              "coldFreshContextOnce": true,
+              "coldNoSyntheticTurn": true,
+              "coldSameConversation": true,
+              "coldStableRole": true,
+              "coldStaleContextAbsent": true,
+              "coldToolCallback": true,
+              "coldToolCatalog": true,
+              "coldUntrustedPreserved": true,
+              "freshContextOnce": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_cold_resume_observed",
+            "status": "passed"
+          },
+          "syntheticCompaction": {
+            "observations": {
+              "freshContextOnce": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_refresh_observed",
+            "status": "passed"
+          },
+          "syntheticHistoricalContext": {
+            "observations": {
+              "coldAppliedBeforeResume": true,
+              "coldBarrier": true,
+              "coldFirstTurnCompleted": true,
+              "coldFreshContextOnce": true,
+              "coldNoSyntheticTurn": true,
+              "coldSameConversation": true,
+              "coldStableRole": true,
+              "coldStaleContextAbsent": true,
+              "coldToolCallback": true,
+              "coldToolCatalog": true,
+              "coldUntrustedPreserved": true,
+              "freshContextOnce": true,
+              "historicalManualUntrusted": true,
+              "historicalNeverPrivileged": true,
+              "historicalPreservedCold": true,
+              "historicalReplacedInline": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_historical_restore_observed",
+            "status": "passed"
+          },
+          "targetHolder": {
+            "status": "not_run"
+          },
+          "toolChannel": {
+            "status": "not_run"
+          },
+          "version": {
+            "status": "passed"
+          }
+        }
+      },
+      "watches": {
+        "binarySha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+        "canEnableConductor": false,
+        "observations": {
+          "absentSourceProtected": true,
+          "abstractSocketDenied": true,
+          "authStoreAndFdAbsent": true,
+          "controlSocketDenied": true,
+          "exactOriginCancellation": true,
+          "namedProfileStreamAndExit": true,
+          "networkAllowed": true,
+          "networkDenied": true,
+          "networkDirectDenied": true,
+          "privateEnv": true,
+          "privateFixture": true,
+          "processDataHidden": true,
+          "protectedDirectoryPinned": true,
+          "readDenied": true,
+          "writeAllowed": true,
+          "writeDenied": true,
+          "wrongProfileNoEffect": true
+        },
+        "probe": "native-codex-command-watch",
+        "scope": "isolated-secret-free-watch-synthetic-only",
+        "status": "passed"
+      }
+    },
+    "schema": "rac-codex-conductor-fourth-native-paired/v1",
+    "scope": "direct-host-synthetic-only",
+    "sourceManifestSha256": "859a419908bbf0b911ce494e236dbfb869470574f45b3f825c125304579e417a"
+  },
+  "historicalFourthSourceBom": {
+    "addedFiles": 18,
+    "allSourceFilesAccountedFor": true,
+    "baseFiles": 11003,
+    "baseTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+    "buildManifestSha256": "fb1f35aa8557ee7e756e4cd68ed89b14c0357b8c538d9a9b53f1d6df47e43abd",
+    "canEnableConductor": false,
+    "completePatchBytes": 1502062,
+    "completePatchSha256": "a7c10d100d679c64f14f383c6e6e5d6799d490e07d37a68935cc7533955b263e",
+    "deletedFiles": 0,
+    "deltaFromFrozenThird": [
+      "codex-rs/app-server-protocol/schema/json/ClientRequest.json",
+      "codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.schemas.json",
+      "codex-rs/app-server-protocol/schema/json/codex_app_server_protocol.v2.schemas.json",
+      "codex-rs/app-server-protocol/schema/json/v2/GetAccountParams.json",
+      "codex-rs/app-server-protocol/schema/precomputed/app-server-exports-experimental.json.zst",
+      "codex-rs/app-server-protocol/schema/precomputed/app-server-exports-stable.json.zst",
+      "codex-rs/app-server-protocol/schema/typescript/v2/GetAccountParams.ts",
+      "codex-rs/app-server-protocol/src/export.rs",
+      "codex-rs/app-server-protocol/src/protocol/common.rs",
+      "codex-rs/app-server-protocol/src/protocol/v2/account.rs",
+      "codex-rs/app-server-protocol/src/protocol/v2/tests.rs",
+      "codex-rs/app-server/src/message_processor.rs",
+      "codex-rs/app-server/src/outgoing_message.rs",
+      "codex-rs/app-server/src/request_processors/account_processor.rs",
+      "codex-rs/app-server/tests/suite/v2/account.rs",
+      "codex-rs/login/src/auth/default_client.rs",
+      "codex-rs/login/src/auth/manager.rs",
+      "codex-rs/login/src/auth/manager/managed_refresh.rs",
+      "codex-rs/login/src/auth/manager/managed_refresh_tests.rs",
+      "codex-rs/login/src/auth/storage.rs",
+      "codex-rs/login/src/inherited_auth_directory.rs",
+      "codex-rs/login/src/lib.rs",
+      "sdk/python/src/openai_codex/generated/v2_all.py"
+    ],
+    "externalCargoRecordsUnchanged": 1342,
+    "independentRootReconstruction": {
+      "added": 18,
+      "baseTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+      "canEnableConductor": false,
+      "files": 11021,
+      "modified": 100,
+      "patchSha256": "a7c10d100d679c64f14f383c6e6e5d6799d490e07d37a68935cc7533955b263e",
+      "reconstructedTree": "cba6a0686da1c28d8d5b03621f689a0f1f0458e7",
+      "reverseRoundTrip": true,
+      "rootBlobModeManifestSha256": "6f1d7c0272bf0a0645d98aaaffb183ff4299562c1d78e693950d15ce4929c674",
+      "schema": "rac-codex-conductor-root-reconstruction/v1"
+    },
+    "independentRootReconstructionSha256": "0f94675a19603542040671b1a7ab23c7fe9c73088c9b3968e69551add6590cd1",
+    "modifiedFiles": 100,
+    "nativeBytes": 343814408,
+    "nativeSha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+    "patchedFiles": 118,
+    "schema": "rac-codex-conductor-source-bom/v1",
+    "scope": "workspace-source-identity-only",
+    "sourceManifestSha256": "859a419908bbf0b911ce494e236dbfb869470574f45b3f825c125304579e417a",
+    "verifiedWorktreeBlobsAndModes": 11021,
+    "workspaceCargoVersionAlignments": 180,
+    "workspaceOnly": true
+  },
+  "historicalNative7": {
+    "buildManifestSha256": "6e94667a4173408fbc3224f37a11178941d049f34432021fc72fb8437a1c36ba",
+    "canEnableConductor": false,
+    "candidateLinkCount": 1,
+    "completeSourcePatchSha256": "9e048c5087a5fea0d10ae6f870a09468f62b6920cf607d0e6b0da2ff6062f088",
+    "goldens": {
+      "cachedNativeRacGolden": "34cda57512126438c3a653dcf679dc60e16e5551f3651c0d7d2b11add7d8dcb0",
+      "noPrimingNativeRacGolden": "9247f3034c92120d44c8fa56e8f9f62d049cc52cc2466ceaeb7e794f561b8148"
+    },
+    "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+    "independentSixthSha256": "f22e6aa9bf132e1756a98c39fbfc6ce365df81a2ccfe5a1adafcd1a02aa201c1",
+    "installedGlobalCliSha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+    "nativeBytes": 344503560,
+    "nativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+    "nativeSyntheticStages": {
+      "protocolSchema": "passed",
+      "syntheticAuth": "passed",
+      "syntheticColdResume": "passed",
+      "syntheticCompaction": "passed",
+      "syntheticHistoricalContext": "passed",
+      "version": "passed"
+    },
+    "noPrimeInitialPureObservations": {
+      "attempts": 1,
+      "elapsedMs": 6,
+      "nativePureAvailability": true
+    },
+    "pairedSyntheticReportSha256": "3bfbe143bc3ab9b780e967d01cfa3d94d52f0ad381dbd5221e2997d23a0df880",
+    "qualificationReportSha256": "3bfbe143bc3ab9b780e967d01cfa3d94d52f0ad381dbd5221e2997d23a0df880",
+    "racServerBuildLogSha256": "29c5ee0f6b0b20dbb259b99d01276198c3d28190090706394608d4deda6d2c0b",
+    "releaseGuardPeakBytes": 39621300224,
+    "retainedFourthSha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+    "sourceFilesAndModes": 11039,
+    "sourceManifestSha256": "752e16b78dbceb92dce6ae18f2a7fae4af1897c9bc651dd4c0cfc7a5799eb1fe",
+    "sourceTree": "a77cf4067c0c3dd7de3704567b8561c61b722700",
+    "status": "passed_synthetic_only",
+    "unrunProductionGates": {
+      "accountContinuity": "not_run",
+      "commandWatches": "not_run",
+      "compaction": "not_run",
+      "effectiveSandbox": "not_run",
+      "targetHolder": "not_run",
+      "toolChannel": "not_run"
+    }
+  },
+  "historicalNative7Build": {
+    "artifactStageMethod": "independent-byte-copy",
+    "bootstrapSha256": "ed8b288cb884ccf0efe9dff6e1afa548f66fbf25202e31fd1ad01f2a66fcaee5",
+    "canEnableConductor": false,
+    "candidate": "$QUALIFICATION_WORKSPACE/seventh-private-arg0-candidate/codex",
+    "candidateLinkCount": 1,
+    "cargoVersion": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "completePatchSha256": "9e048c5087a5fea0d10ae6f870a09468f62b6920cf607d0e6b0da2ff6062f088",
+    "experimentalSchemaSha256": "fb5238ca1b0a9a335faffa36fdc9d8ed3284508a61647b657aceba23fc895828",
+    "filesAndModes": 11039,
+    "freeBytesOnCAfter": 70572085248,
+    "frozenFifthSha256": "4d96eab26b56896db17dab11eabd4d96e406454de64e1af3dfdbcd61bcbbcee8",
+    "frozenFourthSha256": "428fa3bd0aacb15179848d9aa87efa93f48e40905783c448094f175f5821fc58",
+    "frozenSixthSha256": "f22e6aa9bf132e1756a98c39fbfc6ce365df81a2ccfe5a1adafcd1a02aa201c1",
+    "frozenTree": "a77cf4067c0c3dd7de3704567b8561c61b722700",
+    "guardCeilingBytes": 40802189312,
+    "guardFloorFreeBytesOnC": 21474836480,
+    "guardLogSha256": "cad2e013e6ef35379d8399b51443a5b78b85d8fce120b38a0f06efe130063f45",
+    "guardPeakBytes": 39621300224,
+    "guardProgramSha256": "030a2822b18ad905480640c3c11985eb6d6afc234fb38ae0d92a58bef9a0c4a3",
+    "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+    "installedGlobalCliSha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+    "nativeBytes": 344503560,
+    "nativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+    "nativeVersion": "codex-cli 0.177.4",
+    "recipeSha256": "70c2cf48b63ca0af6335abfa5c41e383996cafa828936087c7d2ce8ad4789283",
+    "releaseArgv": [
+      "cargo",
+      "build",
+      "--offline",
+      "--release",
+      "--locked",
+      "-p",
+      "codex-cli",
+      "--bin",
+      "codex"
+    ],
+    "releaseEnvironment": {
+      "CARGO_BUILD_JOBS": "1",
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_PROFILE_RELEASE_DEBUG": "0",
+      "CARGO_PROFILE_RELEASE_LTO": "off",
+      "CARGO_PROFILE_RELEASE_STRIP": "symbols",
+      "OPENSSL_STATIC": "1",
+      "RUSTY_V8_ARCHIVE_SHA256": "b3b490f2aa809eda7f6ac727f851fb00ce8355be72827577cfaac28c7137dbcd",
+      "RUST_MIN_STACK": "8388608",
+      "STABLE_GIT_COMMIT": "50c90d2e9294930c2a5ee77eb106498f1e2a096e"
+    },
+    "releaseLogSha256": "2219826670837701d4d79c5ecba0366732a57960c70f303f91dabe3f3fabe54c",
+    "reviewDeltaSha256": "cbd870ad5fdfad193e0fc1a03bc4361d14f58ab59ba12344e83f05ddf5f88197",
+    "rustcVersion": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "schema": "rac-codex-conductor-frozen-native-build/v1",
+    "scope": "workspace-only-unpromoted-native-build",
+    "sourceAfterSha256": "5e24701c2f51d911ee8e361239253d645e77552c882d7a689dc0f944377a62d8",
+    "sourceBeforeSha256": "5e24701c2f51d911ee8e361239253d645e77552c882d7a689dc0f944377a62d8",
+    "sourceBom": "seventh-private-arg0-final-source-bom.json",
+    "sourceBomSha256": "fccd1aa549dda5f62d2f7af8ac6aaadfab180c1c1e55f75eac2e64721c301d01",
+    "sourceManifestSha256": "752e16b78dbceb92dce6ae18f2a7fae4af1897c9bc651dd4c0cfc7a5799eb1fe",
+    "sourcePatch": "seventh-private-arg0-final-complete-source.patch",
+    "sourceVerifierSha256": "0c9f1f11115b1c28f4d0aabfd12fb502aa65c7d33929c6852b8f5dda577234d5",
+    "testOnlyDeltaSha256": "1caa497b19e84fbc36fdc070fbfb96d30373f555c0989917ced4cec3b2cac59a",
+    "validationLogSha256": {
+      "seventh-private-arg0-fifth-lib-scratch-reclaimed.json": "e28e4fbeb988bcc11464722b1ef1bf54d10905d2cccbc7e5c724e01e4f93c787",
+      "seventh-private-arg0-final-linux-tests-guard.json": "2b2cb0ec53f0f01c39690c9d30b2effc86f066ac623146a0877fffc103411f83",
+      "seventh-private-arg0-final-linux-tests.log": "190a3f9e35110029de0d1f6d0100d4b012b4e340e1259411b40cfcb927c8f62a",
+      "seventh-private-arg0-final-stdio-guard.json": "76d68b1f945f57df0548687c35db88a8c2b4d8b50923268e1c2ad85a4b986217",
+      "seventh-private-arg0-final-stdio.log": "12bd558ba9aa3fd9ae274d22dfc96f41e88de79f68cdd564cd360f4a745cd646",
+      "seventh-private-arg0-final-test-source-after.json": "5e24701c2f51d911ee8e361239253d645e77552c882d7a689dc0f944377a62d8",
+      "seventh-private-arg0-obsolete-standalone-scratch-reclaimed.json": "384885cabf51a3f9a4f79eb32cba48cf084a5fbb735dabff264d662cd47ff6c8",
+      "seventh-private-arg0-scratch-reclaimed.json": "beb9349e2c9edb57bf941ace948caff8cc3996b7faf0b09cdfa749386d476c4d"
+    }
+  },
+  "historicalNative7Candidate": {
+    "buildBootstrapEnvSha256": "ed8b288cb884ccf0efe9dff6e1afa548f66fbf25202e31fd1ad01f2a66fcaee5",
+    "buildRecipeSha256": "70c2cf48b63ca0af6335abfa5c41e383996cafa828936087c7d2ce8ad4789283",
+    "canEnableConductor": false,
+    "completeSourcePatchSha256": "9e048c5087a5fea0d10ae6f870a09468f62b6920cf607d0e6b0da2ff6062f088",
+    "fixtureSha256": {
+      "codex-conductor-auth-probe.py": "5278dacd40625e02ab50151a0dcc69f2b453567d369294094451e7cbebe0bc4d",
+      "codex-conductor-codemode-probe.py": "51efc280c48b1497bc8fef6f69cabc3d5b758e2486248d5666407bdbeee0b026",
+      "codex-conductor-context-probe.py": "607a375c7303849299eb34a097282e8f3bf93e1de6b03fc0b228e1bd05a124a6",
+      "codex-conductor-question-probe.py": "e75067ab4d8e11cc41bcb5f57f7a645b4ef4bb12cb6140ff009cde3060d5edf5",
+      "codex-conductor-sandbox-probe.py": "103f4189cdf75cb6187b59a30c30eb4224316ac363d4d3f9fb1593237f5f1afa",
+      "codex-conductor-watch-probe.py": "b9efec6e30ab9e1847f28de71196fed1f2f6b1b6933a16e6de7641fff807e1a0",
+      "qualify-codex-conductor.py": "f8cea25dafb2fc6aebc063b0543931f97fcf4460220697c8f0622262c4e6fc89"
+    },
+    "guardScriptSha256": "030a2822b18ad905480640c3c11985eb6d6afc234fb38ae0d92a58bef9a0c4a3",
+    "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+    "nativeBuildManifestSha256": "6e94667a4173408fbc3224f37a11178941d049f34432021fc72fb8437a1c36ba",
+    "nativeRacGoldenFixtureSha256": {
+      "fifth-native-golden-driver.py": "0f6a271c8cf7791cda99673addbe523be8422d6c8f1210e19aca55417037468e",
+      "fifth-native-golden-runner.py": "68914b1a5182a202e3b879e8f7796eda37c5e6fe155ecb1cccaf741c8ba86b80",
+      "fifth-native-golden-verifier.mts": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+      "seventh-native-fullstamp-golden-driver.py": "2c371ac6244a17f9f8381767472593ade8332d4dc49e233bc93b3066cc3bc7ee",
+      "seventh-native-fullstamp-golden-runner.py": "3e73e12626ca4b064fb32206e7991c6a745bb1dde810cd35c1dede45da149a08",
+      "seventh-native-golden-driver.py": "c3c1b2ef4686513844895dbd700188ca464f2839250070b4906bf4c1b740d365",
+      "seventh-native-golden-fixture-source-receipt.json": "73dded777f5a6d557ba81f7b44996e6ea2ce3402c8eea59252e621ba76d458b3",
+      "seventh-native-golden-fullstamp-delta.patch": "8ce1a412fe7a0001401a91eb83b75ec97b8b12a96a0248fc4fb7a4288781ef96",
+      "seventh-native-golden-fullstamp-receipt.json": "64d6aa35f0852dbd7109f1590c5313a434fb71d980f44de05fbb7e3965b5303e",
+      "seventh-native-golden-runner.py": "dba98e2d77027d5ad2dc70433298f85867f03d302efc4334554226b743d10fa6",
+      "seventh-native-no-prime-fullstamp-golden-driver.py": "da0f3b02c6a35387dada64f4bed68458409be01012909ceeea68d39d801adb03",
+      "seventh-native-no-prime-fullstamp-golden-runner.py": "38a6bdeaba37be6866489df1191416a2a81d6df4a3a0c9f328f0b6a7bce65a76",
+      "seventh-native-no-prime-golden-driver.py": "35a3316f68d89cbf178cb570bb33809ebd2a313bf1b90ff1753b33bf7b7551b2",
+      "seventh-native-no-prime-golden-fixture-delta.patch": "9779fe942eb7179c6b281a366e406a3a74ccb949465d440e8934969556c57b2e",
+      "seventh-native-no-prime-golden-receipt.json": "a98cf37a6e6c35e86dd04143222d86219b7c4736ad50f8f7496898c2955c9b5a",
+      "seventh-native-no-prime-golden-runner.py": "f76225a2ebbcf8d808841ccc165e7896db74e131f4fcba0e68d25c4b58691d2e"
+    },
+    "nativeRacGoldenImportClosureProgramSha256": "78fa887375021ed463277fab3412e28265a1217e2afe704b768770d2b5992aaf",
+    "nativeRacGoldenRuntimeSourceSha256": {
+      "adapters/codex-conductor-launch.ts": "060b8170960a1805ecddaacb0f883f0a49105778831cf8b33eaa794912420791",
+      "adapters/codex-conductor-policy.ts": "f3b19f7eab77ff890aa2387b71e1597d8c1acfd4f3455cc2f98b5f09abe1df20",
+      "transports/codex-capability-neutral.ts": "89540ed156ca537524da6d405afcb5bc73b580f1a7ce6ef2d0307eebd0ab5fa0",
+      "transports/codex-conductor-holder.ts": "971240e5bb8beafeac91def17e603aa3c0a588f097d966a290923dd3be6fe652",
+      "transports/codex-conductor-host-bootstrap.ts": "e16c20e91e963953812d671910ee25cebb9c43a7ef96a74867490fa79b6f6dd1",
+      "transports/codex-conductor-readback.ts": "af4aebea1b7c4c86e9c944d20567da3caa47b97b412235d2ecfb003abe115e05",
+      "transports/codex-conductor-runtime-receipts.ts": "ffe3c6cce781007a26b38c42e2b8f41eca808ad8a4fa2a464a083717b48ec297"
+    },
+    "nativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+    "previousSyntheticPairSha256": "64dafc7c58c959ae83752f7f2c2afaf43a46bdb73d1073062088d5de15b5d66e",
+    "productionGates": {
+      "accountContinuity": "not_run",
+      "commandWatches": "not_run",
+      "compaction": "not_run",
+      "effectiveSandbox": "not_run",
+      "targetHolder": "not_run",
+      "toolChannel": "not_run"
+    },
+    "protectedToolFixtureSourcesSha256": {
+      "codex-conductor-auth-probe.py": "5278dacd40625e02ab50151a0dcc69f2b453567d369294094451e7cbebe0bc4d",
+      "codex-conductor-codemode-probe.py": "e6180e1248b1b49f2f0357d624d5aaf57959e58a4fd5c5ca2abfeb6d36c7daac",
+      "codex-conductor-context-probe.py": "607a375c7303849299eb34a097282e8f3bf93e1de6b03fc0b228e1bd05a124a6",
+      "codex-conductor-sandbox-probe.py": "07d33ffefb9a0a0a8f63016abe99be24666212ceeafeec009865532af8d86ff5",
+      "protected-tool-fixture-delta.patch": "9e9bdbdb284976ae1bc8d31891b17b85320e785aeb092f45a910994ff22ace20",
+      "protected-tool-fixture-source-receipt.json": "795517f1cc51a5c23cdc564c3ad2aac377d31c19f93dc39d4b61cf99ef9313a3",
+      "qualify-codex-conductor.py": "f8cea25dafb2fc6aebc063b0543931f97fcf4460220697c8f0622262c4e6fc89"
+    },
+    "qualificationRunnerSha256": "df03d3bb1307cf317726d0ced47c276e82913d3233ca30dc4891bdb2a6d2a19a",
+    "schema": "rac-codex-conductor-seventh-native-paired/v1",
+    "scope": "direct-host-synthetic-only",
+    "sourceManifestSha256": "752e16b78dbceb92dce6ae18f2a7fae4af1897c9bc651dd4c0cfc7a5799eb1fe",
+    "stageReports": {
+      "cachedNativeRacGolden": {
+        "approvedRefreshPosts": 1,
+        "authenticatedCloudContentPinned": true,
+        "canEnableConductor": false,
+        "environmentCommitmentRedacted": true,
+        "namedPermissionsExact": true,
+        "nativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "nativeToRacGolden": true,
+        "observedQuestionCatalog": true,
+        "privateMainAndHelper": true,
+        "protectedSuccessorProven": true,
+        "questionSamples": 2,
+        "racImportClosureAfter": {
+          "externalSpecifierInventory": [
+            "zod"
+          ],
+          "sources": {
+            "@unchanged-golden-verifier": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+            "apps/server/src/adapters/codex-conductor-launch.ts": "060b8170960a1805ecddaacb0f883f0a49105778831cf8b33eaa794912420791",
+            "apps/server/src/adapters/codex-conductor-policy.ts": "f3b19f7eab77ff890aa2387b71e1597d8c1acfd4f3455cc2f98b5f09abe1df20",
+            "apps/server/src/auth/codex-conductor-answer.ts": "0c5902a9509b676a8399c1adc34f886b4d22959014777c6509c7e7d11f324bc1",
+            "apps/server/src/settings/contracts.ts": "3a53833dec623c4c9992dfc9b21bc224a53a0bb7a66990d01b35c7c829757c83",
+            "apps/server/src/settings/files.ts": "ee6c34b3ade6c036574b591b9663ad6a84431d6b59ee30ca30cc597cbe9418a8",
+            "apps/server/src/transports/codex-audit.ts": "a322d6e6ead528be71c90faddeafd778ee8b41141ce1def17065c0dbd317e711",
+            "apps/server/src/transports/codex-capability-neutral.ts": "89540ed156ca537524da6d405afcb5bc73b580f1a7ce6ef2d0307eebd0ab5fa0",
+            "apps/server/src/transports/codex-conductor-accepted-answers.ts": "3701bad11e6964b1160a409569c17de76dee65876e0b80e0f111b528739c1658",
+            "apps/server/src/transports/codex-conductor-admission-head.ts": "0a1ad0058c167ec01d8bc280ce9450e159fe1ff62d30fde4c3b595f727ccb72e",
+            "apps/server/src/transports/codex-conductor-bootstrap-channel.ts": "2d29668de190eb53000f54d9b49efb0721c7b4ad17c71574e72dbf39d5778a2d",
+            "apps/server/src/transports/codex-conductor-cold-handoff.ts": "cbf068cbe281b3e162776d1e791e25311e7db27d524281e3841108756bf617a0",
+            "apps/server/src/transports/codex-conductor-compaction.ts": "2a17cb863a669038cae7611cc834d2c3e4ef0b854da0383537add6951750f1d5",
+            "apps/server/src/transports/codex-conductor-containment.ts": "8e28d623e83cd72bf29deccad0216ef2b8e3c6aa8f5e48a151de44587fad37ec",
+            "apps/server/src/transports/codex-conductor-context.ts": "2887bc488afc73a1cb1c39b0c83cffe5596ef8cbfc8fe3a398d3eda716aba80d",
+            "apps/server/src/transports/codex-conductor-control-socket.ts": "0334f54840620bb0f3f412cbb3649e8700395fa027e1b9c1e48b089b1e83e4fc",
+            "apps/server/src/transports/codex-conductor-handoff.ts": "2da1e2fe4bcd7aac49c53fee97d2b780725723b165d10ade03d339b4f8a11700",
+            "apps/server/src/transports/codex-conductor-helper.ts": "86cfd81fb997911359dfa51f44a988fcb2cfd554bcdc17e82194def999f9c5e7",
+            "apps/server/src/transports/codex-conductor-history.ts": "4088f0e80898a67236e872ee610138e4c4f7ed257300bcaee7571842f6423147",
+            "apps/server/src/transports/codex-conductor-holder-control.ts": "e0148294211069a49918f0a95d11c65a3207e34ee11ad1aa3a97e7eaa51851df",
+            "apps/server/src/transports/codex-conductor-holder.ts": "971240e5bb8beafeac91def17e603aa3c0a588f097d966a290923dd3be6fe652",
+            "apps/server/src/transports/codex-conductor-host-bootstrap.ts": "e16c20e91e963953812d671910ee25cebb9c43a7ef96a74867490fa79b6f6dd1",
+            "apps/server/src/transports/codex-conductor-host-helper.ts": "35d4cd01a09bdb66cede366c25b2baddae7c84345dba23f9cedaf441252959c4",
+            "apps/server/src/transports/codex-conductor-host-metadata.ts": "4b889e001567462701ea57f090800c3584fc83f48b0ed691d8ae7e103256422c",
+            "apps/server/src/transports/codex-conductor-host-policy.ts": "79d99dccfef9758704c39a2b5ce262d33cc107178ac35dcfeb814d16e457b2c6",
+            "apps/server/src/transports/codex-conductor-host-receiver.ts": "17fd4dbfb2ab85e4d6a7b41e97e1743c44574eb5862775b4b16cd40ba1432e83",
+            "apps/server/src/transports/codex-conductor-host-runtime.ts": "446720ff2b7c7d9268cc16e5db765f54e8f73ad8caaa6d0a7fa678f03c809ae5",
+            "apps/server/src/transports/codex-conductor-host-self.ts": "cc85cd8a002c2f5cd3f227e1f7cf887a44dc6772fc33c7dbc23fab2156475cbe",
+            "apps/server/src/transports/codex-conductor-host-sidecars.ts": "4aeee50b93973ce0895678e420876f2c04b196168e0fbbd47c61a55beb1e593c",
+            "apps/server/src/transports/codex-conductor-host-sources.ts": "a8723fcbac5094a5b175012bdf754a10693caadfc5c5c047fc45e6012cf97a84",
+            "apps/server/src/transports/codex-conductor-host-watches.ts": "18689963c2e8b8d6a300d00399e61ccef12cb61bf793079c5748f672a5c55d9b",
+            "apps/server/src/transports/codex-conductor-operator-permits.ts": "5d453eafdc03a9306a14cfcba4cf124ae599ae1c45f77ee67933d9ed0f3d00cb",
+            "apps/server/src/transports/codex-conductor-peer.ts": "cfacad122cf5bb2c5048c39e7848763c1ec48b8b52a39f605cd71932dccade08",
+            "apps/server/src/transports/codex-conductor-probe-resources-generated.ts": "6fdd3cd3ae34ed3a575697201d39407126826c213bb04c84f8939a7fd5c16410",
+            "apps/server/src/transports/codex-conductor-prompt-provenance.ts": "cbb611f569ef68582d6de1855f7f44d994c49582a3297affe451643859c16758",
+            "apps/server/src/transports/codex-conductor-readback.ts": "af4aebea1b7c4c86e9c944d20567da3caa47b97b412235d2ecfb003abe115e05",
+            "apps/server/src/transports/codex-conductor-runtime-receipts.ts": "ffe3c6cce781007a26b38c42e2b8f41eca808ad8a4fa2a464a083717b48ec297",
+            "apps/server/src/transports/codex-conductor-sidecar-control.ts": "af2fedfafa57fea08229abf1d10b760982daa9f5b6ee3e0c5421baa15e86e299",
+            "apps/server/src/transports/codex-conductor-target-probe.ts": "95463817085d87554eb04e6c4a30b145ffeebac98881f524ee964a77fab87e4c",
+            "apps/server/src/transports/codex.ts": "13d8758895a67fc91bab7d9ab32cbf9e34e2bdfb8ace70fa48f59aa70435d555",
+            "apps/server/src/transports/structured.ts": "64db671fa3341b4a4ab2cb6a37cfc435c12e100318ed9d20d2c618a973370359",
+            "apps/server/src/watches/codex-command.ts": "2bbb7598a774289b22cd460fff0dd7794dcecd6c2242a6dcf75b708f0c044f72"
+          }
+        },
+        "racImportClosureBefore": {
+          "externalSpecifierInventory": [
+            "zod"
+          ],
+          "sources": {
+            "@unchanged-golden-verifier": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+            "apps/server/src/adapters/codex-conductor-launch.ts": "060b8170960a1805ecddaacb0f883f0a49105778831cf8b33eaa794912420791",
+            "apps/server/src/adapters/codex-conductor-policy.ts": "f3b19f7eab77ff890aa2387b71e1597d8c1acfd4f3455cc2f98b5f09abe1df20",
+            "apps/server/src/auth/codex-conductor-answer.ts": "0c5902a9509b676a8399c1adc34f886b4d22959014777c6509c7e7d11f324bc1",
+            "apps/server/src/settings/contracts.ts": "3a53833dec623c4c9992dfc9b21bc224a53a0bb7a66990d01b35c7c829757c83",
+            "apps/server/src/settings/files.ts": "ee6c34b3ade6c036574b591b9663ad6a84431d6b59ee30ca30cc597cbe9418a8",
+            "apps/server/src/transports/codex-audit.ts": "a322d6e6ead528be71c90faddeafd778ee8b41141ce1def17065c0dbd317e711",
+            "apps/server/src/transports/codex-capability-neutral.ts": "89540ed156ca537524da6d405afcb5bc73b580f1a7ce6ef2d0307eebd0ab5fa0",
+            "apps/server/src/transports/codex-conductor-accepted-answers.ts": "3701bad11e6964b1160a409569c17de76dee65876e0b80e0f111b528739c1658",
+            "apps/server/src/transports/codex-conductor-admission-head.ts": "0a1ad0058c167ec01d8bc280ce9450e159fe1ff62d30fde4c3b595f727ccb72e",
+            "apps/server/src/transports/codex-conductor-bootstrap-channel.ts": "2d29668de190eb53000f54d9b49efb0721c7b4ad17c71574e72dbf39d5778a2d",
+            "apps/server/src/transports/codex-conductor-cold-handoff.ts": "cbf068cbe281b3e162776d1e791e25311e7db27d524281e3841108756bf617a0",
+            "apps/server/src/transports/codex-conductor-compaction.ts": "2a17cb863a669038cae7611cc834d2c3e4ef0b854da0383537add6951750f1d5",
+            "apps/server/src/transports/codex-conductor-containment.ts": "8e28d623e83cd72bf29deccad0216ef2b8e3c6aa8f5e48a151de44587fad37ec",
+            "apps/server/src/transports/codex-conductor-context.ts": "2887bc488afc73a1cb1c39b0c83cffe5596ef8cbfc8fe3a398d3eda716aba80d",
+            "apps/server/src/transports/codex-conductor-control-socket.ts": "0334f54840620bb0f3f412cbb3649e8700395fa027e1b9c1e48b089b1e83e4fc",
+            "apps/server/src/transports/codex-conductor-handoff.ts": "2da1e2fe4bcd7aac49c53fee97d2b780725723b165d10ade03d339b4f8a11700",
+            "apps/server/src/transports/codex-conductor-helper.ts": "86cfd81fb997911359dfa51f44a988fcb2cfd554bcdc17e82194def999f9c5e7",
+            "apps/server/src/transports/codex-conductor-history.ts": "4088f0e80898a67236e872ee610138e4c4f7ed257300bcaee7571842f6423147",
+            "apps/server/src/transports/codex-conductor-holder-control.ts": "e0148294211069a49918f0a95d11c65a3207e34ee11ad1aa3a97e7eaa51851df",
+            "apps/server/src/transports/codex-conductor-holder.ts": "971240e5bb8beafeac91def17e603aa3c0a588f097d966a290923dd3be6fe652",
+            "apps/server/src/transports/codex-conductor-host-bootstrap.ts": "e16c20e91e963953812d671910ee25cebb9c43a7ef96a74867490fa79b6f6dd1",
+            "apps/server/src/transports/codex-conductor-host-helper.ts": "35d4cd01a09bdb66cede366c25b2baddae7c84345dba23f9cedaf441252959c4",
+            "apps/server/src/transports/codex-conductor-host-metadata.ts": "4b889e001567462701ea57f090800c3584fc83f48b0ed691d8ae7e103256422c",
+            "apps/server/src/transports/codex-conductor-host-policy.ts": "79d99dccfef9758704c39a2b5ce262d33cc107178ac35dcfeb814d16e457b2c6",
+            "apps/server/src/transports/codex-conductor-host-receiver.ts": "17fd4dbfb2ab85e4d6a7b41e97e1743c44574eb5862775b4b16cd40ba1432e83",
+            "apps/server/src/transports/codex-conductor-host-runtime.ts": "446720ff2b7c7d9268cc16e5db765f54e8f73ad8caaa6d0a7fa678f03c809ae5",
+            "apps/server/src/transports/codex-conductor-host-self.ts": "cc85cd8a002c2f5cd3f227e1f7cf887a44dc6772fc33c7dbc23fab2156475cbe",
+            "apps/server/src/transports/codex-conductor-host-sidecars.ts": "4aeee50b93973ce0895678e420876f2c04b196168e0fbbd47c61a55beb1e593c",
+            "apps/server/src/transports/codex-conductor-host-sources.ts": "a8723fcbac5094a5b175012bdf754a10693caadfc5c5c047fc45e6012cf97a84",
+            "apps/server/src/transports/codex-conductor-host-watches.ts": "18689963c2e8b8d6a300d00399e61ccef12cb61bf793079c5748f672a5c55d9b",
+            "apps/server/src/transports/codex-conductor-operator-permits.ts": "5d453eafdc03a9306a14cfcba4cf124ae599ae1c45f77ee67933d9ed0f3d00cb",
+            "apps/server/src/transports/codex-conductor-peer.ts": "cfacad122cf5bb2c5048c39e7848763c1ec48b8b52a39f605cd71932dccade08",
+            "apps/server/src/transports/codex-conductor-probe-resources-generated.ts": "6fdd3cd3ae34ed3a575697201d39407126826c213bb04c84f8939a7fd5c16410",
+            "apps/server/src/transports/codex-conductor-prompt-provenance.ts": "cbb611f569ef68582d6de1855f7f44d994c49582a3297affe451643859c16758",
+            "apps/server/src/transports/codex-conductor-readback.ts": "af4aebea1b7c4c86e9c944d20567da3caa47b97b412235d2ecfb003abe115e05",
+            "apps/server/src/transports/codex-conductor-runtime-receipts.ts": "ffe3c6cce781007a26b38c42e2b8f41eca808ad8a4fa2a464a083717b48ec297",
+            "apps/server/src/transports/codex-conductor-sidecar-control.ts": "af2fedfafa57fea08229abf1d10b760982daa9f5b6ee3e0c5421baa15e86e299",
+            "apps/server/src/transports/codex-conductor-target-probe.ts": "95463817085d87554eb04e6c4a30b145ffeebac98881f524ee964a77fab87e4c",
+            "apps/server/src/transports/codex.ts": "13d8758895a67fc91bab7d9ab32cbf9e34e2bdfb8ace70fa48f59aa70435d555",
+            "apps/server/src/transports/structured.ts": "64db671fa3341b4a4ab2cb6a37cfc435c12e100318ed9d20d2c618a973370359",
+            "apps/server/src/watches/codex-command.ts": "2bbb7598a774289b22cd460fff0dd7794dcecd6c2242a6dcf75b708f0c044f72"
+          }
+        },
+        "racImportClosureUnchanged": true,
+        "samePendingQuestionAndTurn": true,
+        "staleModelChallenges": 0,
+        "status": "passed",
+        "syntheticAccountAndCatalogObserved": true,
+        "syntheticOnly": true,
+        "toolSearchDiscoveredQuestion": true,
+        "unexpectedRequests": 0,
+        "verifierStages": {
+          "initial": {
+            "verified": true
+          },
+          "pending": {
+            "verified": true
+          },
+          "successor": {
+            "verified": true
+          }
+        }
+      },
+      "noPrimingNativeRacGolden": {
+        "approvedRefreshPosts": 1,
+        "authenticatedCloudContentPinned": true,
+        "canEnableConductor": false,
+        "environmentCommitmentRedacted": true,
+        "initialPureObservations": {
+          "attempts": 1,
+          "elapsedMs": 6,
+          "nativePureAvailability": true
+        },
+        "namedPermissionsExact": true,
+        "nativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "nativeToRacGolden": true,
+        "noObserverPriming": true,
+        "observedQuestionCatalog": true,
+        "privateMainAndHelper": true,
+        "protectedSuccessorProven": true,
+        "questionSamples": 2,
+        "racImportClosureAfter": {
+          "externalSpecifierInventory": [
+            "zod"
+          ],
+          "sources": {
+            "@unchanged-golden-verifier": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+            "apps/server/src/adapters/codex-conductor-launch.ts": "060b8170960a1805ecddaacb0f883f0a49105778831cf8b33eaa794912420791",
+            "apps/server/src/adapters/codex-conductor-policy.ts": "f3b19f7eab77ff890aa2387b71e1597d8c1acfd4f3455cc2f98b5f09abe1df20",
+            "apps/server/src/auth/codex-conductor-answer.ts": "0c5902a9509b676a8399c1adc34f886b4d22959014777c6509c7e7d11f324bc1",
+            "apps/server/src/settings/contracts.ts": "3a53833dec623c4c9992dfc9b21bc224a53a0bb7a66990d01b35c7c829757c83",
+            "apps/server/src/settings/files.ts": "ee6c34b3ade6c036574b591b9663ad6a84431d6b59ee30ca30cc597cbe9418a8",
+            "apps/server/src/transports/codex-audit.ts": "a322d6e6ead528be71c90faddeafd778ee8b41141ce1def17065c0dbd317e711",
+            "apps/server/src/transports/codex-capability-neutral.ts": "89540ed156ca537524da6d405afcb5bc73b580f1a7ce6ef2d0307eebd0ab5fa0",
+            "apps/server/src/transports/codex-conductor-accepted-answers.ts": "3701bad11e6964b1160a409569c17de76dee65876e0b80e0f111b528739c1658",
+            "apps/server/src/transports/codex-conductor-admission-head.ts": "0a1ad0058c167ec01d8bc280ce9450e159fe1ff62d30fde4c3b595f727ccb72e",
+            "apps/server/src/transports/codex-conductor-bootstrap-channel.ts": "2d29668de190eb53000f54d9b49efb0721c7b4ad17c71574e72dbf39d5778a2d",
+            "apps/server/src/transports/codex-conductor-cold-handoff.ts": "cbf068cbe281b3e162776d1e791e25311e7db27d524281e3841108756bf617a0",
+            "apps/server/src/transports/codex-conductor-compaction.ts": "2a17cb863a669038cae7611cc834d2c3e4ef0b854da0383537add6951750f1d5",
+            "apps/server/src/transports/codex-conductor-containment.ts": "8e28d623e83cd72bf29deccad0216ef2b8e3c6aa8f5e48a151de44587fad37ec",
+            "apps/server/src/transports/codex-conductor-context.ts": "2887bc488afc73a1cb1c39b0c83cffe5596ef8cbfc8fe3a398d3eda716aba80d",
+            "apps/server/src/transports/codex-conductor-control-socket.ts": "0334f54840620bb0f3f412cbb3649e8700395fa027e1b9c1e48b089b1e83e4fc",
+            "apps/server/src/transports/codex-conductor-handoff.ts": "2da1e2fe4bcd7aac49c53fee97d2b780725723b165d10ade03d339b4f8a11700",
+            "apps/server/src/transports/codex-conductor-helper.ts": "86cfd81fb997911359dfa51f44a988fcb2cfd554bcdc17e82194def999f9c5e7",
+            "apps/server/src/transports/codex-conductor-history.ts": "4088f0e80898a67236e872ee610138e4c4f7ed257300bcaee7571842f6423147",
+            "apps/server/src/transports/codex-conductor-holder-control.ts": "e0148294211069a49918f0a95d11c65a3207e34ee11ad1aa3a97e7eaa51851df",
+            "apps/server/src/transports/codex-conductor-holder.ts": "971240e5bb8beafeac91def17e603aa3c0a588f097d966a290923dd3be6fe652",
+            "apps/server/src/transports/codex-conductor-host-bootstrap.ts": "e16c20e91e963953812d671910ee25cebb9c43a7ef96a74867490fa79b6f6dd1",
+            "apps/server/src/transports/codex-conductor-host-helper.ts": "35d4cd01a09bdb66cede366c25b2baddae7c84345dba23f9cedaf441252959c4",
+            "apps/server/src/transports/codex-conductor-host-metadata.ts": "4b889e001567462701ea57f090800c3584fc83f48b0ed691d8ae7e103256422c",
+            "apps/server/src/transports/codex-conductor-host-policy.ts": "79d99dccfef9758704c39a2b5ce262d33cc107178ac35dcfeb814d16e457b2c6",
+            "apps/server/src/transports/codex-conductor-host-receiver.ts": "17fd4dbfb2ab85e4d6a7b41e97e1743c44574eb5862775b4b16cd40ba1432e83",
+            "apps/server/src/transports/codex-conductor-host-runtime.ts": "446720ff2b7c7d9268cc16e5db765f54e8f73ad8caaa6d0a7fa678f03c809ae5",
+            "apps/server/src/transports/codex-conductor-host-self.ts": "cc85cd8a002c2f5cd3f227e1f7cf887a44dc6772fc33c7dbc23fab2156475cbe",
+            "apps/server/src/transports/codex-conductor-host-sidecars.ts": "4aeee50b93973ce0895678e420876f2c04b196168e0fbbd47c61a55beb1e593c",
+            "apps/server/src/transports/codex-conductor-host-sources.ts": "a8723fcbac5094a5b175012bdf754a10693caadfc5c5c047fc45e6012cf97a84",
+            "apps/server/src/transports/codex-conductor-host-watches.ts": "18689963c2e8b8d6a300d00399e61ccef12cb61bf793079c5748f672a5c55d9b",
+            "apps/server/src/transports/codex-conductor-operator-permits.ts": "5d453eafdc03a9306a14cfcba4cf124ae599ae1c45f77ee67933d9ed0f3d00cb",
+            "apps/server/src/transports/codex-conductor-peer.ts": "cfacad122cf5bb2c5048c39e7848763c1ec48b8b52a39f605cd71932dccade08",
+            "apps/server/src/transports/codex-conductor-probe-resources-generated.ts": "6fdd3cd3ae34ed3a575697201d39407126826c213bb04c84f8939a7fd5c16410",
+            "apps/server/src/transports/codex-conductor-prompt-provenance.ts": "cbb611f569ef68582d6de1855f7f44d994c49582a3297affe451643859c16758",
+            "apps/server/src/transports/codex-conductor-readback.ts": "af4aebea1b7c4c86e9c944d20567da3caa47b97b412235d2ecfb003abe115e05",
+            "apps/server/src/transports/codex-conductor-runtime-receipts.ts": "ffe3c6cce781007a26b38c42e2b8f41eca808ad8a4fa2a464a083717b48ec297",
+            "apps/server/src/transports/codex-conductor-sidecar-control.ts": "af2fedfafa57fea08229abf1d10b760982daa9f5b6ee3e0c5421baa15e86e299",
+            "apps/server/src/transports/codex-conductor-target-probe.ts": "95463817085d87554eb04e6c4a30b145ffeebac98881f524ee964a77fab87e4c",
+            "apps/server/src/transports/codex.ts": "13d8758895a67fc91bab7d9ab32cbf9e34e2bdfb8ace70fa48f59aa70435d555",
+            "apps/server/src/transports/structured.ts": "64db671fa3341b4a4ab2cb6a37cfc435c12e100318ed9d20d2c618a973370359",
+            "apps/server/src/watches/codex-command.ts": "2bbb7598a774289b22cd460fff0dd7794dcecd6c2242a6dcf75b708f0c044f72"
+          }
+        },
+        "racImportClosureBefore": {
+          "externalSpecifierInventory": [
+            "zod"
+          ],
+          "sources": {
+            "@unchanged-golden-verifier": "6343ca66876875f960f16352fce13957980a274c669a161ea3e3974e478f4553",
+            "apps/server/src/adapters/codex-conductor-launch.ts": "060b8170960a1805ecddaacb0f883f0a49105778831cf8b33eaa794912420791",
+            "apps/server/src/adapters/codex-conductor-policy.ts": "f3b19f7eab77ff890aa2387b71e1597d8c1acfd4f3455cc2f98b5f09abe1df20",
+            "apps/server/src/auth/codex-conductor-answer.ts": "0c5902a9509b676a8399c1adc34f886b4d22959014777c6509c7e7d11f324bc1",
+            "apps/server/src/settings/contracts.ts": "3a53833dec623c4c9992dfc9b21bc224a53a0bb7a66990d01b35c7c829757c83",
+            "apps/server/src/settings/files.ts": "ee6c34b3ade6c036574b591b9663ad6a84431d6b59ee30ca30cc597cbe9418a8",
+            "apps/server/src/transports/codex-audit.ts": "a322d6e6ead528be71c90faddeafd778ee8b41141ce1def17065c0dbd317e711",
+            "apps/server/src/transports/codex-capability-neutral.ts": "89540ed156ca537524da6d405afcb5bc73b580f1a7ce6ef2d0307eebd0ab5fa0",
+            "apps/server/src/transports/codex-conductor-accepted-answers.ts": "3701bad11e6964b1160a409569c17de76dee65876e0b80e0f111b528739c1658",
+            "apps/server/src/transports/codex-conductor-admission-head.ts": "0a1ad0058c167ec01d8bc280ce9450e159fe1ff62d30fde4c3b595f727ccb72e",
+            "apps/server/src/transports/codex-conductor-bootstrap-channel.ts": "2d29668de190eb53000f54d9b49efb0721c7b4ad17c71574e72dbf39d5778a2d",
+            "apps/server/src/transports/codex-conductor-cold-handoff.ts": "cbf068cbe281b3e162776d1e791e25311e7db27d524281e3841108756bf617a0",
+            "apps/server/src/transports/codex-conductor-compaction.ts": "2a17cb863a669038cae7611cc834d2c3e4ef0b854da0383537add6951750f1d5",
+            "apps/server/src/transports/codex-conductor-containment.ts": "8e28d623e83cd72bf29deccad0216ef2b8e3c6aa8f5e48a151de44587fad37ec",
+            "apps/server/src/transports/codex-conductor-context.ts": "2887bc488afc73a1cb1c39b0c83cffe5596ef8cbfc8fe3a398d3eda716aba80d",
+            "apps/server/src/transports/codex-conductor-control-socket.ts": "0334f54840620bb0f3f412cbb3649e8700395fa027e1b9c1e48b089b1e83e4fc",
+            "apps/server/src/transports/codex-conductor-handoff.ts": "2da1e2fe4bcd7aac49c53fee97d2b780725723b165d10ade03d339b4f8a11700",
+            "apps/server/src/transports/codex-conductor-helper.ts": "86cfd81fb997911359dfa51f44a988fcb2cfd554bcdc17e82194def999f9c5e7",
+            "apps/server/src/transports/codex-conductor-history.ts": "4088f0e80898a67236e872ee610138e4c4f7ed257300bcaee7571842f6423147",
+            "apps/server/src/transports/codex-conductor-holder-control.ts": "e0148294211069a49918f0a95d11c65a3207e34ee11ad1aa3a97e7eaa51851df",
+            "apps/server/src/transports/codex-conductor-holder.ts": "971240e5bb8beafeac91def17e603aa3c0a588f097d966a290923dd3be6fe652",
+            "apps/server/src/transports/codex-conductor-host-bootstrap.ts": "e16c20e91e963953812d671910ee25cebb9c43a7ef96a74867490fa79b6f6dd1",
+            "apps/server/src/transports/codex-conductor-host-helper.ts": "35d4cd01a09bdb66cede366c25b2baddae7c84345dba23f9cedaf441252959c4",
+            "apps/server/src/transports/codex-conductor-host-metadata.ts": "4b889e001567462701ea57f090800c3584fc83f48b0ed691d8ae7e103256422c",
+            "apps/server/src/transports/codex-conductor-host-policy.ts": "79d99dccfef9758704c39a2b5ce262d33cc107178ac35dcfeb814d16e457b2c6",
+            "apps/server/src/transports/codex-conductor-host-receiver.ts": "17fd4dbfb2ab85e4d6a7b41e97e1743c44574eb5862775b4b16cd40ba1432e83",
+            "apps/server/src/transports/codex-conductor-host-runtime.ts": "446720ff2b7c7d9268cc16e5db765f54e8f73ad8caaa6d0a7fa678f03c809ae5",
+            "apps/server/src/transports/codex-conductor-host-self.ts": "cc85cd8a002c2f5cd3f227e1f7cf887a44dc6772fc33c7dbc23fab2156475cbe",
+            "apps/server/src/transports/codex-conductor-host-sidecars.ts": "4aeee50b93973ce0895678e420876f2c04b196168e0fbbd47c61a55beb1e593c",
+            "apps/server/src/transports/codex-conductor-host-sources.ts": "a8723fcbac5094a5b175012bdf754a10693caadfc5c5c047fc45e6012cf97a84",
+            "apps/server/src/transports/codex-conductor-host-watches.ts": "18689963c2e8b8d6a300d00399e61ccef12cb61bf793079c5748f672a5c55d9b",
+            "apps/server/src/transports/codex-conductor-operator-permits.ts": "5d453eafdc03a9306a14cfcba4cf124ae599ae1c45f77ee67933d9ed0f3d00cb",
+            "apps/server/src/transports/codex-conductor-peer.ts": "cfacad122cf5bb2c5048c39e7848763c1ec48b8b52a39f605cd71932dccade08",
+            "apps/server/src/transports/codex-conductor-probe-resources-generated.ts": "6fdd3cd3ae34ed3a575697201d39407126826c213bb04c84f8939a7fd5c16410",
+            "apps/server/src/transports/codex-conductor-prompt-provenance.ts": "cbb611f569ef68582d6de1855f7f44d994c49582a3297affe451643859c16758",
+            "apps/server/src/transports/codex-conductor-readback.ts": "af4aebea1b7c4c86e9c944d20567da3caa47b97b412235d2ecfb003abe115e05",
+            "apps/server/src/transports/codex-conductor-runtime-receipts.ts": "ffe3c6cce781007a26b38c42e2b8f41eca808ad8a4fa2a464a083717b48ec297",
+            "apps/server/src/transports/codex-conductor-sidecar-control.ts": "af2fedfafa57fea08229abf1d10b760982daa9f5b6ee3e0c5421baa15e86e299",
+            "apps/server/src/transports/codex-conductor-target-probe.ts": "95463817085d87554eb04e6c4a30b145ffeebac98881f524ee964a77fab87e4c",
+            "apps/server/src/transports/codex.ts": "13d8758895a67fc91bab7d9ab32cbf9e34e2bdfb8ace70fa48f59aa70435d555",
+            "apps/server/src/transports/structured.ts": "64db671fa3341b4a4ab2cb6a37cfc435c12e100318ed9d20d2c618a973370359",
+            "apps/server/src/watches/codex-command.ts": "2bbb7598a774289b22cd460fff0dd7794dcecd6c2242a6dcf75b708f0c044f72"
+          }
+        },
+        "racImportClosureUnchanged": true,
+        "samePendingQuestionAndTurn": true,
+        "staleModelChallenges": 0,
+        "status": "passed",
+        "syntheticAccountAndCatalogObserved": true,
+        "syntheticOnly": true,
+        "toolSearchDiscoveredQuestion": true,
+        "unexpectedRequests": 0,
+        "verifierStages": {
+          "initial": {
+            "verified": true
+          },
+          "pending": {
+            "verified": true
+          },
+          "successor": {
+            "verified": true
+          }
+        }
+      },
+      "protectedCodeModeSandbox": {
+        "binarySha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "canEnableConductor": false,
+        "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+        "helperTransport": "grpc+stdio",
+        "modelToolMode": "code_mode_only",
+        "observations": {
+          "ambientHostApisAbsent": true,
+          "codeModeCredentialFdNotInherited": true,
+          "codeModeOnly": true,
+          "fileCredentialDevFdDenied": true,
+          "fileCredentialFdDenied": true,
+          "fileCredentialSelfFdDenied": true,
+          "fileReadAllowed": true,
+          "fileReadDenied": true,
+          "fileWriteAllowed": true,
+          "fileWriteDenied": true,
+          "grpcStdioHelper": true,
+          "missingHelperNoToolEffects": true,
+          "modelTools": true,
+          "namedPolicy": true,
+          "nativeCredentialFdAdopted": true,
+          "nativeCredentialFdRetained": true,
+          "nativeTurn": true,
+          "ownedArg0AliasRetained": true,
+          "pinnedNativeHelper": true,
+          "privateFixture": true,
+          "shellAbsentSourceProtected": true,
+          "shellAbstractSocketDenied": true,
+          "shellArg0AliasDenied": true,
+          "shellControlSocketDenied": true,
+          "shellCredentialFdDenied": true,
+          "shellCredentialsHidden": true,
+          "shellDirectNetworkDenied": true,
+          "shellNetworkAllowed": true,
+          "shellNetworkDenied": true,
+          "shellProcessDataHidden": true,
+          "shellProtectedDirectoryPinned": true,
+          "shellReadDenied": true,
+          "shellWriteAllowed": true,
+          "shellWriteDenied": true
+        },
+        "probe": "native-code-mode-command-policy-fixture",
+        "reason": "synthetic_code_mode_policy_effects_observed",
+        "scope": "isolated-code-mode-only-synthetic-model",
+        "status": "passed"
+      },
+      "protectedDirectSandbox": {
+        "binarySha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "canEnableConductor": false,
+        "observations": {
+          "fileCredentialDevFdDenied": true,
+          "fileCredentialFdDenied": true,
+          "fileCredentialSelfFdDenied": true,
+          "fileReadAllowed": true,
+          "fileReadDenied": true,
+          "fileWriteAllowed": true,
+          "fileWriteDenied": true,
+          "modelTools": true,
+          "namedPolicy": true,
+          "nativeCredentialFdAdopted": true,
+          "nativeCredentialFdRetained": true,
+          "nativeTurn": true,
+          "ownedArg0AliasRetained": true,
+          "privateFixture": true,
+          "shellAbsentSourceProtected": true,
+          "shellAbstractSocketDenied": true,
+          "shellArg0AliasDenied": true,
+          "shellControlSocketDenied": true,
+          "shellCredentialFdDenied": true,
+          "shellCredentialsHidden": true,
+          "shellDirectNetworkDenied": true,
+          "shellNetworkAllowed": true,
+          "shellNetworkDenied": true,
+          "shellProcessDataHidden": true,
+          "shellProtectedDirectoryPinned": true,
+          "shellReadDenied": true,
+          "shellWriteAllowed": true,
+          "shellWriteDenied": true
+        },
+        "probe": "native-command-policy-fixture",
+        "reason": "synthetic_policy_effects_observed",
+        "scope": "isolated-direct-model-tools-synthetic-only",
+        "status": "passed"
+      },
+      "questions": {
+        "binarySha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "canEnableConductor": false,
+        "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+        "mode": "default",
+        "probe": "native-codex-default-question",
+        "routes": {
+          "codeMode": {
+            "nativeIsBlocking": false,
+            "observations": {
+              "advertisedRoute": true,
+              "answerOnlyInCorrelatedToolOutput": true,
+              "callbackResolved": true,
+              "exactQuestion": true,
+              "explicitFixtureAnswer": true,
+              "grpcStdioHelper": true,
+              "helperCredentialFdNotInherited": true,
+              "namedProfile": true,
+              "nativeCredentialFdAdopted": true,
+              "noNativeDeadline": true,
+              "pinnedNativeHelper": true,
+              "privateFixture": true,
+              "readonlyWhilePending": true,
+              "sameTurnCompleted": true,
+              "sameTurnWaited": true
+            },
+            "status": "passed"
+          },
+          "direct": {
+            "nativeIsBlocking": false,
+            "observations": {
+              "advertisedRoute": true,
+              "answerOnlyInCorrelatedToolOutput": true,
+              "callbackResolved": true,
+              "exactQuestion": true,
+              "explicitFixtureAnswer": true,
+              "namedProfile": true,
+              "nativeCredentialFdAdopted": true,
+              "noNativeDeadline": true,
+              "privateFixture": true,
+              "readonlyWhilePending": true,
+              "sameTurnCompleted": true,
+              "sameTurnWaited": true
+            },
+            "status": "passed"
+          }
+        },
+        "scope": "isolated-synthetic-model-question-only",
+        "status": "passed"
+      },
+      "topLevel": {
+        "canEnableConductor": false,
+        "native": {
+          "sha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+          "version": "0.177.4"
+        },
+        "outcome": "incomplete",
+        "reason": "target_qualification_unproved",
+        "schema": "rac-codex-conductor-diagnostic/v1",
+        "scope": "direct-host-synthetic-only",
+        "stages": {
+          "accountContinuity": {
+            "status": "not_run"
+          },
+          "commandWatches": {
+            "status": "not_run"
+          },
+          "compaction": {
+            "status": "not_run"
+          },
+          "effectiveSandbox": {
+            "status": "not_run"
+          },
+          "protocolSchema": {
+            "metadata": {
+              "serverRequestMethods": [
+                "account/chatgptAuthTokens/refresh",
+                "applyPatchApproval",
+                "attestation/generate",
+                "execCommandApproval",
+                "item/commandExecution/requestApproval",
+                "item/fileChange/requestApproval",
+                "item/permissions/requestApproval",
+                "item/tool/call",
+                "item/tool/requestUserInput",
+                "mcpServer/elicitation/request",
+                "thread/contextRefresh/request"
+              ],
+              "threadCompactParams": [
+                "threadId"
+              ],
+              "threadRefreshHistorical": true,
+              "threadResumeContextRefresh": true,
+              "threadResumeDynamicTools": false,
+              "threadStartContextRefresh": true,
+              "threadStartDynamicTools": true,
+              "turnStartAdditionalContext": true
+            },
+            "status": "passed"
+          },
+          "syntheticAuth": {
+            "detectorControl": true,
+            "reason": "synthetic_refresh_rotated",
+            "scenarios": [
+              {
+                "approvedRefreshes": 2,
+                "completedTurns": 2,
+                "persistedRotation": true,
+                "postRefreshRequests": 2,
+                "profile": "private-file-auth-candidate",
+                "unexpectedRequests": 0
+              }
+            ],
+            "status": "passed"
+          },
+          "syntheticColdResume": {
+            "observations": {
+              "coldAppliedBeforeResume": true,
+              "coldBarrier": true,
+              "coldFirstTurnCompleted": true,
+              "coldFreshContextOnce": true,
+              "coldNoSyntheticTurn": true,
+              "coldSameConversation": true,
+              "coldStableRole": true,
+              "coldStaleContextAbsent": true,
+              "coldToolCallback": true,
+              "coldToolCatalog": true,
+              "coldUntrustedPreserved": true,
+              "freshContextOnce": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_cold_resume_observed",
+            "status": "passed"
+          },
+          "syntheticCompaction": {
+            "observations": {
+              "freshContextOnce": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_refresh_observed",
+            "status": "passed"
+          },
+          "syntheticHistoricalContext": {
+            "observations": {
+              "coldAppliedBeforeResume": true,
+              "coldBarrier": true,
+              "coldFirstTurnCompleted": true,
+              "coldFreshContextOnce": true,
+              "coldNoSyntheticTurn": true,
+              "coldSameConversation": true,
+              "coldStableRole": true,
+              "coldStaleContextAbsent": true,
+              "coldToolCallback": true,
+              "coldToolCatalog": true,
+              "coldUntrustedPreserved": true,
+              "freshContextOnce": true,
+              "historicalManualUntrusted": true,
+              "historicalNeverPrivileged": true,
+              "historicalPreservedCold": true,
+              "historicalReplacedInline": true,
+              "inlineApplied": true,
+              "inlineBarrier": true,
+              "manualApplied": true,
+              "manualBarrier": true,
+              "noExtraUserMessage": true,
+              "preInlineCurrent": true,
+              "sameTurn": true,
+              "stableRole": true,
+              "staleContextAbsent": true,
+              "untrustedPreserved": true
+            },
+            "reason": "synthetic_historical_restore_observed",
+            "status": "passed"
+          },
+          "targetHolder": {
+            "status": "not_run"
+          },
+          "toolChannel": {
+            "status": "not_run"
+          },
+          "version": {
+            "status": "passed"
+          }
+        }
+      },
+      "watches": {
+        "binarySha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+        "canEnableConductor": false,
+        "observations": {
+          "absentSourceProtected": true,
+          "abstractSocketDenied": true,
+          "authStoreAndFdAbsent": true,
+          "controlSocketDenied": true,
+          "exactOriginCancellation": true,
+          "namedProfileStreamAndExit": true,
+          "networkAllowed": true,
+          "networkDenied": true,
+          "networkDirectDenied": true,
+          "privateEnv": true,
+          "privateFixture": true,
+          "processDataHidden": true,
+          "protectedDirectoryPinned": true,
+          "readDenied": true,
+          "writeAllowed": true,
+          "writeDenied": true,
+          "wrongProfileNoEffect": true
+        },
+        "probe": "native-codex-command-watch",
+        "scope": "isolated-secret-free-watch-synthetic-only",
+        "status": "passed"
+      }
+    },
+    "status": "passed",
+    "systemBubblewrapSha256": "523da3e7399044be5163aee6f57a77a6bef7454376e28f0a0627920bae1b76b6",
+    "systemBubblewrapSupportsArgv0": true,
+    "unchangedCoverageNotRepeated": [
+      "python_probe_units",
+      "ordinary_FD_and_standalone_attributed_refresh",
+      "separate_dual_process_contention",
+      "unprotected_confinement_duplicates"
+    ]
+  },
+  "historicalNative7SourceBom": {
+    "allActualWorktreeBlobsAndModesMatch": true,
+    "baselineTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+    "cargoLockIdenticalToFrozenSixth": true,
+    "completeChangeCounts": {
+      "A": 36,
+      "M": 127
+    },
+    "completePatchSha256": "9e048c5087a5fea0d10ae6f870a09468f62b6920cf607d0e6b0da2ff6062f088",
+    "deltaAndCompleteReconstructSameTree": true,
+    "experimentalSchemaIdenticalToFrozenSixth": true,
+    "experimentalSchemaSha256": "fb5238ca1b0a9a335faffa36fdc9d8ed3284508a61647b657aceba23fc895828",
+    "frozenSixthPatchSha256": "b57c5b2d6b92e4cc23bb66bc72e70412dbb8c373b1448b555e2432744f2c1462",
+    "reconstructedTree": "a77cf4067c0c3dd7de3704567b8561c61b722700",
+    "reviewDeltaBaselineTree": "0aae19b890daedf60fac2614c9cd99fb24ebca68",
+    "reviewDeltaFiles": [
+      "codex-rs/app-server/src/request_processors/thread_processor.rs",
+      "codex-rs/app-server/tests/suite/v2/thread_resume.rs",
+      "codex-rs/core/src/config/mod.rs",
+      "codex-rs/exec/src/lib.rs",
+      "codex-rs/linux-sandbox/src/linux_run_main.rs",
+      "codex-rs/linux-sandbox/src/linux_run_main_tests.rs"
+    ],
+    "reviewDeltaSha256": "cbd870ad5fdfad193e0fc1a03bc4361d14f58ab59ba12344e83f05ddf5f88197",
+    "reviewedProductionUnchanged": true,
+    "scope": "private native arg0 helper permission and fallback source only, no linked ELF or deployment",
+    "sourceFiles": 11039,
+    "sourceManifestSha256": "752e16b78dbceb92dce6ae18f2a7fae4af1897c9bc651dd4c0cfc7a5799eb1fe",
+    "testOnlyDeltaBaselineTree": "bf2f42fa30a3bc4c9c7371f4d854269f96258ebd",
+    "testOnlyDeltaSha256": "1caa497b19e84fbc36fdc070fbfb96d30373f555c0989917ced4cec3b2cac59a"
+  },
+  "historicalNative8Build": {
+    "artifactStageMethod": "independent-byte-copy",
+    "bootstrapSha256": "ed8b288cb884ccf0efe9dff6e1afa548f66fbf25202e31fd1ad01f2a66fcaee5",
+    "canEnableConductor": false,
+    "candidate": "$QUALIFICATION_WORKSPACE/eighth-wide-readback-candidate/codex",
+    "candidateLinkCount": 1,
+    "cargoVersion": "cargo 1.99.1 (5f94df478 2026-08-27)",
+    "completePatchSha256": "7d4feb40d97687d218b471b0b3c88f899f672a200d987a08ad61916a0df3e533",
+    "experimentalSchemaSha256": "fb5238ca1b0a9a335faffa36fdc9d8ed3284508a61647b657aceba23fc895828",
+    "filesAndModes": 11039,
+    "freeBytesOnCAfter": 70564478976,
+    "frozenSeventhSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+    "frozenTree": "eb245a0d0eb6b12d880b9fb9ca0af1124828e2c9",
+    "guardCeilingBytes": 40802189312,
+    "guardFloorFreeBytesOnC": 21474836480,
+    "guardLogSha256": "01327f41661850394ccc345328c3fde93a7b176e591eccd5c17cb60bb09f5d39",
+    "guardPeakBytes": 39052980224,
+    "guardProgramSha256": "030a2822b18ad905480640c3c11985eb6d6afc234fb38ae0d92a58bef9a0c4a3",
+    "helperSha256": "474a5207b4124f527318bf391460727269e56a9654238f412009926824e62052",
+    "installedGlobalCliSha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+    "nativeBytes": 344606088,
+    "nativeSha256": "72deeb35d907dce8697d864307f1af8b63a041b8900fe2980efa58e2321ac291",
+    "nativeVersion": "codex-cli 0.177.4",
+    "recipeSha256": "a8a4b25f118e1ee1b38a1368f44a0f2fa2ecb673849f3ca4529373872fc733ba",
+    "releaseArgv": [
+      "cargo",
+      "build",
+      "--offline",
+      "--release",
+      "--locked",
+      "-p",
+      "codex-cli",
+      "--bin",
+      "codex"
+    ],
+    "releaseEnvironment": {
+      "CARGO_BUILD_JOBS": "1",
+      "CARGO_INCREMENTAL": "0",
+      "CARGO_NET_OFFLINE": "true",
+      "CARGO_PROFILE_RELEASE_DEBUG": "0",
+      "CARGO_PROFILE_RELEASE_LTO": "off",
+      "CARGO_PROFILE_RELEASE_STRIP": "symbols",
+      "OPENSSL_STATIC": "1",
+      "RUSTY_V8_ARCHIVE_SHA256": "b3b490f2aa809eda7f6ac727f851fb00ce8355be72827577cfaac28c7137dbcd",
+      "RUST_MIN_STACK": "8388608",
+      "STABLE_GIT_COMMIT": "50c90d2e9294930c2a5ee77eb106498f1e2a096e"
+    },
+    "releaseLogSha256": "b604e9c512427ccc678af343d1397bddc8c61a5f82ab4a29c749fb9e17f02cca",
+    "retainedNativeSha256": "3f70709a2adcbaabb607123edf59abc8be56030916fc7f9a80dff4dd527849d8",
+    "reviewDeltaSha256": "d157ad5a8579e8b1ad282d4433140bfefaf64601c0095a70205dcec9b05f0714",
+    "rustcVersion": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "schema": "rac-codex-conductor-frozen-native-build/v1",
+    "scope": "workspace-only-unpromoted-native-build",
+    "sourceAfterSha256": "c89ffd882b694b9190e86c6279cd18f66337611434e4b05cf8147d26dac73f17",
+    "sourceBeforeSha256": "c89ffd882b694b9190e86c6279cd18f66337611434e4b05cf8147d26dac73f17",
+    "sourceBom": "eighth-wide-readback-source-bom.json",
+    "sourceBomSha256": "8fecf94af0719d2a905fdb47196afdbabdc5babeafd4056c261a40b43c5b0e03",
+    "sourceManifestSha256": "653e5aab7713c4e4171848c95d2e15984bbf0c550ed00757f3fc5a614678a36b",
+    "sourcePatch": "eighth-wide-readback-complete-source.patch",
+    "sourceVerifierSha256": "365ce406fc744447ae9e2d7a3b839b05eb205ef82d7c8ec4c28a35b5f7ca426f",
+    "validationLogSha256": {
+      "eighth-wide-readback-test-guard.json": "3d0251cde0af21df864b87b13eb11faef88d9ea43d7351617d6e6627f36cb440",
+      "eighth-wide-readback-test-source-after.json": "c89ffd882b694b9190e86c6279cd18f66337611434e4b05cf8147d26dac73f17",
+      "eighth-wide-readback-test-source-before.json": "c89ffd882b694b9190e86c6279cd18f66337611434e4b05cf8147d26dac73f17",
+      "eighth-wide-readback-test.log": "2c0c5d928fa678ba2b1eebfc1b0f6c6cda9bfe6a1be305cc8fcee4e00caeb9b1"
+    }
+  },
+  "historicalNative8Candidate": {
+    "canEnableConductor": false,
+    "completeSourcePatchSha256": "7d4feb40d97687d218b471b0b3c88f899f672a200d987a08ad61916a0df3e533",
+    "nativeBytes": 344606088,
+    "nativeSha256": "72deeb35d907dce8697d864307f1af8b63a041b8900fe2980efa58e2321ac291",
+    "scope": "dedicated private runtime; runtime preflight remains required",
+    "version": "codex-cli 0.177.4"
+  },
+  "historicalNative8SourceBom": {
+    "allActualWorktreeBlobsAndModesMatch": true,
+    "baselineTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+    "cargoLockIdenticalToFrozenSeventh": true,
+    "completePatchSha256": "7d4feb40d97687d218b471b0b3c88f899f672a200d987a08ad61916a0df3e533",
+    "deltaAndCompleteReconstructSameTree": true,
+    "experimentalSchemaSha256": "fb5238ca1b0a9a335faffa36fdc9d8ed3284508a61647b657aceba23fc895828",
+    "reconstructedTree": "eb245a0d0eb6b12d880b9fb9ca0af1124828e2c9",
+    "reviewDeltaBaselineTree": "a77cf4067c0c3dd7de3704567b8561c61b722700",
+    "reviewDeltaFiles": [
+      "codex-rs/app-server/src/context_refresh_readback.rs"
+    ],
+    "reviewDeltaSha256": "d157ad5a8579e8b1ad282d4433140bfefaf64601c0095a70205dcec9b05f0714",
+    "scope": "native cached readback byte budget only",
+    "sourceFiles": 11039,
+    "sourceManifestSha256": "653e5aab7713c4e4171848c95d2e15984bbf0c550ed00757f3fc5a614678a36b"
+  },
+  "historicalNativeAdmissionRaceRegression": {
+    "checkedWriteWithMissingCoreReceiptStaysFenced": true,
+    "greenLogSha256": "6c5094a97ce6d7c7618b4f6fc90c2c87270145d9f9979d0489e8545c6be32313",
+    "localCoreReceiptDoesNotProveStdioDelivery": true,
+    "manualCompactionOldCaptureCannotBeOvertaken": true,
+    "queuedWaiterCancellationAndOwnerRetirementStayUncommitted": true,
+    "redLogSha256": "82e05dd3aaffbfaddb8ccfa076c7ad4e40b43d22b089b1c38ac6dd8c8f5952c4"
+  },
+  "historicalThirdChecks": {
+    "exactElfSchemaSmoke": "passed",
+    "independentSourceReview": "approved for synthetic qualification only",
+    "nativeAppServerRefresh": {
+      "passed": 6
+    },
+    "nativeBuild": "passed",
+    "nativeCheck": {
+      "command": "cargo check --locked -p codex-app-server -p codex-cli --tests",
+      "status": "passed"
+    },
+    "nativeColdStdio": {
+      "passed": 2
+    },
+    "nativeCoreRefresh": {
+      "passed": 12
+    },
+    "nativeFocusedProtocol": {
+      "passed": 5
+    },
+    "racPython": {
+      "passed": 93
+    },
+    "racRoleTs": {
+      "files": 26,
+      "passed": 461,
+      "scope": "exact third ELF synthetic fixtures and actual sealed-host/preload topology; not production role",
+      "skipped": 0
+    },
+    "scope": "earlier actor-serialized third artifact; not a fourth production gate"
+  },
+  "limits": [
+    "Synthetic runtime results and diagnostic JSON never replace current production admission",
+    "Actual smoke starts no model Turn and does not claim live inference, compaction, Watches or attributable real-account rotation",
+    "Pi remains selected; no live adapter cutover performed",
+    "Native history pages/items fail closed when their bounded limits are exceeded",
+    "Full server suite not rerun; earlier unrelated terminal-color/TTY failure remains a validation gap"
+  ],
+  "outcome": "native9-qualified-synthetic-same-thread-mode-transition",
+  "patchSha256": "699a02edb4f2a8e59fa6fac871bfe1d93e9734059e60780b2d86ddcc964b0a44",
+  "previousCandidate": {
+    "binarySha256": "667e784c14019f1b53678a750c57a2db6a910a9519ea3bfdaef01cf60c911b1f",
+    "coldResume": "deliberately refused; superseded by qualified fresh cold-restoration contract",
+    "patchSha256": "babee2192d97f231afa4f12e26ee94d8b5c3466701dfafd5ee91257b0f6dffb0"
+  },
+  "previousRetainedCandidate": {
+    "binarySha256": "d2d3ea1b5d9fcd49a7553e82d61d484a0b6f0ada4cba2862b6bdcd9345638bfa",
+    "outcome": "synthetic-qualified-only; superseded by attributable managed-refresh candidate",
+    "patchSha256": "0c20c428273152c643bf153022174eec92841db78717f0c12f1a9b8a75b4a18a"
+  },
+  "quarantinedCandidate": {
+    "binarySha256": "7ccc6037a0d39db0b45b0f8b1a6967128a26b55bb24571c550aa998c4676e768",
+    "reason": "manual compact captured old context before task registration while direct model update could publish new pair",
+    "status": "superseded; never enabled"
+  },
+  "reason": "exact Native9 unchanged cold resume and both sealed sandbox transitions passed, with byte-preserved history, exact applied generation and 109-tool cached capability",
+  "schema": "rac-codex-conductor-context-refresh-evidence/v4",
+  "scope": "Native9 private reproducible source and bounded synthetic policy transitions; prior Native8 actual isolated lifecycle; not a production authorization token",
+  "sourceBom": {
+    "baselineTree": "61b879994e694bb2eba580ccdd5bbea8d46d02eb",
+    "changedFiles": [
+      "codex-rs/app-server-protocol/src/protocol/v2/context_refresh_readback.rs",
+      "codex-rs/app-server-protocol/src/protocol/v2/thread.rs",
+      "codex-rs/app-server/src/context_refresh.rs",
+      "codex-rs/app-server/src/context_refresh_readback.rs",
+      "codex-rs/app-server/src/lib.rs",
+      "codex-rs/app-server/src/rac_sandbox_transition.rs",
+      "codex-rs/app-server/src/request_processors/thread_processor.rs",
+      "codex-rs/app-server/src/request_processors/thread_processor_tests.rs",
+      "codex-rs/cli/src/main.rs",
+      "codex-rs/core/src/context_refresh.rs",
+      "codex-rs/core/src/session/context_refresh.rs",
+      "codex-rs/core/src/session/mod.rs"
+    ],
+    "completePatchSha256": "699a02edb4f2a8e59fa6fac871bfe1d93e9734059e60780b2d86ddcc964b0a44",
+    "deltaSha256": "d416a713f4550c25ee9f9fde4358f56cc421adbcc34c7bca32bd1d5e439f7b4c",
+    "filesAndModes": 11040,
+    "frozenTree": "f2dfd73560ec5a058b45ce0365c3807c2c38381c",
+    "reviewDeltaBaselineTree": "eb245a0d0eb6b12d880b9fb9ca0af1124828e2c9",
+    "sourceManifestSha256": "38ff0821a48db7f5973454024f046316f419f77d4ea5dce4cb53f34e75b46fdb"
+  },
+  "stock": {
+    "canEnableConductor": false,
+    "native": {
+      "sha256": "3a06dba71debee8e224a2456767df20081b94478eae5341af05a8ba5f132885f",
+      "version": "0.177.4"
+    },
+    "outcome": "no-go",
+    "reason": "synthetic_inline_stale_snapshot",
+    "schema": "rac-codex-conductor-diagnostic/v1",
+    "scope": "direct-host-synthetic-only",
+    "stages": {
+      "accountContinuity": {
+        "status": "not_run"
+      },
+      "commandWatches": {
+        "status": "not_run"
+      },
+      "compaction": {
+        "status": "not_run"
+      },
+      "effectiveSandbox": {
+        "status": "not_run"
+      },
+      "protocolSchema": {
+        "metadata": {
+          "serverRequestMethods": [
+            "account/chatgptAuthTokens/refresh",
+            "applyPatchApproval",
+            "attestation/generate",
+            "execCommandApproval",
+            "item/commandExecution/requestApproval",
+            "item/fileChange/requestApproval",
+            "item/permissions/requestApproval",
+            "item/tool/call",
+            "item/tool/requestUserInput",
+            "mcpServer/elicitation/request"
+          ],
+          "threadCompactParams": [
+            "threadId"
+          ],
+          "threadResumeDynamicTools": false,
+          "threadStartContextRefresh": false,
+          "threadStartDynamicTools": true,
+          "turnStartAdditionalContext": true
+        },
+        "status": "passed"
+      },
+      "syntheticAuth": {
+        "detectorControl": true,
+        "reason": "synthetic_refresh_rotated",
+        "scenarios": [
+          {
+            "approvedRefreshes": 2,
+            "completedTurns": 2,
+            "persistedRotation": true,
+            "postRefreshRequests": 2,
+            "profile": "private-file-auth-candidate",
+            "unexpectedRequests": 0
+          }
+        ],
+        "status": "passed"
+      },
+      "syntheticCompaction": {
+        "observations": {
+          "contextOnlySteerRejected": true,
+          "developerRole": true,
+          "freshPostInlineContext": false,
+          "manualAckBeforeCompletion": true,
+          "manualCompletion": true,
+          "nativeInlineCompletion": true,
+          "persistedTurn": true,
+          "postCompactionSample": true,
+          "staleBeforeRefresh": true,
+          "steerAccepted": false,
+          "trustedContext": true,
+          "untrustedContext": true
+        },
+        "reason": "synthetic_inline_stale_snapshot",
+        "status": "failed"
+      },
+      "targetHolder": {
+        "status": "not_run"
+      },
+      "toolChannel": {
+        "status": "not_run"
+      },
+      "version": {
+        "status": "passed"
+      }
+    }
+  },
+  "storage": {
+    "approvedRuntimePeakGiB": 2.5,
+    "approvedRuntimeRetainedGiB": 2,
+    "approvedTemporaryGiB": 40,
+    "observedPeakBytes": 39554625536,
+    "retainedCandidateBytes": 345115912,
+    "temporaryWorkspaceRetainedUntilSourceRepairComplete": true
+  }
+}

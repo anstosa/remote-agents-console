@@ -76,6 +76,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       # build the production bundle consumed by the server static boundary
       - run: pnpm --filter @rac/web build
+      # pair the sealed probe bytes with their sources and security contracts
+      - name: Verify Codex Conductor probe contracts
+        run: pnpm test:codex-conductor
       # budget subprocess and filesystem cases without retrying failed assertions
       - name: Run every server test
         run: >-

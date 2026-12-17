@@ -236,7 +236,7 @@ describe('settings schema metadata', () => {
 
   it('describes Conductor home, model, effort and worker kinds, and no scopes', () => {
     const conductor = applicationSettingsSchema().properties!.conductor!;
-    expect(conductor.properties!.kind).toMatchObject({ type: 'enum', options: ['claude', 'pi'] });
+    expect(conductor.properties!.kind).toMatchObject({ type: 'enum', options: ['codex', 'claude', 'pi'] });
     expect(conductor.properties!.kind!.description).toMatch(/ignoring your own Claude settings/u);
     expect(conductor.properties!.project!.description).toMatch(/AGENTS\.md/u);
     expect(conductor.properties!.project!.description).toMatch(/does not limit/u);
@@ -248,6 +248,10 @@ describe('settings schema metadata', () => {
     // only Pi's sandbox is the console's guarantee; the others are the operator's to configure
     expect(conductor.properties!.spawnKinds).toMatchObject({ type: 'array', default: ['pi'], items: { type: 'enum', options: [...conductorSpawnKinds] } });
     expect(conductor.properties!.spawnKinds!.description).toMatch(/Only Sandboxed Pi workers carry the console’s sandbox guarantee/u);
+    expect(conductor.properties!.spawnKinds!.description).toMatch(/not the agent running Conductor itself/u);
+    expect(conductor.properties!.spawnKinds!.description).toMatch(/separate Sandbox Conductor setting/u);
+    expect(conductor.properties!.sandbox).toMatchObject({ type: 'boolean', default: true, label: 'Sandbox Conductor' });
+    expect(conductor.properties!.sandbox!.description).toMatch(/private runtime\/control isolation/u);
     expect(Object.hasOwn(conductor.properties!.effort!, 'default')).toBe(false);
     expect(conductor.default).toBeUndefined();
     // presentation defaults must not become an authored effort

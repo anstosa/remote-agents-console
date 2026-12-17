@@ -1,5 +1,6 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { bindCodexConductorBrowserAnswer, type CodexConductorBrowserAnswer } from '../auth/codex-conductor-answer.js';
 import { open, readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { gte, valid } from 'semver';
@@ -10,7 +11,7 @@ import type { ShapedQuestion } from '../adapters/types.js';
 import { placeHostRoot, scratchProjectId, type Place } from '../places/places.js';
 import { inheritedHomeEnvironment } from '../places/launch-home.js';
 import { conversationEnvironment } from '../adapters/conversation-environment.js';
-import { expandCommand, withoutFlags } from '../launch/service.js';
+import { expandCommand, validConductorHolderRetirement, withoutFlags } from '../launch/service.js';
 import { compileNativeLaunch, nativeSecurityManifest } from '../launch/native-options.js';
 import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import { run } from '../tmux/command.js';
@@ -35,6 +36,10 @@ import { screensaverRuntimeIdentity } from '../screensaver/identity.js';
 import type { NativeQuestionLaunchContext, NativeQuestionProcessCompatibility } from '../agent-compatibility/contracts.js';
 import { NativeQuestionAdmissionError, type NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
 import { isNativeLaunchRefusal, NativeStructuredLaunchError } from './native-launch-error.js';
+import { CodexConductorProviderUnavailable, codexConductorHolderRef, codexConductorRetirement, codexConductorStartupIntent,
+  codexConductorStartupSchema, isCodexConductorHolderSelector, matchesCodexConductorIntent, sameCodexConductorHolder,
+  validCodexConductorThread, type CodexConductorHolderRef, type CodexConductorProviderScope, type CodexConductorRoleProvider,
+  type CodexConductorStartupBinding, type CodexConductorStartupIntent, type CodexConductorStartupSelection } from './codex-conductor-provider-contract.js';
 import type { NativeAnswerJournal } from './native-answer-journal.js';
 import type { NativeHookTrustService } from '../agent-compatibility/hook-trust.js';
 import { bindNativeAnswerJournal } from './native-answer-binding.js';
@@ -57,8 +62,49 @@ import { decodeStockOmxLaunchAttempt, type StockOmxContainedHolderRoute, type St
  * bridged holder to the policy and trusted runtime it loaded.
  */
 export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSocket?: string; host?: true; sandboxGeneration?: string; pid?: number; startTime?: string; read?: number; nativeProof?: NativeQuestionProcessCompatibility; nativeOmx?: NativeOmxHolderControl; stockOmx?: StockOmxHolderControl; stockOmxHolder?: StockOmxHolderEndpoint; stockOmxAttempt?: StockOmxLaunchAttempt };
+// preserve the legacy holder boundary for windows, watches and native workers
+export type StructuredOwnerRef = HolderRef | CodexConductorHolderRef;
+
+// protected selectors cannot be reinterpreted as legacy tmux ownership
+function legacyHolder(holder: StructuredOwnerRef | undefined): HolderRef | undefined {
+  return holder === undefined || isCodexConductorHolderSelector(holder) ? undefined : holder as HolderRef;
+}
+
+// only the codex role, never an ordinary codex agent, uses the protected provider
+function codexConductorRole(kind: AgentKind, role: 'conductor' | undefined): boolean { return kind === 'codex' && role === 'conductor'; }
+
 /** Whether a holder's process has exited, with its exit status. */
 export type HolderStatus = { dead: boolean; status?: number };
+/** Kernel births captured from one admitted pane before predecessor retirement. */
+export type ConductorHolderRetirement = Readonly<{
+  bootId: string;
+  pidNamespace: string;
+  socket: string;
+  device: string;
+  inode: string;
+  // the configured host spelling and its independently observed socket identity
+  hostSocket?: Readonly<{ path: string; device: string; inode: string }>;
+  server: Readonly<{ pid: number; startTime: string }>;
+  // exact direct agent first and pane process last, with its holder between them
+  ancestry: readonly Readonly<{ pid: number; startTime: string }>[];
+  // present only when every live ancestor belonged to the pane's own linux session
+  paneSession?: number;
+  // tmux keeps the tty spelling even when the dead pane no longer exposes a pid
+  paneTty?: string;
+}>;
+// retained live provenance does not revoke access or authorize a stop on its own
+type LegacyConductorOwnership = Readonly<{
+  kind: 'pi' | 'claude'; placeId: string; home: string; conversationId: string;
+  holder: Readonly<Pick<HolderRef, 'agentId' | 'pane' | 'socket' | 'tmuxSocket' | 'host' | 'sandboxGeneration' | 'pid' | 'startTime'>>;
+  proof: ConductorHolderRetirement;
+}>;
+
+// exclude the moving replay cursor from the immutable holder route
+function legacyConductorRoute(holder: HolderRef): LegacyConductorOwnership['holder'] {
+  const { agentId, pane, socket, tmuxSocket, host, sandboxGeneration, pid, startTime } = holder;
+  return { agentId, pane, socket, ...(tmuxSocket === undefined ? {} : { tmuxSocket }), ...(host === undefined ? {} : { host }),
+    ...(sandboxGeneration === undefined ? {} : { sandboxGeneration }), ...(pid === undefined ? {} : { pid }), ...(startTime === undefined ? {} : { startTime }) };
+}
 /** The command a holder runs: the program and its arguments, its environment, and the setup run first. */
 export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; env: Record<string, string>; setup?: string; diagnostic?: true; nativeOmx?: NativeOmxLaunchDescriptor; stockOmxHolder?: Readonly<{ stateRoot: string; attempt?: StockOmxLaunchAttempt; spec?: NativeStockOmxProcessSpec }> };
 /**
@@ -69,9 +115,11 @@ export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; 
  */
 /** Durable RAC-request-to-native-turn correlation, scoped to one holder generation. */
 type CalendarActivity = { activityId: string; clientUserMessageId: string; conversationId: string; processGeneration: number; turnId?: string };
-export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: HolderRef; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
+// retain the selected thread and the protected predecessor through a failed replacement
+type ConductorSandboxTransition = Readonly<{ from: boolean; to: boolean; conversation: string; source?: CodexConductorStartupBinding }>;
+export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: StructuredOwnerRef; codexConductorIntent?: CodexConductorStartupIntent; legacyConductorOwnership?: LegacyConductorOwnership; conductorRetirement?: unknown; conductorSandboxTransition?: ConductorSandboxTransition; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
 /** Exact selected-owner evidence emitted only by a successful conversation reset. */
-export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-process' | 'stock-owner-replacement'; before: { conversationId: string; processKey: string }; after: { conversationId: string; processKey: string } };
+export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-process' | 'stock-owner-replacement' | 'codex-conductor-owner-replacement'; before: { conversationId: string; processKey: string }; after: { conversationId: string; processKey: string } };
 /**
  * What a launch starts: one process of `kind` at `place`, for the Agent `id`, on a new
  * Conversation (on `model` when Allowed models are configured) or resuming the Conversation `resume`,
@@ -86,9 +134,11 @@ export type RawLine = { from: 'agent' | 'console'; line: string };
  * latest lines either way (Raw events), and, reattached, how many lines it could not replay.
  */
 // `notice` is what the Agent should show about how its process was launched
-export type StructuredProcess = { connection: StructuredConnection; holder: HolderRef; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; releaseAdmission?: () => void };
+export type StructuredProcess<H extends StructuredOwnerRef = HolderRef> = { connection: StructuredConnection; holder: H; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; releaseAdmission?: () => void };
 /** Starts, reads and stops structured Agent processes; the holder in tmux outside tests. */
 export interface StructuredProcesses {
+  /** the only launch, recovery and retirement owner for a protected codex conductor */
+  codexConductor?: CodexConductorRoleProvider;
   /** This process set has the durable stock startup-intent recovery contract. */
   stockOmxStartup?: true;
   /** the current configured profile's server-readable conversation store */
@@ -116,7 +166,7 @@ export interface StructuredProcesses {
    * read (`holder.read`), running in `cwd` on the Conversation the console last knew, with the
    * console's tools it may use; undefined when the process is gone.
    */
-  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; tools?: ConsoleTools; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; sandboxed?: boolean; tools?: ConsoleTools; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
   /** Read the exact tagged holder's liveness without connecting to its protocol. */
   holderRunning?(holder: HolderRef): Promise<boolean>;
   /** The current bridged sandbox/runtime generation, or undefined when it cannot be proven. */
@@ -125,6 +175,11 @@ export interface StructuredProcesses {
   stderr(holder: HolderRef, lines?: number): Promise<string | undefined>;
   /** Stop the process and remove its holder, then run its kind's teardown in its home. */
   stop(holder: HolderRef, agent: { kind: AgentKind; home: string }): Promise<void>;
+  /** Capture the exact predecessor without performing any retirement effect. */
+  prepareConductorRetirement?(holder: HolderRef, kind: AgentKind): Promise<ConductorHolderRetirement | undefined>;
+  verifyExitedConductor?(holder: HolderRef, proof: ConductorHolderRetirement, kind: AgentKind): Promise<boolean>;
+  /** Recheck the persisted capture after revocation, and prove the exact predecessor terminal. */
+  retireConductor?(holder: HolderRef, proof: ConductorHolderRetirement, kind: AgentKind): Promise<boolean>;
 }
 /** Opens, reads and removes holder windows in a Place's Workspace session. */
 export interface HolderWindows {
@@ -136,6 +191,10 @@ export interface HolderWindows {
   captureHolder(holder: HolderRef, lines?: number): Promise<string | undefined>;
   holderRunning(holder: HolderRef): Promise<boolean>;
   closeHolder(holder: HolderRef): Promise<void>;
+  /** Capture and retire only the exact predecessor of a role cutover. */
+  prepareConductorRetirement?(holder: HolderRef): Promise<ConductorHolderRetirement | undefined>;
+  verifyExitedConductor?(holder: HolderRef, proof: ConductorHolderRetirement): Promise<boolean>;
+  retireConductor?(holder: HolderRef, proof: ConductorHolderRetirement): Promise<boolean>;
   /** Run the configured teardown after exactly this holder was closed. */
   runHolderTeardown?(holder: HolderRef, kind: AgentKind, home: string): Promise<boolean>;
   /** The current bridged sandbox/runtime generation, or undefined off bridge. */
@@ -177,9 +236,11 @@ export function clientOver(adapter: StructuredAdapter, holder: HolderRef, { chan
  */
 export type NativeCodexRuntime = { compatibility: NativeQuestionCompatibilityService; journal: NativeAnswerJournal; hookTrust?: NativeHookTrustService; stockOmx?: StockOmxRuntimeProvider; stockOmxHookTrust?: NativeHookTrustService; verifyChild: (proof: NativeQuestionProcessCompatibility, hello: HolderHello) => Promise<boolean>; verifyRuntime: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<boolean>; verifyRuntimeCapabilities?: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<CodexAgentRuntimeVerification>; verifyReattachedCapabilities?: (proof: NativeQuestionProcessCompatibility, hello: HolderHello, version: string | undefined, cwd: string, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined> };
 
-export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs, files: (kind: AgentKind) => Promise<Record<string, string> | undefined> = async () => undefined, home?: string, sandbox: (kind: AgentKind) => SandboxSettings | undefined = () => undefined, native?: NativeCodexRuntime): StructuredProcesses {
+export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs, files: (kind: AgentKind) => Promise<Record<string, string> | undefined> = async () => undefined, home?: string, sandbox: (kind: AgentKind) => SandboxSettings | undefined = () => undefined, native?: NativeCodexRuntime, codexConductor?: CodexConductorRoleProvider): StructuredProcesses {
   // share current-profile lookup across start, switching and reattachment
   const environment = (kind: AgentKind): NodeJS.ProcessEnv => conversationEnvironment(kind, configs[kind]?.env, home, home);
+  // hold configured teardown until a durable at-most-once teardown receipt exists
+  const canRetireConductor = (kind: AgentKind): boolean => (kind === 'pi' || kind === 'claude') && !configs[kind]?.teardown?.trim();
   // consume an exact installed admission before any managed native holder can be created
   // preserve actionable content-free admission stages without widening authority
   const refusedAdmission = (reason: NativeQuestionAdmissionError['reason']): NativeStructuredLaunchError =>
@@ -196,8 +257,21 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
     return await native.compatibility.consumeLaunchAdmission(prepared.admission);
   };
   return {
+    ...(codexConductor === undefined ? {} : { codexConductor }),
     conversationEnvironment: environment,
     holderRunning: holder => windows.holderRunning(holder),
+    // only the legacy Pi and Claude providers may use tmux predecessor retirement
+    async prepareConductorRetirement(holder, kind) {
+      return canRetireConductor(kind) ? await windows.prepareConductorRetirement?.(holder) : undefined;
+    },
+    // require the same adapter and kernel route before revoking a naturally exited owner
+    async verifyExitedConductor(holder, proof, kind) {
+      return canRetireConductor(kind) && await windows.verifyExitedConductor?.(holder, proof) === true;
+    },
+    // no generic stop fallback can prove a Conductor terminal
+    async retireConductor(holder, proof, kind) {
+      return canRetireConductor(kind) && await windows.retireConductor?.(holder, proof) === true;
+    },
     admitNative,
     releaseNative: proof => { if (proof.kind === 'omx' && native?.stockOmx !== undefined) native.stockOmx.release(proof); else native?.compatibility.releaseLaunchProof(proof); },
     ...(native?.stockOmx === undefined ? {} : {
@@ -212,6 +286,8 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
     }),
     // resolve history before creating a holder
     async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools, nativeAdmission, bindStockOmxIntent, stageStockOmxHolder }, emit) {
+      // protected starts use only the dedicated provider and its durable startup callbacks
+      if (codexConductorRole(kind, role)) throw new CodexConductorProviderUnavailable();
       const adapter = structuredAdapterFor(kind);
       const configured = configs[kind];
       if (adapter === undefined || configured?.launchable !== true) return undefined;
@@ -299,10 +375,13 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // report is (30 s), not given up on first
       const connected = await connectHolder(holder.socket, { attempts: 300 });
       if (connected === undefined) { await windows.closeHolder(holder); return undefined; }
-      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role }), ...(tools === undefined || byToken ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
+      // verify this launch's selected role mode over the protocol
+      return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role, sandboxed }), ...(tools === undefined || byToken ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
     },
     // restore profile-bound history after reconnecting
-    async attach(holder, kind, emit, { cwd, conversation, version, role, tools, signal }) {
+    async attach(holder, kind, emit, { cwd, conversation, version, role, sandboxed, tools, signal }) {
+      // a protected role never contacts a legacy endpoint, even for read-only recovery
+      if (codexConductorRole(kind, role) || isCodexConductorHolderSelector(holder)) return undefined;
       // expired recovery cannot contact a holder or construct a protocol client
       if (signal?.aborted === true) return undefined;
       // stock owner records are never interpreted by the old patched or plain paths
@@ -323,11 +402,14 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       }
       // cancellation must also fence non native protocol construction
       if (signal?.aborted) { connected?.channel.close(); return undefined; }
-      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role }), ...(tools === undefined || adapter.toolsByToken === true ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
+      // reattach with the retained process mode rather than the new desired configuration
+      return connected === undefined ? undefined : clientOver(adapter, holder, connected, emit, { cwd, env: environment(kind), ...(role === undefined ? {} : { role, ...(sandboxed === undefined ? {} : { sandboxed }) }), ...(tools === undefined || adapter.toolsByToken === true ? {} : { tools }), attached: { dropped: connected.hello.dropped, ...(conversation === undefined ? {} : { conversation }) } });
     },
     sandboxGeneration: async kind => await windows.holderGeneration?.(kind),
     stderr: (holder, lines) => windows.captureHolder(holder, lines),
     async stop(holder, { kind, home }) {
+      // a protected selector has no legacy stop route
+      if (isCodexConductorHolderSelector(holder)) throw new CodexConductorProviderUnavailable();
       // exact independent stock settlement precedes generic holder retirement
       if (holder.stockOmx !== undefined) {
         if (kind !== 'omx' || native?.stockOmx === undefined) throw new Error('stock OMX holder identity unproved');
@@ -367,7 +449,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // by `offers` so the web takes each one once. `nonce` is what the latest process's launch report
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
-type Live = { generation: number; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
+type Live = { generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
@@ -516,7 +598,19 @@ const storableModel = (model: unknown): model is ModelSetting => typeof model ==
 // validate durable routing before any recovery can contact a retained native holder
 const isStoredRecord = (value: unknown): value is StructuredRecord => {
   const record = value as Partial<StructuredRecord> | null;
-  const holder = record?.holder;
+  const owner = record?.holder;
+  const holder = legacyHolder(owner);
+  const protectedRole = record?.kind === 'codex' && record.role === 'conductor';
+  const protectedHolder = codexConductorHolderRef(owner);
+  const roleIntent = codexConductorStartupIntent(record?.codexConductorIntent);
+  // never route a malformed role selector through a legacy holder record
+  const validProtected = protectedRole ? typeof record.sandboxed === 'boolean' && record.access === undefined && record.security === undefined
+    && record.stockOmxIntent === undefined && record.stockOmxClear === undefined && (record.codexConductorIntent === undefined || roleIntent !== undefined)
+    && (owner === undefined || protectedHolder !== undefined && protectedHolder.agentId === record.id && protectedHolder.placeId === record.placeId
+      && roleIntent !== undefined && matchesCodexConductorIntent(protectedHolder, roleIntent))
+    && (record.lifecycle !== 'live' || protectedHolder !== undefined && validCodexConductorThread(record.conversationId))
+    && (record.conversationId === undefined || validCodexConductorThread(record.conversationId))
+    : record?.codexConductorIntent === undefined && !isCodexConductorHolderSelector(owner);
   const tmuxSocket = holder?.tmuxSocket;
   const validTmuxSocket = tmuxSocket === undefined || typeof tmuxSocket === 'string' && tmuxSocket.length > 0 && !tmuxSocket.includes('\0') && isAbsolute(tmuxSocket);
   const validHost = holder?.host === undefined || holder.host === true;
@@ -572,6 +666,19 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     && ((intent.operation === 'new' || intent.operation === 'pending-latest') && intent.conversation === undefined
       || intent.operation === 'resume' && typeof intent.conversation === 'string' && nativeConversationIdPattern.test(intent.conversation));
   const clear = record?.stockOmxClear;
+  // retain even an unreadable retirement proof so its predecessor stays held after reload
+  const validRetirement = record?.conductorRetirement === undefined || record.role === 'conductor'
+    && (protectedRole ? protectedHolder !== undefined : holder !== undefined && holder.agentId === record.id)
+    && record.lifecycle === 'failed' && record.access === undefined;
+  const sandboxTransition = record?.conductorSandboxTransition;
+  // a replacement marker can only resume the same stored conversation
+  const validSandboxTransition = sandboxTransition === undefined || sandboxTransition !== null
+    && record?.role === 'conductor' && typeof sandboxTransition.from === 'boolean' && typeof sandboxTransition.to === 'boolean'
+    && sandboxTransition.from !== sandboxTransition.to && sandboxTransition.to === record.sandboxed
+    && typeof sandboxTransition.conversation === 'string' && sandboxTransition.conversation === record.conversationId
+    && (protectedRole ? codexConductorStartupIntent({ schema: codexConductorStartupSchema, attemptId: 'sandbox-transition',
+      selection: { kind: 'resume', threadId: sandboxTransition.conversation }, binding: sandboxTransition.source })?.binding !== undefined
+      : sandboxTransition.source === undefined && (record.kind === 'pi' || record.kind === 'claude'));
   // a pending clear selects only the exact retained committed owner and generation
   const validStockClear = clear === undefined || clear !== null && typeof clear === 'object' && record?.kind === 'omx'
     && holder?.stockOmx?.owner !== undefined && clear.conversationId === record.conversationId
@@ -580,6 +687,7 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     && holder.stockOmx.owner.threadId === clear.conversationId && record.stockOmxIntent === undefined;
   return typeof record === 'object' && record !== null && typeof record.id === 'string' && typeof record.kind === 'string' && typeof record.placeId === 'string' && typeof record.home === 'string'
     && validOrigin
+    && validProtected
     && nonNegativeInt(record.processGeneration)
     && nonNegativeInt(record.turnRevision)
     && nonNegativeInt(record.turnEventRevision)
@@ -597,6 +705,8 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     && validStockAttempt
     && validStockIntent
     && validStockClear
+    && validRetirement
+    && validSandboxTransition
     && validModel
     && (holder === undefined || typeof holder.agentId === 'string' && typeof holder.socket === 'string' && typeof holder.pane === 'string' && validTmuxSocket && validHost && validSandboxGeneration && validStartTime && (holder.host !== true || typeof tmuxSocket === 'string') && nonNegativeInt(holder.read) && (holder.pid === undefined || nonNegativeInt(holder.pid) && holder.pid > 1));
 };
@@ -624,6 +734,8 @@ function restorableSecurity(kind: AgentKind, security: NativeLaunchSecurity): Na
 export class StructuredAgents {
   private readonly file: string;
   private records?: Promise<StructuredRecord[]>;
+  private protectedStoreUncertain = false;
+  private readonly quarantinedRows: unknown[] = [];
   private readonly live = new Map<string, Live>();
   private readonly listeners = new Set<() => void>();
   private mutation = Promise.resolve();
@@ -694,12 +806,45 @@ export class StructuredAgents {
     const entry = selectedModel === undefined ? (resume === undefined && latest !== true ? this.allowed(kind)[0] : undefined) : this.allowed(kind).find(candidate => candidate.model === selectedModel.model);
     // explicit model choices remain within the configured policy
     if (model !== undefined && entry === undefined && !(configured === undefined && nativeDefaultValidated === true)) return undefined;
+    const protectedRole = codexConductorRole(kind, role);
+    // refuse before any ordinary admission or launch when the role provider is unavailable
+    if (protectedRole && this.processes.codexConductor === undefined) throw new CodexConductorProviderUnavailable();
+    const selected = entry?.model ?? model?.model;
+    // both modes require the dedicated provider and an exact supported selection
+    if (protectedRole && (security !== undefined || latest === true || spawnedBy !== undefined || workerOwner !== undefined
+        || selected === undefined || resume !== undefined && !validCodexConductorThread(resume))) return undefined;
     const records = await this.load();
+    // corruption is not absence of a prior protected writer
+    if (role === 'conductor' && this.protectedStoreUncertain) {
+      // preserve uncertain role evidence instead of creating a second writer
+      if (protectedRole) throw new CodexConductorProviderUnavailable();
+      return undefined;
+    }
+    // one pending, failed or live conductor blocks a second protected agent allocation
+    if (protectedRole && records.some(candidate => candidate.role === 'conductor')) return undefined;
     const origin: StructuredRecord['origin'] = workerOwner !== undefined ? { davo: workerOwner.id } : spawnedBy !== undefined ? { conductor: spawnedBy } : 'operator';
     const record: StructuredRecord = { id: randomUUID(), kind, placeId: place.id, home: place.home, sandboxed, ...(security === undefined ? {} : { security: { ...security } }), lifecycle: 'starting', origin, ...(role === undefined ? {} : { role }), launchedAt: Date.now(), processGeneration: 0, turnRevision: 0, turnEventRevision: 0, turnState: 'idle' };
     const live = this.idle();
     records.push(record);
     this.live.set(record.id, live);
+    // protected startup has its own immutable intent and full role readback
+    if (protectedRole) {
+      const effort = model?.effort ?? entry?.effort;
+      live.busy = true;
+      try {
+        const started = await this.startCodexConductor(record, live, place, { model: selected!, ...(effort === undefined ? {} : { effort }) },
+          resume === undefined ? { kind: 'new' } : { kind: 'resume', threadId: resume });
+        // a pending startup remains visible for exact reconciliation rather than minting a second owner
+        if (started || record.codexConductorIntent !== undefined) return record.id;
+        records.splice(records.indexOf(record), 1);
+        this.live.delete(record.id);
+        return undefined;
+      } finally {
+        // do not clear a model guard that owns delivery readiness
+        if (this.live.get(record.id) === live && live.modelGuard === undefined) live.busy = false;
+        this.changed(live);
+      }
+    }
     let stockStartupFence: symbol | undefined;
     // stock startup identity survives before metadata roots, attempts or holders can be created
     if (kind === 'omx' && this.processes.stockOmxStartup === true) {
@@ -760,7 +905,7 @@ export class StructuredAgents {
     }
     // clean up the refused launch before returning its safe reason
     if (started === undefined) {
-      const retainedStockAttempt = !discardedNoEffect && (record.holder?.stockOmx !== undefined || record.stockOmxIntent !== undefined);
+      const retainedStockAttempt = !discardedNoEffect && (legacyHolder(record.holder)?.stockOmx !== undefined || record.stockOmxIntent !== undefined);
       // a durably staged stock attempt remains visible until exact startup recovery settles it
       if (retainedStockAttempt) {
         record.lifecycle = 'failed';
@@ -803,7 +948,7 @@ export class StructuredAgents {
     return this.agentTools === undefined ? {} : { tools: this.agentTools.tools({ id: record.id, placeId: record.placeId }) };
   }
   // its kind cannot carry the console's tools over its protocol, so it reaches `/mcp` with a token
-  private byToken(record: StructuredRecord): boolean { return structuredAdapterFor(record.kind)?.toolsByToken === true; }
+  private byToken(record: StructuredRecord): boolean { return !codexConductorRole(record.kind, record.role) && structuredAdapterFor(record.kind)?.toolsByToken === true; }
 
   /** The Places a resume relaunches an Agent at, by id. */
   usePlaces(place: (placeId: string) => Promise<Place | undefined>): void { this.place = place; }
@@ -824,11 +969,17 @@ export class StructuredAgents {
     });
   }
 
-  /** Recover only an already admitted, still-running native holder, without starting or stopping it. */
+  /** Reconnect the selected holder, with verified same-conversation restart for protected Conductor. */
   async reconnectHolder(id: string, recoveryProcessKey: string): Promise<boolean> {
     return await this.withMaintenanceAdmission(false, async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id);
+    // protected recovery never falls through to ordinary native worker receipts
+    if (record !== undefined && codexConductorRole(record.kind, record.role)) {
+      if (live === undefined || live.busy || live.nativeHolderReconnect !== true || live.connection !== undefined
+          || record.lifecycle === 'live' || record.lifecycle === 'starting' || this.projectAgent(record).recoveryProcessKey !== recoveryProcessKey) return false;
+      return await this.reconnectCodexConductor(record, live);
+    }
     const holder = record === undefined ? undefined : this.nativeHolderReceipt(record);
     // only the current displayed recovery identity may attempt a reconnect
     if (record === undefined || live === undefined || holder === undefined || record.lifecycle === 'live' || record.lifecycle === 'starting' || live.nativeHolderReconnect !== true || live.busy || live.connection !== undefined || this.projectAgent(record).recoveryProcessKey !== recoveryProcessKey) return false;
@@ -957,7 +1108,7 @@ export class StructuredAgents {
   private nativeHolderReceipt(record: StructuredRecord): HolderRef | undefined {
     // a requested clear must not reconnect its source as the selected conversation
     if (record.stockOmxClear !== undefined) return undefined;
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     // a stock reconnect is eligible only with a committed exact selected owner
     if (holder?.stockOmx !== undefined && (holder.stockOmxHolder === undefined || record.conversationId === undefined || !validStockOmxHolderControl(holder.stockOmx, holder, record.conversationId))) return undefined;
     return codexFamily(record.kind) && record.role === undefined && record.conversationId !== undefined && holder?.agentId === record.id && holder.pid !== undefined && holder.startTime !== undefined && holder.nativeProof?.kind === record.kind ? holder : undefined;
@@ -999,6 +1150,78 @@ export class StructuredAgents {
       // an interrupted clear may only retire its exact source and retry a fresh owner
       if (record.stockOmxClear !== undefined && (requireConversation || !await this.finishStockOmxClear(record, live))) return false;
       return await this.relaunch(record, live, record.conversationId, { requireConversation }) === true;
+    });
+  }
+
+  // change only the selected idle role, never its conversation or structured actor
+  async setConductorSandbox(id: string, sandboxed: boolean): Promise<boolean> {
+    return await this.withMaintenanceAdmission(false, async () => {
+      const records = await this.load();
+      const record = records.find(candidate => candidate.id === id);
+      const live = this.live.get(id) ?? this.idle();
+      const conversation = record?.conversationId;
+      const protectedRole = record !== undefined && codexConductorRole(record.kind, record.role);
+      // do not race startup, active native work, or a previously selected successor
+      if (record?.role !== 'conductor' || this.protectedStoreUncertain || record.lifecycle === 'starting'
+          || record.conductorSandboxTransition !== undefined || conversation === undefined || live.busy || live.working
+          || live.questions.length !== 0 || live.compacting || (live.scripts?.size ?? 0) !== 0
+          || record.turnState === 'working' || records.some(candidate => candidate !== record && candidate.role === 'conductor')) return false;
+      // equality does not constitute a restart request
+      if (record.sandboxed === sandboxed) return true;
+      // uncertainty can only be resolved by the original protected owner or its exact retained retirement
+      if (record.conductorRetirement === undefined && (record.turnUncertain || live.resyncing) && !protectedRole) return false;
+      const from = record.sandboxed;
+      const holder = record.holder;
+      const intent = record.codexConductorIntent;
+      const generation = live.generation;
+      const revision = record.turnEventRevision;
+      const lifecycle = record.lifecycle;
+      this.live.set(id, live);
+      live.busy = true;
+      // asynchronous qualification cannot transfer the selected idle source
+      const current = (): boolean => records.includes(record) && this.live.get(id) === live && live.busy
+        && live.generation === generation && record.turnEventRevision === revision && record.lifecycle === lifecycle
+        && record.holder === holder && record.codexConductorIntent === intent && record.conversationId === conversation
+        && record.sandboxed === from && !live.working && live.questions.length === 0 && !live.compacting && (live.scripts?.size ?? 0) === 0;
+      try {
+        const place = await this.place(record.placeId);
+        // do not retire until the successor's exact place has been selected
+        if (place === undefined || place.home !== record.home || !current()) return false;
+        if (protectedRole) {
+          const provider = this.processes.codexConductor;
+          const selected = codexConductorHolderRef(holder);
+          // ownerless originals need a terminal record and an independently proved retired source
+          if (provider === undefined || selected === undefined && (holder !== undefined || intent !== undefined || lifecycle !== 'exited')
+              || placeHostRoot(place) !== place.home || !validCodexConductorThread(conversation)) return false;
+          const scope = this.protectedScope(record, current);
+          const source = await provider.prepareSandboxChange?.(selected, scope, sandboxed);
+          // the qualified source must be the old descriptor, not another retired generation
+          if (!current() || source === undefined || selected !== undefined && (intent === undefined || !isDeepStrictEqual(source, intent.binding)
+              || !matchesCodexConductorIntent(selected, intent))) return false;
+          const transition = Object.freeze({ from, to: sandboxed, conversation, source });
+          // persist the new mode only as part of terminal settlement
+          if (selected !== undefined ? !await this.retireCodexConductor(record, live, transition, current)
+              : !await this.settleConductorRetirement(record, live, conversation, transition)) return false;
+        } else {
+          const history = structuredAdapterFor(record.kind)?.conversations;
+          // legacy adapters also require the exact resume target before retirement
+          if ((record.kind !== 'pi' && record.kind !== 'claude') || history?.validId(conversation) !== true
+              || await history.locate(conversation, record.home, this.conversationEnvironment(record.kind)) === undefined || !current()) return false;
+          const transition = Object.freeze({ from, to: sandboxed, conversation });
+          // use the same physical retirement proof as a cutover without removing its actor
+          if (holder !== undefined) {
+            if (!await this.retireLegacyConductor(record, records, live,
+              async () => await this.settleConductorRetirement(record, live, conversation, transition), current)) return false;
+          } else if (lifecycle !== 'exited' || intent !== undefined || live.connection !== undefined
+              || !await this.settleConductorRetirement(record, live, conversation, transition)) return false;
+        }
+        // the retained transition also fences restart retries after a failed first launch
+        return await this.relaunch(record, live, conversation, { requireConversation: true }) === true;
+      } catch { return false; }
+      finally {
+        // release only this owner's admission fence
+        if (this.live.get(id) === live && live.modelGuard === undefined) live.busy = false;
+      }
     });
   }
 
@@ -1072,13 +1295,25 @@ export class StructuredAgents {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || live.busy) return false;
+    // a generic stop cannot discard an unresolved predecessor retirement
+    if (record.conductorRetirement !== undefined) return false;
     this.live.set(id, live);
+    // protected stop never erases an unverified physical owner
+    if (codexConductorRole(record.kind, record.role)) {
+      if (!await this.retireCodexConductor(record, live)) return false;
+      record.reason = reason;
+      await this.save();
+      this.changed(live);
+      return true;
+    }
     // its process's last events change nothing now: it ends here as an exit does, its queue waiting for a resume
     live.generation += 1;
     live.connection?.close();
     this.processExited(record, live);
     live.resyncing = false;
-    if (record.holder !== undefined) await this.processes.stop(record.holder, record);
+    const legacy = legacyHolder(record.holder);
+    // legacy stop cannot reach a protected physical holder
+    if (legacy !== undefined) await this.processes.stop(legacy, record);
     record.holder = undefined;
     Object.assign(record, { lifecycle: 'exited', reason });
     await this.save();
@@ -1137,7 +1372,7 @@ export class StructuredAgents {
   // settle only a durably selected clear through the existing exact provider retirement
   private async finishStockOmxClear(record: StructuredRecord, live: Live): Promise<boolean> {
     const marker = record.stockOmxClear;
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     // persisted routing never substitutes for the provider's independently verified stop
     if (marker === undefined || holder?.stockOmx?.owner?.threadId !== marker.conversationId
         || record.conversationId !== marker.conversationId || (record.processGeneration ?? 0) !== marker.processGeneration) return false;
@@ -1193,18 +1428,536 @@ export class StructuredAgents {
     } finally { live.busy = wasBusy; }
   }
 
+  // snapshot only routing selectors; provider methods independently revalidate physical state
+  private protectedScope(record: StructuredRecord, current: () => boolean): CodexConductorProviderScope {
+    const holder = codexConductorHolderRef(record.holder);
+    const transition = record.conductorSandboxTransition;
+    return Object.freeze({ agentId: record.id, placeId: record.placeId, cwd: record.home, sandboxed: record.sandboxed, current,
+      ...(transition?.source === undefined ? {} : { sandboxTransition: Object.freeze({ from: transition.from, to: transition.to,
+        conversation: transition.conversation, source: transition.source }) }),
+      ...(record.codexConductorIntent === undefined ? {} : { intent: record.codexConductorIntent }),
+      ...(holder === undefined ? {} : { holder }), ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }) });
+  }
+
+  // withhold provider output until this exact process and generation have been made durable
+  private protectedEvents(current: () => boolean, observe: (event: StructuredEvent) => void) {
+    const pending: StructuredEvent[] = [];
+    let retainedBytes = 0;
+    let released = false;
+    let held = false;
+    return {
+      // a malformed or overflowing startup stream cannot supply a partial recovery baseline
+      receive(event: StructuredEvent) {
+        // stale events never reach a successor
+        if (held || !current()) return;
+        // preserve arrival order both before and after durable adoption
+        if (released) { observe(event); return; }
+        try {
+          retainedBytes += Buffer.byteLength(JSON.stringify(event));
+          // bound bytes as well as the number of provisional records
+          if (pending.length >= 512 || retainedBytes > 12 * 1024 * 1024) throw new Error('Protected event buffer unavailable');
+          pending.push(event);
+        } catch { held = true; pending.length = 0; }
+      },
+      // drain the provisional sequence once, then let live events flow
+      release(): boolean {
+        // late release or previous overflow never grants observation
+        if (held || released || !current()) return false;
+        released = true;
+        // each event still belongs to the exact accepted lifecycle
+        for (const event of pending.splice(0)) {
+          // exit and other terminal events fence the remainder
+          if (!current()) return false;
+          observe(event);
+        }
+        return current();
+      },
+    };
+  }
+
+  // retain the uncertain generation without guessing which effects happened
+  private async holdCodexConductor(record: StructuredRecord, live: Live, why: string): Promise<void> {
+    live.generation += 1;
+    live.connection?.close();
+    // loss of the controller does not settle a native turn or synthesize terminal history
+    live.connection = undefined;
+    live.turn = undefined;
+    live.working = false;
+    live.questions = [];
+    this.endScripts(live);
+    live.resyncing = true;
+    // expose reconnect only when the retained selector is structurally exact
+    if (codexConductorHolderRef(record.holder) !== undefined) live.nativeHolderReconnect = true;
+    else delete live.nativeHolderReconnect;
+    delete live.nonce;
+    delete live.reported;
+    delete live.access;
+    delete record.access;
+    record.lifecycle = 'failed';
+    record.reason = why;
+    record.turnState = 'unknown';
+    record.turnUncertain = true;
+    record.turnEventRevision = (record.turnEventRevision ?? 0) + 1;
+    await this.save();
+    this.changed(live);
+  }
+
+  // the initial attempt and exact allocated holder are durable before the provider may initialize native work
+  private async startCodexConductor(record: StructuredRecord, live: Live, place: Place, model: ModelSetting,
+    selection: CodexConductorStartupSelection, commandId?: string): Promise<boolean> {
+    const provider = this.processes.codexConductor;
+    const records = await this.load();
+    // no missing or uncertain route can be made a fresh launch by an ordinary provider
+    if (provider === undefined || this.protectedStoreUncertain || record.holder !== undefined || record.codexConductorIntent !== undefined
+        || record.conductorRetirement !== undefined || place.id !== record.placeId || place.home !== record.home || placeHostRoot(place) !== place.home) return false;
+    const oldBusy = live.busy;
+    const generation = live.generation += 1;
+    live.busy = true;
+    const nonce = randomBytes(16).toString('base64url');
+    live.nonce = nonce;
+    const intent = codexConductorStartupIntent({ schema: codexConductorStartupSchema, attemptId: randomUUID(), selection });
+    // selectors originate here, but even a programmer mistake must fail closed
+    if (intent === undefined) { live.busy = oldBusy; return false; }
+    record.codexConductorIntent = intent;
+    record.lifecycle = 'starting';
+    delete record.reason;
+    delete record.access;
+    delete live.access;
+    delete live.nativeHolderReconnect;
+    Object.assign(live, { model: undefined, models: undefined, nativeModel: undefined, nativeCapabilities: undefined, pendingModel: undefined,
+      desiredModel: undefined, desiredNativeDefault: undefined, serviceTier: undefined, guarded: undefined, resyncing: true });
+    // this scope remains current through adoption and idle cursor persistence but not retirement or replacement
+    const current = (): boolean => records.includes(record) && this.live.get(record.id) === live && live.generation === generation
+      && record.codexConductorIntent?.attemptId === intent.attemptId && record.conductorRetirement === undefined
+      && (record.lifecycle === 'starting' || record.lifecycle === 'live');
+    // staging mutates the record from the provider callback, not the caller's earlier empty snapshot
+    const selectedHolder = (holder: CodexConductorHolderRef): boolean => record.holder === holder;
+    let bound: CodexConductorStartupIntent | undefined;
+    const publication: { staged?: CodexConductorHolderRef } = {};
+    let publishing = false;
+    let succeeded = false;
+    let rejected = false;
+    let process: StructuredProcess<CodexConductorHolderRef> | undefined;
+    const events = this.protectedEvents(current, event => {
+      // wrong or unproved native thread observations cannot overwrite the persisted selection
+      if (event.type === 'conversation' && (!validCodexConductorThread(event.id)
+          || selection.kind === 'resume' && event.id !== selection.threadId
+          || record.conversationId !== undefined && event.id !== record.conversationId)) {
+        rejected = true;
+        // a changed native thread after activation cannot continue with the old owner identity
+        if (succeeded) void this.holdCodexConductor(record, live, 'Its Codex Conductor thread no longer matches the selected owner.');
+        return;
+      }
+      // preserve an incomplete protected holder on startup transport loss
+      if (event.type === 'exited' && record.lifecycle === 'starting') { rejected = true; return; }
+      // the protected provider verifies containment itself instead of reporting an ordinary worker handshake
+      if (event.type === 'report') return;
+      this.observe(record, live, generation, event);
+    });
+    try {
+      // even apparently fresh records require the independent host/pool reservation check
+      if (!await this.save() || !current()) return false;
+      const scope = Object.freeze({ ...this.protectedScope(record, current), intent });
+      const recovered = await provider.recover(scope);
+      // an absent rac holder or a reused intent never authorizes native allocation
+      if (!current() || recovered.state !== 'no-effect' || recovered.attemptId !== intent.attemptId) return false;
+      // resume references only this provider's exact independently located private history
+      if (selection.kind === 'resume' && (await provider.locateConversation(scope, selection.threadId) !== true || !current())) return false;
+      process = await provider.start({ place, model, nonce, scope, ...this.toolsFor(record),
+        // serialize durable binding so a concurrent stage cannot race a not-yet-synced receipt
+        bindIntent: async value => {
+          const next = codexConductorStartupIntent({ ...intent, binding: value });
+          // never substitute another generation for a binding that may already be durable
+          if (next?.binding === undefined || publishing || !current() || record.lifecycle !== 'starting' || record.holder !== undefined) return false;
+          if (bound !== undefined) return isDeepStrictEqual(bound, next);
+          if (record.codexConductorIntent !== intent) return false;
+          publishing = true;
+          record.codexConductorIntent = next;
+          try {
+            // failed writes keep their last attempted evidence and never authorize the provider
+            if (!await this.save() || !current() || record.codexConductorIntent !== next) return false;
+            bound = next;
+            return true;
+          } finally { publishing = false; }
+        },
+        // require the exact bound selector and durable holder receipt before native initialization
+        stageHolder: async supplied => {
+          const next = codexConductorHolderRef(supplied);
+          // reject a crossed place, tenant, physical generation or pre-binding stage
+          if (next === undefined || bound === undefined || publishing || !current() || record.lifecycle !== 'starting'
+              || next.agentId !== record.id || next.placeId !== record.placeId || !matchesCodexConductorIntent(next, bound)) return false;
+          if (publication.staged !== undefined) return isDeepStrictEqual(publication.staged, next);
+          if (record.holder !== undefined || record.codexConductorIntent !== bound) return false;
+          publishing = true;
+          record.holder = next;
+          try {
+            // verify the selected receipt remained unchanged while syncing
+            if (!await this.save() || !current() || record.holder !== next) return false;
+            publication.staged = next;
+            return true;
+          } finally { publishing = false; }
+        },
+      }, events.receive);
+      const returned = codexConductorHolderRef(process?.holder);
+      const staged = publication.staged;
+      // a returned connection is not an independent holder proof or a replacement for staging
+      if (process === undefined || returned === undefined || staged === undefined || publishing || !current() || !selectedHolder(staged)
+          || !sameCodexConductorHolder(staged, returned) || returned.read < staged.read) return false;
+      live.connection = process.connection;
+      live.cursor = process.cursor;
+      delete live.raw;
+      record.processGeneration = (record.processGeneration ?? 0) + 1;
+      record.turnState = 'idle';
+      record.turnUncertain = false;
+      delete record.turnNativeId;
+      delete record.turnNativeRevision;
+      delete record.turnConversationId;
+      // retain existing durable generation command semantics for a protected replacement
+      if (commandId !== undefined) record.lifecycleCommand = { commandId, expectedGeneration: record.processGeneration - 1, effectGeneration: record.processGeneration };
+      // never report or release tools for an uncommitted controller generation
+      if (!await this.save() || !current() || !events.release() || rejected || !current()
+          || !validCodexConductorThread(record.conversationId) || live.model?.model !== model.model
+          || model.effort !== undefined && live.model.effort !== model.effort
+          || selection.kind === 'resume' && live.historyConversationId !== selection.threadId) return false;
+      // do not release a role concurrently with a restored-model guard
+      await live.modelGuard;
+      if (!current()) return false;
+      live.busy = true;
+      // the role provider gives no mcp token and must independently prove role-console access
+      if (await process.connection.consoleAccess?.() !== true || rejected || !current() || record.lifecycle !== 'starting') return false;
+      record.lifecycle = 'live';
+      live.resyncing = false;
+      // keep delivery fenced until the live record is durable
+      if (!await this.finishConductorStartup(record) || !current()) return false;
+      succeeded = true;
+      this.idlePoint(record, live);
+      return true;
+    } catch { return false; }
+    finally {
+      // detach only the exact provisional client, never a generic holder or a surviving native process
+      if (!succeeded) {
+        process?.connection.close();
+        if (current()) await this.holdCodexConductor(record, live, 'Its Codex Conductor startup could not be verified. The retained attempt was not replayed.');
+      }
+      process?.releaseAdmission?.();
+      // retain an active model guard and never release a replacement's busy fence
+      if (this.live.get(record.id) === live && record.codexConductorIntent?.attemptId === intent.attemptId) {
+        delete live.nonce;
+        if (live.modelGuard === undefined) live.busy = oldBusy;
+        this.changed(live);
+      }
+    }
+  }
+
+  // one explicit reconnect owns attachment and any positively verified same-thread replacement
+  private async reconnectCodexConductor(record: StructuredRecord, live: Live): Promise<boolean> {
+    const conversation = record.conversationId;
+    const original = codexConductorHolderRef(record.holder);
+    const provider = this.processes.codexConductor;
+    const model = record.model;
+    live.busy = true;
+    this.changed(live);
+    try {
+      const outcome = await this.recoverCodexConductor(record, live, true);
+      // a surviving connection always wins over creating another native writer
+      if (outcome === 'live') return true;
+      // never reinterpret missing history or changed ownership as a fresh conversation
+      if (provider === undefined || original === undefined || !validCodexConductorThread(conversation)
+          || this.live.get(record.id) !== live || record.conversationId !== conversation
+          || live.connection !== undefined || live.working || live.questions.length > 0 || live.compacting) return false;
+      // uncertainty alone cannot authorize a stop; the provider must prove exact safe restart custody
+      if (outcome !== 'retired') {
+        const source = record.holder;
+        const intent = record.codexConductorIntent;
+        const current = (): boolean => this.live.get(record.id) === live && live.busy && record.holder === source
+          && record.codexConductorIntent === intent && record.conversationId === conversation
+          && live.connection === undefined && !live.working && live.questions.length === 0 && !live.compacting;
+        const selected = codexConductorHolderRef(source);
+        // restart qualification is separate from ordinary explicit close authority
+        if (selected === undefined || !sameCodexConductorHolder(original, selected)
+            || await provider.prepareReconnectRestart?.(selected, this.protectedScope(record, current)) !== true
+            || !current() || !await this.retireCodexConductor(record, live)) {
+          // a changed selection cannot be held by this obsolete recovery request
+          if (current()) await this.holdCodexConductor(record, live, 'Reconnect could not safely restart this holder. Its exact retirement or unresolved effects need reconciliation.');
+          return false;
+        }
+      }
+      // cold startup independently verifies terminal custody and resumes only the retained thread
+      return await this.relaunchCodexConductor(record, live, conversation, { model, requireConversation: true });
+    } catch { return false; }
+    finally {
+      // keep a successor model guard reserved until its own completion
+      if (this.live.get(record.id) === live && live.modelGuard === undefined) { live.busy = false; this.changed(live); }
+    }
+  }
+
+  // recover one exact protected owner without invoking generic history, native admission or process stop
+  private async recoverCodexConductor(record: StructuredRecord, live: Live, attach: boolean): Promise<'live' | 'retired' | 'unknown'> {
+    const provider = this.processes.codexConductor;
+    const records = await this.load();
+    const holder = codexConductorHolderRef(record.holder);
+    const intent = record.codexConductorIntent;
+    // malformed role receipts or an existing terminal marker cannot be revived by attach
+    if (provider === undefined || this.protectedStoreUncertain || record.conductorRetirement !== undefined
+        || record.holder !== undefined && holder === undefined || intent === undefined) return 'unknown';
+    const oldBusy = live.busy;
+    const generation = live.generation += 1;
+    live.busy = true;
+    live.resyncing = true;
+    const initialHolder = record.holder;
+    const expectedModel = record.model ?? this.conductor?.model;
+    const controller = new AbortController();
+    let attached: StructuredProcess<CodexConductorHolderRef> | undefined;
+    let succeeded = false;
+    // verify the record still selects exactly this recovery attempt and no terminal transition
+    const current = (): boolean => records.includes(record) && this.live.get(record.id) === live && generation === live.generation
+      && record.codexConductorIntent === intent && record.conductorRetirement === undefined
+      && (record.holder === initialHolder || holder !== undefined && record.holder !== undefined && legacyHolder(record.holder) === undefined
+        && sameCodexConductorHolder(holder, record.holder as CodexConductorHolderRef));
+    try {
+      const scope = this.protectedScope(record, current);
+      const recovered = await provider.recover(scope);
+      // an old recovery decision cannot act for a selected successor
+      if (!current()) return 'unknown';
+      const observed = recovered.state === 'same-live' || recovered.state === 'retired' ? codexConductorHolderRef(recovered.holder) : undefined;
+      const exact = observed !== undefined && observed.agentId === record.id && observed.placeId === record.placeId
+        && matchesCodexConductorIntent(observed, intent) && (holder === undefined || sameCodexConductorHolder(holder, observed));
+      // only explicit no-effect for an ownerless intent or verified exact retirement can release ownership
+      if (recovered.state === 'no-effect' && holder === undefined && recovered.attemptId === intent.attemptId
+          || recovered.state === 'retired' && exact && (recovered.conversation === undefined || validCodexConductorThread(recovered.conversation)
+            && (record.conversationId === undefined || record.conversationId === recovered.conversation)
+            && (intent.selection.kind === 'new' || intent.selection.threadId === recovered.conversation))) {
+        return await this.settleConductorRetirement(record, live, recovered.state === 'retired' ? recovered.conversation : undefined) ? 'retired' : 'unknown';
+      }
+      // exact live recovery never spins up a fresh generation or advances past unread frames
+      if (!attach || recovered.state !== 'same-live' || holder === undefined || !exact || !validCodexConductorThread(recovered.conversation)
+          || record.conversationId !== undefined && record.conversationId !== recovered.conversation
+          || intent.selection.kind === 'resume' && intent.selection.threadId !== recovered.conversation) return 'unknown';
+      const conversation = recovered.conversation;
+      let mismatched = false;
+      const events = this.protectedEvents(current, event => {
+        // reattach cannot change the thread or adopt a fresh report
+        if (event.type === 'report') return;
+        if (event.type === 'conversation' && event.id !== conversation) {
+          mismatched = true;
+          // a live controller cannot continue across an unselected native thread change
+          if (succeeded) void this.holdCodexConductor(record, live, 'Its Codex Conductor thread no longer matches the recovered owner.');
+          return;
+        }
+        // provisional transport loss cannot be mistaken for a complete baseline
+        if (event.type === 'exited' && !succeeded) { mismatched = true; return; }
+        // restore activity before history reconciles the retained turn without creating a new turn event
+        if (event.type === 'history' && event.conversationId === conversation && typeof event.activePrompt === 'boolean') {
+          live.working = event.activePrompt;
+        }
+        this.observe(record, live, generation, event);
+      });
+      attached = await provider.attach({ scope: Object.freeze({ ...scope, holder, conversation }), signal: controller.signal,
+        ...(record.version === undefined ? {} : { version: record.version }), ...(record.model === undefined ? {} : { model: record.model }),
+        ...this.toolsFor(record) }, events.receive);
+      const returned = codexConductorHolderRef(attached?.holder);
+      // only the exact recovered native birth may become the selected controller
+      if (returned === undefined || !sameCodexConductorHolder(holder, returned) || returned.read < holder.read || attached === undefined || !current()) return 'unknown';
+      record.conversationId = conversation;
+      // a still-pending startup adopts one generation, but live reattach never increments it
+      if ((record.processGeneration ?? 0) === 0) record.processGeneration = 1;
+      if (!await this.save() || !current() || !events.release() || mismatched || live.historyConversationId !== conversation
+          || expectedModel === undefined || live.model?.model !== expectedModel.model
+          || expectedModel.effort !== undefined && live.model.effort !== expectedModel.effort) return 'unknown';
+      // recover only the selected model and wait for any policy guard before releasing delivery
+      await live.modelGuard;
+      if (!current() || mismatched) return 'unknown';
+      live.busy = true;
+      if (await attached.connection.consoleAccess?.() !== true || !current() || mismatched) return 'unknown';
+      record.lifecycle = 'live';
+      delete record.reason;
+      delete live.nativeHolderReconnect;
+      live.resyncing = false;
+      if (!await this.finishConductorStartup(record) || !current() || mismatched) return 'unknown';
+      // the previously persisted live label must not expose a provisional controller during recovery
+      live.connection = attached.connection;
+      live.cursor = attached.cursor;
+      delete live.raw;
+      succeeded = true;
+      this.idlePoint(record, live);
+      return 'live';
+    } catch { return 'unknown'; }
+    finally {
+      // detach only this candidate; retaining ownership forbids fallback creation
+      if (!succeeded) { controller.abort(); attached?.connection.close(); }
+      attached?.releaseAdmission?.();
+      if (this.live.get(record.id) === live && live.generation === generation && live.modelGuard === undefined) live.busy = oldBusy;
+    }
+  }
+
+  // persist exact terminal settlement without deleting private history or unresolved receipts
+  private async settleConductorRetirement(record: StructuredRecord, live: Live, conversation?: string,
+    sandboxTransition?: ConductorSandboxTransition): Promise<boolean> {
+    const prior = { holder: record.holder, intent: record.codexConductorIntent, marker: record.conductorRetirement,
+      thread: record.conversationId, sandboxed: record.sandboxed, transition: record.conductorSandboxTransition, ownership: record.legacyConductorOwnership };
+    delete record.holder;
+    delete record.codexConductorIntent;
+    delete record.conductorRetirement;
+    delete record.legacyConductorOwnership;
+    if (conversation !== undefined) record.conversationId = conversation;
+    record.lifecycle = 'exited';
+    record.reason = 'Its exact Conductor holder is retired.';
+    // the selected mode and terminal handoff become durable in the same write
+    if (sandboxTransition !== undefined) {
+      record.sandboxed = sandboxTransition.to;
+      record.conductorSandboxTransition = sandboxTransition;
+    }
+    // maintain the retirement fence if publication of settlement was uncertain
+    if (!await this.save()) {
+      record.holder = prior.holder;
+      record.codexConductorIntent = prior.intent;
+      record.conductorRetirement = prior.marker;
+      record.legacyConductorOwnership = prior.ownership;
+      record.conversationId = prior.thread;
+      record.sandboxed = prior.sandboxed;
+      record.conductorSandboxTransition = prior.transition;
+      record.lifecycle = 'failed';
+      record.reason = 'Its Conductor retirement could not be recorded.';
+      return false;
+    }
+    delete live.nativeHolderReconnect;
+    live.resyncing = false;
+    this.changed(live);
+    return true;
+  }
+
+  // retire the handoff marker only after the selected successor has proved readiness
+  private async finishConductorStartup(record: StructuredRecord, exactSelection?: () => boolean): Promise<boolean> {
+    const transition = record.conductorSandboxTransition;
+    delete record.conductorSandboxTransition;
+    // unknown persistence must retain the exact resume constraint in memory
+    if (await this.save() && exactSelection?.() !== false) return true;
+    if (transition !== undefined) record.conductorSandboxTransition = transition;
+    return false;
+  }
+
+  // revoke only this role's exact physical owner and prove terminal before any replacement allocation
+  private async retireCodexConductor(record: StructuredRecord, live: Live, sandboxTransition?: ConductorSandboxTransition,
+    sourceStillIdle?: () => boolean): Promise<boolean> {
+    const provider = this.processes.codexConductor;
+    const holder = codexConductorHolderRef(record.holder);
+    const records = await this.load();
+    // unavailable or malformed retained evidence never falls through to generic stop
+    if (provider === undefined || this.protectedStoreUncertain || record.holder !== undefined && holder === undefined) return false;
+    // an ownerless intent can only settle positively without allocating or attaching
+    if (holder === undefined) return record.codexConductorIntent === undefined ? record.lifecycle === 'exited'
+      : await this.recoverCodexConductor(record, live, false) === 'retired';
+    const source = record.holder;
+    const oldBusy = live.busy;
+    live.busy = true;
+    const current = (): boolean => records.includes(record) && this.live.get(record.id) === live && live.busy && record.holder === source;
+    try {
+      const marker = record.conductorRetirement;
+      const selected = marker === undefined ? await provider.prepareRetirement(holder, this.protectedScope(record, current)) : marker;
+      const proof = codexConductorRetirement(selected, holder);
+      // invalid retained markers stay held and are never reconstructed from a new observation
+      if (proof === undefined || !current() || record.conductorRetirement !== marker || sourceStillIdle?.() === false) return false;
+      if (marker === undefined) {
+        record.conductorRetirement = proof;
+        live.generation += 1;
+        live.connection?.close();
+        this.processExited(record, live);
+        delete live.access;
+        delete record.access;
+        record.lifecycle = 'failed';
+        record.reason = 'Its exact Codex Conductor retirement is pending.';
+        record.turnState = 'unknown';
+        record.turnUncertain = true;
+        this.changed(live);
+      }
+      // preserve retry identity before attempting the one exact physical retirement
+      if (!await this.save() || !current() || !isDeepStrictEqual(record.conductorRetirement, proof)) return false;
+      if (await provider.retire(holder, proof, this.protectedScope(record, current)) !== true || !current()) return false;
+      return await this.settleConductorRetirement(record, live, undefined, sandboxTransition);
+    } catch { return false; }
+    finally {
+      // release this retirement fence without touching a replacement session
+      if (this.live.get(record.id) === live) live.busy = oldBusy;
+    }
+  }
+
+  // cold resume or New may start only after the preceding exact writer is known terminal
+  private async relaunchCodexConductor(record: StructuredRecord, live: Live, conversation: string | undefined,
+    settings: { commandId?: string; model?: ModelSetting; requireConversation?: boolean; freshConversation?: boolean }): Promise<boolean> {
+    const provider = this.processes.codexConductor;
+    const model = settings.model ?? this.conductor?.model ?? record.model;
+    const original = record.conversationId;
+    // no generic store can justify handing off an invalid role selection
+    if (provider === undefined || this.protectedStoreUncertain || model === undefined || !storableModel(model)
+        || live.working || live.questions.length > 0 || live.compacting
+        || settings.requireConversation === true && (conversation === undefined || conversation !== original)
+        || settings.freshConversation === true && (conversation !== undefined || original === undefined)
+        || conversation !== undefined && !validCodexConductorThread(conversation)) return false;
+    const oldBusy = live.busy;
+    const source = record.holder;
+    const sourceIntent = record.codexConductorIntent;
+    live.busy = true;
+    // do not let a read-only history check select another owner while it was awaiting evidence
+    const current = (): boolean => this.live.get(record.id) === live && live.busy && record.holder === source
+      && record.codexConductorIntent === sourceIntent && record.conversationId === original && !live.working && live.questions.length === 0 && !live.compacting;
+    try {
+      const place = await this.place(record.placeId);
+      // revalidate the exact retained owner and canonical place after the asynchronous lookup
+      if (place === undefined || place.home !== record.home || placeHostRoot(place) !== place.home || !current()) return false;
+      const pendingMode = record.conductorSandboxTransition;
+      // reconcile a disconnected exact owner before considering a replacement
+      if (record.lifecycle !== 'live' && sourceIntent !== undefined && (record.conductorRetirement === undefined || pendingMode !== undefined)) {
+        const outcome = record.conductorRetirement === undefined
+          ? await this.recoverCodexConductor(record, live, settings.freshConversation !== true) : 'unknown';
+        if (outcome === 'live') return settings.freshConversation !== true && (conversation === undefined || record.conversationId === conversation);
+        // only a retained mode operation may automatically retire an unadmitted successor
+        if (outcome !== 'retired') {
+          const candidate = codexConductorHolderRef(source);
+          if (pendingMode === undefined || settings.freshConversation === true || conversation !== pendingMode.conversation
+              || record.conductorSandboxTransition !== pendingMode || candidate === undefined
+              || await provider.prepareReconnectRestart?.(candidate, this.protectedScope(record, current)) !== true
+              || !current() || !await this.retireCodexConductor(record, live)) return false;
+        }
+      } else {
+        // verify private history on the last known generation before taking away its writer
+        if (conversation !== undefined && (await provider.locateConversation(this.protectedScope(record, current), conversation) !== true || !current())) return false;
+        if ((source !== undefined || sourceIntent !== undefined) && !await this.retireCodexConductor(record, live)) return false;
+      }
+      const next = settings.freshConversation === true ? undefined : conversation ?? record.conversationId;
+      // missing history after selection has meaning, not permission to open an unrelated conversation
+      if (settings.requireConversation && next === undefined || next !== undefined && !validCodexConductorThread(next)) return false;
+      if (next === undefined) delete record.conversationId;
+      return await this.startCodexConductor(record, live, place, model, next === undefined ? { kind: 'new' } : { kind: 'resume', threadId: next }, settings.commandId);
+    } catch { return false; }
+    finally {
+      // operation-level busy reserves only this retained structured owner
+      if (this.live.get(record.id) === live && live.modelGuard === undefined) live.busy = oldBusy;
+    }
+  }
+
   // start the Agent's process again under a new holder, on `conversationId` when its kind's store
   // still has it (a Conversation never saved starts afresh; one the caller `located` is taken as
   // found), on `model` when given; the old holder window goes first
   private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false, freshConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean } = {}): Promise<boolean | undefined> {
+    const sandboxTransition = record.conductorSandboxTransition;
+    // retries retain the handoff's thread and can never manufacture a fresh conversation
+    if (sandboxTransition !== undefined) {
+      if (freshConversation || conversationId !== sandboxTransition.conversation) return false;
+      requireConversation = true;
+    }
+    // use the protected provider before any ordinary history lookup, native admission or stop
+    if (codexConductorRole(record.kind, record.role)) return await this.relaunchCodexConductor(record, live, conversationId,
+      { commandId, model: kept, requireConversation, freshConversation });
     // a possibly surviving disconnected holder must not be stopped by resume or prompt delivery
     if (live.nativeHolderReconnect === true) return false;
+    // only retirement can advance a fenced predecessor
+    if (record.conductorRetirement !== undefined && sandboxTransition === undefined) return false;
     // only explicit interrupted-clear recovery can resolve its retained source holder
     if (record.stockOmxClear !== undefined) return false;
     // a deliberate reset cannot also select or require an existing conversation
     if (freshConversation && (conversationId !== undefined || requireConversation)) return false;
     const sourceRevision = freshConversation ? this.nativeRevision(record, live) : undefined;
-    const sourceHolder = record.holder;
+    const sourceHolder = legacyHolder(record.holder);
     live.busy = true;
     let nativeAdmission: NativeQuestionProcessCompatibility | undefined;
     try {
@@ -1257,13 +2010,19 @@ export class StructuredAgents {
         }
         // retirement and the fresh ownerless state must both be durable before startup
         if (!await this.finishStockOmxClear(record, live)) return false;
+      } else if (sandboxTransition !== undefined && sourceHolder !== undefined) {
+        // a failed successor can only be retried after its own exact retirement settles
+        if (!await this.retireLegacyConductor(record, await this.load(), live,
+          async () => await this.settleConductorRetirement(record, live))) return false;
       } else {
         // the old process's last events are not this agent's after an ordinary relaunch
         live.generation += 1;
         live.connection?.close();
         this.endScripts(live);
         // ordinary restart retains its existing retirement error contract
-        if (record.holder !== undefined) await this.processes.stop(record.holder, record);
+        const legacy = legacyHolder(record.holder);
+    // legacy stop cannot reach a protected physical holder
+    if (legacy !== undefined) await this.processes.stop(legacy, record);
       }
       record.holder = undefined;
       record.lifecycle = 'starting';
@@ -1374,7 +2133,7 @@ export class StructuredAgents {
       if (record.kind !== 'omx' || !selectedStockStartup() || record.stockOmxIntent?.operation === 'pending-latest' || holder.agentId !== record.id
           || holder.stockOmx === undefined || holder.stockOmx.owner !== undefined || holder.stockOmxAttempt === undefined
           || holder.nativeProof?.kind !== 'omx' || this.live.get(record.id) !== live || live.generation !== generation) return false;
-      const previous = record.holder;
+      const previous = legacyHolder(record.holder);
       // a repeated staging call must be byte-equivalent to the already durable selection
       if (previous !== undefined) return this.sameNativeHolder(previous, holder);
       const candidate = { ...record, holder };
@@ -1388,8 +2147,32 @@ export class StructuredAgents {
       }
       return true;
     };
+    const sandboxTransition = record.conductorSandboxTransition;
+    let startupPending = sandboxTransition !== undefined;
+    let selectedConversation = sandboxTransition === undefined;
+    let wrongConversation = false;
+    let confirmConversation: (() => void) | undefined;
+    const conversationConfirmed = sandboxTransition === undefined ? undefined
+      : new Promise<void>(resolve => { confirmConversation = resolve; });
     const started = await this.processes.start({ ...launch, sandboxed: record.sandboxed, ...(record.security === undefined ? {} : { security: record.security }), nonce: live.nonce, ...(record.role === undefined ? {} : { role: record.role }), ...tools,
-      ...(record.kind === 'omx' ? { bindStockOmxIntent, stageStockOmxHolder } : {}) }, event => this.observe(record, live, generation, event)).catch(error => {
+      ...(record.kind === 'omx' ? { bindStockOmxIntent, stageStockOmxHolder } : {}) }, event => {
+      // never adopt fresh history during a mode-only resume
+      if (startupPending && sandboxTransition !== undefined && (event.type === 'conversation' || event.type === 'history')) {
+        const observed = event.type === 'conversation' ? event.id : event.conversationId;
+        // permit ordinary conversation changes only after the transition was committed
+        if (observed !== sandboxTransition.conversation) {
+          wrongConversation = true;
+          confirmConversation?.();
+          return;
+        }
+        // wait for the actual process to report its selected session
+        if (event.type === 'conversation' && observed === sandboxTransition.conversation) {
+          selectedConversation = true;
+          confirmConversation?.();
+        }
+      }
+      this.observe(record, live, generation, event);
+    }).catch(error => {
       // keep only the reviewed launch refusal and hide private process errors
       if (record.kind === 'omx' && error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') live.refusal = error.reason;
       else if (error instanceof NativeStructuredLaunchError) live.refusal = error.reason;
@@ -1428,8 +2211,19 @@ export class StructuredAgents {
     await this.save();
     stockPublicationStage = 'report_wait';
     if (await reported) {
+      // Pi can report sandbox readiness before its protocol reports the restored session
+      if (conversationConfirmed !== undefined && !selectedConversation && !wrongConversation) {
+        await Promise.race([conversationConfirmed, new Promise<void>(resolve => {
+          setTimeout(resolve, this.options.reportTimeoutMs ?? 30_000).unref();
+        })]);
+      }
+      // a missing or different session cannot gain console tools during a mode-only restart
+      if (!selectedConversation || wrongConversation) {
+        await this.fail(record, live, 'The Conductor did not resume its selected conversation.', true);
+        return true;
+      }
       // genuine OMX may become live only after the independent selected-thread owner proof is durable
-      const holder = record.holder;
+      const holder = legacyHolder(record.holder);
       const nativeOmx = holder?.nativeOmx;
       // a fresh genuine OMX launch must never become live through an ordinary process report
       if (record.kind === 'omx' && (holder?.host !== true || holder.stockOmx === undefined && (nativeOmx === undefined || !validNativeOmxHolderControl(nativeOmx, holder.agentId, holder.socket)))) {
@@ -1499,7 +2293,11 @@ export class StructuredAgents {
         }
       }
       stockPublicationStage = 'access';
-      if (await this.grantAccess(record, live, tools.tools?.instructions)) await this.noteUnreachableModels(record, live);
+      if (await this.grantAccess(record, live, tools.tools?.instructions, sandboxTransition === undefined ? undefined
+        : () => selectedConversation && !wrongConversation)) {
+        startupPending = false;
+        await this.noteUnreachableModels(record, live);
+      }
     }
     else if (record.lifecycle === 'starting') await this.fail(record, live, live.refusal ?? 'Its process did not report in after starting.', true);
     } catch (error) {
@@ -1519,9 +2317,37 @@ export class StructuredAgents {
   async reattach(): Promise<void> {
     await this.withMaintenanceAdmission<void>(undefined, async () => {
     const records = await this.load();
-    await Promise.all(records.filter(record => (record.holder !== undefined || record.stockOmxIntent !== undefined) && !this.live.has(record.id)).map(async record => {
+    await Promise.all(records.filter(record => (record.holder !== undefined || record.stockOmxIntent !== undefined || record.codexConductorIntent !== undefined) && !this.live.has(record.id)).map(async record => {
       const live = this.idle();
       this.live.set(record.id, live);
+      // protected startup/feed recovery is adjudicated before any generic holder lookup
+      if (codexConductorRole(record.kind, record.role)) {
+        // retain an explicit terminal retry across console restarts without attaching or starting it
+        if (record.conductorRetirement !== undefined) {
+          const holder = codexConductorHolderRef(record.holder);
+          // malformed selectors cannot expose a process-replacing recovery action
+          if (holder !== undefined && codexConductorRetirement(record.conductorRetirement, holder) !== undefined) {
+            live.nativeHolderReconnect = true;
+            live.resyncing = true;
+            this.changed(live);
+          }
+          return;
+        }
+        const outcome = await this.recoverCodexConductor(record, live, true);
+        if (outcome === 'unknown') await this.holdCodexConductor(record, live, 'Its exact Codex Conductor holder could not be reconciled.');
+        return;
+      }
+      // keep the unresolved predecessor visible without replaying its old controller
+      if (record.conductorRetirement !== undefined) return;
+      // after an interrupted mode-only boot, require exact retirement before any legacy retry
+      if (record.conductorSandboxTransition !== undefined) {
+        record.lifecycle = 'failed';
+        record.reason = 'Its Conductor mode change could not be confirmed.';
+        delete record.access;
+        await this.save();
+        this.changed(live);
+        return;
+      }
       live.resyncing = record.lifecycle === 'live';
       // only a live process this console reattaches to keeps its console token, and an ordinary
       // Agent's only while Agents may use the console's tools
@@ -1532,13 +2358,13 @@ export class StructuredAgents {
         return;
       }
       // an exited label does not settle a staged launch whose owner was never committed
-      const stagedStock = record.holder?.stockOmxAttempt !== undefined
-        && (record.lifecycle === 'starting' || (record.lifecycle === 'failed' || record.lifecycle === 'exited') && record.holder.stockOmx?.owner === undefined);
+      const stagedStock = legacyHolder(record.holder)?.stockOmxAttempt !== undefined
+        && (record.lifecycle === 'starting' || (record.lifecycle === 'failed' || record.lifecycle === 'exited') && legacyHolder(record.holder)?.stockOmx?.owner === undefined);
       const pendingStock = record.holder === undefined && record.stockOmxIntent !== undefined
         && (record.lifecycle === 'starting' || record.lifecycle === 'failed' || record.lifecycle === 'exited');
       // recover one crash-window effect under an exact record and lifecycle fence
       if (stagedStock || pendingStock) {
-        const expectedHolder = record.holder;
+        const expectedHolder = legacyHolder(record.holder);
         const expectedIntent = record.stockOmxIntent;
         const expectedLifecycle = record.lifecycle;
         const expectedConversation = record.conversationId;
@@ -1649,11 +2475,17 @@ export class StructuredAgents {
       // a deploy may have raised the minimum: an older process restarts once idle
       const minimum = structuredAdapterFor(record.kind)?.pinned()?.version;
       live.offPin = record.version !== undefined && minimum !== undefined && !meetsMinimumVersion(record.version, minimum);
-      const attached = await this.processes.attach(record.holder!, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.version === undefined ? {} : { version: record.version }), ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role }), ...this.toolsFor(record) }).catch(() => undefined);
+      const holder = legacyHolder(record.holder);
+      // no ordinary replay can reach a protected or missing holder
+      if (holder === undefined) return;
+      // match the attached role's settings to the stored launch mode
+      const attached = await this.processes.attach(holder, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.version === undefined ? {} : { version: record.version }), ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role, sandboxed: record.sandboxed }), ...this.toolsFor(record) }).catch(() => undefined);
       if (this.live.get(record.id) !== live || live.generation !== generation) { attached?.connection.close(); return; }
       if (attached === undefined) {
         // a refused exact native attach is not proof that its holder exited
         if (codexFamily(record.kind)) { await this.classifyNativeConnectionLoss(record, live, generation); return; }
+        // a console that missed the actual exit cannot adjudicate abandoned effects from a dead pane
+        if (record.legacyConductorOwnership !== undefined) record.turnUncertain = true;
         record.lifecycle = 'exited';
         delete record.access;
         await this.save();
@@ -1677,7 +2509,7 @@ export class StructuredAgents {
 
   // stop an old bridged sandbox before it can retain access, then relaunch the same Agent safely
   private async rotateStaleSandbox(record: StructuredRecord, live: Live): Promise<boolean> {
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     const bridged = holder?.host === true || process.env.RAC_HOST_TMUX_DIR !== undefined;
     // native and unsandboxed processes, and kinds the console does not sandbox, keep their normal reattach path
     if (holder === undefined || !bridged || !record.sandboxed || structuredAdapterFor(record.kind)?.sandbox !== true) return false;
@@ -1690,7 +2522,9 @@ export class StructuredAgents {
 
   // stop a process this console must not keep before it can retain access, then relaunch the same Agent
   private async replaceProcess(record: StructuredRecord, live: Live, why: string): Promise<void> {
-    const holder = record.holder!;
+    const holder = legacyHolder(record.holder);
+    // only a legacy holder can be replaced through its ordinary adapter
+    if (holder === undefined) return;
     // invalidate console access before waiting for the old host process to stop
     delete record.access;
     await this.save();
@@ -1718,17 +2552,61 @@ export class StructuredAgents {
   // drive the Agent through a process it started or reattached to
   private async adopt(record: StructuredRecord, live: Live, process: StructuredProcess): Promise<boolean> {
     // a staged stock launch cannot be replaced by another holder after native initialization
-    if (record.holder?.stockOmx !== undefined && !this.sameNativeHolder(record.holder, process.holder)) return false;
+    const prior = legacyHolder(record.holder);
+    if (prior?.stockOmx !== undefined && !this.sameNativeHolder(prior, process.holder)) return false;
     live.connection = process.connection;
     live.replyRuntimeGeneration = process.replyRuntimeGeneration;
     live.cursor = process.cursor;
     live.raw = process.raw;
     record.holder = process.holder;
+    // ordinary agents do not need an additional retirement observation
+    if (record.role === 'conductor') await this.captureLegacyConductorOwnership(record, live, prior, process.holder);
     // finish guards whose initial event preceded connection adoption
     if (live.guarded === true && live.model !== undefined) await this.guardAllowedModels(record, live);
     const persisted = await this.save();
     this.changed(live);
     return persisted;
+  }
+
+  // measure the new live owner once without conditioning normal console access on retirement support
+  private async captureLegacyConductorOwnership(record: StructuredRecord, live: Live, prior: HolderRef | undefined, holder: HolderRef): Promise<void> {
+    // only an exact legacy role can retain this physical ownership receipt
+    if (record.role !== 'conductor' || record.kind !== 'pi' && record.kind !== 'claude' || record.id !== holder.agentId
+        || this.processes.verifyExitedConductor === undefined) return;
+    const route = legacyConductorRoute(holder);
+    const reattaching = prior !== undefined && isDeepStrictEqual(legacyConductorRoute(prior), route);
+    const ownership = record.legacyConductorOwnership;
+    const generation = live.generation;
+    // a different selected birth cannot inherit a predecessor's retirement authority
+    if (prior === undefined) delete record.legacyConductorOwnership;
+    // attaching across ownership drift cannot manufacture a replacement receipt
+    if (prior !== undefined && (!reattaching || ownership !== undefined && (ownership?.kind !== record.kind
+        || ownership.placeId !== record.placeId || ownership.home !== record.home || !isDeepStrictEqual(ownership.holder, route)
+        || ownership.conversationId !== record.conversationId && live.legacyConversation?.generation !== generation))) return;
+    const proof = await this.processes.prepareConductorRetirement?.(holder, record.kind).catch(() => undefined);
+    const current = legacyHolder(record.holder);
+    // retain only the same current adoption with an independently measured session
+    if (this.live.get(record.id) !== live || live.generation !== generation || current === undefined
+      || !isDeepStrictEqual(legacyConductorRoute(current), route) || record.conductorRetirement !== undefined
+      || !validConductorHolderRetirement(proof, holder) || proof.paneSession === undefined
+      || reattaching && ownership !== undefined && !isDeepStrictEqual(ownership?.proof, proof)) return;
+    live.legacyConductorProof = { generation, holder: Object.freeze(route), proof };
+    // a new child must actually select its conversation before the receipt can bind it
+    const observed = live.legacyConversation;
+    this.bindLegacyConductorOwnership(record, live, observed?.generation === generation ? observed.id : reattaching ? record.conversationId : undefined);
+  }
+
+  // bind immutable physical evidence to the conversation this exact controller selected
+  private bindLegacyConductorOwnership(record: StructuredRecord, live: Live, conversationId: string | undefined): void {
+    const captured = live.legacyConductorProof;
+    const holder = legacyHolder(record.holder);
+    // a previous process or invalid conversation cannot authorize retained retirement
+    if (record.role !== 'conductor' || record.kind !== 'pi' && record.kind !== 'claude' || conversationId === undefined
+      || !structuredAdapterFor(record.kind)?.conversations?.validId(conversationId) || conversationId !== record.conversationId
+      || captured?.generation !== live.generation || holder === undefined || record.conductorRetirement !== undefined
+      || !isDeepStrictEqual(captured.holder, legacyConductorRoute(holder))) return;
+    record.legacyConductorOwnership = Object.freeze({ kind: record.kind, placeId: record.placeId, home: record.home, conversationId,
+      holder: captured.holder, proof: captured.proof });
   }
 
   // enforce one restored-model policy gate and release delivery only for its process generation
@@ -1758,7 +2636,7 @@ export class StructuredAgents {
   // Give the Conductor, and a process holding a console token, the console's access over its
   // protocol before it goes live, with what an ordinary Agent is told of its tools; one whose client
   // cannot take it fails. The token is kept nowhere else in the console, only its hash.
-  private async grantAccess(record: StructuredRecord, live: Live, instructions?: string): Promise<boolean> {
+  private async grantAccess(record: StructuredRecord, live: Live, instructions?: string, exactSelection?: () => boolean): Promise<boolean> {
     const token = live.access;
     delete live.access;
     const conductor = record.role === 'conductor';
@@ -1769,8 +2647,13 @@ export class StructuredAgents {
     const granted = endpoint !== undefined && await live.connection?.consoleAccess?.(token === undefined ? undefined : { url: endpoint, token, ...(instructions === undefined ? {} : { instructions }) }).catch(() => false) === true;
     // a process that exited, was replaced or was closed meanwhile has been dealt with
     if (live.generation !== generation || this.live.get(record.id) !== live || record.lifecycle !== 'starting') return false;
-    if (!granted) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its sandbox could not be confirmed again, or its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
+    if (!granted || exactSelection?.() === false) { await this.fail(record, live, conductor ? 'It could not be given the console\'s tools: its launch policy could not be confirmed again, or its kind cannot host the Conductor.' : 'It could not be given the console\'s tools.', true); return false; }
     record.lifecycle = 'live';
+    // keep the exact resume marker until the newly verified role is durable
+    if (record.conductorSandboxTransition !== undefined && !await this.finishConductorStartup(record, exactSelection)) {
+      await this.fail(record, live, 'The Conductor mode change could not be recorded.', true);
+      return false;
+    }
     this.idlePoint(record, live);
     this.changed(live);
     return true;
@@ -1790,9 +2673,45 @@ export class StructuredAgents {
   }
 
   // where a restarted console would reconnect from: the lines read through this idle point
-  private idlePoint(record: StructuredRecord, live: Live): void {
-    if (record.holder !== undefined && live.cursor !== undefined) record.holder = { ...record.holder, read: live.cursor() };
+  private idlePoint(record: StructuredRecord, live: Live, protectedCursor?: number): void {
+    if (record.holder !== undefined && live.cursor !== undefined) {
+      const cursor = protectedCursor ?? live.cursor();
+      // a protected cursor cannot regress or turn an invalid reading into a fresh replay boundary
+      if (!codexConductorRole(record.kind, record.role) || Number.isSafeInteger(cursor) && cursor >= (record.holder.read ?? 0)) {
+        record.holder = { ...record.holder, read: cursor };
+      }
+    }
     void this.save();
+  }
+
+  // persist the protected provider's safe checkpoint after its terminal delivery microtask
+  private settleProtectedIdleCursor(record: StructuredRecord, live: Live, generation: number): void {
+    const { connection, cursor, turn } = live;
+    const holder = codexConductorHolderRef(record.holder);
+    const { processGeneration, turnEventRevision, conversationId } = record;
+    // a provisional or incomplete owner cannot provide a deferred routing position
+    if (connection === undefined || cursor === undefined || turn === undefined || holder === undefined || record.lifecycle !== 'live') return;
+    // recheck the exact idle recipient before sampling and before persisting its position
+    const currentHolder = (): CodexConductorHolderRef | undefined => {
+      // a new turn, connection or generation invalidates this exact terminal checkpoint
+      if (this.live.get(record.id) !== live || live.generation !== generation || live.connection !== connection || live.cursor !== cursor
+          || live.turn !== turn || live.working || live.busy || live.resyncing || live.questions.length !== 0 || record.lifecycle !== 'live'
+          || !codexConductorRole(record.kind, record.role) || record.processGeneration !== processGeneration || record.turnState !== 'idle'
+          || record.turnEventRevision !== turnEventRevision || record.conversationId !== conversationId) return undefined;
+      const current = codexConductorHolderRef(record.holder);
+      // only the same physical holder can advance its own persisted replay origin
+      return current !== undefined && sameCodexConductorHolder(current, holder) ? current : undefined;
+    };
+    setImmediate(() => {
+      // do not consult the old provider after its recipient changes
+      if (currentHolder() === undefined) return;
+      try {
+        const position = cursor();
+        const current = currentHolder();
+        // an unchanged position can mean unresolved native work; do not infer additional progress
+        if (current !== undefined && Number.isSafeInteger(position) && position > current.read) this.idlePoint(record, live, position);
+      } catch { /* retain the last safe checkpoint */ }
+    });
   }
 
   // what this console knows of an Agent it has no process for yet
@@ -1805,7 +2724,8 @@ export class StructuredAgents {
    * Deliver a prompt as a Turn: only to a live Agent that is not already working (`busy` until
    * then, as is one not live). A prompt from the queue is marked so in the transcript.
    */
-  async deliver(id: string, prompt: string, { queued = false, label, activityId }: { queued?: boolean; label?: PromptLabel; activityId?: string } = {}): Promise<PromptDisposition | undefined> {
+  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt }: { queued?: boolean; label?: PromptLabel;
+    activityId?: string; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof } = {}): Promise<PromptDisposition | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     if (record === undefined) return undefined;
     const live = this.live.get(id);
@@ -1834,7 +2754,7 @@ export class StructuredAgents {
         await this.calendarMutation;
         if (record.calendarActivity !== undefined) await this.retireCalendarActivity(record);
       }
-      if (activityId !== undefined && this.calendarObserver !== undefined && codexFamily(record.kind) && record.holder?.nativeProof?.kind === record.kind && record.holder.pid !== undefined && record.holder.startTime !== undefined && record.conversationId !== undefined && record.calendarActivity === undefined) {
+      if (activityId !== undefined && this.calendarObserver !== undefined && codexFamily(record.kind) && legacyHolder(record.holder)?.nativeProof?.kind === record.kind && legacyHolder(record.holder)?.pid !== undefined && legacyHolder(record.holder)?.startTime !== undefined && record.conversationId !== undefined && record.calendarActivity === undefined) {
         activity = { activityId, clientUserMessageId: randomUUID(), conversationId: record.conversationId, processGeneration: record.processGeneration ?? 0 };
         record.calendarActivity = activity;
         // an unpersisted correlation must never claim provider lifecycle
@@ -1842,7 +2762,10 @@ export class StructuredAgents {
       }
       // a prompt may still run without Calendar, but no uncorrelated admission is left active
       if (activityId !== undefined && codexFamily(record.kind) && activity === undefined) void this.calendarInvalidator?.(activityId, 'missing_lifecycle_evidence').catch(() => undefined);
-      const correlation = activity === undefined ? undefined : { clientUserMessageId: activity.clientUserMessageId };
+      // only the protected role receives an accepted browser proof; ordinary native calendar correlation is unchanged
+      const protectedPrompt = record.kind === 'codex' && record.role === 'conductor' && isCodexConductorHolderSelector(record.holder) ? operatorPrompt : undefined;
+      const correlation = protectedPrompt === undefined ? activity === undefined ? undefined : { clientUserMessageId: activity.clientUserMessageId }
+        : { clientUserMessageId: protectedPrompt.promptId, operatorPrompt: protectedPrompt };
       const skill = codexFamily(record.kind) && live.nativeCapabilities?.skillsTypedInput === true ? /^(\$[^\s]+)(?:\s+([\s\S]*))?$/u.exec(prompt.trim()) : null;
       // typed dispatch requires a selection from the actual enabled native catalog
       const selected = skill !== null && connection.invokeSkill !== undefined ? nativeSkillSelection(record.kind, skill[1]!, await connection.commands?.().catch(() => []) ?? []) : undefined;
@@ -1926,18 +2849,36 @@ export class StructuredAgents {
   }
 
   // native question sets are one controlled-browser operation, not independent legacy answers
-  async answerNative(id: string, questionId: string, answers: Record<string, string>, operator = false): Promise<boolean> {
-    const live = await this.connected(id);
+  async answerNative(id: string, questionId: string, answers: Record<string, string>, operator = false, capability?: CodexConductorBrowserAnswer): Promise<boolean> {
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    const live = this.live.get(id);
+    const connection = live?.connection;
     const question = live?.questions.find(candidate => candidate.id === questionId);
     const fields = question?.nativeFields;
-    // reject partial, foreign, or non-operator answers before touching the protocol
-    if (!operator || live?.busy || live?.connection.answerNative === undefined || fields === undefined || Object.keys(answers).length !== fields.length || !fields.every(field => Object.hasOwn(answers, field.id) && typeof answers[field.id] === 'string' && answers[field.id]!.length <= 8192 && answers[field.id]!.trim() !== '' && (field.options.length === 0 || field.isOther || field.options.some(option => option.label === answers[field.id])))) return false;
+    // reject partial, foreign or unavailable answer sets before touching the protocol
+    if (record?.lifecycle !== 'live' || live === undefined || live.busy || connection === undefined || question === undefined || fields === undefined
+      || Object.keys(answers).length !== fields.length || !fields.every(field => Object.hasOwn(answers, field.id) && typeof answers[field.id] === 'string' && answers[field.id]!.length <= 8192 && answers[field.id]!.trim() !== '' && (field.options.length === 0 || field.isOther || field.options.some(option => option.label === answers[field.id])))) return false;
+    const protectedRole = record.kind === 'codex' && record.role === 'conductor';
+    // the ordinary operator flag cannot answer a protected role question
+    if (protectedRole ? connection.answerConductorNative === undefined : !operator || connection.answerNative === undefined) return false;
     const settlement = this.enterMaintenanceSettlement();
     // only one already-open authoritative native question may settle while draining
     if (settlement === false) return false;
     try {
+      // pin the exact shown question, holder and selected role connection through every acceptance wait
+      if (protectedRole) {
+        const { holder, placeId, processGeneration } = record;
+        const generation = live.generation;
+        const current = (): boolean => records.includes(record) && record.lifecycle === 'live' && record.role === 'conductor'
+          && record.kind === 'codex' && record.holder === holder && record.placeId === placeId && record.processGeneration === processGeneration
+          && this.live.get(id) === live && live.connection === connection && live.generation === generation && !live.busy && live.questions.includes(question);
+        // dispatch only with the browser capability bound to the still-live displayed question
+        if (!bindCodexConductorBrowserAnswer(capability, { agentId: id, questionId, answers }, placeId, projectIdOf(placeId), current)) return false;
+        return await connection.answerConductorNative!(questionId, answers, capability);
+      }
       // the authoritative native resolution event, not local submission, closes the question
-      return this.live.get(id) === live && live.questions.includes(question!) && await live.connection.answerNative(questionId, answers, true);
+      return this.live.get(id) === live && live.questions.includes(question) && await connection.answerNative!(questionId, answers, true);
     } finally { settlement?.release(); }
   }
 
@@ -2025,7 +2966,7 @@ export class StructuredAgents {
         if (record === undefined || structuredAdapterFor(record.kind)?.attachments !== true) return { status: 'refused' };
         workspace = record.home;
         // a host Scratch directory may not share the container's filesystem
-        if (codexFamily(record.kind) && record.holder?.host === true && projectIdOf(record.placeId) === scratchProjectId) {
+        if (codexFamily(record.kind) && legacyHolder(record.holder)?.host === true && projectIdOf(record.placeId) === scratchProjectId) {
           const shared = this.options.attachmentStaging;
           // never send a reference whose host path cannot be resolved
           if (shared?.hostWorkspace === undefined || !isAbsolute(shared.hostWorkspace)) return { status: 'refused' };
@@ -2038,7 +2979,8 @@ export class StructuredAgents {
       if (staged === undefined) return { status: 'refused' };
       // reference the agent's namespace, but clean up using the local staging directory
       const sent = withAttachedFiles(prompt, staged.map(path => `@${hostWorkspace === undefined ? path : join(hostWorkspace, path)}`));
-      const delivery = await this.deliver(id, sent, { queued: options.waited === true, ...(options.queuedPromptId === undefined ? {} : { activityId: options.queuedPromptId }), ...(options.sender?.label === undefined ? {} : { label: options.sender.label }) });
+      const delivery = await this.deliver(id, sent, { queued: options.waited === true, ...(options.queuedPromptId === undefined ? {} : { activityId: options.queuedPromptId }),
+        ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }) });
       // abandoned batches must not survive a refused delivery
       if (workspace !== undefined && (delivery === undefined || delivery === 'busy' || delivery === 'refused')) await removeStagedAttachments(workspace, staged);
       if (delivery === undefined) return { status: 'refused' };
@@ -2102,7 +3044,7 @@ export class StructuredAgents {
   // bind native controls to the selected live owner, not the changing transcript
   private nativeRevision(record: StructuredRecord | undefined, live: Live | undefined): string | undefined {
     if (record === undefined || !codexFamily(record.kind) || record.lifecycle !== 'live' || record.conversationId === undefined || live?.connection === undefined || live.resyncing) return undefined;
-    return tokenHash(JSON.stringify([record.id, record.kind, record.processGeneration ?? 0, live.generation, record.holder?.pid, record.holder?.startTime, record.holder?.nativeProof?.processProofId, record.conversationId, live.nativeCatalogNonce, live.nativeSelectionRevision, live.model, live.pendingModel, live.serviceTier, live.pendingServiceTier, live.pendingReasoningSummary, live.observedReasoningSummary, live.collaborationMode, live.pendingCollaborationMode, live.nativeCapabilities]));
+    return tokenHash(JSON.stringify([record.id, record.kind, record.processGeneration ?? 0, live.generation, legacyHolder(record.holder)?.pid, legacyHolder(record.holder)?.startTime, legacyHolder(record.holder)?.nativeProof?.processProofId, record.conversationId, live.nativeCatalogNonce, live.nativeSelectionRevision, live.model, live.pendingModel, live.serviceTier, live.pendingServiceTier, live.pendingReasoningSummary, live.observedReasoningSummary, live.collaborationMode, live.pendingCollaborationMode, live.nativeCapabilities]));
   }
 
   /** Return a selection revision, not a permission or a transcript revision. */
@@ -2115,9 +3057,13 @@ export class StructuredAgents {
   async newConversation(id: string, expectedRevision?: string, settled?: (receipt: StructuredConversationResetReceipt) => void): Promise<'ok' | StructuredRefusal> {
     return await this.whileIdle(id, async ({ record, live, connection }) => {
       const before = this.projectAgent(record);
-      const stockOwner = record.holder?.stockOmx !== undefined;
-      // stock OMX uses one conversation per wrapper; New allocates a distinct owner root
-      if (stockOwner) {
+      const protectedOwner = codexConductorRole(record.kind, record.role);
+      const stockOwner = legacyHolder(record.holder)?.stockOmx !== undefined;
+      // codex conductor replaces the exact retired writer but retains its role and history
+      if (protectedOwner) {
+        if (await this.relaunch(record, live, undefined, { freshConversation: true, ...(live.model === undefined ? {} : { model: live.model }) }) !== true || record.lifecycle !== 'live') return false;
+      } else if (stockOwner) {
+        // stock OMX uses one conversation per wrapper; New allocates a distinct owner root
         // a receipt requires the same admitted replacement to have reached its live state
         if (await this.relaunch(record, live, undefined, { freshConversation: true, ...(live.model === undefined ? {} : { model: live.model }) }) !== true || record.lifecycle !== 'live') return false;
       } else {
@@ -2129,7 +3075,7 @@ export class StructuredAgents {
       // publish only a changed conversation on the exact successfully selected process
       if (record.lifecycle === 'live' && before.conversationId !== undefined && after.conversationId !== undefined
           && before.conversationId !== after.conversationId && before.recoveryProcessKey !== undefined && after.recoveryProcessKey !== undefined) {
-        settled?.({ agentId: id, mode: stockOwner ? 'stock-owner-replacement' : 'in-process',
+        settled?.({ agentId: id, mode: protectedOwner ? 'codex-conductor-owner-replacement' : stockOwner ? 'stock-owner-replacement' : 'in-process',
           before: { conversationId: before.conversationId, processKey: before.recoveryProcessKey },
           after: { conversationId: after.conversationId, processKey: after.recoveryProcessKey } });
       }
@@ -2144,10 +3090,13 @@ export class StructuredAgents {
    */
   async switchConversation(id: string, conversationId: string): Promise<'ok' | StructuredRefusal> {
     return await this.whileIdle(id, async ({ record, live, connection }) => {
+      // never locate a role thread in the ordinary adapter's profile
+      if (codexConductorRole(record.kind, record.role)) return await this.relaunch(record, live, conversationId,
+        { ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
       const reference = await structuredAdapterFor(record.kind)?.conversations.locate(conversationId, record.home, this.conversationEnvironment(record.kind));
       if (reference === undefined) return false;
       // a different stock conversation has a different durable owner root
-      if (record.holder?.stockOmx !== undefined) return await this.relaunch(record, live, conversationId, { located: true, ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
+      if (legacyHolder(record.holder)?.stockOmx !== undefined) return await this.relaunch(record, live, conversationId, { located: true, ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
       if (connection.switchConversation === undefined) return await this.relaunch(record, live, conversationId, { located: true, ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
       if (!await connection.switchConversation(reference)) return false;
       await this.holdToAllowedModels(record, live);
@@ -2159,9 +3108,11 @@ export class StructuredAgents {
   async forkConversation(id: string, expectedRevision?: string): Promise<'ok' | StructuredRefusal> {
     return await this.whileIdle(id, async ({ record, connection }) => {
       const original = record.conversationId;
+      // role ownership is not a worker-fork authorization
+      if (codexConductorRole(record.kind, record.role)) return false;
       // stock fork creates a second agent, keeping the exact settled source writer selected
-      if (record.holder?.stockOmx !== undefined) {
-        const holder = record.holder;
+      const holder = legacyHolder(record.holder);
+      if (holder?.stockOmx !== undefined) {
         const boundary = await connection.stockOmxForkBoundary?.();
         const place = await this.place(record.placeId);
         if (original === undefined || boundary?.sourceThreadId !== original || place === undefined || this.processes.forkStockOmx === undefined) return false;
@@ -2620,7 +3571,7 @@ export class StructuredAgents {
    * Close an Agent: stop its process, remove its holder and forget it. The Conductor is closed only
    * when it is `retired` (its configuration removed), never by an operation on Agents.
    */
-  async close(id: string, options: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
+  async close(id: string, options: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
     return await this.withMaintenanceAdmission(false, async () => await this.closeRecord(id, options));
   }
 
@@ -2631,8 +3582,92 @@ export class StructuredAgents {
     return await this.closeRecord(id);
   }
 
+  // retain revoked predecessor identity until the owning provider proves terminal state
+  private async closeConductorRecord(record: StructuredRecord, records: StructuredRecord[], selected: Live | undefined): Promise<boolean> {
+    return await this.retireLegacyConductor(record, records, selected ?? this.idle(), async () => {
+      const index = records.indexOf(record);
+      records.splice(index, 1);
+      // retain the same retryable record when its removal was not durably confirmed
+      if (!await this.save()) { records.splice(index, 0, record); return false; }
+      this.live.delete(record.id);
+      this.changed();
+      return true;
+    });
+  }
+
+  // separate exact legacy retirement from removal so a policy change keeps its actor
+  private async retireLegacyConductor(record: StructuredRecord, records: StructuredRecord[], live: Live,
+    settle: () => Promise<boolean>, sourceStillIdle?: () => boolean): Promise<boolean> {
+    const holder = legacyHolder(record.holder);
+    // an ordinary stop or unrelated holder cannot stand in for the role retirement provider
+    if (holder === undefined || holder.agentId !== record.id || this.processes.prepareConductorRetirement === undefined || this.processes.retireConductor === undefined) return false;
+    const oldBusy = live.busy;
+    this.live.set(record.id, live);
+    live.busy = true;
+    // later observations cannot erase or take over the selected retirement
+    const stillOwns = (): boolean => records.includes(record) && this.live.get(record.id) === live && record.holder === holder && live.busy;
+    try {
+      const previous = record.conductorRetirement;
+      const ownership = record.legacyConductorOwnership;
+      const conversation = record.conversationId;
+      const revision = record.turnEventRevision;
+      const lifecycle = record.lifecycle;
+      const generation = live.generation;
+      // a natural exit can only use the exact idle actor observed before the read-only checks
+      const exitedIdle = (): boolean => stillOwns() && record.lifecycle === 'exited' && lifecycle === 'exited'
+        && record.conversationId === conversation && record.legacyConductorOwnership === ownership
+        && record.turnEventRevision === revision && live.generation === generation && record.turnState === 'idle'
+        && !record.turnUncertain && !record.calendarActivity && !live.working && !live.compacting && live.questions.length === 0
+        && (live.scripts?.size ?? 0) === 0 && (live.background?.length ?? 0) === 0;
+      let proof = previous;
+      // never replace retained but invalid proof with a newly discovered identity
+      if (previous === undefined) {
+        // the stored proof is bound to the selected adapter, place, actor and conversation
+        if (ownership !== undefined && (ownership?.kind !== record.kind || ownership.placeId !== record.placeId || ownership.home !== record.home
+            || ownership.conversationId !== conversation || !isDeepStrictEqual(ownership.holder, legacyConductorRoute(holder))
+            || !validConductorHolderRetirement(ownership.proof, holder) || ownership.proof.paneSession === undefined)) return false;
+        const measured = await this.processes.prepareConductorRetirement(holder, record.kind).catch(() => undefined);
+        // a live measurement must agree with retained ownership when one exists
+        if (measured !== undefined) {
+          // no new tmux server or holder may replace the durable source
+          if (ownership !== undefined && !isDeepStrictEqual(measured, ownership.proof)) return false;
+          proof = measured;
+        } else {
+          // only the independently verified exact dead pane can introduce a natural retirement
+          if (ownership === undefined || !exitedIdle()
+              || await this.processes.verifyExitedConductor?.(holder, ownership.proof, record.kind).catch(() => false) !== true || !exitedIdle()) return false;
+          proof = ownership.proof;
+        }
+      }
+      // a missing route or process birth is not absence
+      if (!stillOwns() || record.conductorRetirement !== previous || !validConductorHolderRetirement(proof, holder) || sourceStillIdle?.() === false) return false;
+      // revoke role access and protocol observation before changing the physical predecessor
+      if (previous === undefined) {
+        record.conductorRetirement = proof;
+        record.lifecycle = 'failed';
+        record.reason = 'Its previous Conductor holder is awaiting retirement proof.';
+        record.turnState = 'unknown';
+        record.turnUncertain = true;
+        delete record.access;
+        delete live.access;
+        live.generation += 1;
+        live.connection?.close();
+        live.connection = undefined;
+        live.resyncing = false;
+        this.endScripts(live);
+        this.changed(live);
+      }
+      // persist the full exact retry identity and revocation before contacting the provider
+      if (!await this.save() || !stillOwns() || record.conductorRetirement !== proof) return false;
+      const retired = await this.processes.retireConductor(holder, proof, record.kind).catch(() => false);
+      // a rejected stop, lost reply, or surviving child leaves the predecessor intact
+      if (retired !== true || !stillOwns() || record.conductorRetirement !== proof) return false;
+      return await settle();
+    } finally { live.busy = oldBusy; }
+  }
+
   // close only the selected record after admission or settlement is established
-  private async closeRecord(id: string, { retired = false, expectedGeneration, requireIdle = false, operator, recoveryProcessKey }: { retired?: boolean; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
+  private async closeRecord(id: string, { retired = false, requireConductorRetirement, expectedGeneration, requireIdle = false, operator, recoveryProcessKey }: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
     const records = await this.load();
     const record = records.find(candidate => candidate.id === id);
     if (record === undefined || record.role === 'conductor' && !retired) return false;
@@ -2685,8 +3720,25 @@ export class StructuredAgents {
     }
     // a task operation may close only its reserved idle process generation
     if (expectedGeneration !== undefined && (record.processGeneration ?? 0) !== expectedGeneration || requireIdle && (record.lifecycle !== 'live' || selected?.connection === undefined || selected.busy || selected.working || selected.resyncing || selected.questions.length > 0)) return false;
+    // remove a protected record only after its provider proves the physical retirement
+    if (codexConductorRole(record.kind, record.role)) {
+      const live = selected ?? this.idle();
+      this.live.set(id, live);
+      if (!await this.retireCodexConductor(record, live)) return false;
+      const index = records.indexOf(record);
+      records.splice(index, 1);
+      if (!await this.save()) { records.splice(index, 0, record); return false; }
+      this.live.delete(id);
+      this.changed();
+      return true;
+    }
+    // Codex cutovers require exact retirement; an unresolved attempt cannot fall back later
+    if (record.role === 'conductor' && (requireConductorRetirement === true || record.kind === 'codex' || record.conductorRetirement !== undefined)) {
+      return await this.closeConductorRecord(record, records, selected);
+    }
     // never erase an exact native holder receipt before its process has actually stopped
-    if ((record.kind === 'codex' || record.kind === 'omx') && record.holder !== undefined) {
+    const nativeHolder = legacyHolder(record.holder);
+    if ((record.kind === 'codex' || record.kind === 'omx') && nativeHolder !== undefined) {
       const live = this.live.get(id);
       if (live !== undefined) live.busy = true;
       try {
@@ -2696,7 +3748,7 @@ export class StructuredAgents {
         // recheck the idle task fence after the durable write
         if (expectedGeneration !== undefined && (record.processGeneration ?? 0) !== expectedGeneration || requireIdle && (record.lifecycle !== 'live' || live?.working || live?.resyncing || (live?.questions.length ?? 0) > 0)) return false;
         // retain the connection and visible question on a failed exact-holder stop
-        await this.processes.stop(record.holder, record);
+        await this.processes.stop(nativeHolder, record);
         live?.connection?.close();
         record.lifecycle = 'exited';
         const index = records.indexOf(record);
@@ -2720,7 +3772,9 @@ export class StructuredAgents {
     }
     this.live.get(id)?.connection?.close();
     this.live.delete(id);
-    if (record.holder !== undefined) await this.processes.stop(record.holder, record);
+    const legacy = legacyHolder(record.holder);
+    // legacy stop cannot reach a protected physical holder
+    if (legacy !== undefined) await this.processes.stop(legacy, record);
     this.changed();
     return true;
   }
@@ -2747,7 +3801,11 @@ export class StructuredAgents {
     const model = current === undefined ? undefined : { id: current.model, ...(name === undefined ? {} : { name }), ...(current.effort === undefined ? {} : { effort: current.effort }) };
     // publish a content-free catalog revision so the browser can discard stale selections
     const nativeActionCatalogRevision = this.nativeRevision(record, live);
-    const recoveryProcessKey = tokenHash(JSON.stringify([record.processGeneration ?? 0, live?.generation ?? 0, record.holder?.pid ?? null, record.holder?.startTime ?? null]));
+    const roleHolder = codexConductorHolderRef(record.holder);
+    const holder = legacyHolder(record.holder);
+    const recoveryProcessKey = tokenHash(JSON.stringify([record.processGeneration ?? 0, live?.generation ?? 0,
+      roleHolder?.native.pid ?? holder?.pid ?? null, roleHolder?.native.startTime ?? holder?.startTime ?? null,
+      ...(roleHolder === undefined ? [] : [roleHolder.holderId, roleHolder.generation]) ]));
     // distinguish reconnect uncertainty from an observed native turn
     const resyncing = live?.resyncing === true && !live.working;
     return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(resyncing ? { resyncing: true as const } : {}), ...(nativeActionCatalogRevision === undefined ? {} : { nativeActionCatalogRevision }), ...(live?.nativeHolderReconnect === true ? { nativeHolderReconnect: true as const } : {}), ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), ...(live?.nativeCapabilities === undefined ? {} : { nativeCapabilities: live.nativeCapabilities }), ...(live?.pendingModel === undefined ? {} : { pendingModel: live.pendingModel }), ...(live?.serviceTier === undefined ? {} : { serviceTier: live.serviceTier }), ...(live?.pendingServiceTier === undefined ? {} : { pendingServiceTier: live.pendingServiceTier }), ...(live?.pendingReasoningSummary === undefined ? {} : { pendingReasoningSummary: live.pendingReasoningSummary }), ...(live?.observedReasoningSummary === undefined ? {} : { observedReasoningSummary: live.observedReasoningSummary }), ...(live?.collaborationMode === undefined ? {} : { collaborationMode: live.collaborationMode }), ...(live?.pendingCollaborationMode === undefined ? {} : { pendingCollaborationMode: live.pendingCollaborationMode }), ...(live?.goal === undefined ? {} : { goal: live.goal }), switchable: record.role === undefined && (!codexFamily(record.kind) || live?.nativeCapabilities?.modelList === true && live.nativeCapabilities.turnStartModel) && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
@@ -2774,7 +3832,7 @@ export class StructuredAgents {
   /** Read one content-free store snapshot without contacting or changing any holder. */
   async holderProofSnapshot(): Promise<StructuredHolderProofSnapshot> {
     const holders = (await this.load()).flatMap(record => {
-      const holder = record.holder;
+      const holder = legacyHolder(record.holder);
       // records without a holder carry no process authority into maintenance settlement
       if (holder === undefined) return [];
       const live = this.live.get(record.id);
@@ -2810,7 +3868,7 @@ export class StructuredAgents {
   async workspaceIdentity(id: string): Promise<{ agent: Agent; processGeneration: number; holder: { pid: number; startTime: string; pane: string; socket: string; tmuxSocket?: string; host?: true } } | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id);
-    const holder = record?.holder;
+    const holder = legacyHolder(record?.holder);
     // never create a synthetic pane or borrow a replacement process
     if (record?.lifecycle !== 'live' || live?.connection === undefined || live.resyncing === true || holder?.pid === undefined || holder.startTime === undefined || holder.agentId !== id || codexFamily(record.kind) && holder.nativeProof?.kind !== record.kind) return undefined;
     return { agent: this.projectAgent(record), processGeneration: record.processGeneration ?? 0, holder: { pid: holder.pid, startTime: holder.startTime, pane: holder.pane, socket: holder.socket, ...(holder.tmuxSocket === undefined ? {} : { tmuxSocket: holder.tmuxSocket }), ...(holder.host === undefined ? {} : { host: holder.host }) } };
@@ -2845,7 +3903,7 @@ export class StructuredAgents {
       const identity = createHash('sha256').update(JSON.stringify([record.id, processGeneration, runtimeGeneration, conversationId, generation, model, native.provider, native.id, native.api, native.baseUrl, latest.id, latest.text])).digest('base64url');
       return { kind: 'pi', transport: 'structured', agentId: record.id, identity, sourceGeneration: generation, processGeneration, runtimeGeneration, conversationId, model, nativeModel: { provider: native.provider, id: model.model.slice(slash + 1), api: native.api, baseUrl: native.baseUrl }, messages };
     }
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     const connection = live.connection;
     // claude requires explicit effort, a resolved native id and one holder process lifetime
     if (model.effort === undefined || native.provider !== 'anthropic' || native.id === '' || holder?.pid === undefined || holder.startTime === undefined) return undefined;
@@ -2853,7 +3911,7 @@ export class StructuredAgents {
     const current = (await this.load()).find(candidate => candidate.id === id);
     const now = this.live.get(id);
     // asynchronous account proof cannot authorize a changed process or source head
-    if (scope === undefined || current !== record || now !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.working || live.busy || Boolean(live.resyncing) || live.questions.length > 0 || live.model?.model !== model.model || live.model.effort !== model.effort || live.nativeModel?.provider !== native.provider || live.nativeModel.id !== native.id || record.holder?.pid !== holder.pid || record.holder.startTime !== holder.startTime) return undefined;
+    if (scope === undefined || current !== record || now !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.working || live.busy || Boolean(live.resyncing) || live.questions.length > 0 || live.model?.model !== model.model || live.model.effort !== model.effort || live.nativeModel?.provider !== native.provider || live.nativeModel.id !== native.id || legacyHolder(record.holder)?.pid !== holder.pid || legacyHolder(record.holder)?.startTime !== holder.startTime) return undefined;
     const runtimeGeneration = scope.fingerprint;
     const identity = createHash('sha256').update(JSON.stringify([record.id, processGeneration, runtimeGeneration, conversationId, generation, model, native.provider, native.id, holder.pid, holder.startTime, latest.id, latest.text])).digest('base64url');
     return { kind: 'claude', transport: 'structured', agentId: record.id, identity, sourceGeneration: generation, processGeneration, runtimeGeneration, conversationId, model, nativeModel: { provider: 'anthropic', id: native.id }, nativeScope: scope, messages };
@@ -2862,7 +3920,7 @@ export class StructuredAgents {
   // use the exact admitted native child and its authored rollout
   private async codexReplySuggestionSource(record: StructuredRecord, live: Live): Promise<ReplySuggestionSource | undefined> {
     const kind = record.kind;
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     const connection = live.connection;
     const conversationId = record.conversationId;
     const generation = live.replySourceGeneration;
@@ -2894,7 +3952,7 @@ export class StructuredAgents {
     if (stockChild !== undefined && !isDeepStrictEqual(stockChild, await this.processes.stockOmxReplySourceProcess?.(holder, conversationId, record.home).catch(() => undefined))) return undefined;
     const current = (await this.load()).find(candidate => candidate.id === record.id);
     // discard evidence if any asynchronous read raced the selected process or conversation
-    if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || record.holder?.pid !== holder.pid || record.holder.startTime !== holder.startTime || record.holder.nativeProof?.processProofId !== holder.nativeProof.processProofId || stock !== undefined && (record.stockOmxClear !== undefined || !this.sameNativeHolder(holder, record.holder))) return undefined;
+    if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || legacyHolder(record.holder)?.pid !== holder.pid || legacyHolder(record.holder)?.startTime !== holder.startTime || legacyHolder(record.holder)?.nativeProof?.processProofId !== holder.nativeProof.processProofId || stock !== undefined && (record.stockOmxClear !== undefined || !this.sameNativeHolder(holder, legacyHolder(record.holder)!))) return undefined;
     const model = { model: snapshot.model, effort: snapshot.effort };
     const runtimeGeneration = scope.fingerprint;
     const identity = createHash('sha256').update(JSON.stringify([record.id, kind, processGeneration, holder.nativeProof.processProofId, runtimeGeneration, conversationId, generation, model, snapshot.transcriptGeneration, latest.id, latest.text])).digest('base64url');
@@ -2979,7 +4037,7 @@ export class StructuredAgents {
 
   /** What the Agent's holder window shows (its process's stderr), and its tmux pane. */
   async holderWindow(id: string): Promise<{ pane: string; text: string } | undefined> {
-    const holder = (await this.load()).find(record => record.id === id)?.holder;
+    const holder = legacyHolder((await this.load()).find(record => record.id === id)?.holder);
     if (holder === undefined) return undefined;
     return { pane: holder.pane, text: await this.processes.stderr(holder, 500).catch(() => undefined) ?? '' };
   }
@@ -3076,7 +4134,7 @@ export class StructuredAgents {
   private observeNativeCalendar(record: StructuredRecord, live: Live, event: NativeAgentLifecycle): void {
     const observer = this.calendarObserver;
     const activity = record.calendarActivity;
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     const kind = record.kind;
     const generation = record.processGeneration ?? 0;
     // only the same proved holder, generation and conversation can own this event
@@ -3084,7 +4142,7 @@ export class StructuredAgents {
     const identity = { activityId: activity.activityId, agentId: record.id, kind, processProofId: holder.nativeProof.processProofId, holderPid: holder.pid, holderStartTime: holder.startTime, processGeneration: generation, conversationId: event.conversationId, turnId: event.turnId, at: new Date(event.at).toISOString() };
     this.calendarMutation = this.calendarMutation.then(async () => {
       // process events in wire order and never transfer a latch to another process
-      if (this.live.get(record.id) !== live || record.calendarActivity !== activity || record.holder?.nativeProof?.processProofId !== identity.processProofId || record.holder.pid !== identity.holderPid || record.holder.startTime !== identity.holderStartTime || (record.processGeneration ?? 0) !== generation) return;
+      if (this.live.get(record.id) !== live || record.calendarActivity !== activity || legacyHolder(record.holder)?.nativeProof?.processProofId !== identity.processProofId || legacyHolder(record.holder)?.pid !== identity.holderPid || legacyHolder(record.holder)?.startTime !== identity.holderStartTime || (record.processGeneration ?? 0) !== generation) return;
       if (event.type === 'started') {
         if (event.clientUserMessageId !== activity.clientUserMessageId || activity.turnId !== undefined && activity.turnId !== event.turnId) return;
         activity.turnId = event.turnId;
@@ -3140,6 +4198,11 @@ export class StructuredAgents {
         // a Conversation is unready until its matching history arrives
         if (record.conversationId !== event.id) { live.nativeSelectionRevision += 1; live.goal = undefined; live.pendingModel = undefined; live.serviceTier = undefined; live.pendingServiceTier = undefined; live.pendingReasoningSummary = undefined; live.observedReasoningSummary = undefined; live.collaborationMode = undefined; live.pendingCollaborationMode = undefined; live.historyConversationId = undefined; live.historyGeneration = undefined; live.previewAnswer = undefined; live.replySourceGeneration += 1; }
         record.conversationId = event.id;
+        // early selection can precede the live ancestry measurement during startup
+        if (record.role === 'conductor' && (record.kind === 'pi' || record.kind === 'claude')) {
+          live.legacyConversation = { generation, id: event.id };
+          this.bindLegacyConductorOwnership(record, live, event.id);
+        }
         if (live.launchNotice !== undefined) { this.notice(live, live.launchNotice, 'warning'); delete live.launchNotice; }
         live.conversationName = event.name;
         live.resyncing = false;
@@ -3248,7 +4311,16 @@ export class StructuredAgents {
         if (event.turn.type === 'started') live.previewFrontier = live.previewRevision;
         // bind only a nonblank answer the adapter explicitly proved for this process history
         if (event.turn.type === 'settled' && event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && live.historyConversationId === record.conversationId && live.historyGeneration === live.generation) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
-        if (event.turn.type !== 'started') { live.turn = event.turn; live.resyncing = false; this.endScripts(live); this.idlePoint(record, live); void this.restartOffPin(record, live); }
+        // save the ordinary idle state without waiting for protected provider checkpoint publication
+        if (event.turn.type !== 'started') {
+          live.turn = event.turn;
+          live.resyncing = false;
+          this.endScripts(live);
+          this.idlePoint(record, live);
+          // only the Codex Conductor delivers its settled cursor on a subsequent microtask
+          if (codexConductorRole(record.kind, record.role)) this.settleProtectedIdleCursor(record, live, generation);
+          void this.restartOffPin(record, live);
+        }
         break;
       case 'steers':
         live.steers = event.pending;
@@ -3347,11 +4419,20 @@ export class StructuredAgents {
         live.background = event.tasks.length === 0 ? undefined : event.tasks;
         break;
       case 'exited':
+        // a lost protected transport is not ordinary native absence or an opportunity to allocate
+        if (codexConductorRole(record.kind, record.role) && record.lifecycle === 'live') {
+          void this.classifyCodexConductorLoss(record, live, generation);
+          break;
+        }
         // native channel failure may detach from a still-running exact holder
         if (codexFamily(record.kind) && record.lifecycle === 'live' && record.holder !== undefined) {
           void this.classifyNativeConnectionLoss(record, live, generation);
           break;
         }
+        // a failed terminal turn is a display state, not evidence of settled role effects
+        if (record.role === 'conductor' && (record.kind === 'pi' || record.kind === 'claude')
+            && (record.turnState === 'working' || record.turnState === 'unknown' || live.working || live.compacting || live.questions.length !== 0
+              || (live.scripts?.size ?? 0) !== 0 || (live.background?.length ?? 0) !== 0)) record.turnUncertain = true;
         this.processExited(record, live);
         if (record.lifecycle === 'starting') { void this.fail(record, live, 'Its process exited before reporting in.'); return; }
         if (record.lifecycle === 'live') { record.lifecycle = 'exited'; void this.save(); void this.readStderr(record, live); }
@@ -3377,11 +4458,35 @@ export class StructuredAgents {
     }, deadline));
   }
 
+  // distinguish a physically retired protected holder from a surviving or uncertain owner
+  private async classifyCodexConductorLoss(record: StructuredRecord, live: Live, generation: number): Promise<void> {
+    const holder = codexConductorHolderRef(record.holder);
+    const process = live.connection;
+    // invalidate callbacks and browser answers before asynchronous host status observation
+    if (this.live.get(record.id) !== live || live.generation !== generation || record.lifecycle !== 'live') return;
+    const fence = ++live.generation;
+    live.connection = undefined;
+    live.resyncing = true;
+    process?.close();
+    const source = record.holder;
+    const current = (): boolean => this.live.get(record.id) === live && live.generation === fence && record.holder === source && record.lifecycle === 'live';
+    const status = holder === undefined ? undefined : await this.processes.codexConductor?.status(holder, this.protectedScope(record, current)).catch(() => undefined);
+    // the result belongs only to this still-selected loss fence
+    if (!current()) return;
+    if (status === 'retired') {
+      this.processExited(record, live);
+      live.resyncing = false;
+      record.lifecycle = 'exited';
+      await this.save();
+      this.changed(live);
+    } else await this.holdCodexConductor(record, live, 'Its Codex Conductor connection was lost. The native holder was not restarted.');
+  }
+
   /** Fence native disconnects without manufacturing a terminal turn or restarting a holder. */
   private async classifyNativeConnectionLoss(record: StructuredRecord, live: Live, generation: number): Promise<void> {
     // ignore any loss reported by a replaced connection
     if (this.live.get(record.id) !== live || live.generation !== generation || record.lifecycle !== 'live') return;
-    const holder = record.holder;
+    const holder = legacyHolder(record.holder);
     // invalidate late replay and an attach that has not yet been adopted
     const lossGeneration = ++live.generation;
     // remove delivery authority before any asynchronous liveness check
@@ -3540,7 +4645,8 @@ export class StructuredAgents {
 
   // keep what the Agent's holder window shows of its process: its stderr, once it failed or exited
   private async readStderr(record: StructuredRecord, live: Live): Promise<void> {
-    const stderr = record.holder === undefined ? undefined : await this.processes.stderr(record.holder).catch(() => undefined);
+    const holder = legacyHolder(record.holder);
+    const stderr = holder === undefined ? undefined : await this.processes.stderr(holder).catch(() => undefined);
     if (stderr === undefined) return;
     live.stderr = stderr;
     this.changed(live);
@@ -3552,7 +4658,15 @@ export class StructuredAgents {
     record.reason = reason;
     delete record.access;
     await this.readStderr(record, live);
-    if (stop && record.holder !== undefined) { live.connection?.close(); live.connection = undefined; await this.processes.stop(record.holder, record); }
+    // generic fail cannot take the protected native process down or drop its proof
+    if (codexConductorRole(record.kind, record.role)) { await this.holdCodexConductor(record, live, 'Its Codex Conductor owner is held for exact recovery.'); return; }
+    const holder = legacyHolder(record.holder);
+    if (stop && holder !== undefined) {
+      live.connection?.close();
+      live.connection = undefined;
+      // retain a failed mode successor for exact retirement on retry
+      if (record.conductorSandboxTransition === undefined) await this.processes.stop(holder, record);
+    }
     await this.save();
     this.changed(live);
   }
@@ -3569,11 +4683,35 @@ export class StructuredAgents {
 
   private async read(): Promise<StructuredRecord[]> {
     let parsed: unknown;
+    // decide whether invalid rows may contain protected physical ownership evidence
+    const protectedRow = (value: unknown): boolean => typeof value === 'object' && value !== null
+      && ('codexConductorIntent' in value || 'conductorSandboxTransition' in value || 'holder' in value && isCodexConductorHolderSelector(value.holder)
+          || 'kind' in value && value.kind === 'codex' && 'role' in value && value.role === 'conductor');
+    // decode private routing without granting any recovered process authority
+    const restore = (record: StructuredRecord): StructuredRecord => {
+      const holder = codexConductorHolderRef(record.holder);
+      const intent = codexConductorStartupIntent(record.codexConductorIntent);
+      return { ...record, ...(holder === undefined ? {} : { holder }), ...(intent === undefined ? {} : { codexConductorIntent: intent }),
+        ...(record.security === undefined ? {} : { security: restorableSecurity(record.kind, record.security) }) };
+    };
     try { parsed = JSON.parse(await readFile(this.file, 'utf8')); } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
       parsed = undefined;
     }
-    if (Array.isArray(parsed) && parsed.every(isStoredRecord)) return parsed.map(record => record.security === undefined ? record : { ...record, security: restorableSecurity(record.kind, record.security) });
+    if (Array.isArray(parsed) && parsed.every(isStoredRecord)) {
+      // conflicting durable role records never independently attach as if each were the sole conductor
+      const conductors = parsed.filter(record => record.role === 'conductor');
+      if (conductors.length > 1 && conductors.some(record => record.kind === 'codex')) this.protectedStoreUncertain = true;
+      return parsed.map(restore);
+    }
+    // retain corrupt protected evidence across ordinary record writes instead of replacing it with legacy routes
+    if (Array.isArray(parsed) && parsed.some(protectedRow)) {
+      this.protectedStoreUncertain = true;
+      this.quarantinedRows.push(...parsed.filter(row => !isStoredRecord(row)));
+      return parsed.filter(isStoredRecord).map(restore);
+    }
+    // an unreadable file cannot demonstrate that a protected writer never existed
+    this.protectedStoreUncertain = true;
     await setAside(this.file, 'structured');
     return [];
   }
@@ -3584,7 +4722,7 @@ export class StructuredAgents {
     const write = this.mutation.then(async () => {
       const records = await this.load();
       // a staged owner or selection must survive controller and filesystem crash boundaries
-      await writePrivate(this.file, JSON.stringify(records));
+      await writePrivate(this.file, JSON.stringify([...records, ...this.quarantinedRows]));
     });
     this.mutation = write.catch(error => { console.error(`[structured] ${this.file} could not be written:`, error instanceof Error ? error.message : error); });
     return write.then(() => true, () => false);

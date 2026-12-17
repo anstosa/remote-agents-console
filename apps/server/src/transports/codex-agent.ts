@@ -835,7 +835,7 @@ function modelInfo(value: unknown): ModelInfo | undefined {
 }
 
 // map native token usage into the shared context meter without fabricating cost
-function agentUsage(value: unknown): AgentUsage | undefined {
+export function codexAgentUsage(value: unknown): AgentUsage | undefined {
   const tokenUsage = isObject(value) ? value : undefined;
   const last = isObject(tokenUsage?.last) ? tokenUsage.last : undefined;
   const tokens = typeof last?.totalTokens === 'number' && Number.isFinite(last.totalTokens) && last.totalTokens >= 0 ? last.totalTokens : undefined;
@@ -2003,7 +2003,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           return;
         }
         case 'thread/tokenUsage/updated': {
-          const usage = agentUsage(params?.tokenUsage);
+          const usage = codexAgentUsage(params?.tokenUsage);
           // publish usage only from a complete native counter
           if (usage !== undefined) emit({ type: 'usage', usage });
           return;

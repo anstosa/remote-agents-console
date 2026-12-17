@@ -1,0 +1,747 @@
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { lstat, mkdir, mkdtemp, readFile, rm, truncate, unlink, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { afterEach, expect, it, vi } from 'vitest';
+import type { Place } from '../src/places/places.js';
+import { CodexConductorIntentIndex } from '../src/integrations/mcp/codex-conductor-intents.js';
+import { buildCodexConductorRetirementRuntime, codexConductorInstallationKey, readCodexConductorApplicationInstallation } from '../src/transports/codex-conductor-application-runtime.js';
+import { openCodexConductorAdmissionRac } from '../src/transports/codex-conductor-admission-head.js';
+import { connectCodexConductorChannel } from '../src/transports/codex-conductor-channel.js';
+import { bindCodexConductorHostBootstrapDescriptor } from '../src/transports/codex-conductor-host-bootstrap.js';
+import { snapshotCodexConductorHostSelf } from '../src/transports/codex-conductor-host-self.js';
+import { codexConductorCatalogFingerprint } from '../src/transports/codex-conductor-holder.js';
+import { codexConductorPrivatePoolLimits, codexConductorPrivatePoolPartitions, openCodexConductorPrivatePool,
+  type CodexConductorPrivateDirectory } from '../src/transports/codex-conductor-private-pool.js';
+import { codexConductorColdRolloutMaximum } from '../src/transports/codex-conductor-cold-handoff.js';
+import { codexConductorHolderRef, codexConductorHolderRefSchema, codexConductorStartupSchema } from '../src/transports/codex-conductor-provider-contract.js';
+import { codexConductorColdContinuity, codexConductorRoleInstructions, openCodexConductorParentProvider, reserveCodexConductorParentRole, selectCodexConductorRetiredTip,
+  type CodexConductorParentServices } from '../src/transports/codex-conductor-role-provider.js';
+import { conductorPrompt } from '../src/adapters/conductor-role.js';
+import { codexConductorLaunchPolicyDigest, compileCodexConductorLaunch } from '../src/adapters/codex-conductor-launch.js';
+import { compileCodexConductorPolicy } from '../src/adapters/codex-conductor-policy.js';
+import { codexConductorRuntimeNativeSnapshotDigest, codexConductorRuntimeScope, codexConductorRuntimeSelection,
+  publishCodexConductorRuntimeActivation } from '../src/transports/codex-conductor-runtime-receipts.js';
+
+const origin = 'https://conductor-retirement.test';
+const instanceId = 'rac-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
+const agentId = 'parent-fixture-owner';
+const attemptId = randomUUID();
+const secret = Buffer.alloc(32, 73).toString('base64url');
+const sha = '6'.repeat(64);
+const fixtureCleanup: Array<() => unknown | Promise<unknown>> = [];
+
+// preserve the shared role contract with native console and question tool names
+it('provides the shared Conductor role rather than generic tool-use instructions', () => {
+  expect(codexConductorRoleInstructions).toBe(conductorPrompt({ codeMode: false })
+    .replaceAll('mcp__rac__', 'rac.').replaceAll('ask_user', 'message_user.request_user_input'));
+  expect(codexConductorRoleInstructions).toContain('You are the Conductor');
+  expect(codexConductorRoleInstructions).toContain('never answer another Agent');
+  expect(codexConductorRoleInstructions).toContain('rac.');
+  expect(codexConductorRoleInstructions).toContain('message_user.request_user_input');
+  expect(codexConductorRoleInstructions).not.toContain('ask_user');
+});
+
+// vary certified terminal identities independently from catalogue ordering or timestamps
+function terminalIdentity() {
+  return { allocationId: randomUUID(), holderId: randomUUID(), generation: randomUUID(), epoch: 1,
+    descriptorSha256: sha, activationSha256: sha, retirementSha256: sha };
+}
+
+// repeated retirement replaces the read-only tip only through exact terminal links
+it('selects one complete repeated cold lineage regardless of inventory order', () => {
+  const ancestor = { prior: terminalIdentity(), predecessor: null };
+  const resumed = { prior: terminalIdentity(), predecessor: ancestor.prior };
+  const repeated = { prior: terminalIdentity(), predecessor: resumed.prior };
+  expect(selectCodexConductorRetiredTip([repeated, ancestor, resumed])).toBe(repeated);
+  expect(selectCodexConductorRetiredTip([ancestor, resumed])).toBe(resumed);
+  expect(selectCodexConductorRetiredTip([ancestor])).toBe(ancestor);
+  expect(selectCodexConductorRetiredTip([repeated, ancestor])).toBeUndefined();
+  expect(selectCodexConductorRetiredTip([ancestor, resumed, { ...repeated, predecessor: ancestor.prior }])).toBeUndefined();
+  expect(selectCodexConductorRetiredTip([ancestor, { ...resumed,
+    predecessor: { ...ancestor.prior, retirementSha256: '7'.repeat(64) } }])).toBeUndefined();
+  expect(selectCodexConductorRetiredTip([ancestor, { ...resumed, predecessor: repeated.prior }, repeated])).toBeUndefined();
+  expect(selectCodexConductorRetiredTip([ancestor, { ...resumed, predecessor: null }])).toBeUndefined();
+  expect(selectCodexConductorRetiredTip([ancestor, ancestor])).toBeUndefined();
+});
+
+// clear only the exact fixtures and handles owned by this suite
+afterEach(async () => {
+  for (const dispose of fixtureCleanup.splice(0).reverse()) await dispose();
+});
+
+// construct real private fixture directories instead of accepting routing labels
+async function directory(path: string): Promise<CodexConductorPrivateDirectory> {
+  const entry = await lstat(path, { bigint: true });
+  return { path, uid: Number(entry.uid), device: String(entry.dev), inode: String(entry.ino) };
+}
+
+// build a provisioned private pool and independently look it up through the concrete provider
+async function fixture(qualification = false, reconnect = false, sandboxed = true) {
+  const root = await mkdtemp('/tmp/cc-parent-');
+  fixtureCleanup.push(() => rm(root, { recursive: true, force: true }));
+  await mkdir(join(root, 'pool'), { mode: 0o700 });
+  await mkdir(join(root, 'work'), { mode: 0o700 });
+  const productionPool = await directory(join(root, 'pool'));
+  // exercise the occupied trial ledger with its own signed limits
+  if (qualification) await mkdir(join(root, 'trial'), { mode: 0o700 });
+  const privatePool = qualification ? await directory(join(root, 'trial')) : productionPool;
+  const installationFile = join(root, 'installation.json');
+  // only installation custody is present on the replacement console
+  await writeFile(installationFile, JSON.stringify({ schema: 'rac-codex-conductor-installation/v1', privateRoot: root,
+    rolePool: productionPool.path, ...(qualification ? { qualificationPool: privatePool.path } : {}), metadataPool: join(root, 'metadata'), credentialDirectory: root + '-no-credentials',
+    operatorHome: '/fixture/operator', hostProc: '/proc', program: { path: join(root, 'program'), sha256: sha },
+    helper: { path: join(root, 'helper'), sha256: sha }, featureInventory: { path: join(root, 'features'), sha256: sha },
+    model: { model: 'fixture', effort: 'high' },
+    node: { canonicalPath: '/fixture/node', device: '1', inode: '2', nodeVersion: '24.0.0', nodeSha256: sha },
+    expected: { ephemeral: false, environments: [], runtimeWorkspaceRoots: [], instructionSources: [] }, toolMode: 'direct',
+  }), { mode: 0o600 });
+  const masterKey = codexConductorInstallationKey(origin, readCodexConductorApplicationInstallation(installationFile), secret);
+  const environment = { RAC_CODEX_CONDUCTOR_INSTALLATION_FILE: installationFile, RAC_SESSION_SECRET: secret };
+  const place: Place = { id: `project:${root}/work`, projectId: 'project', home: `${root}/work`, label: 'fixture', kind: 'directory' };
+  const key = createHmac('sha256', masterKey).update('rac-conductor/provider/pool/v1\0').update(instanceId).digest();
+  const pool = openCodexConductorPrivatePool({ directory: privatePool, key, limits: qualification
+    ? codexConductorPrivatePoolPartitions.trial : codexConductorPrivatePoolPartitions.production,
+    current: () => true, freshDirectory: () => true,
+    socket: () => true, verifyRetired: () => false });
+  fixtureCleanup.push(() => pool.close());
+  const provider = openCodexConductorParentProvider({ instanceId, hostProc: '/proc', privatePool, masterKey,
+    ...(qualification ? { retireTrialAgainst: productionPool } : {}),
+    // only the read-only configured-owner lookup participates in this fixture
+    ...(reconnect ? { services: { production: { placeId: place.id, sandboxed: () => sandboxed },
+      authority: () => ({ enabled: true, principal: { authentication: 'conductor', subjectId: agentId },
+        authorityGeneration: 'fixture-configured-role', scope: { placeIds: [place.id], projectIds: [place.projectId] } }),
+    } as CodexConductorParentServices } : {}),
+    place: placeId => placeId === place.id ? place : undefined });
+  fixtureCleanup.push(() => provider.close());
+  const intent = { schema: codexConductorStartupSchema, attemptId, selection: { kind: 'new' as const } };
+  const scope = { agentId, placeId: place.id, cwd: place.home, current: () => true, intent };
+  return { root, place, scope, pool, provider, privatePool, masterKey, environment };
+}
+
+// a truly separate retaining supervisor and owner with a real native stand-in, endpoint and Control proof
+const hostFixture = String.raw`
+import { spawn } from 'node:child_process';
+import { createHash, createHmac } from 'node:crypto';
+import { once } from 'node:events';
+import { readFileSync, readlinkSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const {openCodexConductorAdmissionHost,openCodexConductorAdmissionRac}=await import(process.argv[2]);
+const {CodexConductorHolderControl}=await import(process.argv[3]);
+const {attestCodexConductorControlPeer,listenCodexConductorControl}=await import(process.argv[4]);
+const {snapshotCodexConductorHostSelf}=await import(process.argv[5]);
+const {selectCodexConductorRuntimeRetirement}=await import(process.argv[6]);
+const {connectCodexConductorChannel}=await import(process.argv[7]);
+const identity=e=>({device:String(e.dev),inode:String(e.ino)});
+const send=value=>process.send?.(value);
+const boot=readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim();
+const birth=pid=>{const stat=readFileSync('/proc/'+pid+'/stat','utf8');return {pid,startTime:stat.slice(stat.lastIndexOf(')')+2).split(' ')[19],bootId:boot}};
+const write=(path,value)=>writeFileSync(path,JSON.stringify(value),{mode:0o600});
+// hold the product console's genuine prior birth and control socket in a separate process
+if (process.argv[8]==='rac') {
+  const caller=snapshotCodexConductorHostSelf('/proc');
+  let writer, client;
+  process.on('message',async value=>{
+    if(value.action==='stop'){client?.close();writer?.close();process.exit(0);}
+    if(value.action==='bind'){
+      writer=openCodexConductorAdmissionRac({...value.head,current:()=>true,selection:()=>value.digest,dispatch:()=>undefined});
+      send({initialized:writer.initialize().ok});
+    }
+    // establish a real authenticated observer channel from the old console
+    if(value.action==='connect'){
+      try{
+        client=await connectCodexConductorChannel({path:value.endpoint,holderId:value.holderId,generation:value.generation,key:value.key,after:0,
+          attestPeer:()=>({current:()=>true}),observe:()=>undefined,revoke:()=>undefined});
+        send({attached:await client.activate(()=>true)});
+      }catch(error){send({error:String(error)});}
+    }
+    if(value.action==='select'){
+      const observed=writer.inspect();
+      send({selected:observed.ok&&writer.releaseEffects(observed.head.revision,'exact-thread').ok});
+    }
+  });
+  send(caller);
+} else if (process.argv[8]!=='owner') {
+  let child, selected;
+  process.on('message', async value=>{
+    if(value.action==='stop') { child?.send({action:'stop'}); if(!child) process.exit(0); return; }
+    if(['watch-retirement','hold'].includes(value.action)){child?.send(value);return;}
+    if(child) return;
+    const opts=value.options;
+    write(join(opts.bootstrap,'launch.json'),{supervisor:birth(process.pid),descriptorSha256:opts.head.scope.descriptorSha256,nonce:opts.nonce});
+    child=spawn(process.execPath,[...process.execArgv,...process.argv.slice(1,8),'owner'],{stdio:['ignore','ignore','inherit','ipc'],serialization:'advanced'});
+    child.on('message',row=>{if(row.owner) selected=row.owner;send(row)});
+    child.send(value);
+    const [code]=await once(child,'exit');
+    if(selected) write(join(opts.bootstrap,'terminal.json'),{child:selected,code,nonce:opts.nonce});
+    process.exit(code??1);
+  });
+  process.on('disconnect',()=>child?.send({action:'stop'}));
+} else {
+  let stop, poll, hold;
+  process.on('disconnect',()=>void stop?.());
+  process.on('message',async value=>{
+    if(value.action==='stop'){ await stop?.(); return; }
+    if(value.action==='watch-retirement'){poll();return;}
+    // close the real listener while keeping the original native tree for terminal polling
+    if(value.action==='hold'){await hold();return;}
+    try {
+      const opts=value.options;
+      const child=opts.held?undefined:spawn('/usr/bin/sleep',['45'],{stdio:'ignore'});
+      if(child) await once(child,'spawn');
+      // the held fixture measures a real monitor parent of the original native init
+      const monitor=opts.held?spawn('/usr/bin/python3',['-c',
+        'import subprocess,sys; c=subprocess.Popen(["/usr/bin/sleep","45"]); print(c.pid,flush=True); sys.stdin.readline(); c.terminate(); c.wait()'],
+        {stdio:['pipe','pipe','inherit']}):spawn('/usr/bin/sleep',['45'],{stdio:'ignore'});
+      await once(monitor,'spawn');
+      const native=birth(child?.pid??Number(String((await once(monitor.stdout,'data'))[0]).trim()));
+      const monitored=birth(monitor.pid);
+      const owner=birth(process.pid);
+      const record=join(opts.native.path,'holder.json');
+      let stopped=false, interval, server, head;
+      const scope=opts.head.scope;
+      const proc='/proc/'+native.pid;
+      // make the pristine fixture verify actual kernel mounts and namespaces before its first controller
+      const active=opts.pristine ? {birth:native,mountsSha256:createHash('sha256').update(readFileSync(proc+'/mountinfo')).digest('hex'),
+          descriptorsSha256:opts.digest,root:identity(statSync(proc+'/root',{bigint:true})),parentPid:monitored.pid,namespacePid:1,
+          children:[],namespaces:Object.fromEntries(['pid','net','user','mnt','ipc','uts'].map(name=>[name,readlinkSync(proc+'/ns/'+name)]))}
+        : {birth:native,mountsSha256:opts.digest,parentPid:monitored.pid,namespacePid:1};
+      const prepared={schema:'rac-codex-conductor-prepared/v1',monitor:monitored,init:active,
+        invocationSha256:opts.digest,programSha256:opts.digest,helperSha256:opts.digest,configSha256:opts.digest,
+        requirementsSha256:opts.digest,egressSha256:opts.digest,network:'host-managed-provider',
+        ...(opts.pristine?{sandboxTransitionSha256:opts.digest}:{})};
+      const base={schema:'rac-codex-conductor-holder/v1',holderId:scope.holderId,generation:scope.generation,owner,
+        stateDirectory:{dev:opts.native.device,ino:opts.native.inode},selectionSha256:scope.selectionSha256,catalogSha256:scope.catalogSha256,prepared};
+      // exercise parent recovery with distinct real reaped fixture births and a pristine signed head
+      if(opts.unreleased){
+        const hostLaunch=snapshotCodexConductorHostSelf('/proc');
+        write(join(opts.bootstrap,'child.json'),{child:owner,fd:3,nonce:opts.nonce,hostRoot:identity(statSync('/proc/self/root',{bigint:true})),hostLaunch,caller:opts.caller});
+        send({owner});
+        await Promise.all([child,monitor].map(proc=>{const exited=once(proc,'exit');proc.kill('SIGTERM');return exited}));
+        const retired={...base,phase:'retired',reason:'startup-refused',monitorExit:{code:null,signal:'SIGTERM'},nativeStderrObserved:false};
+        write(record,{...retired,unreleasedMac:createHmac('sha256',opts.head.key).update('rac-conductor/holder-unreleased/v1\0')
+          .update(JSON.stringify(retired)).digest('hex')});
+        process.exit(1);
+      }
+      stop=async (publish=false)=>{
+        if(stopped)return;
+        stopped=true; clearInterval(interval);
+        const exits=[child,monitor].filter(Boolean).map(proc=>{
+          const exit=once(proc,'exit');
+          // ask the real monitor to reap its own child for this fixture
+          if(opts.held)proc.stdin.end('stop\n');else proc.kill('SIGTERM');
+          return exit;
+        });
+        // close the imported listener exactly as production does, leaving its inode
+        await server?.close();
+        await Promise.all(exits);
+        if(publish) write(record,{...base,phase:'retired',reason:'requested',monitorExit:{code:null,signal:'SIGTERM'},nativeStderrObserved:false});
+        head?.close();
+        process.exit(0);
+      };
+      const control=new CodexConductorHolderControl({holderId:scope.holderId,generation:scope.generation,
+        key:opts.head.key,selection:opts.selection,toolCatalog:[],...(opts.pristine?
+          {coldRestore:{generation:opts.selection.params.racSandboxTransition.restoreGeneration,checkpointSha256:null}}:{})});
+      head=openCodexConductorAdmissionHost(opts.head,control.nativeSettlementSource(),{current:()=>true,reconciled:()=>true});
+      let holder;
+      server=await listenCodexConductorControl({directory:opts.native.path,control,
+        attestPeer:(socket,signal)=>attestCodexConductorControlPeer(socket,opts.head.rac,signal),
+        controllerAdmission:{observe:(peer,proof)=>head.observeController(holder,peer,proof),
+          activate:(peer,proof)=>head.activateController(holder,peer,proof),
+          confirmEffects:(peer,proof)=>head.confirmEffects(holder,peer,proof),
+          detach:(peer,proof)=>head.detachController(holder,peer,proof)},
+        admitObservation:lease=>head.controllerCurrent(holder,lease),admitActivation:()=>false,
+        writeNative:line=>{
+          const request=JSON.parse(line);
+          // only the two native boot acknowledgements are synthesized in this fixture
+          const result=request.method==='initialize'?{codexHome:'/role/home'}
+            :request.method==='thread/start'?{thread:{id:'exact-thread'}}:undefined;
+          if(result!==undefined)queueMicrotask(()=>server.observeNative(JSON.stringify({id:request.id,result})));
+        },revoke:()=>undefined,confirmQuestion:()=>false,
+      });
+      holder={...base,phase:'active',active:prepared.init,socket:server.endpoint};
+      hold=async()=>{
+        await server.close();
+        write(record,{...base,phase:'held',reason:'native-frame-refused'});
+        send({held:true});
+      };
+      write(record,holder);
+      const hostLaunch=snapshotCodexConductorHostSelf('/proc');
+      write(join(opts.bootstrap,'child.json'),{child:owner,fd:3,nonce:opts.nonce,hostRoot:identity(statSync('/proc/self/root',{bigint:true})),hostLaunch,caller:opts.caller});
+      send({owner,native,endpoint:holder.socket});
+      poll=()=>{interval=setInterval(()=>{
+        const observed=head.inspect();
+        if(observed.ok&&selectCodexConductorRuntimeRetirement({directory:opts.owner,scope,key:opts.head.key,head:observed.head}))void stop(true);
+      },40)};
+    } catch(error){send({error:String(error)}); await stop?.();}
+  });
+}
+`;
+
+// distinguish subprocess evidence from a message missing the required witness
+async function message<T>(proc: ChildProcess): Promise<T> {
+  const [value] = await once(proc, 'message');
+  if (value?.error !== undefined) throw new Error(value.error);
+  return value as T;
+}
+
+// stop only the owned supervisor object via fixture IPC, including failure cleanup
+function launchFixture(path: string, kind = 'supervisor') {
+  const module = (name: string) => new URL(`../src/transports/codex-conductor-${name}.ts`, import.meta.url).href;
+  const proc = spawn(process.execPath, ['--import', 'tsx', path, module('admission-head'), module('holder-control'),
+    module('control-socket'), module('host-self'), module('runtime-receipts'), module('channel'), kind], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], serialization: 'advanced' });
+  const exited = once(proc, 'exit');
+  fixtureCleanup.push(async () => {
+    if (proc.exitCode === null && proc.signalCode === null && proc.connected) proc.send({ action: 'stop' });
+    await exited;
+  });
+  return { proc, exited };
+}
+
+// a clean ledger can adjudicate no effect but cannot be promoted to an installed runtime qualification
+it('holds unbound or orphaned attempts and never stages a role before production qualification', async () => {
+  const f = await fixture();
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'unknown' });
+  expect(f.pool.initialize().ok).toBe(true);
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'no-effect', attemptId });
+  expect(await f.provider.recover({ ...f.scope, current: () => false })).toEqual({ state: 'unknown' });
+  expect(await f.provider.recover({ ...f.scope, cwd: f.root })).toEqual({ state: 'unknown' });
+  const bindIntent = vi.fn(async () => true);
+  const stageHolder = vi.fn(async () => true);
+  expect(await f.provider.readyForCutover()).toBe(false);
+  expect(await f.provider.start({ place: f.place, scope: f.scope, nonce: 'fixture', model: { model: 'fixture' }, bindIntent, stageHolder }, vi.fn())).toBeUndefined();
+  expect(bindIntent).not.toHaveBeenCalled();
+  expect(stageHolder).not.toHaveBeenCalled();
+  expect(f.pool.allocations()).toEqual({ ok: true, value: [] });
+  const unknown = f.pool.reserveUnbound({ ownerAgentId: agentId, generation: 'older-orphan', retainedBytes: 100, peakBytes: 100 });
+  expect(unknown.ok).toBe(true);
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'unknown' });
+  expect(await f.provider.recover({ ...f.scope, intent: { ...f.scope.intent, attemptId: 'older-orphan' } })).toEqual({ state: 'unknown' });
+  expect(await f.provider.readyForCutover()).toBe(false);
+});
+
+// recover only the exact persisted creation attempt of a positively reaped rac writer
+it('abandons the signed unbound creator only after its exact process exits without bootstrap', async () => {
+  const f = await fixture(false, true);
+  expect(f.pool.initialize().ok).toBe(true);
+  const module = (name: string) => new URL(`../src/transports/codex-conductor-${name}.ts`, import.meta.url).href;
+  const script = `
+    const {openCodexConductorPrivatePool,codexConductorPrivatePoolPartitions}=await import(process.argv[1]);
+    const {snapshotCodexConductorHostSelf}=await import(process.argv[2]);
+    process.on('message',value=>{
+      // stop only this independent fixture rac
+      if(value==='stop'){process.exit(0);}
+      const {hostPid:pid,startTime,bootId}=snapshotCodexConductorHostSelf('/proc');
+      const pool=openCodexConductorPrivatePool({directory:value.directory,key:value.key,limits:codexConductorPrivatePoolPartitions.production,
+        current:()=>true,freshDirectory:()=>false,verifyRetired:()=>false,unboundWriter:()=>({pid,startTime,bootId})});
+      try{process.send(pool.reserveUnbound(value.request));}finally{pool.close();}
+    });
+  `;
+  const creator = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', script, module('private-pool'), module('host-self')],
+    { stdio: ['ignore', 'ignore', 'inherit', 'ipc'], serialization: 'advanced' });
+  const exited = once(creator, 'exit');
+  fixtureCleanup.push(async () => {
+    // only the owned fixture process receives its stop message
+    if (creator.connected) creator.send('stop');
+    await exited;
+  });
+  const key = createHmac('sha256', f.masterKey).update('rac-conductor/provider/pool/v1\0').update(instanceId).digest();
+  const reply = message<ReturnType<typeof f.pool.reserveUnbound>>(creator);
+  creator.send({ directory: f.privatePool, key, request: { ownerAgentId: agentId, generation: attemptId, retainedBytes: 1024, peakBytes: 4096 } });
+  const reserved = await reply;
+  // bind the observed real creator before testing live and dead recovery
+  if (!reserved.ok) throw new Error('fixture creator did not reserve');
+  expect(reserved.value.allocation.writer?.pid).toBe(creator.pid);
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'unknown' });
+  creator.send('stop');
+  expect(await exited).toEqual([0, null]);
+  const native = join(reserved.value.allocation.directory.path, 'native');
+  await mkdir(native, { mode: 0o700 });
+  const unexpected = join(native, 'holder.json');
+  await writeFile(unexpected, 'unexpected fixture publication', { mode: 0o600 });
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'unknown' });
+  await unlink(unexpected);
+  expect(await f.provider.recover({ ...f.scope, current: () => false })).toEqual({ state: 'unknown' });
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'no-effect', attemptId });
+  expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: reserved.value.allocation, unbound: true, retired: true }] });
+  expect(await f.provider.recover(f.scope)).toEqual({ state: 'no-effect', attemptId });
+}, 20_000);
+
+// exercise the exact parent decision against the real trial partition and fully bound signed allocations
+it('reserves a repeated cold role while accounting retained copies and unchanged installation limits', async () => {
+  const root = await mkdtemp('/tmp/cc-trial-budget-');
+  fixtureCleanup.push(() => rm(root, { recursive: true, force: true }));
+  const trial = codexConductorPrivatePoolPartitions.trial;
+  const combined = Object.values(codexConductorPrivatePoolPartitions).reduce((sum, partition) => ({
+    retainedBytes: sum.retainedBytes + partition.retainedBytes, peakBytes: sum.peakBytes + partition.peakBytes,
+  }), { retainedBytes: 0, peakBytes: 0 });
+  expect(combined).toEqual(codexConductorPrivatePoolLimits);
+  const key = Buffer.alloc(32, 97);
+  const pool = openCodexConductorPrivatePool({ directory: await directory(root), key, limits: trial, current: () => true,
+    freshDirectory: () => true,
+    // only this fixture's exact bound and quiescent allocation may be retired
+    verifyRetired: (allocation, observed) => observed === allocation.id });
+  key.fill(0);
+  fixtureCleanup.push(() => pool.close());
+  expect(pool.initialize().ok).toBe(true);
+  const mip = 1024 * 1024;
+  // a first role and its two successors each keep an independently allocated maximum-size history
+  for (let generation = 1; generation <= 3; generation += 1) {
+    const slot = reserveCodexConductorParentRole(pool, agentId, 'trial-' + generation);
+    expect(slot.ok).toBe(true);
+    if (!slot.ok) throw new Error('trial reservation unavailable');
+    const bound = pool.bindDescriptor(slot.value.binding, sha);
+    expect(bound.ok).toBe(true);
+    if (!bound.ok) throw new Error('trial descriptor unavailable');
+    const rollout = join(bound.value.directory.path, 'fixture-rollout');
+    await writeFile(rollout, '', { mode: 0o600, flag: 'wx' });
+    // sparse fixture uses no avoidable disk blocks and the real ledger charges its logical length
+    await truncate(rollout, codexConductorColdRolloutMaximum);
+    const live = pool.inspect();
+    expect(live).toMatchObject({ ok: true, value: { actualBytes: expect.any(Number), overCapacity: false } });
+    if (!live.ok) throw new Error('trial inventory unavailable');
+    expect(live.value.actualBytes).toBeGreaterThanOrEqual(generation * codexConductorColdRolloutMaximum);
+    expect(live.value.retainedBytes).toBeGreaterThan((generation - 1) * codexConductorColdRolloutMaximum + 256 * mip);
+    expect(live.value.peakBytes).toBeGreaterThan((generation - 1) * codexConductorColdRolloutMaximum + 384 * mip);
+    expect(pool.retire(bound.value, bound.value.id)).toMatchObject({ ok: true, value: { allocations: generation, retired: generation, overCapacity: false } });
+  }
+  // another max-bound predecessor exhausts the real trial without publishing even an unbound slot
+  expect(reserveCodexConductorParentRole(pool, agentId, 'trial-4')).toEqual({ ok: false, reason: 'capacity' });
+  expect(pool.lookup({ ownerAgentId: agentId, generation: 'trial-4' })).toEqual({ ok: true, value: undefined });
+});
+
+// both cases use actual process births and an authenticated signed head, not liveness assertions
+it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'unreleased-startup', 'held-listener', 'unselected-mode-candidate', 'pristine-mode-candidate'] as const)('checks exact physical retirement with %s', async outcome => {
+  const pristine = outcome === 'pristine-mode-candidate';
+  const unselected = outcome === 'unselected-mode-candidate' || pristine;
+  const f = await fixture(outcome === 'prior-console-exited', outcome === 'held-listener' || unselected, !unselected);
+  expect(f.pool.initialize().ok).toBe(true);
+  const pending = f.pool.reserveUnbound({ ownerAgentId: agentId, generation: attemptId, retainedBytes: 1024 * 1024, peakBytes: 2 * 1024 * 1024 });
+  if (!pending.ok) throw new Error('fixture reserve refused');
+  const allocation = pending.value.allocation;
+  const paths: Record<string, CodexConductorPrivateDirectory> = {};
+  for (const name of ['native', 'answers', 'admission', 'intents', 'compaction', 'home', 'temp', 'inputs', 'bootstrap', 'owner', 'sidecars']) {
+    const path = join(allocation.directory.path, name);
+    await mkdir(path, { mode: 0o700 });
+    paths[name] = await directory(path);
+  }
+  const approvedCatalog = [{ type: 'function', name: 'report', description: 'fixture', inputSchema: { type: 'object' }, deferLoading: false }];
+  const holderId = randomUUID();
+  const threadId = unselected ? randomUUID() : 'exact-thread';
+  const restoreGeneration = randomUUID();
+  const predecessor = { ...terminalIdentity(), allocationId: randomUUID().replaceAll('-', '') };
+  const pin = { device: '1', inode: '1', size: 1, sha256: sha };
+  const frozenModel = { model: 'fixture', effort: 'high' };
+  // use an actual compiled disabled command-mode source for the sealed cold candidate
+  const candidatePolicy = unselected ? compileCodexConductorLaunch({ cwd: f.place.home, model: frozenModel,
+    toolMode: 'direct', providerOrigins: ['https://fixture.example:443'],
+    featureInventory: ['shell_tool stable true', 'unified_exec stable true', 'view_image stable true', 'default_mode_request_user_input stable false'].join('\n'),
+    policy: compileCodexConductorPolicy({ allowedDomains: [], deniedDomains: [], allowWrite: [], denyWrite: [], denyRead: [], env: [] }, {
+      cwd: f.place.home, operatorHome: f.root, sandboxed: false, roleHome: '/role/home', tempDirectory: '/role/tmp',
+      namespaceStorage: { roleHomeSource: paths.home!.path, tempDirectorySource: paths.temp!.path },
+      privatePaths: [f.privatePool.path], protectedRoots: [], readOnlyPaths: [], commandEnvironment: {},
+    }),
+  }) : undefined;
+  const source = (name: string) => ({ path: join(allocation.directory.path, 'inputs', name), device: '123', inode: '234', sha256: sha });
+  const binding = bindCodexConductorHostBootstrapDescriptor({ schema: 'rac-codex-conductor-host-bootstrap/v1',
+    scope: { instanceId, ownerAgentId: agentId, placeId: f.place.id, projectId: f.place.projectId, holderId, generation: attemptId },
+    holderDirectory: paths.native, permitDirectory: paths.answers, containment: { program: source('program'), helper: source('helper'),
+      config: source('config'), requirements: source('requirements'), egress: source('egress'), cwd: await directory(f.place.home),
+      homeSource: paths.home, tempSource: paths.temp, readOnlyPaths: [], hiddenPaths: [], network: 'host-managed-provider',
+      ...(pristine ? { sandboxTransition: source('sandbox-transition') } : {}) },
+    qualification: { evidenceSha256: sha, policySha256: sha, accountDigest: sha, catalogSha256: codexConductorCatalogFingerprint(approvedCatalog),
+      externalPolicySources: { packagedPolicySha256: sha, cloud: { kind: 'verified-empty', sourceSha256: sha } } },
+    selection: unselected ? { kind: 'resume', threadId, handoff: { schema: 'rac-codex-conductor-cold-handoff/v1',
+      threadId, restoreGeneration, predecessor, rollout: { ...pin, relativePath: 'fixture' }, journal: pin, checkpointSha256: null },
+      ...(pristine ? { sandboxTransition: { previousPolicySha256: '7'.repeat(64), nextPolicySha256: sha, holderId, restoreGeneration } } : {}) }
+      : { kind: 'start', model: 'fixture', modelProvider: 'fixture', developerInstructions: 'fixture only' }, approvedCatalog,
+    ...(candidatePolicy?.source === undefined ? {} : { roleLaunch: { ...candidatePolicy.source, ...frozenModel,
+      expected: { ephemeral: false, environments: [], runtimeWorkspaceRoots: [], instructionSources: [] } } }) });
+  await writeFile(join(paths.owner!.path, 'descriptor.json'), JSON.stringify(binding.descriptor), { mode: 0o600 });
+  const bound = f.pool.bindDescriptor(pending.value.binding, binding.descriptorSha256);
+  if (!bound.ok) throw new Error('fixture bind refused');
+  const key = createHmac('sha256', f.masterKey).update('rac-conductor/provider/controller/v1\0')
+    .update(JSON.stringify([instanceId, agentId, attemptId, allocation.id])).digest();
+  const modulePath = join(f.root, 'host.mjs');
+  await writeFile(modulePath, hostFixture);
+  const previous = outcome === 'prior-console-exited' || pristine ? launchFixture(modulePath, 'rac') : undefined;
+  const caller = previous === undefined ? snapshotCodexConductorHostSelf('/proc')
+    : await message<ReturnType<typeof snapshotCodexConductorHostSelf>>(previous.proc);
+  const { hostPid, startTime, bootId } = caller;
+  const head = { key, hostProc: '/proc', rac: { pid: hostPid, startTime, bootId }, directory: paths.admission!,
+    scope: codexConductorRuntimeScope(binding, instanceId) };
+  const writer = previous === undefined ? openCodexConductorAdmissionRac({ ...head, current: () => true, selection: () => sha, dispatch: () => undefined }) : undefined;
+  // initialize the signed admission head in the actual original console process
+  if (previous !== undefined) {
+    previous.proc.send({ action: 'bind', head, digest: sha });
+    expect(await message(previous.proc)).toEqual({ initialized: true });
+  } else {
+    fixtureCleanup.push(() => writer?.close());
+    expect(writer?.initialize().ok).toBe(true);
+  }
+  const owned = launchFixture(modulePath);
+  const selection = codexConductorRuntimeSelection(binding);
+  const launched = message<{ owner: unknown; native: unknown; endpoint: { dev: string; ino: string } }>(owned.proc);
+  const startupBinding = { holderId, generation: attemptId, allocationId: allocation.id, descriptorSha256: binding.descriptorSha256 };
+  owned.proc.send({ action: 'start', options: { head, selection, bootstrap: paths.bootstrap!.path, owner: paths.owner,
+    native: paths.native, digest: sha, nonce: randomUUID(), caller, pristine, unreleased: outcome === 'unreleased-startup', held: outcome === 'held-listener' || unselected } });
+  const native = await launched;
+  // only compacted and signed terminal evidence can discharge this ownerless bound intent
+  if (outcome === 'unreleased-startup') {
+    expect(await owned.exited).toEqual([1, null]);
+    const scope = { ...f.scope, intent: { ...f.scope.intent, binding: startupBinding } };
+    const record = join(paths.native!.path, 'holder.json');
+    const original = await readFile(record, 'utf8');
+    expect(await f.provider.recover({ ...scope, intent: { ...scope.intent,
+      binding: { ...startupBinding, holderId: 'foreign' } } })).toEqual({ state: 'unknown' });
+    await writeFile(record, JSON.stringify({ ...JSON.parse(original), unreleasedMac: 'f'.repeat(64) }));
+    expect(await f.provider.recover(scope)).toEqual({ state: 'unknown' });
+    expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+    await writeFile(record, original);
+    expect(await f.provider.recover(scope)).toEqual({ state: 'no-effect', attemptId });
+    expect(await f.provider.recover(scope)).toEqual({ state: 'no-effect', attemptId });
+    expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+    return;
+  }
+  const endpoint = { path: join(paths.native!.path, 'controller.sock'), device: native.endpoint.dev, inode: native.endpoint.ino };
+  let client: Awaited<ReturnType<typeof connectCodexConductorChannel>> | undefined;
+  const intents = new CodexConductorIntentIndex({ directory: paths.intents!, freshDirectory: () => true,
+    verifyEpoch: () => true, verifyResolution: () => undefined });
+  const epochBinding = { ownerAgentId: agentId, placeId: f.place.id, projectId: f.place.projectId, holderId,
+    holderGeneration: attemptId, controllerEpoch: 1, threadId: 'exact-thread' };
+  let intentEpoch: Awaited<ReturnType<typeof intents.activate>>;
+  // establish control from the kernel-authenticated original console only
+  if (previous !== undefined && !pristine) {
+    previous.proc.send({ action: 'connect', endpoint: endpoint.path, holderId, generation: attemptId, key });
+    expect(await message(previous.proc)).toEqual({ attached: true });
+  } else if (!pristine) {
+    const attached = client = await connectCodexConductorChannel({ path: endpoint.path, holderId, generation: attemptId, key, after: 0,
+      attestPeer: () => ({ current: () => true }), observe: () => undefined, revoke: () => undefined });
+    fixtureCleanup.push(() => attached.close());
+    expect(await attached.activate(() => true)).toBe(true);
+    // the reconnect gate reads a real host-confirmed native selection and its signed journals
+    if (outcome === 'held-listener') {
+      await attached.request('initialize', { clientInfo: { name: 'fixture', version: '1' }, capabilities: { experimentalApi: true } });
+      attached.initialized();
+      expect(await attached.request('thread/start', selection.params)).toEqual({ thread: { id: 'exact-thread' } });
+    }
+  }
+  // settle selection on the same original control birth before removing it
+  if (previous !== undefined && !pristine) {
+    previous.proc.send({ action: 'select' });
+    expect(await message(previous.proc)).toEqual({ selected: true });
+  } else if (!unselected) {
+    const observed = await vi.waitFor(() => {
+      const result = writer?.inspect();
+      // the native socket acknowledgement may still own the real head lock
+      if (result?.ok !== true) throw new Error('fixture head did not admit actual control peer');
+      return result;
+    });
+    // publish the same provisional activation that the real host consumes
+    if (outcome === 'held-listener') {
+      const proposal = observed.head;
+      if (proposal.holder === null || proposal.lease === null) throw new Error('fixture activation missing holder');
+      expect(await intents.initialize()).toBe(true);
+      intentEpoch = await intents.activate(epochBinding, proposal);
+      expect(intentEpoch).toBeDefined();
+      const compaction = JSON.stringify({ version: 1, revision: 0, scope: { ownerAgentId: agentId, placeId: f.place.id,
+        threadId: 'exact-thread', accountDigest: sha, model: 'fixture', effort: 'high' }, active: null, retained: null, retired: null });
+      await writeFile(join(paths.compaction!.path, 'compaction.json'), compaction, { mode: 0o600 });
+      const nativeSnapshot = { schema: 'rac-codex-conductor-native-continuity/v1' as const, profile: 'rac-conductor' as const,
+        threadId: 'exact-thread', accountDigest: sha, policySha256: sha, catalogSha256: head.scope.catalogSha256,
+        configSha256: sha, requirementsSha256: sha, effectivePolicySha256: sha, packagedPolicySha256: sha, credentialGenerationSha256: sha,
+        cloud: { kind: 'verified-empty' as const, accountDigest: sha, sourceSha256: sha } };
+      const model = { model: 'fixture', effort: 'high' };
+      const replacement = { catalogSha256: head.scope.catalogSha256, effectivePolicySha256: sha,
+        policy: { evidenceSha256: sha, accountDigest: sha, externalPolicySources: { packagedPolicySha256: '7'.repeat(64),
+          cloud: { kind: 'verified-empty' as const, sourceSha256: sha } } },
+        sources: { program: source('program'), helper: source('helper'), credentialDirectory: paths.owner! } };
+      const old = { model, binding, native: nativeSnapshot };
+      // roll forward the independently pinned host package without changing cold authority
+      expect(codexConductorColdContinuity(old, model, replacement)).toBe(true);
+      expect(codexConductorColdContinuity(old, { ...model, effort: 'medium' }, replacement)).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, effectivePolicySha256: '8'.repeat(64) })).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, catalogSha256: '8'.repeat(64) })).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, policy: { ...replacement.policy, accountDigest: '8'.repeat(64) } })).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, policy: { ...replacement.policy, externalPolicySources: {
+        ...replacement.policy.externalPolicySources, cloud: { kind: 'verified-empty', sourceSha256: '8'.repeat(64) },
+      } } })).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, sources: { ...replacement.sources,
+        program: { ...replacement.sources.program, sha256: '8'.repeat(64) } } })).toBe(false);
+      expect(codexConductorColdContinuity(old, model, { ...replacement, sources: { ...replacement.sources,
+        helper: { ...replacement.sources.helper, sha256: '8'.repeat(64) } } })).toBe(false);
+      expect(codexConductorColdContinuity({ ...old, native: { ...nativeSnapshot, packagedPolicySha256: '8'.repeat(64) } }, model, replacement)).toBe(false);
+      // an explicit exact predecessor may move between two independently compiled command modes
+      await mkdir(join(f.root, 'operator'), { mode: 0o700 });
+      const compile = (sandboxed: boolean, provider = 'https://fixture.example:443') => compileCodexConductorLaunch({ cwd: f.place.home,
+        model, providerOrigins: [provider], toolMode: 'direct',
+        featureInventory: ['shell_tool stable true', 'unified_exec stable true', 'view_image stable true', 'default_mode_request_user_input stable false'].join('\n'),
+        policy: compileCodexConductorPolicy({ allowedDomains: [], deniedDomains: [], allowWrite: [], denyWrite: [], denyRead: [], env: [] }, {
+          cwd: f.place.home, operatorHome: join(f.root, 'operator'), sandboxed, roleHome: '/role/home', tempDirectory: '/role/tmp',
+          namespaceStorage: { roleHomeSource: paths.home!.path, tempDirectorySource: paths.temp!.path },
+          privatePaths: [f.privatePool.path], protectedRoots: [], readOnlyPaths: [], commandEnvironment: {},
+        }),
+      });
+      const previousModeLaunch = compile(true);
+      const productionLaunch = compile(false);
+      const previousModeDigest = codexConductorLaunchPolicyDigest(previousModeLaunch);
+      const modeOld = { ...old, native: { ...nativeSnapshot, policySha256: previousModeDigest }, binding: { ...binding,
+        descriptor: { ...binding.descriptor, roleLaunch: { ...previousModeLaunch.source!, model: model.model, effort: model.effort,
+          expected: { ephemeral: false, environments: [], runtimeWorkspaceRoots: [], instructionSources: [] } } } } };
+      const modeTarget = { ...replacement, previousModeLaunch, productionLaunch, sandboxTransition: true as const,
+        effectivePolicySha256: codexConductorLaunchPolicyDigest(productionLaunch) };
+      const transition = { from: true, to: false, conversation: 'exact-thread', source: { holderId, generation: attemptId,
+        allocationId: allocation.id, descriptorSha256: binding.descriptorSha256 } };
+      expect(codexConductorColdContinuity(modeOld, model, modeTarget, transition)).toBe(true);
+      expect(codexConductorColdContinuity(modeOld, model, { ...modeTarget, sandboxTransition: undefined }, transition)).toBe(false);
+      const upgraded = { ...modeTarget, sources: { ...modeTarget.sources,
+        program: { ...modeTarget.sources.program, sha256: '9'.repeat(64) } } };
+      expect(codexConductorColdContinuity(modeOld, model, upgraded, transition)).toBe(true);
+      expect(codexConductorColdContinuity(modeOld, model, upgraded)).toBe(false);
+      expect(codexConductorColdContinuity(modeOld, model, { ...upgraded, sandboxTransition: undefined }, transition)).toBe(false);
+      expect(codexConductorColdContinuity(modeOld, model, modeTarget)).toBe(false);
+      expect(codexConductorColdContinuity(modeOld, model, modeTarget, { ...transition, source: { ...transition.source, generation: 'other' } })).toBe(false);
+      expect(codexConductorColdContinuity(modeOld, model, { ...modeTarget, previousModeLaunch: compile(true, 'https://changed.example:443') }, transition)).toBe(false);
+      expect(publishCodexConductorRuntimeActivation({ directory: paths.owner!, scope: head.scope, key, proposal, row: {
+        rac: proposal.rac, holder: proposal.holder, lease: proposal.lease, headRevision: proposal.revision,
+        nativeSnapshot, nativeSnapshotDigest: codexConductorRuntimeNativeSnapshotDigest(nativeSnapshot), originSelectionReceiptSha256: null,
+        selectionReceiptSha256: sha, intentRevision: 1, intentEpochDigest: createHash('sha256').update(JSON.stringify(epochBinding)).digest('base64url'),
+        answerCutDigest: sha, compactionBaselineDigest: createHash('sha256').update(compaction).digest('hex'), policyExternal: 'verified',
+      } })).toBe(true);
+    }
+    await vi.waitFor(() => expect(writer?.releaseEffects(observed.head.revision, 'exact-thread').ok).toBe(true));
+    // the hold is introduced only after actual host acknowledgement of the journaled selection
+    if (outcome === 'held-listener') expect(await client?.confirmEffects('exact-thread')).toBe(true);
+  }
+  const holder = codexConductorHolderRef({ schema: codexConductorHolderRefSchema, agentId, placeId: f.place.id, attemptId,
+    holderId, generation: attemptId, allocation: { id: allocation.id, ...allocation.directory }, endpoint,
+    host: native.owner, native: native.native, descriptorSha256: binding.descriptorSha256, evidenceSha256: sha,
+    selectionSha256: head.scope.selectionSha256, read: 0 });
+  if (holder === undefined) throw new Error('fixture holder selector refused');
+  // the signed candidate can be commanded to stop without adopting any of its private history
+  if (unselected) {
+    const transition = { from: true, to: false, conversation: threadId, source: { allocationId: predecessor.allocationId,
+      holderId: predecessor.holderId, generation: predecessor.generation, descriptorSha256: predecessor.descriptorSha256 } };
+    const scope = { ...f.scope, holder, sandboxed: false, sandboxTransition: transition, conversation: threadId,
+      intent: { ...f.scope.intent, binding: startupBinding, selection: { kind: 'resume' as const, threadId } } };
+    if (pristine) {
+      // no endpoint is contacted and no lease is granted while the original caller is live
+      expect(await f.provider.prepareRetirement(holder, scope)).toBeUndefined();
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+      previous!.proc.send({ action: 'stop' });
+      expect(await previous!.exited).toEqual([0, null]);
+      expect(await f.provider.prepareRetirement(holder, { ...scope, current: () => false })).toBeUndefined();
+      expect(await f.provider.prepareRetirement(holder, { ...scope, holder: { ...holder, endpoint: { ...endpoint, inode: '999' } } })).toBeUndefined();
+    } else {
+      expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'boot-selection', lease: { epoch: 1, cut: 0 },
+        selected: null, activeAnchor: null, bootProposal: null, grants: [], sidecarGrants: [] } });
+      expect(await f.provider.prepareRetirement(holder, scope)).toBeUndefined();
+      owned.proc.send({ action: 'hold' });
+      expect(await message(owned.proc)).toEqual({ held: true });
+    }
+    expect(await f.provider.recover(scope)).toEqual({ state: 'unknown' });
+    expect(await f.provider.locateConversation(scope, threadId)).toBe(false);
+    expect(await f.provider.prepareRetirement(holder, { ...scope, sandboxTransition: undefined })).toBeUndefined();
+    expect(await f.provider.prepareRetirement(holder, { ...scope, sandboxTransition: { ...transition,
+      source: { ...transition.source, descriptorSha256: 'a'.repeat(64) } } })).toBeUndefined();
+    // without an independently retired predecessor an automatic restart must still refuse
+    expect(await f.provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    const retirement = await f.provider.prepareRetirement(holder, scope);
+    if (retirement === undefined) throw new Error('fixture unselected terminal proof unavailable');
+    expect(await f.provider.retire(holder, { ...retirement, receiptSha256: '8'.repeat(64) }, scope)).toBe(false);
+    const retiring = f.provider.retire(holder, retirement, scope);
+    owned.proc.send({ action: 'watch-retirement' });
+    expect(await retiring).toBe(true);
+    expect(await owned.exited).toEqual([0, null]);
+    expect(await f.provider.recover(scope)).toEqual({ state: 'retired', holder });
+    expect(await f.provider.locateConversation({ ...scope, holder: undefined, intent: undefined }, threadId)).toBe(false);
+    expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+    if (pristine) {
+      // the genuine terminal host signed no productive controller or activation
+      const row = JSON.parse(await readFile(join(paths.admission!.path, 'admission-head.json'), 'utf8')).state;
+      expect(row).toMatchObject({ revision: 2, phase: 'retiring', controller: 'detached', rac: head.rac,
+        holder: { owner: holder.host, native: holder.native }, lease: { epoch: 1, cut: 0 },
+        selected: null, bootProposal: null, activeAnchor: null, grants: [], sidecarGrants: [] });
+    }
+    return;
+  }
+  const scope = { ...f.scope, holder, conversation: 'exact-thread', intent: { ...f.scope.intent,
+    binding: startupBinding } };
+  expect(await f.provider.status(holder, scope)).toBe('active');
+  expect(await f.provider.recover(scope)).toEqual({ state: 'same-live', holder, conversation: 'exact-thread' });
+  expect(await f.provider.locateConversation(scope, 'wrong-thread')).toBe(false);
+  expect(await f.provider.locateConversation(scope, 'exact-thread')).toBe(true);
+  expect(await f.provider.status({ ...holder, endpoint: { ...endpoint, inode: '7' } }, scope)).toBe('unknown');
+  expect(await f.provider.status(holder, { ...scope, agentId: 'foreign-owner' })).toBe('unknown');
+  // even real process death and a supervisor exit aren't an exact retained native terminal receipt
+  if (outcome === 'lost-native-terminal') {
+    owned.proc.send({ action: 'stop' });
+    expect(await owned.exited).toEqual([0, null]);
+    expect(await f.provider.status(holder, scope)).toBe('unknown');
+    expect(await f.provider.recover(scope)).toEqual({ state: 'unknown' });
+    expect(await f.provider.recover({ ...f.scope, intent: { ...f.scope.intent, attemptId: 'different-attempt' } })).toEqual({ state: 'unknown' });
+    expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+    return;
+  }
+  const provider = previous === undefined ? f.provider : buildCodexConductorRetirementRuntime(origin, f.environment, 'qualification');
+  // an absent productive workspace can only obtain the exact retirement capability
+  if (provider === undefined) throw new Error('fixture retirement installation unavailable');
+  // an unavailable listener still owns its exact history and terminal path, not productive control
+  if (outcome === 'held-listener') {
+    expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    owned.proc.send({ action: 'hold' });
+    expect(await message(owned.proc)).toEqual({ held: true });
+    expect(await provider.status(holder, scope)).toBe('unknown');
+    expect(await provider.recover(scope)).toEqual({ state: 'unknown' });
+    expect(await provider.locateConversation(scope, 'exact-thread')).toBe(true);
+    // old custody alone does not qualify a successor when the current foundation is unavailable
+    expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    // incomplete domain work blocks the otherwise safe same-history replacement
+    if (intentEpoch === undefined) throw new Error('fixture intent activation unavailable');
+    const businessHash = createHash('sha256').update('fixture').digest('base64url');
+    const reservation = await intents.reserve(intentEpoch, { binding: { ...epochBinding, turnId: 'fixture-turn', turnSequence: 1,
+      callId: 'fixture-call', tool: 'report', nativeRequestId: 41 }, scopeDigest: businessHash, definitionDigest: businessHash,
+      argumentsDigest: businessHash, correlationId: 'f'.repeat(16) }, () => true);
+    if (reservation.kind !== 'reserved') throw new Error('fixture unresolved work unavailable');
+    expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    expect(await intents.finish(reservation.intent, 'not-dispatched')).toBe(true);
+    expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    expect(await provider.prepareRetirement(holder, { ...scope, conversation: 'different-thread' })).toBeUndefined();
+  }
+  // don't allow competing consoles, misbound records or an ownership change during retirement
+  if (previous !== undefined) {
+    fixtureCleanup.push(() => provider.close());
+    expect(await provider.readyForCutover()).toBe(false);
+    expect(await provider.prepareRetirement(holder, scope)).toBeUndefined();
+    previous.proc.send({ action: 'stop' });
+    expect(await previous.exited).toEqual([0, null]);
+    expect(await provider.attach({ scope, model: { model: 'fixture' }, signal: new AbortController().signal }, vi.fn())).toBeUndefined();
+    expect(await provider.prepareRetirement(holder, { ...scope, cwd: f.root })).toBeUndefined();
+  }
+  const retirement = await provider.prepareRetirement(holder, scope);
+  // persist an exact non-productive marker before asking the original host to retire
+  if (retirement === undefined) throw new Error('fixture physical retirement unavailable');
+  expect(await provider.retire(holder, { ...retirement, receiptSha256: '7'.repeat(64) }, scope)).toBe(false);
+  expect(await f.provider.status(holder, scope)).toBe(outcome === 'held-listener' ? 'unknown' : 'active');
+  const retiring = provider.retire(holder, retirement, scope);
+  // let the owning fixture consume its exact signed request only after the synchronous parent dispatch
+  owned.proc.send({ action: 'watch-retirement' });
+  expect(await retiring).toBe(true);
+  expect(await owned.exited).toEqual([0, null]);
+  // a terminal acknowledgement does not substitute for missing current metadata qualification
+  if (outcome === 'held-listener') expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+  const retained = await lstat(endpoint.path, { bigint: true });
+  expect(retained.isSocket()).toBe(true);
+  expect(String(retained.ino)).toBe(endpoint.inode);
+  expect(await provider.recover(scope)).toEqual({ state: 'retired', holder, conversation: 'exact-thread' });
+  expect(await f.provider.status(holder, scope)).toBe('retired');
+  expect(await f.provider.recover(scope)).toEqual({ state: 'retired', holder, conversation: 'exact-thread' });
+  expect(await f.provider.locateConversation({ ...scope, holder: undefined, intent: undefined }, 'exact-thread')).toBe(true);
+  // only the journaled terminal fixture grants an unbound resume's cold custody
+  expect(await f.provider.locateConversation({ ...scope, holder: undefined, intent: { schema: codexConductorStartupSchema,
+    attemptId: 'fresh-resume', selection: { kind: 'resume', threadId: 'exact-thread' } } }, 'exact-thread')).toBe(outcome === 'held-listener');
+  expect(await f.provider.locateConversation({ ...scope, holder: undefined, intent: undefined, agentId: 'foreign-owner' }, 'exact-thread')).toBe(false);
+  expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+  expect(await readFile(join(paths.owner!.path, 'descriptor.json'), 'utf8')).toBe(JSON.stringify(binding.descriptor));
+}, 20_000);

@@ -102,8 +102,8 @@ function conductorConfig({ project, enabled: _enabled, ...conductor }: z.output<
   // a Project whose folder is missing leaves the Conductor off, with a notice, rather than stopping the console
   const unavailable = named?.available === false ? { unavailable: named.unavailableReason ?? `${project} is unavailable` } : {};
   if (named === undefined || named.available && named.mode !== 'directory') throw new Error(`conductor: ${project} must name a directory Project`);
-  // Pi's host cwd and conversation store must use the same path as the console
-  if (process.env.RAC_HOST_TMUX_DIR !== undefined && named.available && named.hostPath !== undefined && named.hostPath !== named.identity) throw new Error('conductor: Pi host bridge requires a same-path directory Project mount');
+  // bridged conductors keep their workspace and conversation paths identical on both sides
+  if (process.env.RAC_HOST_TMUX_DIR !== undefined && named.available && named.hostPath !== undefined && named.hostPath !== named.identity) throw new Error('conductor: host bridge requires a same-path directory Project mount');
   return { ...conductor, projectId: project, ...unavailable };
 }
 const adapterEnvName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u, 'invalid environment variable name');
@@ -159,10 +159,12 @@ const integrationFeatures = z.object({
   // accept legacy input while runtime derives federation from configured remotes
   multiInstance: z.object({ enabled: z.boolean().default(false) }).strict().default({})
 }).strict().default({});
-// The Conductor (ADR 0018): one always-running Sandboxed Agent in a directory Project, with the
+// the conductor is sandboxed by default in a directory project, with the
 // console's MCP tools its column of the caller matrix allows, run by any kind that can host it (`conductorKinds`).
 const conductorSchema = z.object({
   enabled: z.boolean().default(true),
+  // command confinement stays enabled unless the operator explicitly opts out
+  sandbox: z.boolean().default(true),
   kind: z.enum(conductorKinds),
   project: z.string().min(1).max(80),
   model: agentModel,
@@ -245,7 +247,7 @@ export type ScreensaverConfig = z.output<typeof screensaverSchema>;
  * the kinds its workers may be, and limits; `unavailable` says why its Project cannot be used now,
  * which leaves it off.
  */
-export type ConductorConfig = { kind: ConductorKind; projectId: string; unavailable?: string; model: string; effort?: string; spawnKinds: ConductorSpawnKind[]; maxWorkers: number; maxSelfStartedTurnsPerHour: number; scriptDeadlineMinutes: number };
+export type ConductorConfig = { sandbox?: boolean; kind: ConductorKind; projectId: string; unavailable?: string; model: string; effort?: string; spawnKinds: ConductorSpawnKind[]; maxWorkers: number; maxSelfStartedTurnsPerHour: number; scriptDeadlineMinutes: number };
 // launchHome is runtime-only; null means account lookup failed, omission supports legacy callers
 export type ValidatedConfig = { listen: { host: string; port: number }; name: string; icon?: string; publicOrigin: URL; remoteServers: RemoteServer[]; trustedProxyIps: Set<string>; pollIntervalMs: number; defaultAgent?: AgentKind; launchHome?: string | null; scratchDirectory?: string; editor?: string; keys?: KeysConfig; adapters: AdapterConfigs; integrations?: IntegrationConfig; mcpTools: McpToolCells; agentsEnabled: boolean; conductor?: ConductorConfig; googleCalendar?: GoogleCalendarConfig; review: ResolvedReviewConfig; replySuggestions: boolean; fileOpenAction: 'preview' | 'edit'; flyoutMarkers: boolean; dynamicWorktrees: boolean; usagePace: boolean; autoDeleteSentNotes: boolean; resourceMonitoring: boolean; screensaver?: ScreensaverConfig; buttons?: ButtonSlots; projects: Project[] };
 // how validation surfaces non-fatal facts: `warn` collects boot warnings (non-executable

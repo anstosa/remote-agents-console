@@ -62,16 +62,25 @@ const unknown = (kind: string): void => {
   console.warn(`[claude] ignoring ${kind} lines`);
 };
 
-// Why the settings a Conductor's CLI says it runs under (`get_settings`) do not confine it as its
-// launch asked (ADR 0022), or undefined when they do: the console's inline settings alone, a
-// sandbox that fails closed with no unsandboxed command, and file tools kept to its folders.
-const whyUnconfined = (settings: Json | undefined): string | undefined => {
+// verify the requested mode under the console's inline settings alone
+const whyWrongConductorSettings = (settings: Json | undefined, sandboxed: boolean): string | undefined => {
   if (settings === undefined) return 'Claude did not say which settings it runs under';
   const sources = Array.isArray(settings.sources) ? settings.sources.map(source => isObject(source) ? String(source.source) : '?') : [];
   if (sources.length !== 1 || sources[0] !== 'flagSettings') return `it loaded settings other than the console's (${sources.join(', ') || 'none'})`;
   const sandbox = isObject(settings.effective) && isObject(settings.effective.sandbox) ? settings.effective.sandbox : {};
-  if (sandbox.enabled !== true || sandbox.failIfUnavailable !== true || sandbox.allowUnsandboxedCommands !== false) return 'Claude\'s sandbox is not enabled to fail closed with no unsandboxed commands';
   const applied = isObject(settings.applied) ? settings.applied : {};
+  // off requires explicit disabled readback, never a missing or unrecognized sandbox
+  if (!sandboxed) {
+    const source = Array.isArray(settings.sources) && isObject(settings.sources[0]) ? settings.sources[0].settings : undefined;
+    const selected = isObject(source) && isObject(source.sandbox) ? source.sandbox : {};
+    // confirm the sealed source and effective settings independently
+    if (selected.enabled !== false || sandbox.enabled !== false) return 'Claude did not confirm that the selected sandbox mode is off';
+    // do not report an unrestricted file-tool mode when its applied state is unknown
+    if (applied.outsideFileToolReadsBlocked !== false || applied.outsideFileToolWritesBlocked !== false) return 'Claude did not confirm that the selected folder restrictions are off';
+    return undefined;
+  }
+  // the default mode keeps the same fail-closed checks
+  if (sandbox.enabled !== true || sandbox.failIfUnavailable !== true || sandbox.allowUnsandboxedCommands !== false) return 'Claude\'s sandbox is not enabled to fail closed with no unsandboxed commands';
   if (applied.outsideFileToolReadsBlocked !== true || applied.outsideFileToolWritesBlocked !== true) return 'Claude\'s file tools are not kept to its folders';
   return undefined;
 };
@@ -343,17 +352,19 @@ type Question = ({ kind: 'permission'; input: unknown; deniable?: true } | { kin
 // a slash command the console sent as a prompt (under `id`), or a model switch, which ends no Turn; `seen` once it did what it was for
 type Operation = { kind: 'rename' | 'compact' | 'clear' | 'model'; id?: string; seen: boolean; finish: (result?: Json) => void };
 
-// bind protocol history reads to the current profile
-export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, attached, tools }) => {
+// bind protocol history and sandbox confirmation to the current profile
+export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: launched, role, sandboxed = true, attached, tools }) => {
   const conductor = role === 'conductor';
   const askServer = claudeAskUserServer(role);
   const servers = claudeMcpServers(role);
   // the console's state for the compaction under way, given once to its SessionStart callback
   let handoff: string | undefined;
-  // A Conductor's `rac` offers nothing until its CLI confirms, asked once, that it runs confined.
-  // One reattached to was live under an earlier console, so it was confirmed then.
+  // new conductors and reattached opt-outs need a verified settings readback
   let accessAsked = false;
-  let confirmed = !conductor || attached !== undefined;
+  let confirmed = !conductor || attached !== undefined && sandboxed;
+  let offModeVerified = false;
+  // an opted-out conductor cannot start work until its settings are proved
+  const canAct = () => !conductor || sandboxed || confirmed;
   // resolved when the CLI next lists `rac` with the console's tools in it
   let relisted: (() => void) | undefined;
   // request ids no earlier client used, so a response replayed from before a reattach answers nothing
@@ -458,20 +469,24 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     sessionId = id;
     if (reported) void resync();
   };
-  // why the CLI does not run confined as a Conductor, or undefined once it says it does
-  const readConfinement = async () => whyUnconfined(await control({ subtype: 'get_settings' }));
+  // why the cli is not running the selected conductor settings
+  const readConfinement = async () => whyWrongConductorSettings(await control({ subtype: 'get_settings' }), sandboxed);
   // the launch report, once the CLI has said its version: one for each nonce a SessionStart hook
-  // printed, of which the console keeps the one its launch minted. A Conductor's says its sandbox
-  // is engaged only once the CLI confirms the settings it runs under.
+  // printed, of which the console keeps the one its launch minted
   const reportIn = () => {
     const known = version;
     if (known === undefined) return;
     const report = (nonce: string, sandbox: LaunchReport['sandbox']) => emit({ type: 'report', report: { loaded: true, sandbox, version: known, nonce } });
+    // confirm exact settings before reporting each real conductor nonce
     for (const nonce of nonces) {
       if (told.has(nonce)) continue;
       told.add(nonce);
       if (!conductor) report(nonce, { engaged: false, reason: 'the console does not sandbox Claude; its own sandbox follows the operator\'s settings' });
-      else void readConfinement().then(reason => report(nonce, reason === undefined ? { engaged: true } : { engaged: false, reason }));
+      else void readConfinement().then(reason => {
+        // an off-mode report is not itself evidence of a validated opt-out
+        if (!sandboxed) offModeVerified = reason === undefined;
+        report(nonce, sandboxed && reason === undefined ? { engaged: true } : { engaged: false, reason: reason ?? 'Sandbox Conductor is off' });
+      });
     }
     if (reported || told.size === 0) return;
     reported = true;
@@ -798,9 +813,10 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     emit({ type: 'exited' });
   });
 
-  // a slash command sent as a prompt between Turns; resolves once its `result` ends it
+  // a slash command sent as a prompt between verified idle turns
   const command = (kind: Operation['kind'], line: string, timeoutMs = controlTimeoutMs): Promise<{ result?: Json; seen: boolean }> => new Promise(resolve => {
-    if (!idle()) { resolve({ seen: false }); return; }
+    // keep compacting and other commands behind the same mode check as delivery
+    if (!canAct() || !idle()) { resolve({ seen: false }); return; }
     const timer = setTimeout(() => op.finish(), timeoutMs);
     const op: Operation = {
       kind, id: randomUUID(), seen: false,
@@ -823,14 +839,24 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     if (working === undefined) {
       if (response === undefined || response.session_state === 'idle') { working = false; wake(); } else turnStarted();
     }
+    // reattach an opt-out without trusting a persisted setting as evidence of effective mode
+    if (attached !== undefined && conductor && !sandboxed) {
+      const reason = response === undefined ? 'Claude did not confirm its settings after reconnecting' : await readConfinement();
+      // keep the role's effects withheld when the current settings cannot be proved
+      if (reason !== undefined) transcript({ id: 'claude-conductor-settings', kind: 'notice', text: reason, tone: 'error' });
+      else confirmed = true;
+    }
+    // recover history without exposing capability when readback was refused
     if (attached !== undefined) void resync();
     // the CLI keeps the list it took from an earlier console, made under the matrix of that day
-    if (attached !== undefined && tools !== undefined) void control(toolsChanged);
+    if (attached !== undefined && tools !== undefined && confirmed) void control(toolsChanged);
   };
   void initialize();
 
+  // queue a new turn only after the selected off mode is proved
   const deliver = async (prompt: string) => {
-    if (!idle()) return 'busy' as const;
+    // a reconnect can be physically attached but not ready to deliver
+    if (!canAct() || !idle()) return 'busy' as const;
     retireEffortForSelection(prompt);
     turnStarted();
     const id = randomUUID();
@@ -879,7 +905,10 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
       emit({ type: 'model', current, ...(native === undefined ? {} : { native }) });
       return true;
     },
+    // a steer may reach a running tool turn, so apply the same mode fence
     async steer(prompt) {
+      // unverified mode cannot accept work even when the old turn is still active
+      if (!canAct()) return false;
       if (working !== true) return await deliver(prompt) === 'started';
       retireEffortForSelection(prompt);
       const id = randomUUID();
@@ -915,11 +944,10 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
       closeQuestion(questionId);
       return true;
     },
-    // Only a Conductor whose CLI says, asked again now, that it runs confined is served the
-    // console's tools, and only once, whoever asks. Its CLI listed `rac` empty at its start, so it
-    // is told the list changed, and it has them once it lists them again.
+    // only serve a conductor's tools after rechecking its exact selected settings
     async consoleAccess(access) {
-      if (!conductor || accessAsked || tools === undefined || access !== undefined) return false;
+      // an unproved startup opt-out cannot gain authority from a later request
+      if (!conductor || accessAsked || tools === undefined || access !== undefined || !sandboxed && !offModeVerified) return false;
       accessAsked = true;
       if (await readConfinement() !== undefined) return false;
       confirmed = true;

@@ -9,6 +9,7 @@ import { NativeWorkerProcessRunner } from '../src/reply-suggestions/native-proce
 
 const workerFiles = [
   'reply-suggestions/native-worker.js', 'reply-suggestions/native-policy.js', 'reply-suggestions/native-scope.js',
+  'transports/codex-audit.js', 'transports/codex-capability-neutral.js',
   'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
   'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js', 'adapters/stock-omx-bootstrap-hook.js'
 ];
@@ -80,6 +81,15 @@ describe('candidate host runtime preflight', () => {
     expect(() => verifyHostRuntime(current.environment)).not.toThrow();
     expect(worker.routeGeneration()).toBe(generation);
     await writeFile(join(current.host, 'adapters/response-urls.js'), '// changed runtime dependency\n');
+    expect(worker.routeGeneration()).toBeUndefined();
+  });
+
+  // an extracted worker dependency must remain part of the runtime fingerprint
+  it('withholds the Reply route when its host Codex audit drifts', async () => {
+    const current = await fixture();
+    const worker = new NativeWorkerProcessRunner({ environment: current.environment });
+    expect(worker.routeGeneration()).toMatch(/^[a-f0-9]{64}$/u);
+    await writeFile(join(current.host, 'transports/codex-audit.js'), '// changed audit dependency\n');
     expect(worker.routeGeneration()).toBeUndefined();
   });
 

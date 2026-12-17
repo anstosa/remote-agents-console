@@ -18,5 +18,6 @@ const structured = (kind: 'codex' | 'omx'): StructuredAdapter => ({
   launchSetsModel: true
 });
 
-export const codexStructuredAdapter = structured('codex');
+// protected Conductor launches use the dedicated verified host runtime, never the ordinary client
+export const codexStructuredAdapter = { ...structured('codex'), kind: 'codex', hostsConductor: true, conductsUnderBridge: true } satisfies StructuredAdapter;
 export const omxStructuredAdapter = structured('omx');
