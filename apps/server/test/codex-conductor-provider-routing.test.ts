@@ -44,7 +44,14 @@ function connection(access = true): StructuredConnection {
 // model one trusted-provider interface, with all authority paths artifact-free and local
 async function fixture() {
   const root = await mkdtemp('/tmp/rac-protected-provider-test-');
-  cleanup.push(async () => { await rm(root, { recursive: true, force: true }); });
+  const controllers: StructuredAgents[] = [];
+  // drain deferred cursor checkpoints and record writes before removing their directory
+  cleanup.push(async () => {
+    await new Promise<void>(resolve => setImmediate(resolve));
+    // each simulated console owns its own pending persistence queue
+    for (const agents of controllers) await agents.saved();
+    await rm(root, { recursive: true, force: true });
+  });
   const place = adhocScratchPlace(root);
   const file = join(root, 'owners.json');
   const thread = new Map<string, string>();
@@ -159,6 +166,7 @@ async function fixture() {
     const reportTimeoutMs = startMode === 'wrong-report' ? 30 : 1000;
     const agents = new StructuredAgents({ ...processes, ...(withProvider ? {} : { codexConductor: undefined }) },
       { file, reportTimeoutMs, allowedModels: () => [model] });
+    controllers.push(agents);
     agents.usePlaces(async id => id === place.id ? place : undefined);
     agents.useConductor({ endpoint: 'http://invalid-fixture/mcp', model, scriptDeadlineMs: 60_000 });
     return agents;
