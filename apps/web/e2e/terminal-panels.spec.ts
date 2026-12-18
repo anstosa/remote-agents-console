@@ -474,8 +474,8 @@ test('a Terminal selection freezes only its pane and keeps keyboard ownership lo
   await expect.poll(() => paneInputText(page, '%5')).toContain(String.fromCharCode(3));
 });
 
-// cover long-press selection persistence on a phone
-test('a native Terminal selection freezes output through copied feedback', async ({ browser, baseURL }) => {
+// cover adjusted long-press copying and selection persistence on a phone
+test('a native Terminal selection copies adjusted ranges and freezes output through feedback', async ({ browser, baseURL }) => {
   const context = await browser.newContext({
     baseURL,
     hasTouch: true,
@@ -510,8 +510,16 @@ test('a native Terminal selection freezes output through copied feedback', async
   expect(await paneAckTotal(page, '%5')).toBe(acknowledged);
   await expect(row).toHaveText('Freeze native terminal output');
 
-  await toolbar.getByRole('button', { name: 'Copy', exact: true }).click();
-  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe('Freeze');
+  // adjust the handle and activate Copy before selectionchange updates the toolbar
+  const adjusted = await toolbar.getByRole('button', { name: 'Copy', exact: true }).evaluate((button, end) => {
+    const selection = window.getSelection()!;
+    selection.extend(selection.focusNode!, end);
+    const text = selection.toString();
+    button.click();
+    return text;
+  }, 'Freeze native'.length);
+  expect(adjusted).toBe('Freeze native');
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe(adjusted);
   await expect(terminal).toHaveClass(/\bselection-copied\b/u);
   await page.waitForTimeout(350);
   await expect(terminal).toHaveClass(/\bselection-copied\b/u);
