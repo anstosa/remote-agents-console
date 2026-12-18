@@ -32,7 +32,7 @@ const fileEntry = (name: string, kind: 'file' | 'directory', token = objectToken
 });
 
 // install a complete authenticated files fixture
-export async function installFilesFixture(page: Page, options: { entryCount?: number; fileOpenAction?: 'preview' | 'edit' } = {}): Promise<FilesFixture> {
+export async function installFilesFixture(page: Page, options: { entryCount?: number; fileOpenAction?: 'preview' | 'edit'; alphaSymlink?: boolean } = {}): Promise<FilesFixture> {
   const records: FilesRequestRecord[] = [];
   let currentPath = '/home/ubuntu/project';
   let favorites: unknown[] = [];
@@ -65,7 +65,7 @@ export async function installFilesFixture(page: Page, options: { entryCount?: nu
     : [
         fileEntry('sub', 'directory', objectToken('sub'), path),
         { ...fileEntry('.hidden', 'file', objectToken('.hidden'), path), owner: { uid: 1001, label: 'alex' }, modifiedAt: '2026-10-06T09:00:00.000Z', size: 64 },
-        { ...fileEntry('alpha.txt', 'file', objectToken('alpha.txt'), path), modifiedAt: '2026-10-06T12:34:00.000Z', size: 1536 },
+        { ...fileEntry('alpha.txt', 'file', objectToken('alpha.txt'), path), ...(options.alphaSymlink ? { kind: 'symlink' as const, symlinkTargetKind: 'file' as const } : {}), modifiedAt: '2026-10-06T12:34:00.000Z', size: 1536 },
         { ...fileEntry('zeta.bin', 'file', objectToken('zeta.bin'), path), owner: { uid: 1002, label: 'zoe' }, permissions: '-rwx------', mode: 0o100700, modifiedAt: '2026-10-07T12:00:00.000Z', size: 8192 }
       ];
   await page.route('**/api/**', async (route: Route) => {

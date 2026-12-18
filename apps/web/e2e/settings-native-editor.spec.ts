@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { mockAccountSocket } from './account-fixture.js';
 import { installPaneMock, seedPaneSize } from './pane-stream-mock.js';
@@ -255,6 +256,15 @@ test('previews base Compose in the active workspace Preview split and returns to
   await expect(preview.getByText(/RAC_TOKEN:\s+"\*{8}"/u)).toBeVisible();
   await expect(preview.getByRole('button', { name: /Open .* in the editor/u })).toHaveCount(0);
   await expect(page.locator('body')).not.toContainText(protectedMarker);
+
+  const downloaded = page.waitForEvent('download');
+  await preview.getByRole('button', { name: 'Download file', exact: true }).click();
+  const attachment = await downloaded;
+  expect(attachment.suggestedFilename()).toBe('compose.yaml');
+  const snapshot = await readFile((await attachment.path())!, 'utf8');
+  expect(snapshot).toContain('ghcr.io/example/rac:base');
+  expect(snapshot).toMatch(/RAC_TOKEN:\s+"\*{8}"/u);
+  expect(snapshot).not.toContain(protectedMarker);
 
   await preview.getByRole('button', { name: '‹ Settings', exact: true }).click();
   await expect(preview).toHaveCount(0);

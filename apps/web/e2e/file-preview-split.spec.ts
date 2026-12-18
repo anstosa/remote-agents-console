@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
 import { installFilesFixture } from './files-panel-fixture.js';
 import { installPaneMock, pushBytes, seedPaneSize } from './pane-stream-mock.js';
@@ -6,10 +7,38 @@ type PreviewRoute = (route: Route) => void | Promise<void>;
 
 const previewPng = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
 
+// download full capability bytes rather than the displayed truncated prefix
+test('downloads the original file from a truncated preview', async ({ page }) => {
+  const files = await openFiles(page, route => route.fulfill({ json: { path: '/outside/alpha.txt', size: 400000, truncated: true, binary: false, content: 'partial preview' } }));
+  await previewFile(page, files, 'alpha.txt');
+  const preview = page.getByRole('region', { name: 'File preview' });
+  await expect(preview.getByText('partial preview')).toBeVisible();
+  const prepared = page.waitForRequest(request => request.url().endsWith('/files/downloads') && request.method() === 'POST');
+  const downloaded = page.waitForEvent('download');
+  await preview.getByRole('button', { name: 'Download file', exact: true }).click();
+  expect((await prepared).postDataJSON()).toEqual({ objectTokens: ['object-token:alpha.txt:00000000'] });
+  const attachment = await downloaded;
+  expect(attachment.suggestedFilename()).toBe('alpha.txt');
+  expect(attachment.url()).toBe('http://127.0.0.1:4173/api/files/downloads/download-record-0001?ticket=one-use');
+  await expect(preview.getByRole('button', { name: 'Download file', exact: true })).toBeEnabled();
+});
+
+// preparation failures remain actionable without exporting partial content
+test('reports preview download failures and allows retry', async ({ page }) => {
+  const files = await openFiles(page);
+  await page.route('**/api/worktrees/cora/files/downloads', route => route.fulfill({ status: 409, json: { error: { code: 'stale_object', message: 'File changed; refresh and try again.' } } }));
+  await previewFile(page, files, 'alpha.txt');
+  const preview = page.getByRole('region', { name: 'File preview' });
+  await expect(preview.getByText('outside root preview')).toBeVisible();
+  await preview.getByRole('button', { name: 'Download file', exact: true }).click();
+  await expect(preview.getByRole('alert')).toContainText('File changed');
+  await expect(preview.getByRole('button', { name: 'Download file', exact: true })).toBeEnabled();
+});
+
 // open one authenticated Files split with an optional preview override
-async function openFiles(page: Page, previewRoute?: PreviewRoute, withMobileBrowser = false): Promise<Locator> {
+async function openFiles(page: Page, previewRoute?: PreviewRoute, withMobileBrowser = false, alphaSymlink = false): Promise<Locator> {
   await installPaneMock(page);
-  await installFilesFixture(page);
+  await installFilesFixture(page, { alphaSymlink });
   // restore the browser's fixed phone-width viewport beside desktop splits
   if (withMobileBrowser) {
     await page.addInitScript(() => {
@@ -203,3 +232,31 @@ test.describe('phone Preview carousel', () => {
     await expect(preview).toHaveCount(0);
   });
 });
+
+
+// symlink previews must save target snapshots rather than a ZIP of the link
+for (const truncated of [false, true]) {
+  // exercise complete and incomplete symlink targets independently
+  test(`downloads a symlink target only when its preview is complete: ${!truncated}`, async ({ page }) => {
+    const content = 'linked café\n';
+    const files = await openFiles(page, route => route.fulfill({ json: { path: '/home/ubuntu/project/alpha.txt', size: truncated ? 400000 : Buffer.byteLength(content), truncated, binary: false, content } }), false, true);
+    let preparations = 0;
+    // reject any attempt to use the ZIP-oriented symlink download contract
+    await page.route('**/api/worktrees/cora/files/downloads', route => { preparations += 1; return route.abort(); });
+    await previewFile(page, files, 'alpha.txt');
+    const preview = page.getByRole('region', { name: 'File preview' });
+    await expect(preview.getByText('linked café')).toBeVisible();
+    const button = preview.getByRole('button', { name: 'Download file', exact: true });
+    // incomplete targets cannot be reconstructed from their preview prefix
+    if (truncated) {
+      await expect(button).toBeDisabled();
+    } else {
+      const downloaded = page.waitForEvent('download');
+      await button.click();
+      const attachment = await downloaded;
+      expect(attachment.suggestedFilename()).toBe('alpha.txt');
+      expect(await readFile((await attachment.path())!, 'utf8')).toBe(content);
+    }
+    expect(preparations).toBe(0);
+  });
+}

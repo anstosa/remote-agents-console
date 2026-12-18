@@ -1048,6 +1048,40 @@ function FileView({ filePreview, options, style, expanded, onBack, onClose, onOp
   const selectionActions = useSelectionActions();
   const { path, state, preview } = filePreview;
   const [copied, setCopied] = useState(false);
+  const [downloading, setDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState<string>();
+  // fallback snapshots must prove complete encoded bytes without limiting full-file tickets
+  const downloadable = state === 'ready' && preview !== undefined && (filePreview.onDownload !== undefined || (!preview.truncated && (preview.binary ? preview.image !== undefined : new TextEncoder().encode(preview.content).byteLength === preview.size)));
+  // export original file capabilities or complete already-authorized preview bytes
+  const download = async () => {
+    // never label an incomplete preview as the original file
+    if (!downloadable || preview === undefined || downloading) return;
+    setDownloading(true);
+    setDownloadError(undefined);
+    try {
+      // file capabilities preserve full binary and over-limit contents
+      if (filePreview.onDownload !== undefined) {
+        await filePreview.onDownload();
+      } else {
+        const blob = preview.binary
+          ? new Blob([Uint8Array.from(atob(preview.image!.base64), character => character.charCodeAt(0))], { type: preview.image!.mediaType })
+          : new Blob([preview.content], { type: 'text/plain;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = basename(path);
+        document.body.append(anchor);
+        anchor.click();
+        anchor.remove();
+        // let the browser consume the attachment before releasing its bytes
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (error) {
+      setDownloadError(error instanceof Error ? error.message : 'Download unavailable.');
+    } finally {
+      setDownloading(false);
+    }
+  };
   // reset path feedback when navigating between files
   useEffect(() => setCopied(false), [path]);
   // copy the canonical preview path without changing focus
@@ -1072,11 +1106,15 @@ function FileView({ filePreview, options, style, expanded, onBack, onClose, onOp
           <span className="code-pane-crumb-sep" aria-hidden="true">/</span>
           <span className="code-pane-crumb-current" title={path}>{basename(path)}</span>
         </nav>}
-        actions={onEdit === undefined ? undefined : <button type="button" className="panel-header-action" aria-label="Edit" title="Open in configured editor" onClick={onEdit}><PanelIcon path={panelIcons.editor} /></button>}
+        actions={<>
+          <button type="button" className="panel-header-action" aria-label="Download file" title={downloadable ? 'Download file' : 'Complete file contents unavailable'} disabled={!downloadable || downloading} onClick={() => { /* keep failures inside the preview */ void download(); }}><PanelIcon path={panelIcons.moveDown} /></button>
+          {onEdit !== undefined && <button type="button" className="panel-header-action" aria-label="Edit" title="Open in configured editor" onClick={onEdit}><PanelIcon path={panelIcons.editor} /></button>}
+        </>}
         secondary={[{ key: 'copy-path', label: copied ? 'Path copied' : 'Copy path', className: copied ? 'copied' : undefined, icon: <PanelIcon path={copied ? panelIcons.check : panelIcons.copy} />, onSelect: () => void copyPath() }]}
         close={{ key: 'close', label: 'Close file', title: 'Close', icon: <PanelIcon path={panelIcons.close} />, onSelect: onClose }} />
       <div className="code-pane-main">
         <div className="code-pane-body">
+          {downloadError !== undefined && <p className="code-pane-status" role="alert">{downloadError}</p>}
           {state === 'loading' && <CodeLoading kind="file" path={path} />}
           {state === 'error' && <p className="code-pane-status" role="alert">Preview unavailable. {onRetry !== undefined && <button type="button" className="code-pane-retry" onClick={onRetry}>Retry</button>}</p>}
           {state === 'ready' && preview !== undefined && <>
