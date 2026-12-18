@@ -1555,13 +1555,17 @@ const reconcileUpdateNotification = async (owners: Map<string, UpdateNotificatio
   else releaseUpdateFingerprint(reservation);
 };
 
-// announce each newly discovered agent version once
-const announceAgentUpdates = (statuses: AgentUpdateStatus[], scope: string, owners: Map<string, UpdateNotificationOwner>, isActive: () => boolean) => {
-  // inspect every configured updater
-  for (const status of statuses) {
-    const { kind, currentVersion: current, latestVersion: latest } = status;
-    // resolve unavailable comparisons without leaving a pending display
-    const target = status.updateAvailable && current !== undefined && latest !== undefined
+// announce manual updates and retire alerts covered by automation
+const announceAgentUpdates = (statuses: AgentUpdateStatus[], autoUpdate: boolean, scope: string, owners: Map<string, UpdateNotificationOwner>, isActive: () => boolean) => {
+  // retire every agent alert when automation owns updates
+  for (const kind of agentKinds) {
+    const status = statuses.find(candidate => candidate.kind === kind);
+    // absent manual comparisons retain their previous evidence
+    if (status === undefined && !autoUpdate) continue;
+    const current = status?.currentVersion;
+    const latest = status?.latestVersion;
+    // retire suppressed comparisons without leaving a pending display
+    const target = !autoUpdate && status?.updateAvailable && current !== undefined && latest !== undefined
       ? { target: `${current}->${latest}`, title: `${agentKindLabel[kind]} update available`, body: status.pinned === true ? `${current} -> ${latest}: Pi is bundled in RAC; submit a local pin-update prompt from the launcher` : `${current} -> ${latest}` }
       : undefined;
     void reconcileUpdateNotification(owners, `agent-update-${kind}`, '/#launch', scope, {
@@ -14125,6 +14129,10 @@ function App() {
   const [serverUpdateOpen, setServerUpdateOpen] = useState(false);
   const [piUpdateTarget, setPiUpdateTarget] = useState<PiUpdateTarget>();
   const [serverUpdateMinimized, setServerUpdateMinimized] = useState(false);
+  // share the effective policy with notifications and launcher attention
+  const [agentAutoUpdate, setAgentAutoUpdate] = useState(false);
+  // installer completions use the latest confirmed policy across awaits
+  const agentAutoUpdatePolicy = useRef(false);
   const [agentUpdateStatuses, setAgentUpdateStatuses] = useState<AgentUpdateStatus[]>([]);
   // version absence is distinct from an in-flight provider read
   const [agentVersionsLoading, setAgentVersionsLoading] = useState(false);
@@ -14217,14 +14225,14 @@ function App() {
   // release only the matching connector recovery cover
   const onTunnelReconnectSettled = useCallback(() => finishFullscreenAction('tunnel-reconnect'), [finishFullscreenAction]);
   // load configured agent version comparisons
-  const agentUpdates = useCallback(async (force: boolean): Promise<{ agents?: AgentUpdateStatus[]; error?: string }> => {
+  const agentUpdates = useCallback(async (force: boolean): Promise<{ agents?: AgentUpdateStatus[]; autoUpdate?: boolean; error?: string }> => {
     const response = await request(force ? '/api/agents/updates?refresh=true' : '/api/agents/updates', { cache: 'no-store' });
-    const payload = await response.json().catch(() => undefined) as { agents?: unknown; error?: unknown } | undefined;
+    const payload = await response.json().catch(() => undefined) as { agents?: unknown; autoUpdate?: unknown; error?: unknown } | undefined;
     // surface request failures without discarding prior UI state
     if (!response.ok) return { error: typeof payload?.error === 'string' ? payload.error : `Unable to check agent versions (HTTP ${response.status}).` };
     // require a complete typed status list
     if (!Array.isArray(payload?.agents) || !payload.agents.every(isAgentUpdateStatus)) return { error: 'Unable to check agent versions: invalid server response.' };
-    return { agents: payload.agents };
+    return { agents: payload.agents, autoUpdate: payload.autoUpdate === true };
   }, []);
   // start once and poll without holding a tunnel request open during installation
   const updateAgent = useCallback(async (kind: AgentKind): Promise<{ agent?: AgentUpdateStatus; error?: string }> => {
@@ -14286,7 +14294,7 @@ function App() {
         queued = false;
         const force = forceRefresh;
         forceRefresh = false;
-        const result: { agents?: AgentUpdateStatus[]; error?: string } = await agentUpdates(force).catch(() => ({ error: 'Unable to check agent versions.' }));
+        const result: { agents?: AgentUpdateStatus[]; autoUpdate?: boolean; error?: string } = await agentUpdates(force).catch(() => ({ error: 'Unable to check agent versions.' }));
         // never publish after authentication changes or unmount
         if (!active) return;
         // older results cannot publish or clear newer intent state
@@ -14294,9 +14302,11 @@ function App() {
           // failed reads retain the last confirmed versions
           if (result.agents === undefined) setVersionCheckError(result.error ?? 'Unable to check agent versions.');
           else {
+            agentAutoUpdatePolicy.current = result.autoUpdate === true;
+            setAgentAutoUpdate(agentAutoUpdatePolicy.current);
             setAgentUpdateStatuses(result.agents);
             setVersionCheckError('');
-            announceAgentUpdates(result.agents, notificationFingerprintScope, updateNotificationOwners.current, () => active);
+            announceAgentUpdates(result.agents, result.autoUpdate === true, notificationFingerprintScope, updateNotificationOwners.current, () => active);
           }
         }
         // no queued intent remains to consume this request slot
@@ -14326,7 +14336,7 @@ function App() {
       window.clearInterval(interval);
       setAgentVersionsLoading(false);
     };
-  }, [agentUpdates, notificationFingerprintScope, state]);
+  }, [agentUpdates, notificationFingerprintScope, reconnectAttempt, state]);
   // update one agent and retain its version on failure
   const runAgentUpdate = useCallback(async (kind: AgentKind) => {
     // ignore concurrent installers
@@ -14344,7 +14354,7 @@ function App() {
     agentVersionEvidenceRevision.current += 1;
     setAgentUpdateStatuses(current => [...current.filter(status => status.kind !== kind), updated]);
     // supersede pending displays with the verified terminal comparison
-    announceAgentUpdates([updated], notificationFingerprintScope, updateNotificationOwners.current, () => true);
+    announceAgentUpdates([updated], agentAutoUpdatePolicy.current, notificationFingerprintScope, updateNotificationOwners.current, () => true);
   }, [notificationFingerprintScope, updateAgent, updatingAgent]);
   // refresh applied server identity and voice after the shared file transaction commits
   const refreshLiveSettings = useCallback(async () => {
@@ -14572,6 +14582,8 @@ function App() {
   }, [applySession]);
   // refresh effective state or replace this document after any proved local restart
   const settleRestartCover = useCallback((restarted: boolean, moved = false) => {
+    // refresh restart-only policy even when no outage was observed
+    if (restarted && !moved) refreshAgentVersions.current?.();
     // a failed or cancelled restart and a move to a new address never reload this page
     if (!restarted || moved || currentUiVersion === undefined) {
       finishFullscreenAction('restart');
@@ -14920,7 +14932,7 @@ function App() {
   const runtimePreferences = useMemo(() => serverPreferences(sessionInfo), [sessionInfo]);
   // share the current launch settings with every flyout
   // keep retry availability separate from provider and operation failures
-  const agentLaunchSettings = useMemo(() => ({ statuses: agentUpdateStatuses, loading: agentVersionsLoading, updating: updatingAgent, versionCheckError: versionCheckError || undefined, refreshVersions: checkAgentVersions, retryVersions: versionCheckError ? checkAgentVersions : undefined, updateAgent: dispatchAgentUpdate }), [agentUpdateStatuses, agentVersionsLoading, updatingAgent, versionCheckError, checkAgentVersions, dispatchAgentUpdate]);
+  const agentLaunchSettings = useMemo(() => ({ autoUpdate: agentAutoUpdate, statuses: agentUpdateStatuses, loading: agentVersionsLoading, updating: updatingAgent, versionCheckError: versionCheckError || undefined, refreshVersions: checkAgentVersions, retryVersions: versionCheckError ? checkAgentVersions : undefined, updateAgent: dispatchAgentUpdate }), [agentAutoUpdate, agentUpdateStatuses, agentVersionsLoading, updatingAgent, versionCheckError, checkAgentVersions, dispatchAgentUpdate]);
   return <ServerPreferencesProvider value={runtimePreferences}><SettingsRuntimeProvider request={request} monitorRequest={monitorRequest} enabled={sessionInfo !== undefined} canMutate={state === 'ready'} beforeRestart={beforeRestart} onRestartSettled={onRestartSettled} beforeTunnelReconnect={beforeTunnelReconnect} onTunnelReconnectSettled={onTunnelReconnectSettled}><ServerContext.Provider value={serverInfo}><ServerStatusContext.Provider value={serverStatuses}><ClientSettingsContext.Provider value={clientSettings}><AgentLaunchSettingsContext.Provider value={agentLaunchSettings}>{screen}{state !== 'ready' && !controlScreenVisible && sessionInfo !== undefined && <><StandaloneSettingsRestartNotice /><StandaloneTunnelHealthNotice /></>}<ContextMenuHost /><ContextFlyoutEvents />{piUpdateTarget !== undefined && <PiUpdateDialog target={piUpdateTarget} request={request} onClose={closePiUpdate} onSubmitted={submittedPiUpdate} />}<ServerUpdateDialog open={serverUpdateOpen} minimized={serverUpdateMinimized} onMinimize={minimizeServerUpdate} onClose={closeServerUpdate} onUpdateFailed={refreshServerUpdateAfterFailure} /><ConsoleFullscreenLoader action={action} reconnecting={reconnecting} checkingRestartUi={checkingRestartUi} serverPower={serverPowerCoverAction === undefined ? undefined : { action: serverPowerCoverAction, ...(serverPowerIdentity.current?.tracked !== undefined && serverPowerStatus?.operation?.id === serverPowerIdentity.current.tracked ? { operation: serverPowerStatus.operation } : {}) }} onEntered={fullscreenActionEntered} /></AgentLaunchSettingsContext.Provider></ClientSettingsContext.Provider></ServerStatusContext.Provider></ServerContext.Provider></SettingsRuntimeProvider></ServerPreferencesProvider>;
 }
 // register without surfacing legacy or private-mode failures as unhandled rejections

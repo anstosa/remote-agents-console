@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import type { SettingsStatus } from '../src/settings/contracts.js';
 
 // capture browser notifications without requesting permission
 async function captureNotifications(page: Page, initial: { permission?: NotificationPermission; display?: 'success' | 'reject' | 'stall'; holdDisplay?: boolean } = {}) {
@@ -139,7 +140,7 @@ async function captureNotifications(page: Page, initial: { permission?: Notifica
 }
 
 // serve the minimum authenticated console shell
-async function serveConsole(page: Page, updates: unknown[], serverUpdate: { available: boolean; commitCount: number; targetSha?: string }) {
+async function serveConsole(page: Page, updates: unknown[], serverUpdate: { available: boolean; commitCount: number; targetSha?: string }, policy: { autoUpdate?: boolean } = {}) {
   await page.route('**/api/**', async route => {
     const url = new URL(route.request().url());
     // restore one controlling session
@@ -147,7 +148,7 @@ async function serveConsole(page: Page, updates: unknown[], serverUpdate: { avai
     // render settings on an empty console
     if (url.pathname === '/api/dashboard') return route.fulfill({ json: { generation: 1, adapters: { codex: { program: '/usr/local/bin/codex', launchable: true, stateSource: 'both', turnCapture: true, inlineQuestions: true, commands: true, sandbox: false } }, agents: [], projects: [], scratchLaunch: { kind: 'codex', origin: 'default' } } });
     // expose configured agent versions
-    if (url.pathname === '/api/agents/updates') return route.fulfill({ json: { agents: updates } });
+    if (url.pathname === '/api/agents/updates') return route.fulfill({ json: { agents: updates, ...policy } });
     // expose the upstream commit count
     if (url.pathname === '/api/server/update-available') return route.fulfill({ json: serverUpdate });
     // disable subscription writes
@@ -222,6 +223,20 @@ async function refreshAgentUpdates(page: Page, expectedVersion: string) {
 // let notification continuations cross their rendered browser boundary
 const settleFrames = (page: Page) => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
 
+// inspect only notifications that remain visible
+const activeUpdateTitles = (page: Page) => page.evaluate(() => (window as typeof window & { __testNotificationFixture: { activeNotificationDetails: () => Array<{ title: string }> } }).__testNotificationFixture.activeNotificationDetails().map(notification => notification.title));
+
+// confirm that recovery itself cleared attention before opening the manual action
+async function expectQuietLauncher(page: Page) {
+  const toolbar = page.getByRole('region', { name: 'Workspace toolbar' });
+  const chooser = toolbar.getByRole('button', { name: /^(?:Choose|Launch) agent/u });
+  await expect(chooser).not.toHaveAccessibleName(/update available/u);
+  await expect(toolbar.locator('.launch-split')).not.toHaveClass(/updates-available/u);
+  await expect.poll(() => activeUpdateTitles(page)).toEqual([]);
+  await chooser.click();
+  await expect(page.getByRole('menuitem', { name: 'Update Codex to 0.153.2', exact: true })).toBeEnabled();
+}
+
 test('announces agent updates and opens the launcher from the notification route', async ({ page }) => {
   // allow all cold reloads while preserving exact once-only announcement checks
   test.setTimeout(60_000);
@@ -260,6 +275,138 @@ test('announces agent updates and opens the launcher from the notification route
   updates.splice(0, updates.length, { kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.154.0', updateAvailable: true });
   await page.reload();
   await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotifications: Array<{ title: string }> }).__testNotifications.map(notification => notification.title))).toEqual(['Codex update available']);
+});
+
+// suppress availability alerts without hiding manual version information
+test('suppresses agent notifications while automatic updates are enabled', async ({ page }) => {
+  await captureNotifications(page);
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: true };
+  await serveConsole(page, updates, { available: true, commitCount: 1, targetSha: '1'.repeat(40) }, policy);
+  await page.goto('/');
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  const toolbar = page.getByRole('region', { name: 'Workspace toolbar' });
+  const chooser = toolbar.getByRole('button', { name: /^(?:Choose|Launch) agent/u });
+  await expect(chooser).not.toHaveAccessibleName(/update available/u);
+  await expect(toolbar.locator('.launch-split')).not.toHaveClass(/updates-available/u);
+  await expect(page.getByRole('menuitem', { name: 'Update Codex to 0.153.2', exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotifications: Array<{ title: string }> }).__testNotifications.map(notification => notification.title))).toEqual(['Remote Agent Console update available']);
+
+  // disabling automation allows the unchanged available version to notify
+  policy.autoUpdate = false;
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotificationFixture: { activeNotificationDetails: () => Array<{ title: string }> } }).__testNotificationFixture.activeNotificationDetails().map(notification => notification.title))).toContain('Codex update available');
+
+  await expect(chooser).toHaveAccessibleName(/update available$/u);
+  await expect(toolbar.locator('.launch-split')).toHaveClass(/updates-available/u);
+
+  // enabling automation dismisses the existing availability notification
+  policy.autoUpdate = true;
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  await expect(toolbar.locator('.launch-split')).not.toHaveClass(/updates-available/u);
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotificationFixture: { activeNotificationDetails: () => Array<{ title: string }> } }).__testNotificationFixture.activeNotificationDetails().map(notification => notification.title))).toEqual(['Remote Agent Console update available']);
+});
+
+// disown a browser delivery that began before automation was enabled
+test('suppresses a pending agent notification when automatic updates turn on', async ({ page }) => {
+  await captureNotifications(page, { holdDisplay: true });
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: false };
+  await serveConsole(page, updates, { available: false, commitCount: 0 }, policy);
+  await page.goto('/');
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotificationFixture: { displayGateStarts: () => number } }).__testNotificationFixture.displayGateStarts())).toBe(1);
+  policy.autoUpdate = true;
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  await page.evaluate(() => (window as typeof window & { __testNotificationFixture: { releaseHeldDisplay: () => void } }).__testNotificationFixture.releaseHeldDisplay());
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotifications: unknown[] }).__testNotifications.length)).toBe(1);
+  await expect.poll(() => page.evaluate(() => (window as typeof window & { __testNotificationFixture: { activeNotificationDetails: () => unknown[] } }).__testNotificationFixture.activeNotificationDetails())).toEqual([]);
+  expect(await page.evaluate(() => (JSON.parse(localStorage.getItem('rac.notification-update-fingerprints.v1') ?? '{}') as { agents?: Record<string, string> }).agents?.codex)).toBeUndefined();
+});
+
+test('refreshes automatic update policy when the console reconnects', async ({ page }) => {
+  await captureNotifications(page);
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: false };
+  let offline = false;
+  await serveConsole(page, updates, { available: false, commitCount: 0 }, policy);
+  // simulate a failed foreground read and health probes until the host returns
+  await page.route('**/api/**', route => offline ? route.abort('failed') : route.fallback());
+  await page.route('**/healthz', route => offline ? route.abort('failed') : route.fulfill({ json: { ok: true } }));
+  await page.goto('/');
+  await expect.poll(() => activeUpdateTitles(page)).toEqual(['Codex update available']);
+
+  offline = true;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const overlay = page.getByRole('alert', { name: 'Reconnecting to console' });
+  await expect(overlay).toBeVisible();
+  policy.autoUpdate = true;
+  offline = false;
+  await expect(overlay).toBeHidden();
+  await expectQuietLauncher(page);
+});
+
+test('refreshes automatic update policy after a proved same-origin settings restart', async ({ page }) => {
+  await captureNotifications(page);
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: false };
+  let status: SettingsStatus = { pending: true, targets: ['rac'], effective: 'known', restartAvailable: true };
+  await serveConsole(page, updates, { available: false, commitCount: 0 }, policy);
+  // acknowledge and then confirm the same restart without interrupting transport
+  await page.route('**/api/settings/status', route => route.fulfill({ json: status }));
+  await page.route('**/api/settings/restart', route => {
+    policy.autoUpdate = true;
+    status = { ...status, pending: false, targets: [], operation: { id: 'restart-1', state: 'complete', restart: { state: 'restarted', recoveryDeadline: Date.now() + 180_000 } } };
+    return route.fulfill({ json: { id: 'restart-1', state: 'queued' } });
+  });
+  await page.goto('/');
+  await expect.poll(() => activeUpdateTitles(page)).toEqual(['Codex update available']);
+
+  await page.getByRole('status', { name: 'Restart pending', exact: true }).getByRole('button', { name: 'Restart', exact: true }).click();
+  await expect(page.getByRole('status', { name: 'Server restarted successfully', exact: true })).toBeVisible();
+  await expectQuietLauncher(page);
+});
+
+test('retires omitted agent notices while keeping the console notice when automation turns on', async ({ page }) => {
+  await captureNotifications(page);
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: false };
+  await serveConsole(page, updates, { available: true, commitCount: 1, targetSha: '1'.repeat(40) }, policy);
+  await page.goto('/');
+  await expect.poll(async () => (await activeUpdateTitles(page)).sort()).toEqual(['Codex update available', 'Remote Agent Console update available']);
+  await expect.poll(() => page.evaluate(() => (JSON.parse(localStorage.getItem('rac.notification-update-fingerprints.v1') ?? '{}') as { agents?: Record<string, string> }).agents?.codex)).toBe('0.152.1->0.153.2');
+
+  policy.autoUpdate = true;
+  updates.length = 0;
+  const chooser = page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: /^(?:Choose|Launch) agent/u });
+  const refreshed = page.waitForResponse('**/api/agents/updates?refresh=true');
+  await chooser.click();
+  await refreshed;
+  await expect.poll(() => activeUpdateTitles(page)).toEqual(['Remote Agent Console update available']);
+  expect(await page.evaluate(() => (JSON.parse(localStorage.getItem('rac.notification-update-fingerprints.v1') ?? '{}') as { agents?: Record<string, string> }).agents?.codex)).toBeUndefined();
+});
+
+test('uses the current automatic update policy when a manual installer finishes', async ({ page }) => {
+  await captureNotifications(page);
+  const updates = [{ kind: 'codex', currentVersion: '0.152.1', latestVersion: '0.153.2', updateAvailable: true }];
+  const policy = { autoUpdate: false };
+  const job = { id: 'held-install', kind: 'codex', state: 'running' };
+  let finished = false;
+  await serveConsole(page, updates, { available: false, commitCount: 0 }, policy);
+  // keep the manual job in flight until the new policy is confirmed
+  await page.route('**/api/agents/codex/update', route => route.fulfill({ status: 202, json: { update: job } }));
+  await page.route('**/api/agents/codex/update/held-install', route => route.fulfill({ json: { update: finished ? { ...job, state: 'failed', error: 'Install incomplete', agent: { ...updates[0], currentVersion: '0.152.2' } } : job } }));
+  await page.goto('/');
+  await expect.poll(() => activeUpdateTitles(page)).toEqual(['Codex update available']);
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  await page.getByRole('menuitem', { name: 'Update Codex to 0.153.2', exact: true }).click();
+
+  policy.autoUpdate = true;
+  await refreshAgentUpdates(page, 'v0.152.1 → v0.153.2');
+  await expect.poll(() => activeUpdateTitles(page)).toEqual([]);
+  finished = true;
+  await expect(page.getByRole('alert', { name: 'Agent update failed' })).toContainText('Install incomplete');
+  await settleFrames(page);
+  expect(await page.evaluate(() => (window as typeof window & { __testNotifications: unknown[] }).__testNotifications.length)).toBe(1);
 });
 
 test('announces upstream Remote Agent Console commits', async ({ page }) => {

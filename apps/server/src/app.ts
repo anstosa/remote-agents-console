@@ -1403,7 +1403,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   app.get('/api/agents/updates', async request => {
     controlled(request);
     const refresh = (request.query as { refresh?: unknown }).refresh === 'true';
-    return { agents: await agentUpdates.statuses(refresh) };
+    // pair availability with the effective notification policy
+    const agents = await agentUpdates.statuses(refresh);
+    return { agents, autoUpdate: config.agentsAutoUpdate === true };
   });
   // execute one configured agent update command
   app.post('/api/agents/:kind/update', { config: { rateLimit: { max: 3, timeWindow: '1 hour' } } }, async (request, reply) => {

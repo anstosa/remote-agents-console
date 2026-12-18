@@ -35,11 +35,19 @@ describe('agent update API', () => {
     const refreshed = await app.inject({ method: 'GET', url: '/api/agents/updates?refresh=true', headers: { host: headers.host, cookie: headers.cookie } });
     const updated = await app.inject({ method: 'POST', url: '/api/agents/codex/update', headers });
     expect(denied.statusCode).toBe(401);
-    expect(listed.json()).toEqual({ agents: [available] });
-    expect(refreshed.json()).toEqual({ agents: [available] });
+    expect(listed.json()).toEqual({ agents: [available], autoUpdate: false });
+    expect(refreshed.json()).toEqual({ agents: [available], autoUpdate: false });
     expect(statuses.mock.calls).toEqual([[false], [true]]);
     expect(updated.json()).toEqual({ agent: current });
     expect(update).toHaveBeenCalledWith('codex');
+  }, 15_000);
+
+  // publish the effective startup policy without hiding available versions
+  it('reports automatic updates from the effective configuration', async () => {
+    const config = testConfig({ agentsAutoUpdate: true });
+    app = await buildApp(config, { auth: await testAuthService(), agentUpdates: { statuses: async () => [], update: async () => ({ outcome: 'unavailable' }), startUpdate: () => ({ outcome: 'unavailable' }), updateStatus: () => undefined } });
+    const headers = await authenticatedHeaders(app);
+    expect((await app.inject({ method: 'GET', url: '/api/agents/updates', headers })).json()).toEqual({ agents: [], autoUpdate: true });
   }, 15_000);
 
   it('maps unavailable, busy, and failed updates', async () => {
