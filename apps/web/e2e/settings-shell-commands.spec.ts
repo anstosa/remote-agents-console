@@ -195,6 +195,9 @@ async function setupShellSettings(page: Page) {
       return route.fulfill({ json: { kinds: [] } });
     if (path === "/api/agents/updates")
       return route.fulfill({ json: { agents: [] } });
+    // keep agent automation status inside the settings fixture
+    if (path === "/api/agents/automation")
+      return route.fulfill({ json: { enabled: false, statuses: [] } });
     if (path === "/api/server/update-available")
       return route.fulfill({ json: { available: false } });
     if (path === "/api/settings/status")
