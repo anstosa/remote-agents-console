@@ -238,10 +238,10 @@ export function attachTerminalSelection(container: HTMLElement, handle: Streamed
     }, options.copyFlashMs);
   };
 
-  // copy one selection and acknowledge successful writes
+  // read the live selection before queued browser events update the toolbar
   const copy = async (value: string): Promise<void> => {
     const leadingColumns = options.copyLeadingColumns ?? 0;
-    const text = leadingColumns > 0 && (nativeSelectionActive() || terminal.hasSelection()) ? selectedOutput(leadingColumns) : value;
+    const text = nativeSelectionActive() || terminal.hasSelection() ? selectedOutput(leadingColumns) : value;
     await options.copyText(text);
     // suppress effects after disposal
     if (!disposed) flashCopiedSelection();
