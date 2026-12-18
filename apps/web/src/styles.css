@@ -835,7 +835,11 @@ button.conversation-choice:not(:disabled):hover { background: color-mix(in srgb,
 .conversation-choice:disabled { cursor: default; opacity: .5; }
 /* current content is inert except for its inline edit control */
 .conversation-row.current .conversation-choice { grid-template-columns: auto minmax(0, 1fr) auto; cursor: default; }
-.conversation-mark { font-size: .9rem; }
+/* reserve one larger identity slot for either the agent glyph or switching spinner */
+.conversation-mark { display: inline-grid; place-items: center; width: 1.5rem; height: 1.5rem; font-size: 1.5rem; line-height: 1; }
+.conversation-choice .conversation-mark > .update-progress-ring { position: relative; inset: auto; display: inline-flex; width: 1.25rem; height: 1.25rem; pointer-events: none; animation: var(--progress-register-animation); }
+.conversation-mark > .update-progress-ring::before { display: none; }
+.conversation-mark > .update-progress-ring::after { display: block; width: 100%; height: 100%; }
 .conversation-copy { display: grid; min-width: 0; gap: .2rem; }
 .conversation-copy strong { overflow: hidden; color: var(--text); font-size: .74rem; line-height: 1.35; overflow-wrap: anywhere; }
 .conversation-row.automatic .conversation-copy strong { font-style: italic; }

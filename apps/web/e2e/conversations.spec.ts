@@ -47,6 +47,7 @@ type ConversationMockOptions = {
   readFailures?: number;
   renameError?: string | (() => string | undefined);
   onName?: (body: unknown) => void;
+  switchGate?: Promise<void>;
   switchError?: string;
   onSwitch?: (worktreeId: string, body: unknown) => void;
   onRead?: (url: URL) => void;
@@ -77,6 +78,7 @@ async function mockConsole(page: Page, options: ConversationMockOptions = {}) {
     const switchMatch = url.pathname.match(/^\/api\/worktrees\/([^/]+)\/conversations\/switch$/u);
     if (switchMatch !== null && request.method() === 'POST') {
       options.onSwitch?.(switchMatch[1]!, request.postDataJSON());
+      await options.switchGate;
       if (options.switchError !== undefined) return route.fulfill({ status: 409, json: { error: options.switchError } });
       return route.fulfill({ status: 201, json: { agentId: `resumed-${switchMatch[1]}` } });
     }
@@ -722,6 +724,50 @@ test('resumes a same-worktree conversation from the flyout and closes it on succ
   await expect.poll(() => switches).toEqual([{ worktreeId: 'cora', body: { kind: 'claude', id: baseRows[1]!.id } }]);
   await expect(flyout).toHaveCount(0);
 });
+
+// keep the title and metadata stationary while replacing only the agent glyph
+for (const { width, scope } of [{ width: 900, scope: 'cwd' }, { width: 390, scope: 'all' }] as const) {
+  // hold the switch response long enough to inspect the pending presentation
+  test(`replaces the conversation icon without shifting layout at ${width}px in ${scope}`, async ({ page }) => {
+    let releaseSwitch!: () => void;
+    // control completion without relying on network timing
+    const switchGate = new Promise<void>(resolve => { releaseSwitch = resolve; });
+    await mockConsole(page, { switchGate, switchError: 'Switch rejected for test' });
+    await page.setViewportSize({ width, height: 780 });
+    await page.goto('/');
+    await page.getByRole('button', { name: /^Conversations/u }).click();
+    const flyout = page.locator('.conversations-menu');
+    await flyout.getByRole('button', { name: scope, exact: true }).click();
+    const row = flyout.locator('.conversation-row', { hasText: 'Historical conversation 1' });
+    const choice = row.locator('.conversation-choice');
+    const mark = choice.locator('.conversation-mark');
+    const copy = choice.locator('.conversation-copy');
+    await expect(mark).not.toBeEmpty();
+    const glyphSize = await mark.evaluate(element => Number.parseFloat(getComputedStyle(element).fontSize));
+    const glyph = await mark.textContent();
+    const before = await copy.boundingBox();
+    const iconBefore = await mark.boundingBox();
+    const rowBefore = await row.boundingBox();
+    try {
+      await choice.click();
+      await expect(choice).toHaveAttribute('aria-busy', 'true');
+      const spinner = mark.locator('.update-progress-ring');
+      await expect(spinner).toBeVisible();
+      expect(glyphSize).toBeGreaterThan(await spinner.evaluate(element => element.getBoundingClientRect().width));
+      await expect(mark).toHaveText('');
+      await expect(choice.locator(':scope > .update-progress-ring')).toHaveCount(0);
+      expect(await copy.boundingBox()).toEqual(before);
+      expect(await mark.boundingBox()).toEqual(iconBefore);
+      expect(await row.boundingBox()).toEqual(rowBefore);
+      // the shared animation clock must still drive the nested spinner
+      await expect.poll(() => spinner.evaluate(element => element.style.getPropertyValue('--progress-phase'))).not.toBe('');
+    } finally {
+      releaseSwitch();
+    }
+    await expect(mark.locator('.update-progress-ring')).toHaveCount(0);
+    await expect(mark).toHaveText(glyph!);
+  });
+}
 
 // retain the list and explain a rejected same-worktree resume
 test('keeps the flyout open when a same-worktree resume fails', async ({ page }) => {
