@@ -187,6 +187,9 @@ describe('DiscoveryService dashboard', () => {
     expect(degraded.agents.find(agent => agent.id === 'second:%2')).toMatchObject({ title: 'Second updated' });
     expect(await service.snapshotTarget('first:%1')).toBeUndefined();
     expect(await service.snapshotTarget('second:%2')).toBeDefined();
+    expect(service.snapshotPaneAgent(first.fingerprint, '%1')).toBeUndefined();
+    expect(service.snapshotPaneAgent(first.fingerprint, '%2')).toBeUndefined();
+    expect(service.snapshotPaneAgent(second.fingerprint, '%2')).toMatchObject({ id: 'second:%2', title: 'Second updated' });
 
     // a healthy socket can retire and replace agents while another socket remains unavailable
     secondPaneId = '%3';
@@ -1338,6 +1341,9 @@ describe('DiscoveryService dashboard', () => {
       const [agent] = await service.refresh();
       vi.advanceTimersByTime(2_100);
 
+      // streamed keystrokes use the current coordinate without finding sockets again
+      expect(service.snapshotPaneAgent(socket.fingerprint, '%1')).toBe(agent);
+      expect(finds).toBe(1);
       await expect(service.target(agent!.id)).resolves.toMatchObject({ agent: { pane: { paneId: '%1' } }, socket });
 
       expect(finds).toBe(2);

@@ -307,6 +307,17 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
   // target the controls for choosing a default adapter by star
   if (adapters !== undefined && !options.rawSourceIds.has(source.id)) index.add('agents', 'Default adapter', ['defaultAgent'], [], ['default agent launch automatic star']);
 
+  // index global automation without duplicating the mcp caller switch
+  if (!options.rawSourceIds.has(source.id)) {
+    const automation = baseSchema.properties?.agents?.properties;
+    // retain dedicated search paths for omitted default settings
+    for (const [key, keywords] of [['autoUpdate', 'automatic updates idle restart'], ['autoTrustHooks', 'automatic trust agent hooks']] as const) {
+      const schema = automation?.[key];
+      // do not offer controls the current catalog cannot render
+      if (schema !== undefined) index.add('agents', schema.label ?? labelForKey(key), ['agents', key], ['Agent automation'], [schema.description, keywords]);
+    }
+  }
+
   const conductor = baseSchema.properties?.conductor;
   // keep omitted Conductor fields searchable without creating configuration
   if (conductor !== undefined && !options.rawSourceIds.has(source.id)) {

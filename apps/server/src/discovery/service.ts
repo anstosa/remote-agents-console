@@ -623,6 +623,13 @@ export class DiscoveryService {
     return socket === undefined ? undefined : { agent, socket };
   }
 
+  // resolve a stream's actual pane without yielding to another inventory publication
+  snapshotPaneAgent(socketFingerprint: string, paneId: string): TmuxAgent | undefined {
+    const id = `${socketFingerprint}:${paneId}`;
+    return this.snapshot.find((candidate): candidate is TmuxAgent => candidate.id === id && candidate.stale !== true
+      && candidate.pane?.socketFingerprint === socketFingerprint && candidate.pane.paneId === paneId);
+  }
+
   // the OS pid backing one discovered pane, for the Adapter's rollout reads
   paneProcessId(id: string): number | undefined {
     return this.panePids.get(id);

@@ -19,6 +19,8 @@ export function testConfig(overrides: Partial<ValidatedConfig> = {}): ValidatedC
     adapters: {},
     mcpTools: {},
     agentsEnabled: false,
+    agentsAutoUpdate: false,
+    agentsAutoTrustHooks: false,
     replySuggestions: false,
     fileOpenAction: 'edit',
     flyoutMarkers: false,

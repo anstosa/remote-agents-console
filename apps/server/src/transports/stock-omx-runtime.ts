@@ -39,6 +39,7 @@ export type StockCheckoutIdentity = Readonly<{
 }>;
 
 export type StockOmxRuntimeOptions = Readonly<{
+  autoTrustHooks?: boolean;
   // tests may supply independently observed directory identities without mounting aliases
   checkoutIdentity?: (path: string) => Promise<StockCheckoutIdentity | undefined>;
   // contained launches remain opt-in until the exact product recovery path is qualified
@@ -262,6 +263,25 @@ class StockMetadataCoordinator implements NativeCodexHostEvidenceCollector, Nati
     return await this.withSpec(context, async (selected, spec) => await this.evidence.trustReviewedStockHooks(selected, spec, reviewed, selectedKeys, authorize));
   }
 
+  // use the same isolated metadata pool for automatic tooling trust
+  async trustToolingHooks(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, enabled: () => boolean): Promise<number> {
+    // skip unsupported or disabled selections before allocating a root
+    if (kind !== 'omx' || !enabled()) return 0;
+    return await this.withSpec(context, async (selected, spec) => {
+      try {
+        return await this.evidence.trustStockToolingHooks(selected, spec, enabled);
+      } catch (error) {
+        // a settled trust refusal must not retain its otherwise retired metadata root
+        if (error instanceof NativeHookTrustError) return error;
+        throw error;
+      }
+    }).then(result => {
+      // restore the exact content-free refusal after the metadata root is reclaimed
+      if (result instanceof NativeHookTrustError) throw result;
+      return result;
+    });
+  }
+
   // reconstruct one exact launch selection before issuing a private generated root
   private async withSpec<T>(contextValue: NativeQuestionLaunchContext, operation: (context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec) => Promise<T>): Promise<T> {
     const context = parseNativeQuestionLaunchContext(contextValue);
@@ -327,7 +347,7 @@ export async function buildStockOmxRuntime(
     discovery,
     retainedProofIds: () => retainedStockProofs(checkout),
   });
-  const hookTrust = new NativeHookTrustService(metadata);
+  const hookTrust = new NativeHookTrustService(metadata, options.autoTrustHooks === true);
   const journal = new NativeAnswerJournal(checkout);
   const lifecycle = new StockOmxOwnerLifecycleService({
     windows,
@@ -341,6 +361,7 @@ export async function buildStockOmxRuntime(
     }),
   });
   const provider = new StockOmxProvider({ configs, hostCheckout, store, compatibility, manifest, evidence, capture, journal, lifecycle,
+    ...(options.autoTrustHooks === true ? { hookTrust } : {}),
     containedLaunches: options.containedLaunches === true,
     ...(options.qualifyDeviceLogin === undefined ? {} : { qualifyDeviceLogin: options.qualifyDeviceLogin }),
     ...(options.qualifySandboxProbe === undefined ? {} : { qualifySandboxProbe: options.qualifySandboxProbe }),

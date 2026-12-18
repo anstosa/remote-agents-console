@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { valid } from 'semver';
 import { NativeQuestionDiscoveryProblem, nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions, type NativeQuestionContextDimension, type NativeQuestionDependencyDimension, type NativeQuestionKind, type NativeQuestionLaunchContext, type NativeQuestionOmxDimension } from '../agent-compatibility/contracts.js';
@@ -9,6 +9,7 @@ import type { AdapterConfigs } from './types.js';
 import { hostHolderRuntime, type HostHolderRuntime } from './host-runtime.js';
 import { nativeCodexDetachedVariables, nativeCodexLaunchContext, nativeCodexProcessSpec, nativeStockOmxCompatibilitySpec, nativeStockOmxLaunchContext, type NativeCodexProcessSpec, type NativeStockOmxProcessIdentity, type NativeStockOmxProcessSpec } from './native-codex-launch.js';
 import { hasNativeOmxWorkflowHookFloor } from './native-omx-hooks.js';
+import { omxCacheRoot, omxInstalledHook, omxMarketplaceSource, racGeneratedHook, type OmxToolingHookInstall } from './native-tooling-hook-trust.js';
 import { adhocScratchPlace } from '../places/places.js';
 import { resolveLaunchUserHome } from '../places/launch-home.js';
 import { run, tmuxFormatLiteral } from '../tmux/command.js';
@@ -28,12 +29,14 @@ export type NativeCodexProcessInspection = Readonly<{
   nativeExecutable: NativeCodexHostFileEvidence;
   home: string;
   codexHome: string;
+  canonicalCodexHome?: string;
   outsideTmux: true;
   stockOmx?: Readonly<{
     root: string;
     wrapperPid: number;
     wrapperStartTime: string;
     codexConfiguredProgram: NativeCodexHostFileEvidence;
+    toolingVersion?: string;
   }>;
 }>;
 
@@ -56,6 +59,8 @@ export interface NativeCodexHostInspector {
   inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string, expectation?: NativeCodexProcessExpectation): Promise<NativeCodexProcessInspection>;
   // hash exact host paths and bounded selected distribution trees
   inspectArtifacts(required: readonly string[], optional: readonly string[], trees: readonly string[]): Promise<NativeCodexArtifactInspection>;
+  // bind the profile cache to independently resolved installed tooling
+  omxToolingHooks?(program: string, root: string, cwd: string, marketplace: string): Promise<OmxToolingHookInstall | undefined>;
 }
 
 export interface NativeCodexMetadataClient {
@@ -80,6 +85,31 @@ const maximumMetadataBytes = 512 * 1024;
 const mandatoryProjectionVersion = 'native-question-admission/v2';
 const maximumHostOutputBytes = 256 * 1024;
 const maximumArtifactPaths = 128;
+const profileTrustCommits = new Map<string, Promise<void>>();
+// read the npm package owning the exact configured OMX entrypoint without executing it
+const omxPackageReader = `
+const read=(file,limit)=>{if(fs.realpathSync(file)!==file||!fs.lstatSync(file).isFile())throw Error();const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW);try{const b=Buffer.alloc(limit+1),size=fs.readSync(fd,b,0,b.length,0);if(size>limit)throw Error();return b.subarray(0,size)}finally{fs.closeSync(fd)}};
+const omxPackage=entry=>{const root=path.resolve(entry,'../../..');if(!root.endsWith('/lib/node_modules/oh-my-codex'))throw Error();
+const bytes=read(path.join(root,'package.json'),32768),data=JSON.parse(bytes),bin=typeof data.bin==='object'&&data.bin?.omx;
+if(data.name!=='oh-my-codex'||typeof data.version!=='string'||typeof bin!=='string'||path.resolve(root,bin)!==entry)throw Error();
+return {root,bytes,version:data.version}};
+`;
+
+// serialize native profile writes across direct and stock metadata clients
+async function withProfileTrustCommit<T>(profile: string, operation: () => Promise<T>): Promise<T> {
+  const previous = profileTrustCommits.get(profile);
+  let release!: () => void;
+  const turn = new Promise<void>(resolve => { release = resolve; });
+  profileTrustCommits.set(profile, turn);
+  try {
+    await previous;
+    return await operation();
+  } finally {
+    release();
+    // leave a waiting successor's exact reservation intact
+    if (profileTrustCommits.get(profile) === turn) profileTrustCommits.delete(profile);
+  }
+}
 
 // reduce one independently captured process to the public holder retirement identity
 function stockRetirementProcess(value: StockOmxProcessEvidence): StockOmxForkCreatorIdentity['wrapper'] {
@@ -157,7 +187,8 @@ export class TmuxNativeCodexHostInspector implements NativeCodexHostInspector {
     // stock OMX additionally requires one absolute configured Codex program and root
     if (expectation.kind === 'omx' && (!expectation.codexProgram.startsWith('/') || !expectation.omxRoot.startsWith('/'))) throw new Error('native Codex host process unavailable');
     // stock direct OMX emits a child-only HUD marker; without tmux or a leader pane it is not authority
-    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},mode=${JSON.stringify(expectation.kind)},codexProgram=${JSON.stringify(expectation.kind === 'omx' ? expectation.codexProgram : '')},expectedOmxRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.omxRoot : '')},detached=${JSON.stringify(nativeCodexDetachedVariables)};
+    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},mode=${JSON.stringify(expectation.kind)},codexProgram=${JSON.stringify(expectation.kind === 'omx' ? expectation.codexProgram : '')},expectedOmxRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.omxRoot : '')},detached=${JSON.stringify(nativeCodexDetachedVariables)};
+${omxPackageReader}
 const stat=p=>{const s=fs.readFileSync('/proc/'+p+'/stat','utf8'),f=s.slice(s.lastIndexOf(')')+2).trim().split(/\\s+/);return{ppid:Number(f[1]),startTime:f[19]}};if(stat(root).startTime!==expected)process.exit(2);
 const rows=[];for(const name of fs.readdirSync('/proc').filter(x=>/^\\d+$/.test(x))){try{const pid=Number(name),s=stat(pid),argv=fs.readFileSync('/proc/'+pid+'/cmdline').toString().split('\\0').filter(Boolean);rows.push({pid,...s,argv})}catch{}}
 const by=new Map(rows.map(x=>[x.pid,x])),depth=p=>{let d=0,n=by.get(p),seen=new Set;while(n&&n.pid!==root&&!seen.has(n.pid)){seen.add(n.pid);n=by.get(n.ppid);d++}return n?.pid===root?d:-1};
@@ -169,7 +200,11 @@ const file=(p,shown=p)=>{const s=fs.statSync(p,{bigint:true}),h=hashFile(p);if(!
 const nativePath=fs.realpathSync('/proc/'+native.pid+'/exe'),wrapperExecutable=fs.statSync('/proc/'+root+'/exe',{bigint:true}),nativeExecutable=fs.statSync('/proc/'+native.pid+'/exe',{bigint:true});
 // a same-executable stock descendant is still the JavaScript launcher, not the native app-server
 if(mode==='omx'&&wrapperExecutable.dev===nativeExecutable.dev&&wrapperExecutable.ino===nativeExecutable.ino)process.exit(12);
-const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapperStartTime:wrapper.startTime,codexConfiguredProgram:file(codexProgram,codexProgram)}:undefined;process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(program,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome:env.CODEX_HOME||env.HOME+'/.codex',outsideTmux:true,...(stockOmx?{stockOmx}:{})}));`;
+// canonicalize existing profiles for shared write ownership without requiring profiles to exist at discovery
+const codexHome=env.CODEX_HOME||env.HOME+'/.codex';let canonicalCodexHome;try{canonicalCodexHome=fs.realpathSync(codexHome)}catch{}
+// unavailable package identity does not change ordinary stock launch admission
+let toolingVersion;if(mode==='omx'&&configuredEntry===entry){try{toolingVersion=omxPackage(entry).version}catch{}}
+const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapperStartTime:wrapper.startTime,codexConfiguredProgram:file(codexProgram,codexProgram),toolingVersion}:undefined;process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(program,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome,canonicalCodexHome,outsideTmux:true,...(stockOmx?{stockOmx}:{})}));`;
     const value = await this.hostNode(script);
     const record = isObject(value) ? value : undefined;
     // disclose only fixed forbidden variable names, never environment values
@@ -197,8 +232,10 @@ const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapper
       nativeExecutable,
       home: record.home,
       codexHome: record.codexHome,
+      ...(typeof record.canonicalCodexHome === 'string' && record.canonicalCodexHome.startsWith('/') ? { canonicalCodexHome: record.canonicalCodexHome } : {}),
       outsideTmux: true,
-      ...(expectation.kind === 'omx' ? { stockOmx: { root: expectation.omxRoot, wrapperPid: child.pid, wrapperStartTime: child.startTime, codexConfiguredProgram: codexConfiguredProgram! } } : {}),
+      ...(expectation.kind === 'omx' ? { stockOmx: { root: expectation.omxRoot, wrapperPid: child.pid, wrapperStartTime: child.startTime, codexConfiguredProgram: codexConfiguredProgram!,
+        ...(typeof stock?.toolingVersion === 'string' && valid(stock.toolingVersion) !== null ? { toolingVersion: stock.toolingVersion } : {}) } } : {})
     };
   }
 
@@ -261,6 +298,35 @@ const trees=[];for(const root of roots){
     // require exact coverage rather than silently omitting an artifact
     if (record === undefined || files.some(item => item === undefined) || treeEvidence.some(item => item === undefined) || new Set([...files.map(item => item!.path), ...absent]).size !== required.length + optional.length || required.some(path => !files.some(item => item?.path === path)) || optional.some(path => !files.some(item => item?.path === path) && !absent.includes(path)) || trees.some(path => !treeEvidence.some(item => item?.path === path))) throw new Error('native Codex host artifacts unavailable');
     return { files: files as NativeCodexArtifactEvidence[], absent, trees: treeEvidence as NativeCodexArtifactEvidence[] };
+  }
+
+  // inspect owning package and its matching cache without executing any tooling code
+  async omxToolingHooks(program: string, root: string, cwd: string, marketplace: string): Promise<OmxToolingHookInstall | undefined> {
+    // reject unexpected inputs before crossing the host bridge
+    if ([program, root, cwd, marketplace].some(path => !path.startsWith('/') || Buffer.byteLength(path) > 4096)) return undefined;
+    const script = `const fs=require('node:fs'),path=require('node:path'),crypto=require('node:crypto');
+const program=${JSON.stringify(program)},root=${JSON.stringify(root)},cwd=${JSON.stringify(cwd)},node=${JSON.stringify(this.runtime.node)},marketplace=${JSON.stringify(marketplace)};
+${omxPackageReader}
+const inRepo=dir=>{for(let p=dir;;p=path.dirname(p)){try{fs.lstatSync(path.join(p,'.git'));return true}catch(e){if(e.code!=='ENOENT')throw e}if(p===path.dirname(p))return false}};
+const inside=(dir,file)=>{const rel=path.relative(dir,file);return rel===''||!path.isAbsolute(rel)&&rel!=='..'&&!rel.startsWith('../')};
+try{
+const entry=fs.realpathSync(program),pkg=omxPackage(entry),workspace=fs.realpathSync(cwd);
+// require the configured global npm entrypoint, not a project plugin or project npm package
+if(fs.realpathSync(marketplace)!==pkg.root||pkg.version!==path.basename(root)||inRepo(pkg.root)||inRepo(root)||inside(workspace,root)||inside(workspace,pkg.root)||fs.realpathSync(root)!==root)throw Error();
+const installed=path.join(pkg.root,'plugins','oh-my-codex'),digest=crypto.createHash('sha256').update(pkg.bytes);
+const pairs=['.codex-plugin/plugin.json','hooks/hooks.json','hooks/codex-native-hook.mjs'];
+const buffers=pairs.map((file,index)=>{const limit=index===2?2097152:32768,a=read(path.join(installed,file),limit),b=read(path.join(root,file),limit);if(!a.equals(b))throw Error();digest.update(a);return a});
+const plugin=JSON.parse(buffers[0]);if(plugin.name!=='oh-my-codex'||plugin.version!==pkg.version||plugin.hooks!=='./hooks/hooks.json')throw Error();
+// verify the generated launcher record separately from shipped package bytes
+const pinFile=read(path.join(root,'hooks/omx-command.json'),8192),pin=JSON.parse(pinFile);
+if(typeof pin.command!=='string'||!path.isAbsolute(pin.command)||fs.realpathSync(pin.command)!==fs.realpathSync(node)||!Array.isArray(pin.argsPrefix)||pin.argsPrefix.length!==1||!path.isAbsolute(pin.argsPrefix[0])||fs.realpathSync(pin.argsPrefix[0])!==entry)throw Error();
+digest.update(pinFile);
+process.stdout.write(JSON.stringify({root,manifest:JSON.parse(buffers[1]),identity:digest.digest('hex')}));
+}catch{process.stdout.write('null')}`;
+    const value = await this.hostNode(script);
+    // require one exact canonical cache coordinate and bounded manifest evidence
+    return isObject(value) && value.root === root && isObject(value.manifest) && typeof value.identity === 'string' && /^[a-f0-9]{64}$/u.test(value.identity)
+      ? { root, manifest: value.manifest, identity: value.identity } : undefined;
   }
 
   // run one bounded script through verified host Node
@@ -435,6 +501,12 @@ function stockConfigDiagnostics(value: unknown, instructionProjected: boolean): 
   return Object.freeze(result);
 }
 
+// native command metadata fields understood by automatic declaration matching
+const toolingHookFields = new Set([
+  'key', 'currentHash', 'eventName', 'source', 'sourcePath', 'handlerType', 'trustStatus', 'enabled', 'isManaged',
+  'matcher', 'pluginId', 'async', 'timeoutSec', 'additionalContextLimit', 'statusMessage', 'command', 'displayOrder', 'environmentId'
+]);
+
 // parse one hook row without granting future unknown handler types write authority
 function hookTrustCandidate(value: unknown): NativeHookTrustCandidate | undefined {
   const hook = isObject(value) ? value : undefined;
@@ -444,6 +516,15 @@ function hookTrustCandidate(value: unknown): NativeHookTrustCandidate | undefine
   if (hook.handlerType === 'command' && typeof hook.command !== 'string') return undefined;
   // known MCP handlers must show both exact routing names under review
   if (hook.handlerType === 'mcpTool' && (typeof hook.server !== 'string' || typeof hook.tool !== 'string')) return undefined;
+  // unrepresented execution metadata stays manual without blocking unrelated review rows
+  const toolingEnvelopeUnsupported = hook.handlerType === 'command' && (
+    Object.keys(hook).some(key => !toolingHookFields.has(key))
+    || hook.async !== undefined && typeof hook.async !== 'boolean'
+    || !Number.isSafeInteger(hook.timeoutSec) || Number(hook.timeoutSec) < 1
+    || hook.additionalContextLimit != null && (!Number.isSafeInteger(hook.additionalContextLimit) || Number(hook.additionalContextLimit) < 0)
+    || hook.statusMessage != null && typeof hook.statusMessage !== 'string'
+    || hook.environmentId != null
+  );
   return Object.freeze({
     key: hook.key,
     currentHash: hook.currentHash,
@@ -456,6 +537,11 @@ function hookTrustCandidate(value: unknown): NativeHookTrustCandidate | undefine
     isManaged: hook.isManaged,
     ...(typeof hook.matcher === 'string' ? { matcher: hook.matcher } : {}),
     ...(typeof hook.pluginId === 'string' ? { pluginId: hook.pluginId } : {}),
+    ...(typeof hook.async === 'boolean' ? { async: hook.async } : {}),
+    ...(typeof hook.timeoutSec === 'number' ? { timeoutSec: hook.timeoutSec } : {}),
+    ...(typeof hook.additionalContextLimit === 'number' ? { additionalContextLimit: hook.additionalContextLimit } : {}),
+    ...(typeof hook.statusMessage === 'string' ? { statusMessage: hook.statusMessage } : {}),
+    ...(toolingEnvelopeUnsupported ? { toolingEnvelopeUnsupported: true as const } : {}),
     ...(typeof hook.command === 'string' ? { command: hook.command } : {}),
     ...(typeof hook.server === 'string' ? { server: hook.server } : {}),
     ...(typeof hook.tool === 'string' ? { tool: hook.tool } : {})
@@ -470,7 +556,7 @@ function hookTrustSnapshot(value: unknown, cwd: string, process: NativeCodexProc
   const hooks = Array.isArray(entry?.hooks) ? entry.hooks.map(hookTrustCandidate) : [];
   // incomplete, warning-bearing, duplicate or malformed discovery cannot become trust authority
   if (entry === undefined || entry.cwd !== cwd || !Array.isArray(entry.errors) || entry.errors.length !== 0 || !Array.isArray(entry.warnings) || entry.warnings.length !== 0 || !Array.isArray(entry.hooks) || hooks.some(hook => hook === undefined) || new Set(hooks.map(hook => hook!.key)).size !== hooks.length) throw new NativeHookTrustError('hook_trust_inventory_unavailable', 503);
-  const binding = createHash('sha256').update(canonical({ codexHome: process.codexHome, configuredProgram: process.configuredProgram, entrypoint: process.entrypoint, nativeExecutable: process.nativeExecutable })).digest('hex');
+  const binding = createHash('sha256').update(canonical({ codexHome: process.codexHome, canonicalCodexHome: process.canonicalCodexHome, configuredProgram: process.configuredProgram, entrypoint: process.entrypoint, nativeExecutable: process.nativeExecutable })).digest('hex');
   return Object.freeze({ profile: process.codexHome, binding, hooks: hooks as NativeHookTrustCandidate[] });
 }
 
@@ -734,6 +820,7 @@ const manifestModuleFiles = [
   'adapters/response-urls.js',
   'adapters/stock-omx-bootstrap-hook.js',
   'adapters/native-omx-hooks.js',
+  'adapters/native-tooling-hook-trust.js',
   'adapters/native-codex-manifest.js',
   'adapters/native-codex-host-evidence.js'
 ] as const;
@@ -1135,7 +1222,15 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
 
   // re-read exact metadata, consume current controller authority and write only selected hashes
   async trustReviewedHooks(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
-    return await this.withHookTrustClient(kind, context, async (process, request) => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize));
+    return await this.withHookTrustClient(kind, context, async (process, request) => await withProfileTrustCommit(process.canonicalCodexHome ?? normalize(process.codexHome),
+      async () => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize)));
+  }
+
+  // select proven tooling only in an exact prospective Codex launch
+  async trustToolingHooks(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, enabled: () => boolean): Promise<number> {
+    // direct OMX is not a supported native workflow owner
+    if (kind !== 'codex' || !enabled()) return 0;
+    return await this.withHookTrustClient(kind, context, async (process, request) => await this.applyToolingHooks(context, process, request, enabled));
   }
 
   // inspect stock OMX hooks through the same isolated wrapper lifetime as compatibility discovery
@@ -1155,12 +1250,72 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   // apply one reviewed stock OMX hook selection through a freshly proved wrapper
   async trustReviewedStockHooks(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
     try {
-      return await this.withStockMetadataClient(context, spec, 'stock-hook-commit', async ({ process, request }) => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize));
+      return await this.withStockMetadataClient(context, spec, 'stock-hook-commit', async ({ process, request }) => await withProfileTrustCommit(process.canonicalCodexHome ?? normalize(process.codexHome),
+        async () => await this.writeReviewedHooks(context, process, request, reviewed, selectedKeys, authorize)));
     } catch (error) {
       // retain authorization and write ambiguity while collapsing wrapper details
       if (error instanceof NativeHookTrustError) throw error;
       throw new NativeHookTrustError('hook_trust_unavailable', 503);
     }
+  }
+
+  // retain stock metadata-only containment and retire before ordinary compatibility discovery
+  async trustStockToolingHooks(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, enabled: () => boolean): Promise<number> {
+    // refuse without allocating when the installation setting is disabled
+    if (!enabled()) return 0;
+    return await this.withStockMetadataClient(context, spec, 'stock-hook-auto', async ({ process, request }) =>
+      await this.applyToolingHooks(context, process, request, enabled, spec.stockOmx.bootstrapStopper.command));
+  }
+
+  // identify an exact tooling set again immediately before the existing native write
+  private async applyToolingHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, enabled: () => boolean, stockStopper?: string): Promise<number> {
+    return await withProfileTrustCommit(process.canonicalCodexHome ?? normalize(process.codexHome), async () => {
+      // select inside the same serialization boundary used by manual writes
+      if (!enabled()) return 0;
+      const reviewed = await this.readHookTrust(context, process, request);
+      const selected = await this.toolingSelections(context, reviewed, request, stockStopper);
+      // a mixed inventory is normal; unmatched hooks stay with manual review
+      if (selected.size === 0) return 0;
+      const revalidate = async (current: NativeHookTrustSnapshot): Promise<boolean> => {
+        const next = await this.toolingSelections(context, current, request, stockStopper);
+        return [...selected].every(([key, binding]) => next.get(key) === binding);
+      };
+      await this.writeReviewedHooks(context, process, request, reviewed, [...selected.keys()], enabled, revalidate);
+      return selected.size;
+    });
+  }
+
+  // match native origins against generated flags or a verified installed OMX artifact
+  private async toolingSelections(context: NativeQuestionLaunchContext, snapshot: NativeHookTrustSnapshot, request: (method: string, params?: unknown) => Promise<unknown>, stockStopper?: string): Promise<Map<string, string>> {
+    const selected = new Map<string, string>();
+    const installations = new Map<string, OmxToolingHookInstall | undefined>();
+    const program = this.configs.omx?.program;
+    let marketplace: Promise<string | undefined> | undefined;
+    // check each enabled new or changed command without promoting all rows from a shared label
+    for (const hook of snapshot.hooks) {
+      // manual review remains the only path for unsupported or ambiguous rows
+      if (!nativeTrustable(hook) || hook.handler !== 'command') continue;
+      // exact generated flags cannot be supplied by the project layer
+      if (racGeneratedHook(hook, context.responseOrigin !== undefined, stockStopper)) {
+        selected.set(hook.key, hook.currentHash);
+        continue;
+      }
+      const root = omxCacheRoot(hook, snapshot.profile);
+      // no configured installed binary means the plugin path does not establish tooling ownership
+      if (root === undefined || program === undefined || this.inspector.omxToolingHooks === undefined) continue;
+      // a project or session override of the registered marketplace remains manual
+      marketplace ??= diagnostic(request('config/read', { cwd: context.cwd, includeLayers: true }), this.timeoutMs)
+        .then(value => omxMarketplaceSource(value, snapshot.profile), () => undefined);
+      const source = await marketplace;
+      // do not accept an identical cache mirror from an unproved marketplace source
+      if (source === undefined) continue;
+      // read each canonical cache root once per observation
+      if (!installations.has(root)) installations.set(root, await this.inspector.omxToolingHooks(program, root, context.cwd, source).catch(() => undefined));
+      const installation = installations.get(root);
+      // bind the write to both the native hash and the inspected cache/package bytes
+      if (installation !== undefined && omxInstalledHook(hook, installation)) selected.set(hook.key, `${hook.currentHash}/${installation.identity}`);
+    }
+    return selected;
   }
 
   // parse one current native hook inventory against the inspected profile
@@ -1169,7 +1324,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   }
 
   // preserve exact reread, controller fencing, write acknowledgement and readback semantics
-  private async writeReviewedHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot> {
+  private async writeReviewedHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean, revalidate?: (current: NativeHookTrustSnapshot) => Promise<boolean>): Promise<NativeHookTrustSnapshot> {
     const current = await this.readHookTrust(context, process, request);
     // any executable, profile, hash, handler or unselected-row drift invalidates the review
     if (!sameHookTrustSnapshot(current, reviewed)) {
@@ -1179,6 +1334,8 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     const selected = new Set(selectedKeys);
     // selection must be exact, unique and independently trustable at the write boundary
     if (selected.size !== selectedKeys.length || selected.size < 1 || selected.size > current.hooks.length || [...selected].some(key => !current.hooks.some(hook => hook.key === key && nativeTrustable(hook)))) throw new NativeHookTrustError('hook_trust_invalid_selection', 400);
+    // recheck installed tooling identity after reviewing fresh exact native state
+    if (revalidate !== undefined && !await revalidate(current)) throw new NativeHookTrustError('hook_trust_stale_review', 409);
     const value = Object.fromEntries(current.hooks.filter(hook => selected.has(hook.key)).map(hook => [hook.key, { trusted_hash: hook.currentHash }]));
     // fence browser takeover/logout synchronously immediately before the exact RPC dispatch
     if (!authorize()) throw new NativeHookTrustError('hook_trust_authorization_lost', 409);
@@ -1388,7 +1545,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     dependency.requestIdentity = [modules['transports/codex.js']!, modules['transports/native-answer-binding.js']!];
     dependency.answerJournal = [modules['transports/native-answer-journal.js']!, modules['transports/native-answer-binding.js']!];
     // extracted hook serializers remain part of the exact launch generation
-    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/response-urls.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, modules['transports/native-launch-error.js']!, ...(process.stockOmx === undefined ? [] : [modules['adapters/stock-omx-bootstrap-hook.js']!, ...hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram)])];
+    dependency.adapterLaunch = [modules['adapters/native-codex-launch.js']!, modules['adapters/response-urls.js']!, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/native-tooling-hook-trust.js']!, modules['adapters/native-codex-manifest.js']!, modules['transports/native-codex-runtime.js']!, modules['agent-compatibility/service.js']!, modules['agent-compatibility/manifest.js']!, modules['agent-compatibility/store.js']!, modules['transports/native-launch-error.js']!, ...(process.stockOmx === undefined ? [] : [modules['adapters/stock-omx-bootstrap-hook.js']!, ...hostFileParts('stock-codex-configured', process.stockOmx.codexConfiguredProgram)])];
     dependency.reconciliation = [modules['transports/codex-agent.js']!, modules['transports/native-answer-binding.js']!, modules['transports/codex-preflight.js']!];
     dependency.hostBridge = [{ label: 'verified-host-bridge', value: this.bridgeIdentity }, modules['adapters/native-codex-host-evidence.js']!, modules['adapters/host-runtime.js']!, ...artifactParts('host-holder', holder)];
     dependency.childEnvironmentSanitizationPolicy = [metadataPart('detached-environment-names', nativeCodexDetachedVariables), modules['adapters/native-codex-launch.js']!, { label: 'outside-tmux-proof', value: process.outsideTmux ? 'true' : 'false' }];

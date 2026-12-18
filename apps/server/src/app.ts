@@ -1,3 +1,6 @@
+import { AgentUpdateAutomation } from './agent-updates/automation.js';
+import { AgentUpdateManagedGate } from './agent-updates/managed-gate.js';
+import { reserveManagedAgentUpdate } from './agent-updates/managed-runtime.js';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
@@ -224,7 +227,7 @@ export type Dependencies = { codexConductorQualification?: CodexConductorQualifi
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
 // console at a time).
 declare module 'fastify' {
-  interface FastifyInstance { scheduler: Scheduler; structuredAgents: StructuredAgents; conductor: Conductor; watches: Watches }
+  interface FastifyInstance { agentAutomation: AgentUpdateAutomation; scheduler: Scheduler; structuredAgents: StructuredAgents; conductor: Conductor; watches: Watches }
 }
 // the operator's instructions for a compaction's summary
 const maxCompactInstructions = 4000;
@@ -310,7 +313,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const codexConductorBrowserPrompts = createCodexConductorBrowserPromptIssuer(process.env.RAC_SESSION_SECRET ?? '', config.publicOrigin.origin);
   // opt in only after the host launch owner is available
   const nativeCodexRuntime = deps.nativeCodexRuntime ?? (deps.codexConductorQualification === undefined
-    ? await buildProductionNativeRuntime(launch, config.adapters, deps.enableStockOmx === true) : undefined);
+    ? await buildProductionNativeRuntime(launch, config.adapters, deps.enableStockOmx === true, undefined, config.agentsAutoTrustHooks === true) : undefined);
   // report preview registration without exposing profile details
   if (deps.enableStockOmx === true) process.stderr.write(nativeCodexRuntime?.stockOmx === undefined ? '[stock-omx] Preview provider unavailable; new OMX admission remains closed.\n' : '[stock-omx] Contained preview provider registered; native admission required.\n');
   const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
@@ -455,6 +458,33 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // tolerate narrow launch doubles while deriving the production launch account home
   const launchHome = config.launchHome === null ? undefined : nativeHome();
   const agentUpdates = deps.agentUpdates ?? new AgentUpdateService(config, launchHome);
+  // one instance-owned fence covers launch, input, queued dispatch and exact replacements
+  const updateGate = new AgentUpdateManagedGate();
+  launch.useUpdateGate?.(updateGate);
+  structuredAgents.useUpdateGate?.(updateGate);
+  prompts.useUpdateGate?.(updateGate);
+  const agentAutomation = new AgentUpdateAutomation({
+    enabled: () => config.agentsAutoUpdate === true,
+    adapters: config.adapters,
+    checkout: serverCheckout(),
+    updates: agentUpdates,
+    // discovery shares the same structured owner but an unavailable pane socket remains unknown
+    reserve: async (group, phase) => {
+      const reservation = await reserveManagedAgentUpdate(updateGate, group, async () => {
+      const current = await discovery.dashboard(false, true);
+      // do not omit unavailable managed consumers from the final idle snapshot
+      if (current.tmuxOutage !== undefined) return undefined;
+      return current.agents;
+      }, prompts, structuredAgents, phase);
+      // startup recovery may have deferred reattachment until the physical installer settled
+      if (reservation === undefined) return undefined;
+      return { ...reservation, release: () => {
+        reservation.release();
+        // existing live connections are retained; only previously unfenced records are reattached
+        if (phase === 'recovery') void structuredAgents.reattach().catch(() => undefined);
+      } };
+    }
+  });
   const paneViewports = new PaneViewportCoordinator(deps.paneViewportGraceMs);
   // one tmux control-mode client per session, shared by every viewer, drives the
   // event-driven log frames (ADR 0008)
@@ -1364,6 +1394,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     await launch.setPaneTheme(theme);
     return reply.code(204).send();
   });
+  // publish automation state without running version probes or exposing private identities
+  app.get('/api/agents/automation', async request => {
+    controlled(request);
+    return { enabled: config.agentsAutoUpdate === true, statuses: agentAutomation.statuses() };
+  });
   // publish cached versions unless the caller requests fresh probes
   app.get('/api/agents/updates', async request => {
     controlled(request);
@@ -1376,6 +1411,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const kind = (request.params as { kind?: unknown }).kind;
     // require one registered adapter kind
     if (typeof kind !== 'string' || !(agentKinds as readonly string[]).includes(kind)) return reply.code(404).send({ error: 'Agent update is unavailable.' });
+    const releaseUpdate = updateGate.enter(kind);
+    // manual updates cannot cross a managed automatic activation reservation
+    if (releaseUpdate === undefined) return reply.code(409).send({ error: 'Agent update is already running.' });
+    try {
     const prefer = request.headers.prefer;
     // opt into background completion with one standard preference token
     const respondAsync = typeof prefer === 'string' && prefer.split(',').some(value => value.trim().toLowerCase() === 'respond-async');
@@ -1404,6 +1443,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // installed versions may change the advertised launch grammar
     launchOptions.invalidate(kind as AgentKind);
     return { agent: result.status };
+    } finally { releaseUpdate(); }
   });
   // publish one authenticated background update state
   app.get('/api/agents/:kind/update/:id', async (request, reply) => {
@@ -1944,6 +1984,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (manual.target.type === 'new-worktree') return; // the future path is inspected after creation
     const selected = nativeLaunchSelection(manual);
     if (selected === undefined) return;
+    const trust = selected.kind === 'omx' && nativeCodexRuntime?.stockOmx !== undefined
+      ? nativeCodexRuntime.stockOmxHookTrust : nativeCodexRuntime?.hookTrust;
+    // trust eligible tooling before capturing fresh readiness for this requested mutation
+    await trust?.autoTrust(selected.kind, selected.context);
     const readiness = selected.kind === 'omx' && nativeCodexRuntime?.stockOmx !== undefined
       ? await nativeCodexRuntime.stockOmx.readiness(selected.context)
       : await nativeCodexRuntime?.compatibility.readiness(selected.kind, selected.context);
@@ -6004,7 +6048,13 @@ Tokens used: ${goal.tokensUsed}`;
   // out as binary frames behind a 4-byte big-endian stream id. A stream the server ends is
   // reported as `{type:'closed', stream, code}` with the WebSocket close code it would have
   // closed a socket of its own with. The stream itself is `openPaneSession`.
-  const paneSessionDependencies: PaneSessionDependencies = { control, discovery, resolvePlace, tmux, launch, paneStream, paneViewports, prompts, ...(maintenance === undefined ? {} : { maintenance }) };
+  const paneSessionDependencies: PaneSessionDependencies = { control, discovery, resolvePlace, tmux, launch, paneStream, paneViewports, prompts,
+    // raw input follows the pane's current agent, never a claimed sibling identity
+    updateAdmission: target => {
+      // refresh aliases when a previously open terminal becomes a managed agent
+      if (target !== undefined) updateGate.observe([target]);
+      return updateGate.enter(target?.id);
+    }, ...(maintenance === undefined ? {} : { maintenance }) };
   const maxPaneStreams = 64;
   const maxPaneTargetChars = 4_096;
   const isPaneStreamId = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 0xffff_ffff;
@@ -6425,8 +6475,9 @@ Tokens used: ${goal.tokensUsed}`;
   }
   // close owned Files transport and existing background services on shutdown
   // close both viewer-owned streams and server-owned dashboard connections
-  app.addHook('onClose', async () => { await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
+  app.addHook('onClose', async () => { await agentAutomation.close(); await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
   // expose the scheduler on the instance (index.ts starts it; the HTTP-seam tests tick it)
+  app.decorate('agentAutomation', agentAutomation);
   app.decorate('scheduler', scheduler);
   app.decorate('structuredAgents', structuredAgents);
   app.decorate('conductor', conductor);

@@ -6,6 +6,9 @@ import { buildApp } from '../src/app.js';
 import { TicketStore } from '../src/auth/tickets.js';
 import { codexAdapter } from '../src/adapters/codex.js';
 import { paneOutputBatchIntervalMs } from '../src/pane-output-batcher.js';
+import { openPaneSession } from '../src/pane-session.js';
+import { AgentUpdateManagedGate } from '../src/agent-updates/managed-gate.js';
+import type { Agent } from '../src/domain/models.js';
 import { TmuxAdapter } from '../src/tmux/adapter.js';
 import type { PaneActivitySubscriber, PaneClient, PaneStreamProvider } from '../src/tmux/control.js';
 import { testConfig, testProject } from './helpers/config.js';
@@ -28,8 +31,10 @@ const socket = { fingerprint: 'sockfp', path: '/tmp/rac-pane-test.sock', device:
 const agentOf = (kind: string) => ({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'sockfp:$1', socketFingerprint: 'sockfp' }, home: '/repo', title: 'Ready', kind, attention: 'finished' });
 const discoveryOf = (kind: string) => {
   const target = async (id: string) => (id === 'agent-1' ? { agent: agentOf(kind), socket } : undefined);
+  // resolve the actual fixture pane without trusting the subscription handle
+  const snapshotPaneAgent = (fingerprint: string, pane: string) => fingerprint === socket.fingerprint && pane === '%1' ? agentOf(kind) : undefined;
   // the project proxy inspects every WS upgrade; no worktrees means it passes ours to Fastify
-  return { target, snapshotTarget: target, worktreesNow: () => [] } as never;
+  return { target, snapshotTarget: target, snapshotPaneAgent, worktreesNow: () => [] } as never;
 };
 
 // a control client whose activity and bytes the test drives, recording what it was asked to
@@ -207,6 +212,106 @@ async function waitFor(predicate: () => boolean): Promise<void> {
   }
   throw new Error('pane socket did not reach the expected state');
 }
+
+// exercise the update admission seam without a real terminal or installer
+describe('pane input installation admission', () => {
+  // provide a stream whose membership stays fixed while discovery can change
+  async function openInputFixture(target: 'agent-1' | 'cora', secondKind?: Agent['kind']) {
+    const stream = fakePaneStream();
+    const prompts = fakePrompts();
+    const { tmux } = fakeTmux(stream);
+    const gate = new AgentUpdateManagedGate();
+    // an earlier pane identity may still be registered as another kind
+    gate.observe([{ id: 'agent-2', kind: 'claude' }]);
+    const reserved = gate.reserve(['codex'])!;
+    let kind = secondKind;
+    const closed = vi.fn();
+    // check the discovered kind rather than the websocket's claimed agent
+    const updateAdmission = vi.fn((agent?: Pick<Agent, 'id' | 'kind'>) => gate.enter(agent?.kind));
+    // record which actual agent owns the external activity stamp
+    const activity = vi.fn(async (_id: string, effect: () => unknown | Promise<unknown>) => await effect());
+    Object.assign(prompts.prompts, { withExternalActivity: activity });
+    // look up the requested pane by exact socket coordinate without waiting
+    const snapshotPaneAgent = (fingerprint: string, pane: string) => {
+      // a raw terminal can start a new agent after the stream subscribes
+      if (fingerprint !== socket.fingerprint || pane !== '%2' || kind === undefined) return undefined;
+      const observed = agentOf(kind);
+      return { ...observed, id: 'agent-2', pane: { ...observed.pane, paneId: '%2' } };
+    };
+    // the first agent remains a valid session membership handle
+    const snapshotTarget = async (id: string) => {
+      // the raw path checks whether a pane already belongs to an agent
+      if (id === 'agent-1') return { agent: agentOf('claude'), socket };
+      const actual = snapshotPaneAgent(socket.fingerprint, id.slice(socket.fingerprint.length + 1));
+      return actual === undefined ? undefined : { agent: actual, socket };
+    };
+    const pane = openPaneSession({
+      control: { active: () => true } as never,
+      discovery: { snapshotTarget, snapshotPaneAgent } as never,
+      resolvePlace: async () => ({ id: 'cora' }) as never,
+      tmux,
+      launch: { placePanes: async () => [{ paneId: '%2', sessionId: '$1', socket }] } as never,
+      paneStream: stream.provider,
+      paneViewports: {} as never,
+      prompts: prompts.prompts,
+      updateAdmission
+    }, {
+      send: vi.fn(),
+      sendBytes: vi.fn(),
+      close: closed,
+      // the policy close stops future frames
+      open: () => closed.mock.calls.length === 0
+    }, 'session', target, '%2');
+    await pane.settled;
+    return {
+      stream, pane, reserved, updateAdmission, activity, closed,
+      // simulate a newly discovered process without reopening the stream
+      setKind: (next: Agent['kind']) => { kind = next; },
+      // inject byte-exact input through the real frame handler
+      input: () => pane.receive(JSON.stringify({ type: 'input', data: encode('x') }))
+    };
+  }
+
+  // a claimed claude owner does not exempt actual codex input
+  it('blocks input to a reserved sibling agent pane', async () => {
+    const fixture = await openInputFixture('agent-1', 'codex');
+    try {
+      fixture.input();
+      await waitFor(() => fixture.closed.mock.calls.length > 0 || fixture.stream.inputs.length > 0);
+      expect(fixture.updateAdmission).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'agent-2', kind: 'codex' }));
+      expect(fixture.closed).toHaveBeenCalledExactlyOnceWith(1008);
+      expect(fixture.stream.inputs).toHaveLength(0);
+      expect(fixture.activity).not.toHaveBeenCalled();
+    } finally { fixture.pane.closed(); fixture.reserved.release(); }
+  });
+
+  // a known disjoint pane keeps its own activity and byte delivery
+  it('allows input to an unrelated sibling and records its actual owner', async () => {
+    const fixture = await openInputFixture('agent-1', 'claude');
+    try {
+      fixture.input();
+      await waitFor(() => fixture.closed.mock.calls.length > 0 || fixture.stream.inputs.length > 0);
+      expect(fixture.updateAdmission).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: 'agent-2', kind: 'claude' }));
+      expect(fixture.activity).toHaveBeenCalledExactlyOnceWith('agent-2', expect.any(Function));
+      expect(fixture.stream.inputs).toEqual([Buffer.from('x')]);
+      expect(fixture.closed).not.toHaveBeenCalled();
+    } finally { fixture.pane.closed(); fixture.reserved.release(); }
+  });
+
+  // an open terminal remains subject to current discovery and unknown admission
+  it.each([undefined, 'codex'] as const)('blocks raw terminal input during an update when kind is %s', async kind => {
+    const fixture = await openInputFixture('cora');
+    try {
+      // a change after terminal setup must affect the very next input frame
+      if (kind !== undefined) fixture.setKind(kind);
+      fixture.input();
+      await waitFor(() => fixture.closed.mock.calls.length > 0 || fixture.stream.inputs.length > 0);
+      expect(fixture.updateAdmission).toHaveBeenCalledExactlyOnceWith(kind === undefined ? undefined : expect.objectContaining({ id: 'agent-2', kind }));
+      expect(fixture.closed).toHaveBeenCalledExactlyOnceWith(1008);
+      expect(fixture.stream.inputs).toHaveLength(0);
+    } finally { fixture.pane.closed(); fixture.reserved.release(); }
+  });
+});
 
 describe('pane stream seed and size', () => {
   // an early tmux recovery must wait for a usable browser grid
@@ -1052,7 +1157,7 @@ describe('pane stream Worktree target', () => {
     const tickets = new TicketStore();
     // the dashboard lists a directory-Project and a Scratch Place beside the Worktree
     const target = deps.target ?? (async () => undefined);
-    const discovery = { target: deps.forcedTarget ?? target, snapshotTarget: target, worktreesNow: () => [worktree], place: async (id: string) => [notesPlace, scratchPlace].find(place => place.id === id) } as never;
+    const discovery = { target: deps.forcedTarget ?? target, snapshotTarget: target, snapshotPaneAgent: () => undefined, worktreesNow: () => [worktree], place: async (id: string) => [notesPlace, scratchPlace].find(place => place.id === id) } as never;
     const launch = { placePanes } as never;
     const app = await buildApp(
       testConfig({ publicOrigin: new URL(`http://127.0.0.1:${port}`), projects: [testProject({ id: 'proj' })] as never }),

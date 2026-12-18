@@ -2,6 +2,7 @@ import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
+import { observedInstallationRoots } from '../agent-updates/automation-scope.js';
 import { structuredAdapterFor } from '../adapters/registry.js';
 import type { AdapterConfigs } from '../adapters/types.js';
 import type { Place } from '../places/places.js';
@@ -9,6 +10,7 @@ import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import { nativeStockOmxLaunchContext, nativeStockOmxProcessSpec, type NativeStockOmxProcessSpec } from '../adapters/native-codex-launch.js';
 import type { NativeCodexHostEvidence } from '../adapters/native-codex-host-evidence.js';
 import type { NativeCodexManifestDiscovery } from '../adapters/native-codex-manifest.js';
+import type { NativeHookTrustService } from '../agent-compatibility/hook-trust.js';
 import { NativeQuestionAdmissionError, type NativeQuestionCompatibilityService } from '../agent-compatibility/service.js';
 import type { NativeQuestionLaunchContext, NativeQuestionProcessCompatibility, NativeQuestionReadiness } from '../agent-compatibility/contracts.js';
 import { bindNativeAnswerJournal } from './native-answer-binding.js';
@@ -78,6 +80,7 @@ export type StockOmxProviderDependencies = Readonly<{
   capture: StockOmxHostCapture;
   journal: NativeAnswerJournal;
   lifecycle: StockOmxOwnerLifecycle;
+  hookTrust?: NativeHookTrustService;
   containedLaunches?: boolean;
   qualifyDeviceLogin?: (context: StockOmxDeviceLoginQualification) => Promise<void>;
   qualifySandboxProbe?: (context: StockOmxSandboxProbeQualification) => Promise<void>;
@@ -185,6 +188,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
         throw new NativeStructuredLaunchError('omx_stock_launch_config_required');
       }
       const context = this.launchContext(place.home, { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }), ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }) });
+      // settle metadata-only tooling trust before issuing fresh compatibility evidence
+      await this.deps.hookTrust?.autoTrust('omx', context);
       const prepared = await this.deps.compatibility.prepareLaunch('omx', context);
       if (prepared.state !== 'admitted') throw new NativeQuestionAdmissionError(prepared.readiness.state === 'unavailable' ? prepared.readiness.reason : 'invalid_admission', prepared.mismatch);
       return await this.deps.compatibility.consumeLaunchAdmission(prepared.admission);
@@ -299,6 +304,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       const context = nativeStockOmxLaunchContext(launch.place.home, spec, launch.security);
       let activation: StockOmxActivation | undefined;
       let committedOwner: StockOmxOwnerReceipt | undefined;
+      let toolingVersion: string | undefined;
       const journal = bindNativeAnswerJournal(this.deps.journal, proof, { pid: connected.hello.pid, startTime });
       const client = createCodexAgentClient({ ...journal, ...(this.deps.observeLifecycle === undefined ? {} : { observeStockOmxLifecycle: this.deps.observeLifecycle }),
         ...(this.deps.qualifyDeviceLogin === undefined ? {} : { qualifyStockOmxDeviceLogin: async (driver: StockOmxDeviceLoginDriver) => {
@@ -322,7 +328,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
             // independently reproduce the manifest before allowing any native thread creation
             const observation = await this.deps.evidence.collectLiveStock(context, spec, connected.hello, initialized, request);
             runtimeStage = 'manifest';
-            if (!await this.deps.compatibility.verifySpawnedManifest(proof, this.deps.manifest.fromObservation('omx', context, observation))) {
+            const observedManifest = this.deps.manifest.fromObservation('omx', context, observation);
+            if (!await this.deps.compatibility.verifySpawnedManifest(proof, observedManifest)) {
               console.warn('[native stock OMX runtime] manifest');
               return false;
             }
@@ -361,7 +368,10 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
                 return committedOwner !== undefined;
               }, reattach: async () => false });
             runtimeStage = 'capabilities';
-            return { admitted: true, capabilities: await this.deps.evidence.featureCapabilities(initialized, context.cwd, request) };
+            const capabilities = await this.deps.evidence.featureCapabilities(initialized, context.cwd, request);
+            // require the native plugin and exact wrapper package to agree, never the underlying Codex version
+            if (child.stockOmx?.toolingVersion !== undefined && observedManifest.diagnostics?.omxVersion === child.stockOmx.toolingVersion) toolingVersion = child.stockOmx.toolingVersion;
+            return { admitted: true, capabilities };
           } catch (error) {
             // disposable qualification retains only the fixed provider stage, never native error content
             console.warn(`[native stock OMX runtime] ${runtimeStage}`);
@@ -373,11 +383,12 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
             return await activation.prepare(thread, restored, request);
           }, prove: async (receipt, request) => activation !== undefined && await activation.prove(receipt, request), reattach: async () => false,
         } });
-      const process = clientOver({ ...adapter, client }, stagedHolder, connected, emit,
+      const installationRoots = observedInstallationRoots('omx', child.entrypoint.path, child.nativeExecutable.path);
+      const process = clientOver({ ...adapter, client }, { ...stagedHolder, ...(installationRoots === undefined ? {} : { installationRoots }) }, connected, emit,
         { cwd: launch.place.home, ...(spec.model === undefined ? {} : { model: spec.model }), nativeCodex: { kind: 'omx', nonce: launch.nonce,
           ...(launch.resume === undefined ? {} : { resume: launch.resume }), ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
       adopted = true;
-      return { ...process, releaseAdmission: () => this.release(proof) };
+      return { ...process, toolingVersion: () => toolingVersion, releaseAdmission: () => this.release(proof) };
     } finally {
       // an unadopted wrapper must be settled at its exact private root, never abandoned or replayed
       if (!adopted) {

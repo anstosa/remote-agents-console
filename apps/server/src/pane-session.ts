@@ -42,6 +42,8 @@ export type PaneSessionDependencies = {
   paneViewports: PaneViewportCoordinator;
   prompts: PromptService;
   maintenance?: MaintenanceGate;
+  // an unclassified raw pane requires conservative installation admission
+  updateAdmission?: (target?: Pick<Agent, 'id' | 'kind' | 'recoveryProcessKey'>) => (() => void) | undefined;
 };
 
 export type PaneSession = {
@@ -70,10 +72,9 @@ export function openPaneSession(deps: PaneSessionDependencies, transport: PaneTr
   let cleanup: (() => void) | undefined;
   const setup = async () => {
     // Resolve the pane target: an Agent (default pane = the Agent's own, membership = every
-    // pane of its tmux session, derive + mutation lock on its own pane) or a Place (an
+    // pane of its tmux session, derive on its own pane) or a Place (an
     // explicit pane required, membership = the Place's pane set — every pane of every
-    // session holding a pane at the Place, plus its Console shells — raw bytes, no derive, no
-    // lock).
+    // session holding a pane at the Place, plus its Console shells — raw bytes, no derive).
     // A snapshot miss is a Place, or an Agent launched since the last scan: only an id that
     // names no Place pays for the forced scan, so a Terminal never waits on one.
     let agentTarget = await discovery.snapshotTarget(id);
@@ -100,11 +101,7 @@ export function openPaneSession(deps: PaneSessionDependencies, transport: PaneTr
       if (place === undefined) throw new Error();
       const member = (await launch.placePanes(place)).find(candidate => candidate.paneId === requestedPane);
       if (member === undefined) throw new Error();
-      // A live Agent's own pane is reachable through the Place set (its cwd is at the
-      // Place), but it must be streamed only through its Agent target so input takes the
-      // mutation lock and a lone Ctrl+C routes through queued-prompt cancellation. Refuse it
-      // here (the picker lists it disabled, from the same snapshot), so the Place path only
-      // ever drives raw panes.
+      // use the Agent stream for a known Agent pane rather than exposing its terminal twice
       if (await discovery.snapshotTarget(`${member.socket.fingerprint}:${member.paneId}`) !== undefined) throw new Error();
       socketRef = member.socket;
       session = member.sessionId;
@@ -326,32 +323,45 @@ export function openPaneSession(deps: PaneSessionDependencies, transport: PaneTr
       // the session ended or the control client was lost; forward the reason and let the browser reconnect
       onExit: (reason: string) => { liveOutput.flush(); sendFrame({ type: 'exit', reason }); transport.close(1011); }
     });
-    // route input to the pane byte-exact; the Agent's own pane takes the mutation lock and
-    // routes a lone Ctrl+C through queued-prompt cancellation
+    // route input to the actual agent, not the stream's session membership handle
     // a refused keystroke ends the stream unless a pane mode (a picker) refused it: the
     // stream is fine then, and reconnecting would only loop until the mode is left
     const refused = async () => { if (await tmux.heldPaneMode(socketRef, pane).catch(() => undefined) === undefined) transport.close(1011); };
     const handleInput = async (bytes: Buffer): Promise<void> => {
-      if (!isAgentPane) {
-        // existing workspace shells are not a bypass around the admission epoch
-        const lease = deps.maintenance?.enterAdmission();
-        if (lease !== undefined && !lease.ok) { transport.close(1008); return; }
-        try { if (!await paneClient.sendInput(pane, bytes)) await refused(); }
-        finally { if (lease?.ok) lease.release(); }
-        return;
-      }
-      const release = prompts.beginAgentMutation(id);
-      // a restart reservation holds the lock; refuse with a policy close (1008), not 1011
-      if (release === undefined) { transport.close(1008); return; }
-      const isInterrupt = bytes.length === 1 && bytes[0] === 0x03;
+      // a sibling pane or already-open terminal can now hold a different agent
+      const actual = discovery.snapshotPaneAgent(socketRef.fingerprint, pane);
+      // a pane moved out of the subscribed session cannot retain its input authority
+      if (actual !== undefined && paneTmuxSession(actual.pane) !== session) { transport.close(1008); return; }
+      const target = actual === undefined ? undefined : { id: actual.id, kind: actual.kind, recoveryProcessKey: actual.recoveryProcessKey };
+      const releaseUpdate = deps.updateAdmission?.(target);
+      // unknown raw panes cannot bypass a managed installation reservation
+      if (deps.updateAdmission !== undefined && releaseUpdate === undefined) { transport.close(1008); return; }
       try {
-        // stamp manual bytes durably before their exact pane effect
-        const ok = await prompts.withExternalActivity(id, async () => isInterrupt
-          ? await prompts.cancel(id).then(outcome => outcome === 'not-working' ? paneClient.sendInput(pane, bytes) : outcome === 'ok')
-          : await paneClient.sendInput(pane, bytes));
-        if (!ok) await refused();
+        // route unrecognized panes through raw maintenance admission
+        if (target === undefined) {
+          const lease = deps.maintenance?.enterAdmission();
+          // existing workspace shells are not a bypass around the admission epoch
+          if (lease !== undefined && !lease.ok) { transport.close(1008); return; }
+          try { if (!await paneClient.sendInput(pane, bytes)) await refused(); }
+          finally { if (lease?.ok) lease.release(); }
+          return;
+        }
+        const release = prompts.beginAgentMutation(target.id);
+        // a restart reservation holds the lock; refuse with a policy close
+        if (release === undefined) { transport.close(1008); return; }
+        const isInterrupt = bytes.length === 1 && bytes[0] === 0x03;
+        try {
+          // stamp manual bytes durably before their exact pane effect
+          const ok = await prompts.withExternalActivity(target.id, async () => isInterrupt
+            ? await prompts.cancel(target.id).then(outcome => outcome === 'not-working' ? paneClient.sendInput(pane, bytes) : outcome === 'ok')
+            : await paneClient.sendInput(pane, bytes));
+          // preserve pane-mode refusal behavior
+          if (!ok) await refused();
+        } finally {
+          release();
+        }
       } finally {
-        release();
+        releaseUpdate?.();
       }
     };
     const processFrame = (raw: unknown) => {

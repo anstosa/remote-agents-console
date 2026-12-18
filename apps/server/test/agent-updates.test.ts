@@ -647,6 +647,7 @@ describe('agent updates', () => {
     expect(await store.active()).toMatchObject({ id: started.job.id, state: 'running' });
     expect(launch).toHaveBeenCalledOnce();
     expect(cleanup).not.toHaveBeenCalled();
+    expect(await observer.automaticInstallerOutcome(started.job.id)).toBe('unknown');
     installed = '1.1.0';
     idle = true;
     await waitForJob(async () => expect(await observer.updateStatus('codex', started.job.id)).toMatchObject({
@@ -654,6 +655,7 @@ describe('agent updates', () => {
       agent: { currentVersion: '1.1.0', updateAvailable: false }
     }));
     expect(await store.active()).toBeUndefined();
+    expect(await observer.automaticInstallerOutcome(started.job.id)).toBe('unconfirmed');
     expect(launch).toHaveBeenCalledOnce();
     expect(cleanup).not.toHaveBeenCalled();
   });

@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,6 +13,7 @@ import { NativeCodexManifestDiscovery } from '../src/adapters/native-codex-manif
 import { NativeCodexHostEvidence, NativeCodexHostEvidenceError, TmuxNativeCodexHostInspector, type NativeCodexArtifactEvidence, type NativeCodexHostInspector, type NativeCodexMetadataClient } from '../src/adapters/native-codex-host-evidence.js';
 import { run } from '../src/tmux/command.js';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec, nativeStockOmxLaunchContext, nativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
+import { responseUrlSessionHookCommand } from '../src/adapters/response-urls.js';
 import type { AdapterConfigs } from '../src/adapters/types.js';
 import type { StockOmxForkCreatorIdentity, StockOmxForkCreatorRetirement } from '../src/transports/stock-omx-activation.js';
 import { materializeStockOmxEnvironment, stockOmxExecutionEnvironment, type StockOmxHolderEndpoint } from '../src/transports/stock-omx-holder-control.js';
@@ -181,6 +183,7 @@ describe('native Codex host evidence', () => {
     ['adapters/host-runtime', 'hostBridge'],
     ['adapters/native-omx-hooks', 'effectiveFeatureSurface'],
     ['adapters/response-urls', 'adapterLaunch'],
+    ['adapters/native-tooling-hook-trust', 'adapterLaunch'],
     ['adapters/stock-omx-bootstrap-hook', 'adapterLaunch'],
     ['transports/native-launch-error', 'adapterLaunch']
   ] as const)('binds local %s bytes to the installed generation', async (module, dimension) => {
@@ -580,12 +583,140 @@ describe('native Codex host evidence', () => {
     }
   });
 
+  // inspect a real disposable package/cache copy and its independently pinned launcher
+  it('rejects OMX tooling cache drift, foreign launcher records and project roots', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-tooling-'));
+    const socket = join(root, 'default');
+    const tmux = process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux';
+    const packageRoot = join(root, 'npm/lib/node_modules/oh-my-codex');
+    const program = join(packageRoot, 'dist/cli/omx.js');
+    const installed = join(packageRoot, 'plugins/oh-my-codex');
+    const cache = join(root, 'profile/plugins/cache/oh-my-codex-local/oh-my-codex/99.0.1');
+    const workspace = join(root, 'workspace');
+    try {
+      await mkdir(workspace);
+      await mkdir(join(packageRoot, 'dist/cli'), { recursive: true });
+      await writeFile(program, '');
+      await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ name: 'oh-my-codex', version: '99.0.1', bin: { omx: 'dist/cli/omx.js' } }));
+      const manifest = { hooks: { SessionStart: [] } };
+      // create matching bytes at both independently located artifact roots
+      for (const path of [installed, cache]) {
+        await mkdir(join(path, '.codex-plugin'), { recursive: true });
+        await mkdir(join(path, 'hooks'));
+        await writeFile(join(path, '.codex-plugin/plugin.json'), JSON.stringify({ name: 'oh-my-codex', version: '99.0.1', hooks: './hooks/hooks.json' }));
+        await writeFile(join(path, 'hooks/hooks.json'), JSON.stringify(manifest));
+        await writeFile(join(path, 'hooks/codex-native-hook.mjs'), '');
+      }
+      const pin = join(cache, 'hooks/omx-command.json');
+      await writeFile(pin, JSON.stringify({ command: process.execPath, argsPrefix: [program] }));
+      expect((await run(tmux, ['-f', '/dev/null', '-S', socket, 'new-session', '-d', '-s', 'native-tooling', 'sleep 60'])).code).toBe(0);
+      const host = new TmuxNativeCodexHostInspector({ ...runtime, node: process.execPath }, { RAC_HOST_TMUX_DIR: root, RAC_TMUX_BIN: tmux });
+      await expect(host.omxToolingHooks(program, cache, workspace, packageRoot)).resolves.toMatchObject({ root: cache, manifest });
+      await expect(host.omxToolingHooks(program, cache, root, packageRoot)).resolves.toBeUndefined();
+      await expect(host.omxToolingHooks(program, cache, workspace, workspace)).resolves.toBeUndefined();
+      await writeFile(pin, JSON.stringify({ command: process.execPath, argsPrefix: [join(workspace, 'untrusted.js')] }));
+      await expect(host.omxToolingHooks(program, cache, workspace, packageRoot)).resolves.toBeUndefined();
+      await writeFile(pin, JSON.stringify({ command: process.execPath, argsPrefix: [program] }));
+      await writeFile(join(cache, 'hooks/codex-native-hook.mjs'), 'changed');
+      await expect(host.omxToolingHooks(program, cache, workspace, packageRoot)).resolves.toBeUndefined();
+      await unlink(join(cache, 'hooks/codex-native-hook.mjs'));
+      await symlink(join(installed, 'hooks/codex-native-hook.mjs'), join(cache, 'hooks/codex-native-hook.mjs'));
+      await expect(host.omxToolingHooks(program, cache, workspace, packageRoot)).resolves.toBeUndefined();
+    } finally {
+      await run(tmux, ['-S', socket, 'kill-server']).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // apply only generated and independently matched tooling rows, even in a mixed inventory
+  it('auto-trusts exact RAC and OMX rows only, and refuses tooling drift before writing', async () => {
+    const holder = windows();
+    const host = inspector();
+    const cache = '/home/ansel/.codex/plugins/cache/oh-my-codex-local/oh-my-codex/99.0.1';
+    const plugin = 'oh-my-codex@oh-my-codex-local';
+    const command = 'node "${PLUGIN_ROOT}/hooks/codex-native-hook.mjs"';
+    const inspectTooling = vi.fn(async () => ({
+      root: cache, manifest: { hooks: { SessionStart: [{ hooks: [{ type: 'command', command }] }] } },
+      identity: '9'.repeat(64)
+    }));
+    host.omxToolingHooks = inspectTooling;
+    const flags = '/<session-flags>/config.toml';
+    // reproduce the sorted native declaration hashes independently of the matcher
+    const digest = (handler: unknown) => `sha256:${createHash('sha256').update(JSON.stringify({ event_name: 'session_start', hooks: [handler] })).digest('hex')}`;
+    const nativeRow = { eventName: 'sessionStart', enabled: true, isManaged: false, handlerType: 'command', async: false };
+    const generated = { ...nativeRow, currentHash: digest({ additionalContextLimit: 1000, async: false, command: responseUrlSessionHookCommand, timeout: 5, type: 'command' }), key: `${flags}:session_start:1:0`, source: 'sessionFlags', sourcePath: flags, command: responseUrlSessionHookCommand, timeoutSec: 5, additionalContextLimit: 1000 };
+    const installed = { ...nativeRow, currentHash: `${digest({ async: false, command, timeout: 600, type: 'command' })}/sha256:${'3'.repeat(64)}`, key: `${plugin}:hooks/hooks.json:session_start:0:0`, source: 'plugin', sourcePath: `${cache}/hooks/hooks.json`, pluginId: plugin, command, timeoutSec: 600 };
+    const project = { ...generated, key: 'project:session_start:1:0', source: 'project', sourcePath: '/host/workspace/.codex/hooks.json' };
+    const layer = { name: { type: 'user', file: '/home/ansel/.codex/config.toml' }, version: 'fixture-version' };
+    const profileConfig = {
+      config: { marketplaces: { 'oh-my-codex-local': { source_type: 'local', source: '/host/npm/lib/node_modules/oh-my-codex' } },
+        plugins: { [plugin]: { enabled: true } } },
+      layers: [layer],
+      origins: { 'marketplaces.oh-my-codex-local.source_type': layer, 'marketplaces.oh-my-codex-local.source': layer, [`plugins.${plugin}.enabled`]: layer }
+    };
+    let trusted = new Set<string>();
+    let observedInstalled = installed;
+    // simulate metadata only with exact native acknowledgement and readback
+    const request = vi.fn(async (method, params) => {
+      // use the same profile coordinate that the holder independently proved
+      if (method === 'initialize') return { codexHome: '/home/ansel/.codex' };
+      // bind the effective marketplace to the installed profile rather than the workspace
+      if (method === 'config/read') return profileConfig;
+      // reflect exact successful writes while keeping the project row untrusted
+      if (method === 'hooks/list') return { data: [{ cwd: '/host/workspace', warnings: [], errors: [], hooks: [generated, observedInstalled, project].map(hook => ({
+        ...hook, trustStatus: trusted.has(hook.key) ? 'trusted' : hook === generated ? 'modified' : 'untrusted'
+      })) }] };
+      // enforce the existing exact native write shape
+      if (method === 'config/batchWrite') {
+        expect(params).toEqual({ edits: [{ keyPath: 'hooks.state', value: {
+          [generated.key]: { trusted_hash: generated.currentHash }, [installed.key]: { trusted_hash: installed.currentHash }
+        }, mergeStrategy: 'upsert' }], reloadUserConfig: true });
+        trusted = new Set([generated.key, installed.key]);
+        return { status: 'ok', version: '1', filePath: '/home/ansel/.codex/config.toml' };
+      }
+      throw new Error('metadata operation unexpectedly attempted a model or thread action');
+    });
+    const evidence = new NativeCodexHostEvidence(holder.value, configs, {
+      runtime, inspector: host,
+      connect: async () => ({ channel: {} as LineChannel, hello: { holder: 1, pid: 4000, startTime: '555', from: 0, dropped: 0 } }),
+      client: () => ({ request, notify: vi.fn(), close: vi.fn() })
+    });
+    const context = nativeCodexLaunchContext('/host/workspace', nativeCodexProcessSpec(configs, 'codex', { responseOrigin: 'https://preview.example' }));
+    await expect(evidence.trustToolingHooks('codex', context, () => false)).resolves.toBe(0);
+    expect(request).not.toHaveBeenCalled();
+    await expect(evidence.trustToolingHooks('codex', context, () => true)).resolves.toBe(2);
+    expect(trusted.has(project.key)).toBe(false);
+    expect(request.mock.calls.map(([method]) => method)).toEqual(['initialize', 'hooks/list', 'config/read', 'hooks/list', 'config/read', 'config/batchWrite', 'hooks/list']);
+    // every envelope mismatch stays manual without a native write
+    for (const change of [
+      { async: true }, { timeoutSec: 30 }, { additionalContextLimit: 500 }, { statusMessage: 'Changed' },
+      { currentHash: `${digest({ async: false, command, onFailure: 'block', timeout: 600, type: 'command' })}/sha256:${'3'.repeat(64)}` },
+      { currentHash: `${digest({ async: false, command, includeWorkspaceRoots: true, timeout: 600, type: 'command' })}/sha256:${'3'.repeat(64)}` },
+      { unknownExecutionField: true }
+    ]) {
+      observedInstalled = { ...installed, ...change };
+      trusted = new Set([generated.key]);
+      request.mockClear();
+      await expect(evidence.trustToolingHooks('codex', context, () => true)).resolves.toBe(0);
+      expect(request.mock.calls.some(([method]) => method === 'config/batchWrite')).toBe(false);
+    }
+    observedInstalled = installed;
+    trusted.clear();
+    request.mockClear();
+    inspectTooling.mockResolvedValueOnce({ root: cache, manifest: { hooks: { SessionStart: [{ hooks: [{ type: 'command', command }] }] } }, identity: '8'.repeat(64) });
+    await expect(evidence.trustToolingHooks('codex', context, () => true)).rejects.toMatchObject({ code: 'hook_trust_stale_review' });
+    expect(request.mock.calls.map(([method]) => method)).toEqual(['initialize', 'hooks/list', 'config/read', 'hooks/list', 'config/read']);
+  });
+
   // a stock-generated HUD marker alone is not an inherited tmux control identity
   it('accepts only a child-owned direct OMX HUD marker without tmux or a leader pane', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-native-direct-marker-'));
     const socket = join(root, 'default');
-    const wrapper = join(root, 'wrapper.cjs');
+    const packageRoot = join(root, 'npm/lib/node_modules/oh-my-codex');
+    const wrapper = join(packageRoot, 'dist/cli/omx.cjs');
     const tmux = process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux';
+    await mkdir(join(packageRoot, 'dist/cli'), { recursive: true });
+    await writeFile(join(packageRoot, 'package.json'), JSON.stringify({ name: 'oh-my-codex', version: '99.1.2', bin: { omx: 'dist/cli/omx.cjs' } }));
     await writeFile(wrapper, `const {spawn}=require('node:child_process');const child=spawn('/usr/bin/python3',['-c','import time; time.sleep(60)','app-server','--listen','stdio://'],{env:{...process.env,OMX_TMUX_HUD_OWNER:'1'},stdio:['ignore','ignore','ignore']});child.once('spawn',()=>process.stdout.write('ready\\n'));process.stdin.on('end',()=>child.kill('SIGTERM'));process.stdin.resume();child.once('exit',()=>process.exit(0));`);
     try {
       expect((await run(tmux, ['-f', '/dev/null', '-S', socket, 'new-session', '-d', '-s', 'native-marker', 'sleep 60'])).code).toBe(0);
@@ -602,7 +733,7 @@ describe('native Codex host evidence', () => {
           const check = host.inspectProcess({ pid: child.pid!, startTime }, wrapper, { kind: 'omx', codexProgram: process.execPath, omxRoot: root });
           // a marker already present in the wrapper cannot be mistaken for stock-generated evidence
           if (inherited) await expect(check).rejects.toThrow('native Codex host inspection unavailable');
-          else await expect(check).resolves.toMatchObject({ outsideTmux: true, home: root, codexHome: root });
+          else await expect(check).resolves.toMatchObject({ outsideTmux: true, home: root, codexHome: root, stockOmx: { toolingVersion: '99.1.2' } });
         } finally {
           child.stdin.end();
           await exited;
