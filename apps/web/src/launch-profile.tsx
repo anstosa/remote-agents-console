@@ -20,7 +20,7 @@ export const agentKindLabel: Record<AgentKind, string> = { codex: 'Codex', omx: 
 // keep version and update actions in the toolbar chooser
 // a `pinned` Pi version reviews the console release instead of running its own installer
 export type AgentUpdateStatus = { kind: AgentKind; currentVersion?: string; latestVersion?: string; updateAvailable: boolean; error?: string; pinned?: true };
-type AgentLaunchSettings = { statuses: AgentUpdateStatus[]; loading: boolean; updating?: AgentKind; versionCheckError?: string; refreshVersions: () => void; retryVersions?: () => void; updateAgent: (kind: AgentKind) => void };
+type AgentLaunchSettings = { autoUpdate: boolean; statuses: AgentUpdateStatus[]; loading: boolean; updating?: AgentKind; versionCheckError?: string; refreshVersions: () => void; retryVersions?: () => void; updateAgent: (kind: AgentKind) => void };
 export const AgentLaunchSettingsContext = createContext<AgentLaunchSettings | undefined>(undefined);
 // keep per-agent account controls in the launcher without coupling this module to settings
 export type AgentAccountsMenu = { menus: Partial<Record<AgentKind, { content: ReactNode; activeName?: string; onBack?: () => void }>>; onOpen: () => void; onClose: () => void };
@@ -1088,8 +1088,8 @@ export function LaunchSplitButton({ verb = 'Launch', label, resolution, target, 
   const settings = useContext(AgentLaunchSettingsContext);
   // keep installer progress distinct from updates awaiting attention
   const updateInProgress = showAgentSettings && settings?.updating !== undefined;
-  // reserve update attention for the persistent toolbar Launch control
-  const updatesAvailable = updateInProgress || (showAgentSettings && settings?.statuses.some(status => status.updateAvailable) === true);
+  // keep automatic availability quiet without hiding installer progress
+  const updatesAvailable = updateInProgress || (showAgentSettings && settings?.autoUpdate !== true && settings?.statuses.some(status => status.updateAvailable) === true);
   // announce the same active state conveyed by the moving border
   const updateLabel = updateInProgress ? 'update in progress' : 'update available';
   const phone = usePhoneLayout();
