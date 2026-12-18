@@ -8670,12 +8670,27 @@ function Workspace({ workspace, output, empty, git, reviewPanel, onAddToPrompt, 
   const browserPane = browser.url === undefined || browser.homeUrl === undefined ? null : <ProjectBrowserPane url={browser.url} homeUrl={browser.homeUrl} proxied={browser.proxied} worktreeId={place.id} navigationRequest={browser.navigationRequest} onNavigate={browser.navigate} onClose={browser.close} />;
   const review = git === undefined || (git.onReview === undefined && git.reviewUnavailable === undefined) ? undefined : { onReview: git.onReview, open: git.review !== undefined, generating: git.review?.generating === true, unavailable: git.reviewUnavailable };
   const openInEditor = workspace.openInEditor;
+  // download original bytes through the existing session-bound file capability
+  const downloadPreviewEntry = async (entry: FileEntry) => {
+    const prepared = await files.prepareDownload([entry]);
+    // preparation failures must not export partial preview bytes
+    if (!('downloadId' in prepared)) throw new Error(prepared.message);
+    const anchor = document.createElement('a');
+    anchor.href = prepared.url;
+    anchor.download = prepared.filename;
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    const failure = await files.waitForDownload(prepared.downloadId);
+    // expose stream failures after the attachment request starts
+    if (failure !== undefined) throw new Error(failure.message);
+  };
   // preview file capabilities independently of code comparisons
   const previewFilesEntry = (entry: FileEntry) => {
     // require one place for authenticated file routing
     if (place.id === undefined) return;
     expansion.restore();
-    preview.openFilePreview(entry.hostPath, `/api/worktrees/${encodeURIComponent(place.id)}/files/preview`, { body: { objectToken: entry.objectToken }, source: 'files', onEdit: openInEditor === undefined ? undefined : () => { void openInEditor({ objectToken: entry.objectToken }); } });
+    preview.openFilePreview(entry.hostPath, `/api/worktrees/${encodeURIComponent(place.id)}/files/preview`, { body: { objectToken: entry.objectToken }, source: 'files', onDownload: entry.kind === 'file' ? () => downloadPreviewEntry(entry) : undefined, onEdit: openInEditor === undefined ? undefined : () => { void openInEditor({ objectToken: entry.objectToken }); } });
   };
   // use the browser default and retain a preview fallback after editor failures
   const openFilesEntry = async (entry: FileEntry) => {

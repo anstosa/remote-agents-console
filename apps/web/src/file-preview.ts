@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isFilePreview, type FilePreviewView } from './code-panel/comparison.js';
 
 type PreviewRequest = (url: string, init?: RequestInit) => Promise<Response>;
-type PreviewOptions = { body?: unknown; source?: 'files' | 'notes'; onReturn?: () => void; onEdit?: () => void };
+type PreviewOptions = { body?: unknown; source?: 'files' | 'notes'; onReturn?: () => void; onEdit?: () => void; onDownload?: () => Promise<void> };
 type PreviewView = FilePreviewView & { onEdit?: () => void };
 
 // own transient file previews independently of git comparisons
@@ -40,7 +40,7 @@ export function useFilePreview(scope: string | undefined, request: PreviewReques
     pending.current?.abort();
     const abort = new AbortController();
     pending.current = abort;
-    const origin = { source: options?.source, onReturn: options?.onReturn, onEdit: options?.onEdit };
+    const origin = { source: options?.source, onReturn: options?.onReturn, onEdit: options?.onEdit, onDownload: options?.onDownload };
     retry.current = () => openFilePreview(path, url, options);
     setView({ path, state: 'loading', ...origin });
     onOpen?.();

@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 
 type NoteAttachmentSummary = { name: string; size: number };
@@ -199,11 +200,11 @@ test('previews text and image note attachments in Preview and returns to the mou
     id: 'note-identifier-001',
     title: 'Preview attachments',
     text: 'Inspect the saved context.',
-    attachments: [{ name: 'notes.md', size: 24 }, { name: 'screenshot.png', size: 68 }]
+    attachments: [{ name: 'notes.md', size: 27 }, { name: 'screenshot.png', size: 68 }]
   });
   // return one supported preview by filename
   fixture.previewResponse = name => name === 'notes.md'
-    ? { json: { path: name, size: 24, binary: false, truncated: false, content: '# Saved context\nPreview me.' } }
+    ? { json: { path: name, size: 27, binary: false, truncated: false, content: '# Saved context\nPreview me.' } }
     : { json: { path: name, size: 68, binary: true, truncated: false, image: { mediaType: 'image/png', base64: imageBase64 } } };
   await mockNoteApi(page, fixture);
   await page.goto('/');
@@ -213,6 +214,11 @@ test('previews text and image note attachments in Preview and returns to the mou
   await textTrigger.click();
   let code = page.getByRole('region', { name: 'File preview' });
   await expect(code.getByText('# Saved context')).toBeVisible();
+  const textDownload = page.waitForEvent('download');
+  await code.getByRole('button', { name: 'Download file', exact: true }).click();
+  const textAttachment = await textDownload;
+  expect(textAttachment.suggestedFilename()).toBe('notes.md');
+  expect(await readFile((await textAttachment.path())!, 'utf8')).toBe('# Saved context\nPreview me.');
   await expect(code.getByRole('button', { name: '‹ Note' })).toBeVisible();
   await expect(code.getByRole('button', { name: /Open notes\.md/u })).toHaveCount(0);
   await expect(page.getByRole('dialog', { name: /File preview:/u })).toHaveCount(0);
@@ -229,6 +235,11 @@ test('previews text and image note attachments in Preview and returns to the mou
   await expect(image).toBeVisible();
   await expect.poll(() => image.evaluate(element => (element as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
   await expect(code.getByRole('button', { name: /Open screenshot\.png/u })).toHaveCount(0);
+  const imageDownload = page.waitForEvent('download');
+  await code.getByRole('button', { name: 'Download file', exact: true }).click();
+  const imageAttachment = await imageDownload;
+  expect(imageAttachment.suggestedFilename()).toBe('screenshot.png');
+  expect(await readFile((await imageAttachment.path())!)).toEqual(Buffer.from(imageBase64, 'base64'));
   await code.getByRole('button', { name: '‹ Note' }).click();
   await expect(code).toHaveCount(0);
   await expect(dialog).toBeVisible();
@@ -476,3 +487,40 @@ test('uploads pasted images and dropped files through the note pane', async ({ p
   await expect(dialog.getByRole('button', { name: 'Remove note attachment: clipboard.png' })).toBeVisible();
   await expect(dialog.getByRole('button', { name: 'Remove note attachment: context.txt' })).toBeVisible();
 });
+
+// incomplete or metadata-only previews cannot export an original attachment
+for (const binary of [false, true]) {
+  // exercise each unavailable byte representation through the rendered preview
+  test(`disables download for ${binary ? 'metadata-only' : 'truncated'} attachment previews`, async ({ page }) => {
+    const fixture = noteFixture({ id: 'note-identifier-001', title: 'Partial attachment', text: 'Context', attachments: [{ name: 'large.txt', size: 400000 }] });
+    // expose no complete bytes and no host file download capability
+    fixture.previewResponse = () => ({ json: binary
+      ? { path: 'large.txt', size: 400000, truncated: false, binary: true }
+      : { path: 'large.txt', size: 400000, truncated: true, binary: false, content: 'partial context' } });
+    await mockNoteApi(page, fixture);
+    await page.goto('/');
+    const dialog = await openNote(page, 'Partial attachment');
+    await dialog.getByRole('button', { name: 'Preview note attachment: large.txt' }).click();
+    const preview = page.getByRole('region', { name: 'File preview' });
+    await expect(preview.getByText(binary ? 'Binary file — no preview available.' : 'partial context')).toBeVisible();
+    await expect(preview.getByRole('button', { name: 'Download file', exact: true })).toBeDisabled();
+  });
+}
+
+
+// malformed complete-text envelopes remain viewable but cannot claim exact bytes
+for (const size of [1, 400000]) {
+  // cover declared sizes on both sides of the actual utf-8 byte count
+  test(`disables text snapshot downloads with mismatched size ${size}`, async ({ page }) => {
+    const fixture = noteFixture({ id: 'note-identifier-001', title: 'Mismatched attachment', text: 'Context', attachments: [{ name: 'mismatch.txt', size }] });
+    // claim completeness despite an incorrect declared byte size
+    fixture.previewResponse = () => ({ json: { path: 'mismatch.txt', size, truncated: false, binary: false, content: 'café context' } });
+    await mockNoteApi(page, fixture);
+    await page.goto('/');
+    const dialog = await openNote(page, 'Mismatched attachment');
+    await dialog.getByRole('button', { name: 'Preview note attachment: mismatch.txt' }).click();
+    const preview = page.getByRole('region', { name: 'File preview' });
+    await expect(preview.getByText('café context')).toBeVisible();
+    await expect(preview.getByRole('button', { name: 'Download file', exact: true })).toBeDisabled();
+  });
+}

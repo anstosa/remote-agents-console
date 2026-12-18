@@ -119,7 +119,7 @@ export type PreviewImage = { mediaType: 'image/gif' | 'image/jpeg' | 'image/png'
 export type FilePreview = { path: string; size: number; truncated: boolean } & ({ binary: true; image?: PreviewImage } | { binary: false; content: string });
 // the file view retains the source path, fetch lifecycle and loaded payload
 // changes and file previews are mutually exclusive panel views
-export type FilePreviewView = { path: string; state: CodePanelState; preview?: FilePreview; source?: 'files' | 'settings' | 'notes'; onReturn?: () => void };
+export type FilePreviewView = { path: string; state: CodePanelState; preview?: FilePreview; source?: 'files' | 'settings' | 'notes'; onReturn?: () => void; onDownload?: () => Promise<void> };
 
 const previewMediaTypes = new Set<PreviewImage['mediaType']>(['image/gif', 'image/jpeg', 'image/png', 'image/webp']);
 // share the raster wire limit with the unavailable-image feedback
