@@ -1,3 +1,5 @@
+import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
+import { validInstallationRoots } from '../agent-updates/automation-scope.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { bindCodexConductorBrowserAnswer, type CodexConductorBrowserAnswer } from '../auth/codex-conductor-answer.js';
@@ -61,7 +63,7 @@ import { decodeStockOmxLaunchAttempt, type StockOmxContainedHolderRoute, type St
  * namespace: its exact tagged window is the only stop authority. `sandboxGeneration` binds a
  * bridged holder to the policy and trusted runtime it loaded.
  */
-export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSocket?: string; host?: true; sandboxGeneration?: string; pid?: number; startTime?: string; read?: number; nativeProof?: NativeQuestionProcessCompatibility; nativeOmx?: NativeOmxHolderControl; stockOmx?: StockOmxHolderControl; stockOmxHolder?: StockOmxHolderEndpoint; stockOmxAttempt?: StockOmxLaunchAttempt };
+export type HolderRef = { agentId: string; socket: string; pane: string; tmuxSocket?: string; host?: true; sandboxGeneration?: string; pid?: number; startTime?: string; read?: number; nativeProof?: NativeQuestionProcessCompatibility; installationRoots?: readonly string[]; nativeOmx?: NativeOmxHolderControl; stockOmx?: StockOmxHolderControl; stockOmxHolder?: StockOmxHolderEndpoint; stockOmxAttempt?: StockOmxLaunchAttempt };
 // preserve the legacy holder boundary for windows, watches and native workers
 export type StructuredOwnerRef = HolderRef | CodexConductorHolderRef;
 
@@ -117,7 +119,7 @@ export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; 
 type CalendarActivity = { activityId: string; clientUserMessageId: string; conversationId: string; processGeneration: number; turnId?: string };
 // retain the selected thread and the protected predecessor through a failed replacement
 type ConductorSandboxTransition = Readonly<{ from: boolean; to: boolean; conversation: string; source?: CodexConductorStartupBinding }>;
-export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: StructuredOwnerRef; codexConductorIntent?: CodexConductorStartupIntent; legacyConductorOwnership?: LegacyConductorOwnership; conductorRetirement?: unknown; conductorSandboxTransition?: ConductorSandboxTransition; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
+export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: StructuredOwnerRef; codexConductorIntent?: CodexConductorStartupIntent; legacyConductorOwnership?: LegacyConductorOwnership; conductorRetirement?: unknown; conductorSandboxTransition?: ConductorSandboxTransition; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; toolingVersion?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
 /** Exact selected-owner evidence emitted only by a successful conversation reset. */
 export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-process' | 'stock-owner-replacement' | 'codex-conductor-owner-replacement'; before: { conversationId: string; processKey: string }; after: { conversationId: string; processKey: string } };
 /**
@@ -134,7 +136,8 @@ export type RawLine = { from: 'agent' | 'console'; line: string };
  * latest lines either way (Raw events), and, reattached, how many lines it could not replay.
  */
 // `notice` is what the Agent should show about how its process was launched
-export type StructuredProcess<H extends StructuredOwnerRef = HolderRef> = { connection: StructuredConnection; holder: H; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; releaseAdmission?: () => void };
+export type StructuredProcess<H extends StructuredOwnerRef = HolderRef> = { connection: StructuredConnection; holder: H; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; toolingVersion?: () => string | undefined; releaseAdmission?: () => void };
+type RelaunchSettings = { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean };
 /** Starts, reads and stops structured Agent processes; the holder in tmux outside tests. */
 export interface StructuredProcesses {
   /** the only launch, recovery and retirement owner for a protected codex conductor */
@@ -234,7 +237,7 @@ export function clientOver(adapter: StructuredAdapter, holder: HolderRef, { chan
  * operator's `env` names none. The operator's `env` cannot replace what the Adapter composes from
  * them and the launch (its sandbox policy, the nonce its report must echo).
  */
-export type NativeCodexRuntime = { compatibility: NativeQuestionCompatibilityService; journal: NativeAnswerJournal; hookTrust?: NativeHookTrustService; stockOmx?: StockOmxRuntimeProvider; stockOmxHookTrust?: NativeHookTrustService; verifyChild: (proof: NativeQuestionProcessCompatibility, hello: HolderHello) => Promise<boolean>; verifyRuntime: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<boolean>; verifyRuntimeCapabilities?: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<CodexAgentRuntimeVerification>; verifyReattachedCapabilities?: (proof: NativeQuestionProcessCompatibility, hello: HolderHello, version: string | undefined, cwd: string, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined> };
+export type NativeCodexRuntime = { compatibility: NativeQuestionCompatibilityService; journal: NativeAnswerJournal; hookTrust?: NativeHookTrustService; stockOmx?: StockOmxRuntimeProvider; stockOmxHookTrust?: NativeHookTrustService; verifyChild: (proof: NativeQuestionProcessCompatibility, hello: HolderHello) => Promise<boolean | { installationRoots: readonly string[] }>; verifyRuntime: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<boolean>; verifyRuntimeCapabilities?: (proof: NativeQuestionProcessCompatibility, context: NativeQuestionLaunchContext, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<CodexAgentRuntimeVerification>; verifyReattachedCapabilities?: (proof: NativeQuestionProcessCompatibility, hello: HolderHello, version: string | undefined, cwd: string, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined> };
 
 export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs, files: (kind: AgentKind) => Promise<Record<string, string> | undefined> = async () => undefined, home?: string, sandbox: (kind: AgentKind) => SandboxSettings | undefined = () => undefined, native?: NativeCodexRuntime, codexConductor?: CodexConductorRoleProvider): StructuredProcesses {
   // share current-profile lookup across start, switching and reattachment
@@ -250,7 +253,10 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
     // only the independently qualified provider may admit a real stock wrapper
     if (kind === 'omx' && native.stockOmx !== undefined) return await native.stockOmx.admit(place, model, security);
     const spec = nativeCodexProcessSpec(configs, kind, { responseOrigin: place.responseOrigin, ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }) });
-    const prepared = await native.compatibility.prepareLaunch(kind, nativeCodexLaunchContext(place.home, spec, security));
+    const context = nativeCodexLaunchContext(place.home, spec, security);
+    // trust only verified tooling before compatibility captures the effective profile
+    await native.hookTrust?.autoTrust(kind, context);
+    const prepared = await native.compatibility.prepareLaunch(kind, context);
     // allow the operator to remedy the one reviewed trust refusal
     if (prepared.state === 'refused' && prepared.readiness.state === 'unavailable' && prepared.readiness.reason === 'omx_hook_trust_required' && kind === 'omx') throw new NativeQuestionAdmissionError(prepared.readiness.reason);
     if (prepared.state !== 'admitted') throw refusedAdmission(prepared.readiness.state === 'unavailable' ? prepared.readiness.reason : 'invalid_admission');
@@ -338,12 +344,14 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
           const connected = await connectHolder(holder.socket, { attempts: 300 }).catch(() => undefined);
           if (connected === undefined || connected.hello.startTime === undefined || !Number.isSafeInteger(connected.hello.pid) || connected.hello.pid <= 1) { const cleaned = await windows.closeHolder(holder).then(() => true, () => false); throw new NativeStructuredLaunchError(cleaned ? 'native_holder_connect_failed' : 'native_holder_cleanup_failed'); }
           // prove the actual spawned executable and detached environment before initializing it
-          if (!await native.verifyChild(proof, connected.hello).catch(() => false)) { connected.channel.close(); const cleaned = await windows.closeHolder(holder).then(() => true, () => false); throw new NativeStructuredLaunchError(cleaned ? 'native_spawn_verification_failed' : 'native_holder_cleanup_failed'); }
+          const verified = await native.verifyChild(proof, connected.hello).catch(() => false as const);
+          // reject a failed executable proof before exposing the connection
+          if (!verified) { connected.channel.close(); const cleaned = await windows.closeHolder(holder).then(() => true, () => false); throw new NativeStructuredLaunchError(cleaned ? 'native_spawn_verification_failed' : 'native_holder_cleanup_failed'); }
           const binding = bindNativeAnswerJournal(native.journal, proof, { pid: connected.hello.pid, startTime: connected.hello.startTime });
           const context = nativeCodexLaunchContext(place.home, spec, security);
           // reproduce full metadata on this same app-server before its first thread starts
           const client = createCodexAgentClient({ ...binding, verifyNativeRuntime: (initialized, request) => (native.verifyRuntimeCapabilities ?? native.verifyRuntime)(proof, context, connected.hello, initialized, request) });
-          const process = clientOver({ ...adapter, client }, { ...holder, nativeProof: proof }, connected, emit, { cwd: place.home, env, ...(spec.model === undefined ? {} : { model: spec.model }), nativeCodex: { kind, nonce, ...(resumed === undefined ? {} : { resume: resumed }), ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
+          const process = clientOver({ ...adapter, client }, { ...holder, nativeProof: proof, ...(verified === true ? {} : verified) }, connected, emit, { cwd: place.home, env, ...(spec.model === undefined ? {} : { model: spec.model }), nativeCodex: { kind, nonce, ...(resumed === undefined ? {} : { resume: resumed }), ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
           adopted = true;
           return { ...process, releaseAdmission: () => native.compatibility.releaseLaunchProof(proof!) };
         } finally {
@@ -449,7 +457,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // by `offers` so the web takes each one once. `nonce` is what the latest process's launch report
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
-type Live = { generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
+type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
@@ -688,6 +696,7 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
   return typeof record === 'object' && record !== null && typeof record.id === 'string' && typeof record.kind === 'string' && typeof record.placeId === 'string' && typeof record.home === 'string'
     && validOrigin
     && validProtected
+    && (record.toolingVersion === undefined || typeof record.toolingVersion === 'string' && record.toolingVersion.length <= 128)
     && nonNegativeInt(record.processGeneration)
     && nonNegativeInt(record.turnRevision)
     && nonNegativeInt(record.turnEventRevision)
@@ -754,24 +763,37 @@ export class StructuredAgents {
     this.file = options.file ?? join(serverCheckout(), '.data/structured-agents.json');
   }
 
-  // run one new state-changing operation under the maintenance admission that accepted it
-  private async withMaintenanceAdmission<T>(refused: T, operation: () => Promise<T>): Promise<T> {
-    const gate = this.options.maintenance;
-    // no configured gate preserves the existing standalone owner behavior
-    if (gate === undefined) return await operation();
-    const result = await gate.withAdmission(operation);
-    // draining and closed gates reject only work that has not already been admitted
-    return result.ok === true ? result.value : refused;
+  private updateGate?: AgentUpdateManagedGate;
+
+  // share installation admission with managed launches and prompt owners
+  useUpdateGate(gate: AgentUpdateManagedGate): void { this.updateGate = gate; }
+
+  // retain both installation and maintenance admission until the mutation settles
+  private async withMaintenanceAdmission<T>(target: string | undefined, refused: T, operation: () => Promise<T>): Promise<T> {
+    const release = this.updateGate?.enter(target);
+    // a reserved installation cannot accept new native mutations
+    if (this.updateGate !== undefined && release === undefined) return refused;
+    try {
+      const gate = this.options.maintenance;
+      // standalone construction retains its previous behavior
+      if (gate === undefined) return await operation();
+      const result = await gate.withAdmission(operation);
+      return result.ok === true ? result.value : refused;
+    } finally { release?.(); }
   }
 
   // settle one already-open exact operator question without admitting unrelated work
-  private enterMaintenanceSettlement(): MaintenanceLease | false | undefined {
+  private enterMaintenanceSettlement(id: string): MaintenanceLease | false | undefined {
+    const release = this.updateGate?.enter(id);
+    // keep the original question untouched while its installation is reserved
+    if (this.updateGate !== undefined && release === undefined) return false;
     const gate = this.options.maintenance;
     // no configured gate preserves the existing standalone owner behavior
-    if (gate === undefined) return undefined;
+    if (gate === undefined) return release === undefined ? undefined : { release: () => { release(); return true; } };
     const entered = gate.enterSettlement();
     // a closed gate cannot authorize this exceptional completion path
-    return entered.ok === true ? entered : false;
+    if (!entered.ok) { release?.(); return false; }
+    return { ...entered, release: () => { release?.(); return entered.release(); } };
   }
 
   // expose the process owner's current store context without exposing it through the API
@@ -792,7 +814,7 @@ export class StructuredAgents {
    * failed to report in); undefined when it could not start, or `model` is not an Allowed model.
    */
   async launch(place: Place, kind: AgentKind, { resume, continue: latest, model, sandboxed = false, security, role, spawnedBy, workerOwner, nativeDefaultValidated }: { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; role?: 'conductor'; spawnedBy?: string; workerOwner?: { kind: 'davo'; id: string }; nativeDefaultValidated?: true } = {}): Promise<string | undefined> {
-    return await this.withMaintenanceAdmission<string | undefined>(undefined, async () => {
+    return await this.withMaintenanceAdmission<string | undefined>(kind, undefined, async () => {
     // the Conductor starts on its configured model
     if (role === 'conductor') model ??= this.conductor?.model;
     // one launch cannot claim two independent owners
@@ -960,7 +982,7 @@ export class StructuredAgents {
    * or could not start again; it stays Exited then.
    */
   async resume(id: string, conversationId?: string): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => {
+    return await this.withMaintenanceAdmission(id, false, async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || record.lifecycle !== 'exited' || live.busy) return false;
@@ -971,7 +993,7 @@ export class StructuredAgents {
 
   /** Reconnect the selected holder, with verified same-conversation restart for protected Conductor. */
   async reconnectHolder(id: string, recoveryProcessKey: string): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => {
+    return await this.withMaintenanceAdmission(id, false, async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id);
     // protected recovery never falls through to ordinary native worker receipts
@@ -1142,7 +1164,7 @@ export class StructuredAgents {
    * queue. Not while it works: its Turn would never end, and the queue behind it would not wait.
    */
   async restart(id: string, { requireConversation = false } = {}): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => {
+    return await this.withMaintenanceAdmission(id, false, async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || live.busy || live.working || record.lifecycle === 'starting') return false;
@@ -1155,7 +1177,7 @@ export class StructuredAgents {
 
   // change only the selected idle role, never its conversation or structured actor
   async setConductorSandbox(id: string, sandboxed: boolean): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => {
+    return await this.withMaintenanceAdmission(id, false, async () => {
       const records = await this.load();
       const record = records.find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
@@ -1227,7 +1249,7 @@ export class StructuredAgents {
 
   /** Restart only the exact process generation a durable command claimed. */
   async restartAtGeneration(id: string, expectedGeneration: number, commandId?: string): Promise<'ok' | 'target_changed' | 'invalid_state'> {
-    return await this.withMaintenanceAdmission<'ok' | 'target_changed' | 'invalid_state'>('invalid_state', async () => {
+    return await this.withMaintenanceAdmission<'ok' | 'target_changed' | 'invalid_state'>(id, 'invalid_state', async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || (record.processGeneration ?? 0) !== expectedGeneration) return 'target_changed';
@@ -1259,7 +1281,7 @@ export class StructuredAgents {
 
   /** Resume only the exact exited generation a durable command claimed. */
   async resumeAtGeneration(id: string, expectedGeneration: number, conversationId?: string, commandId?: string): Promise<'ok' | 'target_changed' | 'invalid_state'> {
-    return await this.withMaintenanceAdmission<'ok' | 'target_changed' | 'invalid_state'>('invalid_state', async () => {
+    return await this.withMaintenanceAdmission<'ok' | 'target_changed' | 'invalid_state'>(id, 'invalid_state', async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || (record.processGeneration ?? 0) !== expectedGeneration) return 'target_changed';
@@ -1291,7 +1313,7 @@ export class StructuredAgents {
 
   /** Stop the Agent's process and leave it Exited, saying why; a resume or restart starts it again. */
   async stop(id: string, reason: string): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => {
+    return await this.withMaintenanceAdmission(id, false, async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || live.busy) return false;
@@ -1938,7 +1960,17 @@ export class StructuredAgents {
   // start the Agent's process again under a new holder, on `conversationId` when its kind's store
   // still has it (a Conversation never saved starts afresh; one the caller `located` is taken as
   // found), on `model` when given; the old holder window goes first
-  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false, freshConversation = false }: { commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean } = {}): Promise<boolean | undefined> {
+  private async relaunch(record: StructuredRecord, live: Live, conversationId: string | undefined, settings: RelaunchSettings = {}): Promise<boolean | undefined> {
+    // the replacement uses current launch configuration even if the old holder is disjoint
+    const release = this.updateGate?.enter(record.kind);
+    // refuse before retiring the old process, including protected agent paths
+    if (this.updateGate !== undefined && release === undefined) return false;
+    try { return await this.relaunchAdmitted(record, live, conversationId, settings); }
+    finally { release?.(); }
+  }
+
+  // replace only under the selected launch scope
+  private async relaunchAdmitted(record: StructuredRecord, live: Live, conversationId: string | undefined, { commandId, model: kept, located = false, requireConversation = false, freshConversation = false }: RelaunchSettings): Promise<boolean | undefined> {
     const sandboxTransition = record.conductorSandboxTransition;
     // retries retain the handoff's thread and can never manufacture a fresh conversation
     if (sandboxTransition !== undefined) {
@@ -1958,6 +1990,10 @@ export class StructuredAgents {
     if (freshConversation && (conversationId !== undefined || requireConversation)) return false;
     const sourceRevision = freshConversation ? this.nativeRevision(record, live) : undefined;
     const sourceHolder = legacyHolder(record.holder);
+    const sourceGeneration = live.generation;
+    const sourceProcessGeneration = record.processGeneration;
+    const sourceLifecycle = record.lifecycle;
+    const sourceConnection = live.connection;
     live.busy = true;
     let nativeAdmission: NativeQuestionProcessCompatibility | undefined;
     try {
@@ -1988,6 +2024,15 @@ export class StructuredAgents {
         return undefined;
       }) : undefined;
       if (nativeKind && nativeAdmission === undefined) return false;
+      // native callbacks may change an exact restart while metadata admission is awaiting io
+      if (requireConversation && (this.live.get(record.id) !== live || record.holder !== sourceHolder
+          || live.generation !== sourceGeneration || live.connection !== sourceConnection
+          || record.processGeneration !== sourceProcessGeneration || record.lifecycle !== sourceLifecycle
+          || record.conversationId !== resume || live.working || live.questions.length > 0
+          || live.compacting || live.resyncing || live.draft !== undefined || live.steers.length > 0
+          || live.pendingModel !== undefined || live.pendingServiceTier !== undefined
+          || live.pendingCollaborationMode !== undefined || live.pendingReasoningSummary !== undefined
+          || (live.background?.length ?? 0) > 0)) return false;
       // native events during admission may invalidate the idle owner selected for clear
       if (freshConversation && (sourceRevision === undefined || this.live.get(record.id) !== live
           || record.holder !== sourceHolder || this.nativeRevision(record, live) !== sourceRevision
@@ -2091,6 +2136,8 @@ export class StructuredAgents {
   // started. Events from an earlier process of the same Agent are ignored.
   private async start(record: StructuredRecord, live: Live, launch: Omit<StructuredLaunch, 'sandboxed' | 'nonce'>, commandId?: string): Promise<boolean | undefined> {
     const generation = live.generation += 1;
+    // a replacement must report its own tooling version rather than inherit the retired process
+    delete record.toolingVersion;
     const records = await this.load();
     // never carry optional catalog or selection evidence to a different native child
     if (codexFamily(record.kind)) Object.assign(live, { nativeCapabilities: undefined, models: undefined, model: undefined, nativeModel: undefined, pendingModel: undefined, serviceTier: undefined, pendingServiceTier: undefined, collaborationMode: undefined, pendingCollaborationMode: undefined, nativeTerminalPreview: undefined, goal: undefined });
@@ -2315,7 +2362,7 @@ export class StructuredAgents {
    * failed, or launched by a console that stopped before it reported in) shows its stderr again.
    */
   async reattach(): Promise<void> {
-    await this.withMaintenanceAdmission<void>(undefined, async () => {
+    await this.withMaintenanceAdmission<void>(undefined, undefined, async () => {
     const records = await this.load();
     await Promise.all(records.filter(record => (record.holder !== undefined || record.stockOmxIntent !== undefined || record.codexConductorIntent !== undefined) && !this.live.has(record.id)).map(async record => {
       const live = this.idle();
@@ -2556,6 +2603,7 @@ export class StructuredAgents {
     if (prior?.stockOmx !== undefined && !this.sameNativeHolder(prior, process.holder)) return false;
     live.connection = process.connection;
     live.replyRuntimeGeneration = process.replyRuntimeGeneration;
+    live.toolingVersion = process.toolingVersion;
     live.cursor = process.cursor;
     live.raw = process.raw;
     record.holder = process.holder;
@@ -2669,7 +2717,7 @@ export class StructuredAgents {
       await this.relaunch(record, live, record.conversationId).catch(error => { console.error(`[structured] ${record.id} could not restart on the bundled minimum version:`, error); });
     };
     // reattach already owns an admission; event-driven idle restarts must acquire their own
-    if (admitted) await restart(); else await this.withMaintenanceAdmission<void>(undefined, restart);
+    if (admitted) await restart(); else await this.withMaintenanceAdmission<void>(record.kind, undefined, restart);
   }
 
   // where a restarted console would reconnect from: the lines read through this idle point
@@ -2838,7 +2886,7 @@ export class StructuredAgents {
     const live = await this.connected(id);
     const question = live?.questions.find(candidate => candidate.id === questionId);
     if (live === undefined || question === undefined || question.nativeFields !== undefined || !answerFits(question, answer) || question.permission === true && answer === 0 && !operator) return false;
-    const settlement = this.enterMaintenanceSettlement();
+    const settlement = this.enterMaintenanceSettlement(id);
     // only the already-open exact question may complete during a drain
     if (settlement === false) return false;
     try {
@@ -2862,7 +2910,7 @@ export class StructuredAgents {
     const protectedRole = record.kind === 'codex' && record.role === 'conductor';
     // the ordinary operator flag cannot answer a protected role question
     if (protectedRole ? connection.answerConductorNative === undefined : !operator || connection.answerNative === undefined) return false;
-    const settlement = this.enterMaintenanceSettlement();
+    const settlement = this.enterMaintenanceSettlement(id);
     // only one already-open authoritative native question may settle while draining
     if (settlement === false) return false;
     try {
@@ -3572,7 +3620,7 @@ export class StructuredAgents {
    * when it is `retired` (its configuration removed), never by an operation on Agents.
    */
   async close(id: string, options: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
-    return await this.withMaintenanceAdmission(false, async () => await this.closeRecord(id, options));
+    return await this.withMaintenanceAdmission(id, false, async () => await this.closeRecord(id, options));
   }
 
   // settle a scheduled holder without admitting a new ordinary Close
@@ -3862,6 +3910,28 @@ export class StructuredAgents {
     }).sort((left, right) => left.id.localeCompare(right.id));
     // the digest binds the complete ordered proof set without becoming stop authority
     return { revision: tokenHash(JSON.stringify(holders)), holders };
+  }
+
+  // expose durable physical identity and the matching program version for update recovery
+  async automationIdentity(id: string, targetKind?: AgentKind): Promise<{ generation: string; version?: string; versionKind: AgentKind; connected: boolean; unsettled?: boolean; questionOpen?: boolean; recoveryProcessKey?: string; installationRoots?: readonly string[] } | undefined> {
+    const record = (await this.load()).find(candidate => candidate.id === id);
+    // an absent record is a genuinely closed agent, not a guessed replacement
+    if (record === undefined) return undefined;
+    const holder = legacyHolder(record.holder);
+    // a synthetic, disconnected or protected holder cannot authenticate an installation birth
+    if (holder?.pid === undefined || holder.startTime === undefined || holder.agentId !== id) return undefined;
+    const generation = createHash('sha256').update(JSON.stringify([record.id, record.processGeneration ?? 0, holder?.pid, holder?.startTime])).digest('hex');
+    const versionKind = targetKind === 'codex' && codexFamily(record.kind) ? 'codex' : record.kind;
+    const version = versionKind === 'omx' ? record.toolingVersion : record.version;
+    const installationRoots = holder.nativeProof?.kind === record.kind && validInstallationRoots(holder.installationRoots) ? holder.installationRoots : undefined;
+    const live = this.live.get(id);
+    const questionOpen = (live?.questions.length ?? 0) > 0;
+    return { generation, versionKind, recoveryProcessKey: this.projectAgent(record).recoveryProcessKey,
+      connected: live?.connection !== undefined && live.resyncing !== true,
+      unsettled: live?.busy === true || live?.compacting === true || record.turnUncertain === true || record.turnState === 'unknown'
+        || !questionOpen && (live?.working === true || record.turnState === 'working'),
+      questionOpen,
+      ...(installationRoots === undefined ? {} : { installationRoots }), ...(version === undefined ? {} : { version }) };
   }
 
   /** Read exact live holder identity for workspace-scoped operations. */
@@ -4174,6 +4244,8 @@ export class StructuredAgents {
           return;
         }
         record.version = event.report.version;
+        // stock tooling reports its package version only after native manifest verification
+        if (live.toolingVersion !== undefined) record.toolingVersion = live.toolingVersion();
         // the Conductor, and one given a console token (only its hash is on the record), goes live once it holds the console's access
         // genuine OMX defers live admission until its selected host proof has been persisted
         if (record.kind !== 'omx' && record.access === undefined && record.role !== 'conductor') { record.lifecycle = 'live'; this.idlePoint(record, live); }
@@ -4578,7 +4650,7 @@ export class StructuredAgents {
 
   // run one operation on a live, idle Agent, refusing while it works or another operation runs
   private async whileIdle(id: string, operation: (agent: { record: StructuredRecord; live: Live; connection: StructuredConnection }) => Promise<boolean>, expectedRevision?: string): Promise<'ok' | StructuredRefusal> {
-    return await this.withMaintenanceAdmission<'ok' | StructuredRefusal>('busy', async () => {
+    return await this.withMaintenanceAdmission<'ok' | StructuredRefusal>(id, 'busy', async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id);
       if (record === undefined || record.lifecycle !== 'live' || live?.connection === undefined) return 'unavailable';

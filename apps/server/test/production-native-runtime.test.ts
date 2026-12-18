@@ -25,6 +25,14 @@ describe('production native runtime composition', () => {
     expect(factories.stock).toHaveBeenCalledExactlyOnceWith(windows, configs, { containedLaunches: true });
   });
 
+  // forward the independent installation opt-in to both native providers
+  it('enables tooling trust in direct and stock composition only when requested', async () => {
+    const factories = { direct: vi.fn(() => direct), stock: vi.fn(async () => stock) };
+    await buildProductionNativeRuntime(windows, configs, true, factories, true);
+    expect(factories.direct).toHaveBeenCalledExactlyOnceWith(windows, configs, true);
+    expect(factories.stock).toHaveBeenCalledExactlyOnceWith(windows, configs, { containedLaunches: true, autoTrustHooks: true });
+  });
+
   // an unavailable preview preserves the launch fence and surviving direct agents
   it('leaves stock admission closed if composition is unavailable', async () => {
     const factories = { direct: vi.fn(() => direct), stock: vi.fn(async () => undefined) };

@@ -551,6 +551,37 @@ test.each([{ env: {} }, { env: { CODEX_HOME: 'relative' } }, { env: { CODEX_HOME
   expect(prepareLaunch).not.toHaveBeenCalled();
 });
 
+// only fresh compatibility evidence may follow a metadata-only trust write
+test('stock tooling trust completes before compatibility admission', async () => {
+  const stages: string[] = [];
+  const context = '/workspace';
+  const autoTrust = vi.fn(async (_kind, selected) => {
+    expect(selected.cwd).toBe(context);
+    stages.push('tooling-trust');
+  });
+  const prepareLaunch = vi.fn(async (_kind, selected) => {
+    expect(selected.cwd).toBe(context);
+    stages.push('compatibility');
+    return { state: 'admitted', admission: {} };
+  });
+  const consumeLaunchAdmission = vi.fn(async () => {
+    stages.push('consume');
+    return { kind: 'omx' };
+  });
+  const provider = new StockOmxProvider({
+    hostCheckout: '/host/rac',
+    containedLaunches: true,
+    configs: {
+      codex: { launchable: true, program: '/usr/bin/codex', args: [], env: {} },
+      omx: { launchable: true, program: '/usr/bin/omx', args: [], env: { CODEX_HOME: '/home/rac/.codex' } }
+    },
+    hookTrust: { autoTrust },
+    compatibility: { prepareLaunch, consumeLaunchAdmission }
+  } as unknown as StockOmxProviderDependencies);
+  await expect(provider.admit(adhocScratchPlace(context))).resolves.toEqual({ kind: 'omx' });
+  expect(stages).toEqual(['tooling-trust', 'compatibility', 'consume']);
+});
+
 // an external historical thread cannot select an owned stock conversation root
 test('stock provider refuses an unowned Resume before creating or claiming a root', async () => {
   const reserve = vi.fn();

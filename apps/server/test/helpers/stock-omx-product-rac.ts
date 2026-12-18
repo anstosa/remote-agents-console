@@ -326,7 +326,7 @@ export function disposableProductConfig(scope: DisposableProductScope, port: num
   return {
     name: 'Disposable stock OMX product qualification', remoteServers: [], listen: { host: '127.0.0.1', port },
     publicOrigin: new URL(`http://127.0.0.1:${port}`), trustedProxyIps: new Set(['127.0.0.1']), pollIntervalMs: 500,
-    adapters, defaultAgent: 'omx', mcpTools: {}, agentsEnabled: false,
+    adapters, defaultAgent: 'omx', mcpTools: {}, agentsEnabled: false, agentsAutoUpdate: false, agentsAutoTrustHooks: false,
     review: {
       agents: { codex: { mode: 'headless' }, claude: { mode: 'headless' } },
       tour: { agent: 'codex', prompt: 'Disposable qualification does not run review tours.' },

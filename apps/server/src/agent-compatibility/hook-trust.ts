@@ -20,6 +20,11 @@ export type NativeHookTrustCandidate = Readonly<{
   isManaged: boolean;
   matcher?: string;
   pluginId?: string;
+  async?: boolean;
+  timeoutSec?: number;
+  additionalContextLimit?: number;
+  statusMessage?: string;
+  toolingEnvelopeUnsupported?: true;
   command?: string;
   server?: string;
   tool?: string;
@@ -57,6 +62,8 @@ export interface NativeHookTrustEvidence {
   hookTrustSnapshot(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<NativeHookTrustSnapshot>;
   // re-observe and apply only an exact reviewed selection
   trustReviewedHooks(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean): Promise<NativeHookTrustSnapshot>;
+  // apply only independently identified tooling hooks
+  trustToolingHooks?(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, enabled: () => boolean): Promise<number>;
 }
 
 type ReviewRecord = Readonly<{
@@ -102,7 +109,19 @@ export class NativeHookTrustService {
   private readonly reviews = new Map<string, ReviewRecord>();
 
   // retain only one current review for each authenticated controller/target scope
-  constructor(private readonly evidence: NativeHookTrustEvidence) {}
+  constructor(private readonly evidence: NativeHookTrustEvidence, private readonly automatic = false) {}
+
+  // apply the startup config before fresh launch admission without impersonating a controller
+  async autoTrust(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<void> {
+    // manual-only mode must not open a metadata process
+    if (!this.automatic || this.evidence.trustToolingHooks === undefined) return;
+    try {
+      await this.evidence.trustToolingHooks(kind, context, () => this.automatic);
+    } catch (error) {
+      // normal native admission still runs, including the existing manual trust refusal
+      console.warn(`[native automatic hook trust] ${error instanceof NativeHookTrustError ? error.code : 'metadata_unavailable'}`);
+    }
+  }
 
   // count hooks requiring attention without issuing or invalidating review authority
   async status(kind: NativeQuestionKind, context: NativeQuestionLaunchContext): Promise<{ untrusted: number }> {

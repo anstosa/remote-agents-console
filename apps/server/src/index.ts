@@ -65,6 +65,8 @@ const control = await ControlService.persisted();
 const app = await buildApp(config, { control, tmux, discovery, push, notifications, cleanup, dashboardUpdates, worktreeStore, worktreeManagement, prSwitch, notes, github, enableStockOmx: process.env.RAC_ENABLE_STOCK_OMX === '1', dashboardTimingFile: join(serverCheckout(), '.data/dashboard-timing.jsonl') });
 // publish evidence before serving health without a host queue dependency
 await attestBoot(settingsInstallation, config, applicationContent, undefined, applicationMigration);
+// recover durable installation fences before reattach or any background producer can start
+await app.agentAutomation.initialize();
 // honor the configured cadence while overlapping refreshes coalesce
 const dashboardTimer = setInterval(() => void dashboardUpdates.refresh('poll').catch(() => {}), dashboardPollMs);
 const cleanupMonitor = new CleanupMonitor(cleanup, dashboardUpdates);
@@ -75,6 +77,8 @@ cleanupMonitor.start();
 // the scheduler judges a Run by its Agent (for at most 10 s: a holder that never answers holds up nothing)
 const reattached = app.structuredAgents.reattach().catch(error => { console.error('[structured] reattach failed:', error); });
 await Promise.race([reattached, new Promise(resolve => setTimeout(resolve, 10_000).unref())]);
+// start server-owned update scheduling after native holders have reattached
+app.agentAutomation.start();
 // fire enabled Schedules unattended, beside the other periodic jobs; buildApp's onClose stops it
 app.scheduler.start();
 await app.listen(config.listen);

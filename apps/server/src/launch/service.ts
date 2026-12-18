@@ -1,3 +1,4 @@
+import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
 import { lstat, mkdir, open, opendir, readFile, realpath, unlink } from 'node:fs/promises';
 import { constants as fsConstants, readlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -298,13 +299,22 @@ export class LaunchService implements HolderWindows {
   // `placeAgentSession` finds the session of a live Agent at a Place, which a Place launch joins.
   constructor(private readonly config: ValidatedConfig, private readonly finder: SocketFinder = new ProcSocketFinder(), private readonly panes: TmuxAdapter = new TmuxAdapter(), private readonly paneRoot: (path: string) => Promise<string> = workspaceRoot, private readonly worktreeStore: WorktreeLaunchStore = new WorktreeLaunchStore(), private readonly discoveredWorktrees: () => Worktree[] = () => [], private readonly openTerminals: () => ReadonlySet<string> = () => new Set(), private readonly placeAgentSession: (placeId: string) => Promise<TmuxSession | undefined> = async () => undefined, private readonly root = `/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, private readonly launchStructured: (place: Place, kind: AgentKind, options: StructuredLaunchOptions) => Promise<boolean> = async () => false, private readonly maintenance?: MaintenanceGate) {}
 
-  // keep one admitted owner lease through the complete async pane effect
-  private async withMaintenanceAdmission<T>(refused: T, operation: () => Promise<T>): Promise<T> {
-    // legacy construction remains unchanged until the shared gate is injected
-    if (this.maintenance === undefined) return await operation();
-    const admitted = await this.maintenance.withAdmission(operation);
-    // rejected work must not reserve, enqueue or create a pane
-    return admitted.ok ? admitted.value : refused;
+  private updateGate?: AgentUpdateManagedGate;
+
+  // share installation reservations with structured and prompt owners
+  useUpdateGate(gate: AgentUpdateManagedGate): void { this.updateGate = gate; }
+
+  // retain installation and maintenance leases for the whole pane mutation
+  private async withMaintenanceAdmission<T>(target: string | undefined, refused: T, operation: () => Promise<T>): Promise<T> {
+    const release = this.updateGate?.enter(target);
+    // refuse new producers into an installation while it updates
+    if (this.updateGate !== undefined && release === undefined) return refused;
+    try {
+      // legacy standalone construction remains unchanged
+      if (this.maintenance === undefined) return await operation();
+      const admitted = await this.maintenance.withAdmission(operation);
+      return admitted.ok ? admitted.value : refused;
+    } finally { release?.(); }
   }
 
   // start new panes in `theme` and recolour the panes already started in the other one; passes
@@ -690,7 +700,7 @@ export class LaunchService implements HolderWindows {
 
   // start one task-owned shell window beside existing holders and panes without changing the session
   async openNewTaskWindow(worktree: Worktree, operationId: string, taskFingerprint: string, task: string): Promise<NewTaskWindow | undefined> {
-    return await this.withMaintenanceAdmission<NewTaskWindow | undefined>(undefined, async () => await this.openNewTaskWindowAdmitted(worktree, operationId, taskFingerprint, task));
+    return await this.withMaintenanceAdmission<NewTaskWindow | undefined>(undefined, undefined, async () => await this.openNewTaskWindowAdmitted(worktree, operationId, taskFingerprint, task));
   }
 
   // keep the admitted task-window lifecycle in one owner method
@@ -815,7 +825,7 @@ export class LaunchService implements HolderWindows {
     if (resolved === undefined) return false;
     // structured transport owns its own admission through holder creation
     if (launchTransport(resolved, this.config.adapters) === 'structured') return await this.launchInPlaceRemembering(place, scope, resolved, model, sandboxed, prepared, spawnedBy);
-    return await this.withMaintenanceAdmission(false, async () => await this.launchInPlaceRemembering(place, scope, resolved, model, sandboxed, prepared, spawnedBy));
+    return await this.withMaintenanceAdmission(resolved, false, async () => await this.launchInPlaceRemembering(place, scope, resolved, model, sandboxed, prepared, spawnedBy));
   }
 
   // retain the pane launch's admission through its launch-profile completion
@@ -839,7 +849,7 @@ export class LaunchService implements HolderWindows {
     // setup remains tied to its configured executable
     const command = composeLaunch(program, [], operatorArgs, {}, configured?.env, program === configured?.program ? configured.setup : undefined, updateAdvisorArgs);
     const label = updateAdvisorPendingLabel(targetSha);
-    return await this.withMaintenanceAdmission(false, async () => await this.launchUpdateAdvisorAdmitted(repository, command, label));
+    return await this.withMaintenanceAdmission(undefined, false, async () => await this.launchUpdateAdvisorAdmitted(repository, command, label));
   }
 
   // keep the admitted advisor lifecycle through pane metadata completion
@@ -891,7 +901,7 @@ export class LaunchService implements HolderWindows {
   private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
     // the structured owner retains its own admission across holder creation
     if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume);
-    return await this.withMaintenanceAdmission(false, async () => await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume));
+    return await this.withMaintenanceAdmission(kind, false, async () => await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume));
   }
 
   // perform one launch only while its owning admission remains live
@@ -990,7 +1000,7 @@ export class LaunchService implements HolderWindows {
     const worktree = this.worktreeById(worktreeId);
     const resumable = review.conversationId === undefined || adapterFor(kind)?.conversations?.validId(review.conversationId) === true;
     if (worktree === undefined || !this.isLaunchableKind(kind) || !reviewRunIdPattern.test(review.runId) || !resumable) { console.warn(`[launch] review run: cannot launch ${kind} in ${worktreeId}`); return false; }
-    return await this.withMaintenanceAdmission(false, async () => await this.launchReviewRunAdmitted(worktree, kind, review));
+    return await this.withMaintenanceAdmission(kind, false, async () => await this.launchReviewRunAdmitted(worktree, kind, review));
   }
 
   // retain review admission while waiting for and completing its exact pane
@@ -1064,7 +1074,7 @@ export class LaunchService implements HolderWindows {
     if (kind === undefined) { console.warn(`[launch] ${worktree.identity}: no launchable agent kind (check adapters.*.launchable and the agent binary)`); return false; }
     // the structured owner retains its own admission across holder creation
     if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchWorktreeAdmitted(worktree, input, kind);
-    return await this.withMaintenanceAdmission(false, async () => await this.launchWorktreeAdmitted(worktree, input, kind));
+    return await this.withMaintenanceAdmission(kind, false, async () => await this.launchWorktreeAdmitted(worktree, input, kind));
   }
 
   // perform one worktree launch only while its owning admission remains live
@@ -1171,7 +1181,7 @@ export class LaunchService implements HolderWindows {
   async startWorktreeShell(worktree: Worktree): Promise<boolean> {
     // preserve completed worktree creation when its account is offline
     if (this.config.launchHome === null) return false;
-    return await this.withMaintenanceAdmission(false, async () => await this.startWorktreeShellAdmitted(worktree));
+    return await this.withMaintenanceAdmission(undefined, false, async () => await this.startWorktreeShellAdmitted(worktree));
   }
 
   // retain admission through session creation and all ownership marks
@@ -1212,7 +1222,7 @@ export class LaunchService implements HolderWindows {
   async createConsoleShell(place: ConsoleShellPlace, name: string, command = '', keyBinding?: string): Promise<string | undefined> {
     // refuse before session lookup or pane creation under an unknown account
     if (this.config.launchHome === null) return undefined;
-    return await this.withMaintenanceAdmission<string | undefined>(undefined, async () => await this.createConsoleShellAdmitted(place, name, command, keyBinding));
+    return await this.withMaintenanceAdmission<string | undefined>(undefined, undefined, async () => await this.createConsoleShellAdmitted(place, name, command, keyBinding));
   }
 
   // retain admission through shell creation and optional command metadata

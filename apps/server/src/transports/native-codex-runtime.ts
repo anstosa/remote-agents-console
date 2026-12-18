@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { observedInstallationRoots } from '../agent-updates/automation-scope.js';
 import { join } from 'node:path';
 import type { AdapterConfigs } from '../adapters/types.js';
 import { NativeCodexHostEvidence } from '../adapters/native-codex-host-evidence.js';
@@ -34,7 +35,7 @@ async function retainedHolderProofs(checkout: string): Promise<ReadonlySet<strin
 }
 
 // compose one shared private compatibility service; unavailable evidence must not prevent RAC boot
-export function buildNativeCodexRuntime(windows: HolderWindows, configs: AdapterConfigs): NativeCodexComposition | undefined {
+export function buildNativeCodexRuntime(windows: HolderWindows, configs: AdapterConfigs, autoTrustHooks = false): NativeCodexComposition | undefined {
   const secret = process.env.RAC_SESSION_SECRET;
   if (secret === undefined || secret.length < 16) return undefined;
   try {
@@ -66,12 +67,20 @@ export function buildNativeCodexRuntime(windows: HolderWindows, configs: Adapter
     };
     // new direct launches cannot prove genuine OMX root authority; old immutable proofs remain readable
     const compatibility = new NativeQuestionCompatibilityService({ storeDirectory: join(checkout, '.data', 'native-questions'), discovery: discovery === undefined ? { discover: async () => { throw unavailableReason ?? new Error('Native compatibility probe unavailable'); } } : directNativeWorkflowDiscovery(discovery), retainedProofIds: () => retainedHolderProofs(checkout) });
-    const hookTrust = evidence === undefined ? undefined : new NativeHookTrustService(evidence);
+    const hookTrust = evidence === undefined ? undefined : new NativeHookTrustService(evidence, autoTrustHooks);
     return {
       compatibility,
       journal,
       ...(hookTrust === undefined ? {} : { hookTrust }),
-      verifyChild: async (proof, hello) => await compatibility.verifySpawnedExecutable(proof, await executable(hello)),
+      verifyChild: async (proof, hello) => {
+        // only the exact inspected child may supply installation evidence
+        if (evidence === undefined || discovery === undefined) return false;
+        const process = await evidence.inspectChild(hello);
+        // bind the installation to the same executable inspection already verified for launch
+        if (!await compatibility.verifySpawnedExecutable(proof, discovery.executableIdentities(process))) return false;
+        const installationRoots = observedInstallationRoots(proof.kind, process.entrypoint.path, process.nativeExecutable.path);
+        return installationRoots === undefined ? true : { installationRoots };
+      },
       verifyRuntime: async (proof, context, hello, initialized, request) => await compatibility.verifySpawnedManifest(proof, (await actualRuntime(proof.kind, context, hello, initialized, request)).manifest),
       // optional rows are returned only after the same exact child passes mandatory admission
       verifyRuntimeCapabilities: async (proof, context, hello, initialized, request) => {

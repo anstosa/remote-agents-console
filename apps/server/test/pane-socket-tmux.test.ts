@@ -92,7 +92,9 @@ async function openPane(fixture: Awaited<ReturnType<typeof fixtureSession>>, pan
   const socket = fixture.socket;
   const agent = { id: 'agent-1', pane: { paneId: pane ?? fixture.pane, sessionId: 'fixture:fixture', socketFingerprint: 'fixture' }, home: '/repo', title: 'Ready', kind: 'claude', attention: 'finished' };
   const target = async (id: string) => (id === 'agent-1' ? { agent, socket } : undefined);
-  const discovery = { target, snapshotTarget: target, worktreesNow: () => [] } as never;
+  // bind input to the fixture socket and actual pane
+  const snapshotPaneAgent = (fingerprint: string, paneId: string) => fingerprint === socket.fingerprint && paneId === agent.pane.paneId ? agent : undefined;
+  const discovery = { target, snapshotTarget: target, snapshotPaneAgent, worktreesNow: () => [] } as never;
   const port = await freePort();
   const tickets = new TicketStore();
   const app = await buildApp(

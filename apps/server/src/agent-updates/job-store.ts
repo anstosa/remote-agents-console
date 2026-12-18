@@ -14,9 +14,9 @@ export type AgentUpdateJob =
   | { id: string; kind: AgentKind; state: 'failed'; error: string; agent?: AgentUpdateStatus };
 
 type DurableAgentUpdateJob =
-  | { id: string; kind: AgentKind; state: 'running'; phase: 'preflight'; deadline: number }
+  | { id: string; kind: AgentKind; state: 'running'; phase: 'preflight'; deadline: number; automaticPrepared?: true }
   | { id: string; kind: AgentKind; state: 'running'; phase: 'install'; deadline: number; previousVersion: string; targetVersion: string; installerLock?: string }
-  | ({ finishedAt: number; cleanupEligible?: true } & Extract<AgentUpdateJob, { state: 'failed' | 'complete' }>);
+  | ({ finishedAt: number; cleanupEligible?: true; completionUnconfirmed?: true; preparationCancelled?: true } & Extract<AgentUpdateJob, { state: 'failed' | 'complete' }>);
 
 export type AgentUpdateJobRecord = { version: 1; startedAt: number; authority: string } & DurableAgentUpdateJob;
 export type TerminalAgentUpdateRecord = Exclude<AgentUpdateJobRecord, { state: 'running' }>;
@@ -82,14 +82,20 @@ function parseRecord(raw: string, expectedId: string): AgentUpdateJobRecord {
   if (kind === undefined || !timestamp(record.startedAt)) throw new Error('invalid agent update job record');
   const base = ['version', 'startedAt', 'authority', 'id', 'kind', 'state'];
   // accept only the bounded preflight shape
-  if (record.state === 'running' && record.phase === 'preflight' && timestamp(record.deadline) && Number(record.deadline) > Number(record.startedAt) && exactKeys(record, [...base, 'phase', 'deadline'])) return record as AgentUpdateJobRecord;
+  if (record.state === 'running' && record.phase === 'preflight' && timestamp(record.deadline) && Number(record.deadline) > Number(record.startedAt)
+      && (record.automaticPrepared === undefined || record.automaticPrepared === true)
+      && exactKeys(record, [...base, 'phase', 'deadline', ...(record.automaticPrepared === true ? ['automaticPrepared'] : [])])) return record as AgentUpdateJobRecord;
   // accept only an actual semantic upgrade
   if (record.state === 'running' && record.phase === 'install' && timestamp(record.deadline) && Number(record.deadline) > Number(record.startedAt) && semanticVersion(record.previousVersion) && semanticVersion(record.targetVersion) && gt(record.targetVersion, record.previousVersion) && (record.installerLock === undefined || validInstallerLockIdentity(record.installerLock)) && exactKeys(record, [...base, 'phase', 'deadline', 'previousVersion', 'targetVersion', ...(record.installerLock === undefined ? [] : ['installerLock'])])) return record as AgentUpdateJobRecord;
   // require terminal time ordering
   if (!timestamp(record.finishedAt) || Number(record.finishedAt) < Number(record.startedAt)) throw new Error('invalid agent update job record');
   // allow cleanup only when the observer persisted proof of a terminal host result
   if (record.cleanupEligible !== undefined && record.cleanupEligible !== true) throw new Error('invalid agent update job record');
-  const terminalKeys = [...base, 'finishedAt', ...(record.cleanupEligible === true ? ['cleanupEligible'] : [])];
+  // retain ambiguity separately from permission to clean a late receipt
+  if (record.completionUnconfirmed !== undefined && (record.completionUnconfirmed !== true || record.state !== 'failed')) throw new Error('invalid agent update job record');
+  // a cancelled preparation cannot carry evidence of an installer effect
+  if (record.preparationCancelled !== undefined && (record.preparationCancelled !== true || record.state !== 'failed' || record.agent !== undefined || record.completionUnconfirmed !== undefined || record.cleanupEligible !== undefined)) throw new Error('invalid agent update job record');
+  const terminalKeys = [...base, 'finishedAt', ...(record.cleanupEligible === true ? ['cleanupEligible'] : []), ...(record.completionUnconfirmed === true ? ['completionUnconfirmed'] : []), ...(record.preparationCancelled === true ? ['preparationCancelled'] : [])];
   // validate a verified completion status
   if (record.state === 'complete') {
     const status = agentStatus(record.agent, kind);
@@ -135,6 +141,14 @@ export class AgentUpdateJobStore {
   // find the one job that still owns installation admission
   async active(): Promise<AgentUpdateJobRecord | undefined> {
     return (await this.snapshot()).active;
+  }
+
+  // check exact installer artifacts under the caller's job admission lock
+  async hasInstallerArtifacts(id: string): Promise<boolean> {
+    // reject traversal before inspecting private storage
+    if (!jobIdPattern.test(id)) throw new Error('invalid agent update job id');
+    const jobs = await agentUpdateDirectory(this.checkout, { jobs: true, create: false });
+    return jobs !== undefined && (await readdir(jobs)).some(name => name.startsWith(`${id}.installer.`));
   }
 
   // atomically publish one validated lifecycle state

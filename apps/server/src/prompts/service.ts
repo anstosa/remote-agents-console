@@ -1,3 +1,4 @@
+import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DiscoveryService } from '../discovery/service.js';
@@ -926,6 +927,11 @@ export class PromptService {
     });
   }
 
+  private updateGate?: AgentUpdateManagedGate;
+
+  // coordinate prompt input and dispatch with the same installation reservation
+  useUpdateGate(gate: AgentUpdateManagedGate): void { this.updateGate = gate; }
+
   // reserve one agent for an idle restart
   async acquireRestartLock(agentId: string, expectedMutationVersion?: number, expectedMutationGeneration?: number): Promise<(() => void) | undefined> {
     const transport = await this.transportFor(agentId);
@@ -939,6 +945,9 @@ export class PromptService {
     if (this.restartLocks.has(scope) || this.lockedAgentIds.has(agentId) || this.phases.has(scope) || gate === 'pending' || gate === 'foreign' || this.mutating(agentId)
       || (expectedMutationVersion !== undefined && this.mutationVersion(agentId) !== expectedMutationVersion)
       || (expectedMutationGeneration !== undefined && this.mutationGeneration() !== expectedMutationGeneration)) return undefined;
+    const releaseUpdate = this.updateGate?.enter(agentId);
+    // refuse a lifecycle reservation owned by a conflicting installation update
+    if (this.updateGate !== undefined && releaseUpdate === undefined) return undefined;
     this.restartLocks.add(scope);
     this.lockedAgentIds.add(agentId);
     let released = false;
@@ -948,6 +957,7 @@ export class PromptService {
       released = true;
       this.restartLocks.delete(scope);
       this.lockedAgentIds.delete(agentId);
+      releaseUpdate?.();
     };
   }
 
@@ -956,9 +966,13 @@ export class PromptService {
     // reject input after restart reservation
     if (this.lockedAgentIds.has(agentId) || this.ownedTurnMutations.has(agentId)) return undefined;
     // pane input and direct transport calls cannot bypass closed admission
+    const releaseUpdate = this.updateGate?.enter(agentId);
+    // preserve input and question state while the installer owns this group
+    if (this.updateGate !== undefined && releaseUpdate === undefined) return undefined;
     const scope = this.maintenanceTransportScope.getStore();
     const lease = scope?.active === true && scope.agentId === agentId ? undefined : this.maintenance?.enterAdmission();
-    if (lease !== undefined && !lease.ok) return undefined;
+    // release installation admission if maintenance rejects the mutation
+    if (lease !== undefined && !lease.ok) { releaseUpdate?.(); return undefined; }
     this.lifecycleMutationVersion += 1;
     this.mutationVersions.set(agentId, this.mutationVersion(agentId) + 1);
     this.activeMutations.set(agentId, (this.activeMutations.get(agentId) ?? 0) + 1);
@@ -968,6 +982,7 @@ export class PromptService {
       if (released) return;
       released = true;
       if (lease?.ok) lease.release();
+      releaseUpdate?.();
       const remaining = (this.activeMutations.get(agentId) ?? 1) - 1;
       // remove empty counters
       if (remaining <= 0) this.activeMutations.delete(agentId);
@@ -1472,6 +1487,10 @@ export class PromptService {
 
   // deliver one prompt over the Transport and track the Turn it started
   private async send(transport: TurnTransport, agentId: string, prompt: string, attachments: PromptAttachment[], options: TurnDeliveryOptions): Promise<TurnDelivery> {
+    const releaseUpdate = this.updateGate?.enter(agentId);
+    // leave queued work pending rather than consume it during installation
+    if (this.updateGate !== undefined && releaseUpdate === undefined) return { status: 'busy' };
+    try {
     const scope = promptScope(agentId);
     // a reset transferred to a non-native target must never become terminal input
     if (options.operatorAction !== undefined && transport !== this.structured) {
@@ -1513,6 +1532,7 @@ export class PromptService {
     if (requestId !== undefined) await this.dispatchHooks?.delivered(agentId, requestId, sender, entry?.id).catch(() => undefined);
     if (requestId !== undefined) await this.notifyDelivered(agentId, requestId, sender, entry?.id, options.identity);
     return delivery;
+    } finally { releaseUpdate?.(); }
   }
 
   // keep failed queues pending while their observed native draft cannot be cleared

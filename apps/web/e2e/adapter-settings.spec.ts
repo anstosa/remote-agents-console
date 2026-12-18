@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { expectBreathingProgressBorder, expectProgressBorder, expectReducedMotionProgress } from './progress-border-assertions';
+import { applicationSettingsSchema } from '../../server/src/settings/schema.js';
 
 type VoiceSettings = { enabled: boolean; available: boolean; name: string; context: string };
 type SettingsPatch = { op: string; path: string[]; value?: unknown };
@@ -21,10 +22,12 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
   let dashboardReads = 0;
   let agentUpdates = options.agentUpdates ?? [];
   const settingsStatus = { pending: false, targets: [], effective: 'known', restartAvailable: true };
+  const applicationSchema = applicationSettingsSchema();
+  const automationValues: { autoUpdate?: boolean; autoTrustHooks?: boolean } = {};
   const appSource = {
     id: 'app', label: 'Application config', path: '/fixture/config/config.json', format: 'json', exists: true, writable: true, protected: false, tracked: false, revisionId: `app-voice-r${settingsRevision}`, apply: 'rac-restart',
-    value: { integrations: { realtime: { enabled: davo.enabled, name: davo.name, context: davo.context } } },
-    schema: { type: 'object', label: 'Application config', properties: { integrations: { type: 'object', properties: { realtime: { type: 'object', label: 'Voice configuration', properties: { enabled: { type: 'boolean', label: 'Enable voice' }, name: { type: 'string', label: 'Voice name' }, context: { type: 'string', label: 'Voice context' } } } } } } }
+    value: { agents: automationValues, integrations: { realtime: { enabled: davo.enabled, name: davo.name, context: davo.context } } },
+    schema: { type: 'object', label: 'Application config', properties: { agents: applicationSchema.properties!.agents, adapters: applicationSchema.properties!.adapters, integrations: { type: 'object', properties: { realtime: { type: 'object', label: 'Voice configuration', properties: { enabled: { type: 'boolean', label: 'Enable voice' }, name: { type: 'string', label: 'Voice name' }, context: { type: 'string', label: 'Voice context' } } } } } } }
   };
   await page.addInitScript(() => {
     class MockWebSocket {
@@ -54,7 +57,14 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
     if (url.pathname === '/api/settings' && request.method() === 'PATCH') {
       const body = request.postDataJSON() as SettingsSave;
       options.onSettingsSave?.(body);
-      const voicePatches = body.changes.find(change => change.sourceId === 'app')?.patches?.filter(patch => patch.op === 'set' && patch.path[0] === 'integrations' && patch.path[1] === 'realtime') ?? [];
+      const appPatches = body.changes.find(change => change.sourceId === 'app')?.patches ?? [];
+      // accept independent boolean automation settings
+      for (const patch of appPatches) {
+        const [scope, key] = patch.path;
+        // avoid changing the mcp caller or neighboring settings
+        if (patch.op === 'set' && scope === 'agents' && (key === 'autoUpdate' || key === 'autoTrustHooks') && typeof patch.value === 'boolean') automationValues[key] = patch.value;
+      }
+      const voicePatches = appPatches.filter(patch => patch.op === 'set' && patch.path[0] === 'integrations' && patch.path[1] === 'realtime');
       const enabled = voicePatches.find(patch => patch.path[2] === 'enabled')?.value;
       const name = voicePatches.find(patch => patch.path[2] === 'name')?.value;
       const context = voicePatches.find(patch => patch.path[2] === 'context')?.value;
@@ -120,6 +130,58 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
   if (options.open !== false) await page.getByRole('button', { name: 'Global settings' }).click();
   return page.getByRole('dialog', { name: 'Settings' });
 }
+
+// verify independent global switches and search ownership
+test('stages idle agent updates separately from tooling hook trust', async ({ page }) => {
+  const saves: SettingsSave[] = [];
+  const settings = await openSettings(page, {}, { onSettingsSave: change => { /* retain the exact authored changes */ saves.push(change); } });
+  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'Agents', exact: true }).click();
+  const update = settings.getByRole('switch', { name: 'Automatically update agents', exact: true });
+  const trust = settings.getByRole('switch', { name: 'Automatically trust tooling hooks', exact: true });
+  await expect(update).not.toBeChecked();
+  await expect(trust).not.toBeChecked();
+  await expect(settings.locator('[data-settings-path="agents.autoUpdate"]')).toContainText(/trusted host update commands.*pending questions.*Pi updates stay manual/u);
+  await expect(settings.locator('[data-settings-path="agents.autoTrustHooks"]')).toContainText(/agent profile.*outside RAC.*Project hooks stay manual/u);
+  await settings.getByRole('searchbox', { name: 'Search settings', exact: true }).fill('Automatically trust tooling hooks');
+  const result = page.getByRole('listbox', { name: 'Settings search results', exact: true }).getByRole('option').filter({ hasText: 'Automatically trust tooling hooks' });
+  await expect(result).toContainText('Agents');
+  await result.click();
+  await expect(settings.locator('[data-settings-path="agents.autoTrustHooks"]')).toHaveAttribute('data-settings-search-highlight', 'true');
+  await update.check();
+  await expect(trust).not.toBeChecked();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]!.changes[0]!.patches).toEqual([expect.objectContaining({ op: 'set', path: ['agents', 'autoUpdate'], value: true })]);
+  await expect(update).toBeChecked();
+  await expect(trust).not.toBeChecked();
+  await trust.check();
+  await settings.getByRole('button', { name: 'Save changes' }).click();
+  await expect.poll(() => saves.length).toBe(2);
+  expect(saves[1]!.changes[0]!.patches).toEqual([expect.objectContaining({ op: 'set', path: ['agents', 'autoTrustHooks'], value: true })]);
+});
+
+// show only bounded automation states and distinguish active from saved settings
+test('shows effective automatic update status and why activation waits', async ({ page }) => {
+  const settings = await openSettings(page, {});
+  let reads = 0;
+  await page.route('**/api/agents/automation', route => {
+    reads += 1;
+    return route.fulfill({ json: { enabled: true, statuses: [
+      { kind: 'codex', state: 'activation_pending', reason: 'pending_question' },
+      { kind: 'omx', state: 'waiting', reason: 'working' },
+      { kind: 'claude', state: 'failed', reason: '/private/internal-host-detail' }
+    ] } });
+  });
+  expect(reads).toBe(0);
+  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'Agents', exact: true }).click();
+  const status = settings.getByRole('region', { name: 'Automatic update status' });
+  await expect(status).toContainText('Effective: On');
+  await expect(status).toContainText('Saved: Off');
+  await expect(status).toContainText('Installed; restart pending');
+  await expect(status).toContainText('Waiting to preserve an unanswered question');
+  await expect(status).toContainText('An agent sharing this installation is working');
+  await expect(status).not.toContainText('/private/internal-host-detail');
+});
 
 // open the shared agent chooser from the persistent toolbar
 async function openAgentMenu(page: import('@playwright/test').Page) {

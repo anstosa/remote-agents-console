@@ -43,6 +43,10 @@ export type AgentUpdateRunner = (command: string, timeoutMs: number) => Promise<
 export type AgentUpdateServiceLike = Pick<AgentUpdateService, 'statuses' | 'update'> & {
   startUpdate(kind: AgentKind): AgentUpdateStart | Promise<AgentUpdateStart>;
   updateStatus(kind: AgentKind, id: string): AgentUpdateJob | undefined | Promise<AgentUpdateJob | undefined>;
+  automaticInstallerOutcome?: (id: string) => Promise<'settled' | 'unconfirmed' | 'unknown'>;
+  scopedStatus?: (kind: AgentKind) => Promise<AgentUpdateStatus | undefined>;
+  startAutomaticUpdate?: (kind: AgentKind, id: string, check: () => Promise<boolean>, admit: () => Promise<boolean>) => Promise<AgentUpdateStart>;
+  cancelAutomaticPreparation?: (kind: AgentKind, id: string, allowMissing: boolean) => Promise<boolean>;
 };
 type RunningJob = Extract<AgentUpdateJobRecord, { state: 'running' }>;
 type InstallingJob = Extract<RunningJob, { phase: 'install' }>;
@@ -152,8 +156,20 @@ export class AgentUpdateService {
     return await this.admitUpdate(kind, true);
   }
 
+  // check only the updater selected by the automatic scheduler
+  async scopedStatus(kind: AgentKind): Promise<AgentUpdateStatus | undefined> {
+    return this.updateAuthority(kind) === undefined ? undefined : await this.status(kind);
+  }
+
+  // bind a durable automation intent and its final reservation check to this job
+  async startAutomaticUpdate(kind: AgentKind, id: string, check: () => Promise<boolean>, admit: () => Promise<boolean>): Promise<AgentUpdateStart> {
+    // refuse malformed or disabled automatic requests before admission
+    if (!/^[a-f0-9]{24}$/u.test(id) || !this.config.agentsAutoUpdate) return { outcome: 'unavailable' };
+    return await this.admitUpdate(kind, false, { id, check, admit });
+  }
+
   // allow asynchronous clients to reuse the active job without replaying it
-  private async admitUpdate(kind: AgentKind, joinExisting: boolean): Promise<AgentUpdateStart> {
+  private async admitUpdate(kind: AgentKind, joinExisting: boolean, automatic?: { id: string; check: () => Promise<boolean>; admit: () => Promise<boolean> }): Promise<AgentUpdateStart> {
     const authority = this.updateAuthority(kind);
     // refuse unconfigured and pinned adapters
     if (authority === undefined) return { outcome: 'unavailable' };
@@ -162,17 +178,63 @@ export class AgentUpdateService {
         const active = await this.store.active();
         // reuse a running operation instead of wrapping another installer
         if (active?.state === 'running') return { job: active, created: false };
+        // do not reuse a prior intent id for a new effect
+        if (automatic !== undefined && await this.store.read(automatic.id) !== undefined) throw new Error(unavailableStatus);
         const startedAt = Date.now();
-        const job: RunningJob = { version: 1, id: randomBytes(12).toString('hex'), kind, state: 'running', phase: 'preflight', authority, startedAt, deadline: startedAt + preflightDeadlineMs };
+        const job: RunningJob = { version: 1, id: automatic?.id ?? randomBytes(12).toString('hex'), kind, state: 'running', phase: 'preflight', authority, startedAt, deadline: startedAt + preflightDeadlineMs, ...(automatic === undefined ? {} : { automaticPrepared: true }) };
         await this.store.write(job);
         return { job, created: true };
       });
+      // an automatic updater cannot even probe until its coordinator has persisted admission
+      if (automatic !== undefined && created) {
+        const admitted = await automatic.admit();
+        // a cancelled or expired staged job cannot enter preflight
+        const authorized = admitted ? await this.store.withLock(async () => {
+          const selected = await this.store.read(job.id);
+          // consume only this unexpired prepared record under the admission lock
+          if (selected?.state !== 'running' || selected.phase !== 'preflight' || selected.automaticPrepared !== true || selected.authority !== authority || selected.kind !== kind || Date.now() >= selected.deadline) return undefined;
+          const { automaticPrepared: _consumed, ...record } = selected;
+          await this.store.write(record);
+          return record;
+        }) : undefined;
+        // release a staged effect only after proving no host handoff was possible
+        if (authorized === undefined) return await this.cancelAutomaticPreparation(kind, job.id, false) ? { outcome: 'unavailable' } : { outcome: 'failed', error: unavailableStatus };
+        this.monitor(authorized, true, automatic.check);
+        return { outcome: 'started', job: publicJob(authorized) };
+      }
       this.monitor(job, created);
       // serialize every configured installer that shares the installation
       return job.kind === kind && (created || joinExisting) ? { outcome: 'started', job: publicJob(job) } : { outcome: 'busy' };
     } catch {
       return { outcome: 'failed', error: unavailableStatus };
     }
+  }
+
+  // discard only an intent whose durable admission never granted dispatch
+  async cancelAutomaticPreparation(kind: AgentKind, id: string, allowMissing: boolean): Promise<boolean> {
+    // accept only the exact opaque id selected by the coordinator
+    if (!/^[a-f0-9]{24}$/u.test(id)) return false;
+    // a missing job is safe only before the coordinator recorded possible dispatch
+    const cancellable = (job: AgentUpdateJobRecord | undefined): boolean => job === undefined ? allowMissing
+      : job.kind === kind && (job.state === 'failed' && job.preparationCancelled === true
+        || job.state === 'running' && job.phase === 'preflight' && job.automaticPrepared === true);
+    // avoid taking the recovery lock for an already dispatched installer
+    if (!cancellable(await this.store.read(id))) return false;
+    return await this.store.withLock(async () => {
+      const job = await this.store.read(id);
+      // recheck exact staged status under the lock and refuse any conflicting artifact
+      if (!cancellable(job) || await this.store.hasInstallerArtifacts(id)) return false;
+      // allow idempotent recovery of an earlier no-effect cancellation
+      if (job?.state === 'failed' && job.preparationCancelled === true) return true;
+      const startedAt = job?.startedAt ?? Date.now();
+      // keep a tombstone so a late admission cannot recreate the surrendered exact intent
+      await this.store.write({
+        id, kind, version: 1, authority: job?.authority ?? createHash('sha256').update(`cancelled:${id}`).digest('hex'),
+        state: 'failed', error: 'Automatic update preparation was cancelled before dispatch.',
+        startedAt, finishedAt: Math.max(startedAt, Date.now()), preparationCancelled: true
+      });
+      return true;
+    });
   }
 
   // read and resume only the exact requested job
@@ -190,6 +252,14 @@ export class AgentUpdateService {
       return publicJob(job);
     }
     return this.acceptTerminal(job);
+  }
+
+  // distinguish physical quiescence from knowledge of the installer result
+  async automaticInstallerOutcome(id: string): Promise<'settled' | 'unconfirmed' | 'unknown'> {
+    const job = await this.store.read(id);
+    // terminal state requires a receipt or proof that the authorized lock is idle
+    if (job === undefined || job.state === 'running') return 'unknown';
+    return job.completionUnconfirmed === true ? 'unconfirmed' : 'settled';
   }
 
   // preserve the synchronous API over the same durable operation
@@ -218,12 +288,12 @@ export class AgentUpdateService {
   }
 
   // share the local observer while its durable record remains authoritative
-  private monitor(job: RunningJob, ownsPreflight: boolean): void {
+  private monitor(job: RunningJob, ownsPreflight: boolean, check?: () => Promise<boolean>): void {
     // never let a watcher claim the slot before the admitting process starts preflight
-    if (job.phase === 'preflight' && !ownsPreflight && Date.now() < job.deadline) return;
+    if (job.phase === 'preflight' && (job.automaticPrepared === true || !ownsPreflight && Date.now() < job.deadline)) return;
     // coalesce browser polls and startup reconciliation
     if (this.monitors.has(job.id)) return;
-    const pending = this.drive(job, ownsPreflight).catch(error => this.recordMonitorFailure(job, error)).finally(() => { this.monitors.delete(job.id); });
+    const pending = this.drive(job, ownsPreflight, check).catch(error => this.recordMonitorFailure(job, error)).finally(() => { this.monitors.delete(job.id); });
     this.monitors.set(job.id, pending);
   }
 
@@ -245,9 +315,9 @@ export class AgentUpdateService {
   }
 
   // perform preflight only from the admission owner; recover later stages by observation
-  private async drive(job: RunningJob, ownsPreflight: boolean): Promise<TerminalJob | undefined> {
+  private async drive(job: RunningJob, ownsPreflight: boolean, check?: () => Promise<boolean>): Promise<TerminalJob | undefined> {
     // only the admitting process may hand the installer to the host
-    if (job.phase === 'preflight' && ownsPreflight) return await this.prepare(job);
+    if (job.phase === 'preflight' && ownsPreflight) return await this.prepare(job, check);
     // follow the preflight owner's durable transition or expire a lost admission
     while (job.phase === 'preflight') {
       // allow the original version checks to finish without launching replacements
@@ -264,7 +334,7 @@ export class AgentUpdateService {
   }
 
   // capture and persist the exact target before authorizing an installer
-  private async prepare(job: Extract<RunningJob, { phase: 'preflight' }>): Promise<TerminalJob | undefined> {
+  private async prepare(job: Extract<RunningJob, { phase: 'preflight' }>, check?: () => Promise<boolean>): Promise<TerminalJob | undefined> {
     const commands = this.config.adapters?.[job.kind]?.updates;
     // recheck the authorized configuration before running anything
     if (commands === undefined || this.updateAuthority(job.kind) !== job.authority) {
@@ -304,6 +374,10 @@ registry probe (exit ${targetProbe.code}): ${targetProbe.output}`
     // never replay a launch after losing admission
     if (install === undefined) return await this.drive(job, false);
     const executionDeadline = install.deadline - receiptGraceMs;
+    // run the automatic reservation check at the handoff boundary without a second asynchronous catch-up step
+    if (check !== undefined && (!await check().catch(() => false) || this.updateAuthority(job.kind) !== job.authority)) {
+      return await this.finish(install, undefined, { phase: 'preflight', reason: 'interrupted', code: -1, output: 'Automatic update reservation changed before handoff.' });
+    }
     // never authorize mutation when the durable execution window has already expired
     if (Date.now() >= executionDeadline) return await this.followInstaller(install, { code: -1, output: 'Execution window expired before handoff.', failure: 'interrupted', confirmed: true });
     // the host checks this same cutoff under its shared lock before executing
@@ -390,7 +464,12 @@ ${verificationOutput}`
             error: failure === undefined ? unavailableStatus : await this.failureMessage({ ...failure, kind: job.kind, jobId: job.id, elapsedMs: finishedAt - job.startedAt }),
             ...(status === undefined ? {} : { agent: status })
           };
-      const record = { ...terminal, version: 1 as const, authority: job.authority, startedAt: job.startedAt, finishedAt, ...(cleanupEligible ? { cleanupEligible: true as const } : {}) };
+      // preserve an inconclusive installer receipt even when its lock is now idle
+      const completionUnconfirmed = job.phase === 'install' && failure?.phase === 'install' && !cleanupEligible;
+      const record = { ...terminal, version: 1 as const, authority: job.authority, startedAt: job.startedAt, finishedAt,
+        ...(cleanupEligible ? { cleanupEligible: true as const } : {}),
+        ...(completionUnconfirmed ? { completionUnconfirmed: true as const } : {})
+      };
       await this.store.write(record);
       return record;
     });

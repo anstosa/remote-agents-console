@@ -10,14 +10,15 @@ export async function buildProductionNativeRuntime(
   enableStockOmx: boolean,
   factories: Readonly<{
     direct: typeof buildNativeCodexRuntime;
-    stock: (windows: HolderWindows, configs: AdapterConfigs, options: { containedLaunches: true }) => Promise<StockOmxRuntimeComposition | undefined>;
+    stock: (windows: HolderWindows, configs: AdapterConfigs, options: { containedLaunches: true; autoTrustHooks?: true }) => Promise<StockOmxRuntimeComposition | undefined>;
   }> = { direct: buildNativeCodexRuntime, stock: buildStockOmxRuntime },
+  autoTrustHooks = false
 ): Promise<NativeCodexComposition | undefined> {
-  const direct = factories.direct(windows, configs);
+  const direct = factories.direct(windows, configs, autoTrustHooks);
   // keep existing direct provider behavior and never substitute a diagnostic launch
   if (direct === undefined || !enableStockOmx || configs.omx?.launchable !== true) return direct;
   try {
-    const stock = await factories.stock(windows, configs, { containedLaunches: true });
+    const stock = await factories.stock(windows, configs, { containedLaunches: true, ...(autoTrustHooks ? { autoTrustHooks: true as const } : {}) });
     // unavailable stock evidence leaves prospective OMX admission closed
     if (stock === undefined) return direct;
     return Object.freeze({ ...direct, stockOmx: stock.provider, stockOmxHookTrust: stock.hookTrust });

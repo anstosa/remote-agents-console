@@ -4,6 +4,7 @@ import { SettingsHeaderActionsContext, SettingsHeaderSearchContext } from './hea
 import { appendSettingsPatch, effectiveSettingsPatches, hasSettingsDraftChanges, type SettingsDraft } from './draft-changes.js';
 import { settingsDefaultPatches } from './schema-defaults.js';
 import { applicationPreferences, type ApplicationPreferencePage } from './application-preferences.js';
+import { AgentAutomationStatus } from './agent-automation-status.js';
 import { applyAuthoredProjectPatch } from '../../../server/src/settings/project-normalization.js';
 import { invalidServerNameMessage, normalizeSettingsServerName, serverNameMaxLength } from '../../../server/src/settings/server-name.js';
 import type { LaunchKindManifest, LaunchOptionsResponse } from '../../../server/src/launch/options-types.js';
@@ -87,6 +88,10 @@ const pendingSourceFormats = { app: 'json', env: 'env', installation: 'installat
 const pendingSourceNavigation: Pick<SettingsSource, 'id' | 'label' | 'format' | 'path'>[] = Object.entries(pendingSourceFormats).map(([id, format]) => ({ id, label: sourceLabels[id] ?? id, format }));
 // keep dedicated, derived and removed legacy controls out of the application field tree
 const dedicatedApplicationPaths = new Set(['defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
+const agentAutomationKeys = ['autoUpdate', 'autoTrustHooks'] as const;
+// route shared container changes and automation leaves to the agents page
+const isAgentAutomationPath = ([section, key]: string[]): boolean =>
+  section === 'agents' && (key === undefined || key === 'autoUpdate' || key === 'autoTrustHooks');
 // keep dedicated source selectors with their application and tmux consumers
 const dedicatedInstallationPaths = new Set(['version', 'sources']);
 
@@ -1812,7 +1817,9 @@ function settingsIssuePageIds(issues: SettingsIssue[]): Set<string> {
       // realtime fields belong to Voice rather than general integrations
       if (section === 'integrations' && key === 'realtime') pages.add('voice');
       // the caller matrix and its switches belong to the MCP page
-      if (section === 'mcp' || section === 'agents' || section === 'integrations' && key === 'enabled') pages.add('mcp');
+      if (section === 'mcp' || section === 'agents' && (key === undefined || key === 'enabled') || section === 'integrations' && key === 'enabled') pages.add('mcp');
+      // route independent automation controls separately from caller access
+      if (isAgentAutomationPath(path)) pages.add('agents');
     }
     // dotenv fields retain their original source and dedicated editor
     if (sourceId === 'env' && section !== undefined) {
@@ -2346,7 +2353,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // keep calendar config and credential drafts on their dedicated page
   if (changes.some(change => change.sourceId === 'app' && (change.content !== undefined || change.remove === true || change.patches?.some(next => next.path[0] === 'googleCalendar' || next.path.length === 0 && (next.op === 'set' || next.op === 'remove'))) || change.sourceId === 'env' && (change.content !== undefined || change.remove === true || change.patches?.some(next => googleCalendarEnvironmentKeys.has(next.path[0] ?? ''))))) changedSourceIds.add('google-calendar');
   // keep both original backing sources visible on the dedicated Agents page
-  if (changes.some(change => change.sourceId === 'app' && (change.content !== undefined || change.remove === true || change.patches?.some(next => next.path[0] === 'adapters' || next.path[0] === 'defaultAgent' || next.path.length === 0 && (next.op === 'set' || next.op === 'remove'))) || change.sourceId === 'env' && (change.content !== undefined || change.remove === true || change.patches?.some(next => agentEnvironmentKeys.has(next.path[0] ?? ''))))) changedSourceIds.add('agents');
+  if (changes.some(change => change.sourceId === 'app' && (change.content !== undefined || change.remove === true || change.patches?.some(next => isAgentAutomationPath(next.path) || next.path[0] === 'adapters' || next.path[0] === 'defaultAgent' || next.path.length === 0 && (next.op === 'set' || next.op === 'remove'))) || change.sourceId === 'env' && (change.content !== undefined || change.remove === true || change.patches?.some(next => agentEnvironmentKeys.has(next.path[0] ?? ''))))) changedSourceIds.add('agents');
   // keep capability edits attached to their application transaction
   if (changes.some(change => change.sourceId === 'app' && (change.content !== undefined || change.remove === true || change.patches?.some(next => next.path[0] === 'integrations' && (next.path.length === 1 || next.path[1] === 'mcp') || next.path.length === 0 && (next.op === 'set' || next.op === 'remove'))))) changedSourceIds.add('mcp');
   // keep Conductor edits attached to their application transaction
@@ -2515,6 +2522,11 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // keep advanced voice configuration beside its existing live controls
   const voiceSource = sources.find(source => source.id === 'app');
   const agentAdaptersValue = valueAt(voiceSource?.value, ['adapters']);
+  const automationFields = voiceSource?.schema?.properties?.agents?.properties;
+  const hasAutomationFields = automationFields?.autoUpdate !== undefined || automationFields?.autoTrustHooks !== undefined;
+  const updateAutomationPath = ['agents', 'autoUpdate'];
+  const savedAutomation = valueAt(snapshot?.sources.find(source => source.id === 'app')?.value, updateAutomationPath) === true;
+  const stagedAutomation = valueAt(voiceSource?.value, updateAutomationPath) === true;
   const agentAdapters = agentAdaptersValue !== null && typeof agentAdaptersValue === 'object' && !Array.isArray(agentAdaptersValue) ? agentAdaptersValue as Record<string, unknown> : {};
   // reject only explicitly authored empty model policies
   const emptyAgentModelKind = Object.entries(agentAdapters).find(([, entry]) => entry !== null && typeof entry === 'object' && Object.hasOwn(entry, 'allowedModels') && Array.isArray((entry as Record<string, unknown>).allowedModels) && ((entry as Record<string, unknown>).allowedModels as unknown[]).length === 0)?.[0];
@@ -2654,6 +2666,17 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // reuse adapter schemas and source locks without creating a competing configuration source
   const agentsEditor = <AgentModelCatalogProvider>
     {renderApplicationPreferences('agents')}
+    {voiceSource !== undefined && voiceSource.value !== undefined && hasAutomationFields && <section className="settings-schema-section" aria-label="Agent automation">
+      <header><h3>Agent automation</h3></header>
+      {agentAutomationKeys.map(key => {
+        const schema = automationFields[key];
+        const path = ['agents', key];
+        // leave older settings catalogs usable without synthetic controls
+        if (schema === undefined) return null;
+        return <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, path)} path={path} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={applicationFieldsDisabled || applicationRaw} onPatch={patch} onReveal={reveal} onRemask={remask} />;
+      })}
+      {active && selectedId === 'agents' && automationFields.autoUpdate !== undefined && <AgentAutomationStatus saved={savedAutomation} staged={stagedAutomation} />}
+    </section>}
     {voiceSource === undefined ? <p role="note">Load Application configuration before editing agents.</p>
       : voiceSource.value === undefined ? <p role="note">Repair the Application whole source before editing agents.</p>
         : adaptersSchema === undefined ? <p role="note">Agent configuration is unavailable in this installation.</p>
