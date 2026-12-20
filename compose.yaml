@@ -22,6 +22,9 @@ services:
       RAC_PROJECT_PROXY_HOST: ${RAC_PROJECT_PROXY_HOST:-127.0.0.1}
       RAC_DEVICE_NAMES_FILE: /workspace/.data/device-names.json
       RAC_SAVED_PROMPTS_FILE: /workspace/.data/saved-prompts.json
+      # keep local metadata analytics across console rebuilds
+      RAC_ANALYTICS_DIR: /workspace/.data/analytics
+      RAC_ANALYTICS_ENABLED: ${RAC_ANALYTICS_ENABLED:-1}
       RAC_PROMPT_HISTORY_FILE: /workspace/.data/prompt-history.json
       RAC_QUEUED_PROMPTS_FILE: /workspace/.data/queued-prompts.json
       # prompts the Conductor queued, kept until it has been told how each ended

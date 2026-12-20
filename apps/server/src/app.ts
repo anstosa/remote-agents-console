@@ -1,3 +1,8 @@
+import { AnalyticsJournal } from './analytics/journal.js';
+import { AnalyticsService } from './analytics/service.js';
+import { GitAnalyticsObserver } from './analytics/git-observer.js';
+import { registerAnalyticsRoutes } from './analytics/routes.js';
+import type { AnalyticsSourceObserver } from './analytics/sources.js';
 import { AgentUpdateAutomation } from './agent-updates/automation.js';
 import { AgentUpdateManagedGate } from './agent-updates/managed-gate.js';
 import { reserveManagedAgentUpdate } from './agent-updates/managed-runtime.js';
@@ -221,7 +226,7 @@ export type CodexConductorQualificationPorts = Readonly<{
   watches: Watches;
 }>;
 type CodexConductorQualificationHook = (ports: CodexConductorQualificationPorts) => void;
-export type Dependencies = { codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
+export type Dependencies = { analytics?: AnalyticsJournal | false; analyticsSource?: AnalyticsSourceObserver; codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
 // buildApp decorates the returned instance with the Schedule scheduler, so index.ts can start it and
 // the HTTP-seam tests can drive its `tick(now)` over the same fakes the Run routes use, and with the
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
@@ -321,6 +326,23 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
   });
+  // start optional local capture without delaying core readiness
+  const analyticsEnabled = deps.analytics !== false && (deps.analytics !== undefined || process.env.RAC_ANALYTICS_ENABLED !== '0' && process.env.NODE_ENV !== 'test');
+  const analyticsJournal = deps.analytics || new AnalyticsJournal(process.env.RAC_ANALYTICS_DIR ?? '.data/analytics');
+  const analytics = new AnalyticsService(analyticsJournal);
+  const analyticsReady = analyticsEnabled ? analyticsJournal.start() : Promise.resolve();
+  const analyticsSource = deps.analyticsSource ?? (analyticsEnabled ? analytics.observe : undefined);
+  const analyticsGit = new GitAnalyticsObserver({ project: (domain, ...parts) => analyticsJournal.project(domain, ...parts), record: (observation, authorized) => analyticsJournal.recordGit(observation, authorized), coverage: () => analyticsJournal.openGitGaps(), refresh: () => discovery.worktrees() });
+  analyticsJournal.setGitCoverage(() => analyticsGit.diagnostics());
+  const stopAnalyticsInventory = analyticsEnabled ? discovery.onWorktreeInventory?.(event => analyticsGit.inventory(event)) : undefined;
+  // source proof and lifecycle state are independent from calendar enablement
+  if (analyticsEnabled) void analyticsReady.then(() => { if (analyticsJournal.available) analyticsGit.start(); });
+  // supply only current authoritative worktree identities to the source observers
+  if (analyticsSource !== undefined) {
+    const analyticsWorktree = (placeId: string): string | undefined => discovery.worktreesNow().find(row => row.id === placeId && row.available)?.id;
+    prompts.useAnalyticsSource?.(analyticsSource, analyticsWorktree);
+    structuredAgents.useAnalyticsSource?.(analyticsSource, analyticsWorktree);
+  }
   // bind structured Turn events only after their PromptService observer exists
   // do not reserve or persist Calendar correlations when activity capture is disabled
   if (calendarLifecycle !== undefined) structuredAgents.useCalendarLifecycle(event => prompts.observeStructuredCalendar(event), (id, reason) => prompts.invalidateStructuredCalendar(id, reason));
@@ -887,7 +909,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const notificationSuppressed = source.notificationSuppressed?.(agent) ?? false;
       return { notificationSuppressed, ...(notificationEvent === undefined ? {} : { notificationEvent }), ...(notificationState === undefined ? {} : { notificationState }) };
     };
-    return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
+    return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, ...(agent.stale || agent.structured?.resyncing || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('agent', agent.id) }), unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(!project.available || !worktree.available || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('worktree', worktree.id) }), ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), ...(analyticsEnabled ? { analytics: true as const } : {}), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
   };
   // observe only agent state needed by cross-instance attention
   const localInstanceAttention = async () => {
@@ -1663,6 +1685,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     await control.release(s.id);
     return reply.code(204).send();
   });
+  // use existing signed browser read authority without acquiring control
+  registerAnalyticsRoutes(app, analyticsJournal, request => { const authenticated = session(request);
+    // reject explicit foreign origins on private metadata reads too
+    if (request.headers.origin !== undefined && request.headers.origin !== config.publicOrigin.origin) throw forbidden();
+    return authenticated; });
+  // detach private observers before closing their durable sink
+  app.addHook('onClose', async () => { stopAnalyticsInventory?.(); await analyticsGit.close(); await analyticsReady; await analytics.close(); });
   app.get('/api/dashboard', async (request) => { controlled(request); return await dashboardUpdates.refresh('http'); });
   // serve bounded passive previews without running dashboard lifecycle work
   app.get('/api/agents/:id/screensaver', async (request, reply) => {
@@ -3415,7 +3444,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (name === '/init') {
         if (args !== '') return reply.code(400).send({ error: 'Initialize repository guidance without arguments.' });
         if (structured.attention !== 'finished' || await structuredAgents.nativeCommandRevision(id) !== revision) return reply.code(409).send({ error: 'Wait until the native agent is idle.' });
-        const receipt = await prompts.submitWithReceipt(id, nativeInitializationPrompt);
+        // internal initialization does not represent an ordinary browser prompt
+        const receipt = analyticsSource === undefined ? await prompts.submitWithReceipt(id, nativeInitializationPrompt)
+          : await prompts.submitWithReceipt(id, nativeInitializationPrompt, [], undefined, undefined, 'automation');
         return receipt.accepted ? acknowledge(receipt).code(204).send() : reply.code(409).send({ error: 'The initialization request could not be delivered.' });
       }
       // clipboard and download are browser-local operator effects
@@ -3538,8 +3569,10 @@ Tokens used: ${goal.tokensUsed}`;
         return live?.id === operator.id && live.csrf === operator.csrf
           && auth.csrf(live, request.headers['x-csrf-token'] as string | undefined)
           && control.reservationGeneration?.(operator.id) === operatorGeneration && control.ownerSessionId?.() === operator.id;
-      }))
-      : await prompts.submitWithReceipt(id, data.prompt, attachments);
+      }), ...(analyticsSource === undefined ? [] : ['human' as const]))
+      // this route is an affirmative controlled browser source, unlike internal initializers
+      : analyticsSource === undefined ? await prompts.submitWithReceipt(id, data.prompt, attachments)
+        : await prompts.submitWithReceipt(id, data.prompt, attachments, undefined, undefined, 'human');
     // distinguish a retired terminal agent from a missing target
     if (!receipt.accepted) {
       if ((await discovery.target(id).catch(() => undefined))?.agent.manualInputOnly === true) return reply.code(409).send({ error: 'Use terminal Input mode or restart this agent to resume with the native protocol.' });

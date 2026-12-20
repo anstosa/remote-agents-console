@@ -151,8 +151,9 @@ async function conductorProcess(proc: ConductorProc, pid: number): Promise<(Cond
   let raw: string;
   try { raw = await readFile(join(proc.root, String(pid), 'stat'), 'utf8'); }
   catch (error) {
-    // inaccessible or malformed evidence is not a terminal birth
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    const code = (error as NodeJS.ErrnoException).code;
+    // proc reports esrch if the task leaves after opening its stat file
+    if (code === 'ENOENT' || code === 'ESRCH') return undefined;
     throw error;
   }
   const opening = raw.indexOf('(');

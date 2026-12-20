@@ -1,3 +1,4 @@
+import { analyticsStamp, reportAnalytics, type AnalyticsActor, type AnalyticsNativeObserver, type AnalyticsQuestionType, type AnalyticsSourceObserver, type AnalyticsTarget } from '../analytics/sources.js';
 import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
 import { validInstallationRoots } from '../agent-updates/automation-scope.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -457,6 +458,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // by `offers` so the web takes each one once. `nonce` is what the latest process's launch report
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
+type AnalyticsOrdinaryQuestion = { target: AnalyticsTarget; generation: string; answering: number; closed?: true; terminal?: true };
 type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
@@ -749,6 +751,48 @@ export class StructuredAgents {
   private readonly listeners = new Set<() => void>();
   private mutation = Promise.resolve();
   private calendarMutation = Promise.resolve();
+  private analyticsSource?: { observe: AnalyticsSourceObserver; worktree: (placeId: string) => string | undefined };
+  private readonly analyticsQuestions = new WeakMap<StructuredQuestion, AnalyticsOrdinaryQuestion>();
+  private analyticsAttempts = 0;
+
+  // attach the local observer independently of calendar activity
+  useAnalyticsSource(observe: AnalyticsSourceObserver, worktree: (placeId: string) => string | undefined): void {
+    this.analyticsSource = { observe, worktree };
+  }
+
+  // project identity without copying operator-provided labels
+  private analyticsTarget(record: StructuredRecord): AnalyticsTarget {
+    let worktreeId: string | undefined;
+    try { worktreeId = this.analyticsSource?.worktree(record.placeId); } catch { /* leave the worktree unknown */ }
+    return {
+      agentId: record.id, kind: record.kind, transport: 'structured',
+      ...(worktreeId === undefined ? {} : { worktreeId }),
+      ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId })
+    };
+  }
+
+  // pin telemetry to the selected connection and native conversation
+  private analyticsTurn(record: StructuredRecord, live: Live, connection: StructuredConnection, requestId: string, actor: AnalyticsActor): { observe: AnalyticsNativeObserver; confirmed(): boolean } {
+    const target = this.analyticsTarget(record);
+    const generation = live.generation;
+    let confirmed = false;
+    return {
+      // publish only the admitted request's exact native evidence
+      observe: (conversationId, event) => {
+        // stale or reselected owners cannot publish prior evidence
+        if (this.live.get(record.id) !== live || live.generation !== generation || live.connection !== connection || record.conversationId !== conversationId || target.conversationId !== conversationId) return;
+        // attach exact admitted request identity to the wire receipt
+        if (event.type === 'native-confirmed') {
+          confirmed = true;
+          reportAnalytics(this.analyticsSource?.observe, {
+            ...target, at: event.at, monotonic: event.monotonic, type: 'prompt-delivered', requestId, turnId: event.turnId, actor
+          });
+        } else reportAnalytics(this.analyticsSource?.observe, { ...event, ...target, requestId });
+      },
+      // a generic disposition can count delivery when the native callback did not
+      confirmed: () => confirmed
+    };
+  }
   private calendarObserver?: (event: StructuredCalendarLifecycleEvent) => Promise<void>;
   private calendarInvalidator?: (activityId: string, reason: string) => Promise<void>;
 
@@ -2772,8 +2816,8 @@ export class StructuredAgents {
    * Deliver a prompt as a Turn: only to a live Agent that is not already working (`busy` until
    * then, as is one not live). A prompt from the queue is marked so in the transcript.
    */
-  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt }: { queued?: boolean; label?: PromptLabel;
-    activityId?: string; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof } = {}): Promise<PromptDisposition | undefined> {
+  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt, analyticsActor }: { queued?: boolean; label?: PromptLabel;
+    activityId?: string; analyticsActor?: AnalyticsActor; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof } = {}): Promise<PromptDisposition | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     if (record === undefined) return undefined;
     const live = this.live.get(id);
@@ -2820,8 +2864,29 @@ export class StructuredAgents {
       const requestedAlias = selected !== undefined && record.kind === 'omx' && selected !== skill![1] ? skill![1].slice(1) : undefined;
       // arm correlation just before dispatch because an echo can arrive synchronously
       live.promptIdNext = activityId;
-      // omx prompt hooks read text blocks rather than typed skills
-      const delivery = selected !== undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias) : await connection.deliver(prompt, correlation);
+      const deliveryGeneration = live.generation;
+      const analytics = this.analyticsSource === undefined || activityId === undefined || record.kind !== 'codex' || record.role === 'conductor' || this.analyticsAttempts >= 128
+        ? undefined : this.analyticsTurn(record, live, connection, activityId, analyticsActor ?? 'unknown');
+      // arm bounded optional telemetry immediately before the existing dispatch
+      if (analytics !== undefined) this.analyticsAttempts += 1;
+      let delivery: PromptDisposition;
+      try {
+        // leave the protected and uninstrumented call shapes unchanged
+        delivery = selected !== undefined
+          ? analytics === undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias)
+            : await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias, analytics.observe)
+          : analytics === undefined ? await connection.deliver(prompt, correlation) : await connection.deliver(prompt, correlation, analytics.observe);
+      } finally {
+        // retire only the provisional latch budget
+        if (analytics !== undefined) this.analyticsAttempts -= 1;
+      }
+      // the adapter disposition proves delivery even when native coverage is absent
+      if (delivery === 'started' && analytics?.confirmed() !== true && this.analyticsSource !== undefined && activityId !== undefined
+        && !codexConductorRole(record.kind, record.role) && this.live.get(id) === live && live.connection === connection && live.generation === deliveryGeneration) {
+        const target = { ...this.analyticsTarget(record), ...analyticsStamp(), requestId: activityId };
+        reportAnalytics(this.analyticsSource.observe, { ...target, type: 'prompt-delivered', actor: analyticsActor ?? 'unknown' });
+        reportAnalytics(this.analyticsSource.observe, { ...target, type: 'native-coverage-unavailable' });
+      }
       started = delivery === 'started';
       // retain uncertain starts until exact settlement; a definitive busy result did not start
       if (delivery !== 'started' && activity !== undefined && record.calendarActivity === activity && activity.turnId === undefined) {
@@ -2889,11 +2954,27 @@ export class StructuredAgents {
     const settlement = this.enterMaintenanceSettlement(id);
     // only the already-open exact question may complete during a drain
     if (settlement === false) return false;
+    const analyticsQuestion = this.analyticsQuestions.get(question);
+    const generation = live.generation;
+    const connection = live.connection;
+    // some transports close the dialog before returning its disposition
+    if (analyticsQuestion !== undefined) analyticsQuestion.answering += 1;
     try {
-      if (this.live.get(id) !== live || !live.questions.includes(question) || !await live.connection.answer(questionId, answer, operator)) return false;
+      // preserve the exact answer owner and transport admission checks
+      if (this.live.get(id) !== live || !live.questions.includes(question) || !await connection.answer(questionId, answer, operator)) return false;
+      // a positively accepted dismissal is a distinct terminal outcome
+      if (analyticsQuestion !== undefined && this.live.get(id) === live && live.generation === generation && live.connection === connection) {
+        this.observeAnalyticsQuestion(analyticsQuestion, questionId, typeof answer === 'object' ? 'question-dismissed' : 'question-answered', operator);
+      }
       this.closeQuestion(live, questionId);
       return true;
-    } finally { settlement?.release(); }
+    } finally {
+      // a provider closure without accepted answer proof remains unknown
+      if (analyticsQuestion !== undefined && --analyticsQuestion.answering === 0 && analyticsQuestion.closed) {
+        this.observeAnalyticsQuestion(analyticsQuestion, questionId, 'question-closed');
+      }
+      settlement?.release();
+    }
   }
 
   // native question sets are one controlled-browser operation, not independent legacy answers
@@ -2953,7 +3034,24 @@ export class StructuredAgents {
     return { baselineCompletion: `${structuredTurnMarkPrefix}${JSON.stringify(frontier)}` };
   }
 
+  // publish one owner-observed close without interpreting an unknown disposition
+  private observeAnalyticsQuestion(question: AnalyticsOrdinaryQuestion, questionId: string, type: AnalyticsQuestionType, human = false): void {
+    // a callback racing a local answer cannot replace its accepted outcome
+    if (question.terminal) return;
+    question.terminal = true;
+    reportAnalytics(this.analyticsSource?.observe, { ...question.target, ...analyticsStamp(), type, questionId, questionGeneration: question.generation, ...(human ? {} : { human: false as const }) });
+  }
+
+  // retire exactly the question the live transport closed
   private closeQuestion(live: Live, questionId: string): void {
+    const current = live.questions.find(candidate => candidate.id === questionId);
+    const observation = current === undefined ? undefined : this.analyticsQuestions.get(current);
+    // defer a racing closure until the explicit reply is resolved
+    if (observation !== undefined) {
+      observation.closed = true;
+      // an unsolicited closure proves no answer or cancellation
+      if (observation.answering === 0) this.observeAnalyticsQuestion(observation, questionId, 'question-closed');
+    }
     const before = live.questions.length;
     live.questions = live.questions.filter(candidate => candidate.id !== questionId);
     // a brief native dialog cannot resurrect an earlier suggestion source
@@ -3028,7 +3126,7 @@ export class StructuredAgents {
       // reference the agent's namespace, but clean up using the local staging directory
       const sent = withAttachedFiles(prompt, staged.map(path => `@${hostWorkspace === undefined ? path : join(hostWorkspace, path)}`));
       const delivery = await this.deliver(id, sent, { queued: options.waited === true, ...(options.queuedPromptId === undefined ? {} : { activityId: options.queuedPromptId }),
-        ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }) });
+        ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }), analyticsActor: options.analyticsActor });
       // abandoned batches must not survive a refused delivery
       if (workspace !== undefined && (delivery === undefined || delivery === 'busy' || delivery === 'refused')) await removeStagedAttachments(workspace, staged);
       if (delivery === undefined) return { status: 'refused' };
@@ -4361,6 +4459,12 @@ export class StructuredAgents {
         if (live.goal?.createdAt !== event.goal?.createdAt || live.goal?.objective !== event.goal?.objective || live.goal?.status !== event.goal?.status || live.goal?.tokenBudget !== event.goal?.tokenBudget) live.nativeSelectionRevision += 1;
         live.goal = event.goal;
         break;
+      case 'analytics-conversation-started':
+        // accept only the exact newly selected ordinary native thread
+        if (this.analyticsSource !== undefined && record.conversationId === event.id && record.kind === 'codex' && record.role !== 'conductor') {
+          reportAnalytics(this.analyticsSource.observe, { ...this.analyticsTarget(record), ...analyticsStamp(), type: 'conversation-started' });
+        }
+        return;
       case 'native-lifecycle':
         this.observeNativeCalendar(record, live, event.lifecycle);
         break;
@@ -4397,11 +4501,21 @@ export class StructuredAgents {
       case 'steers':
         live.steers = event.pending;
         break;
-      case 'question':
+      case 'question': {
+        // only live explicit ordinary questions are observable here
+        if (this.analyticsSource !== undefined && record.lifecycle === 'live' && !live.resyncing && event.question.permission !== true && event.question.nativeFields === undefined) {
+          const current = live.questions.find(question => question.id === event.question.id);
+          const prior = current === undefined ? undefined : this.analyticsQuestions.get(current);
+          const observation = prior ?? { target: this.analyticsTarget(record), generation: randomBytes(18).toString('base64url'), answering: 0 };
+          this.analyticsQuestions.set(event.question, observation);
+          // replacing a live widget does not reopen it
+          if (prior === undefined) reportAnalytics(this.analyticsSource.observe, { ...observation.target, ...analyticsStamp(), type: 'question-opened', questionId: event.question.id, questionGeneration: observation.generation });
+        }
         // retire old replies even when a dialog opens and closes between reads
         live.replySourceGeneration += 1;
         live.questions = [...live.questions.filter(candidate => candidate.id !== event.question.id), event.question];
         break;
+      }
       case 'question-closed':
         this.closeQuestion(live, event.id);
         return;

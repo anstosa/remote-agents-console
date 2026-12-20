@@ -32,6 +32,20 @@ import { recoveryProcessKey } from '../server-admin/recovery-proc.js';
 type ConversationList = NonNullable<NonNullable<Adapter['conversations']>['list']>;
 
 export interface SocketFinder { find(): Promise<SocketRef[]>; }
+// project inventory is private and deliberately omits display metadata
+export type WorktreeInventory = {
+  revision: number;
+  at: number;
+  projects: readonly {
+    id: string;
+    repository: string;
+    complete: boolean;
+    worktrees: readonly { id: string; path: string }[];
+  }[];
+};
+
+// invalidation withdraws authority without retiring any checkout
+export type WorktreeInventoryEvent = { type: 'published'; inventory: WorktreeInventory } | { type: 'invalidated' };
 /** one atomic recognized tmux source target, kept private from dashboard payloads */
 export type TmuxReplySuggestionTarget = {
   id: string;
@@ -263,6 +277,9 @@ export class DiscoveryService {
   // bumped by invalidateWorktrees(); a scan that began under an older epoch read stale pins
   private worktreesEpoch = 0;
   private worktreesInFlightEpoch = -1;
+  private worktreeInventory?: WorktreeInventory;
+  private worktreeInventoryRevision = 0;
+  private readonly worktreeInventoryListeners = new Set<(event: WorktreeInventoryEvent) => void>();
   // `spread` scales the entry's lifetime by 0.8–1.2, so checkouts read in the same poll do not
   // all expire in the same later one and re-read as one burst
   private readonly gitMetadata = new Map<string, { refreshedAt: number; value: GitMeta; busy: boolean; spread: number }>();
@@ -865,7 +882,7 @@ export class DiscoveryService {
     // so a scan that started under the old pins can never satisfy it
     if (!force && this.worktreesRefreshInFlight !== undefined && this.worktreesInFlightEpoch === this.worktreesEpoch) return this.worktreesRefreshInFlight;
     const epoch = this.worktreesEpoch;
-    const refresh = this.discoverWorktrees().then(({ worktrees, stale, pins, projects }) => {
+    const refresh = this.discoverWorktrees().then(({ worktrees, stale, pins, projects, complete }) => {
       // publish only when this is still the newest scan and no invalidation raced it, so a
       // stale scan's completion never re-stamps the cache over a fresher pin/worktree set
       if (this.worktreesRefreshInFlight === refresh && this.worktreesEpoch === epoch) {
@@ -874,6 +891,7 @@ export class DiscoveryService {
         this.pinSnapshot = pins;
         this.projectList = projects;
         this.worktreesRefreshedAt = Date.now();
+        this.publishWorktreeInventory(worktrees, projects ?? this.configuredProjects, complete);
       }
       return worktrees;
     }).finally(() => { if (this.worktreesRefreshInFlight === refresh) this.worktreesRefreshInFlight = undefined; });
@@ -887,6 +905,45 @@ export class DiscoveryService {
   // the current snapshot, replaced wholesale on refresh and never mutated — consumers
   // (the ProjectProxy target map) memoize by array identity, so keep it that way
   worktreesNow(): Worktree[] { return this.worktreeSnapshot; }
+  // observe accepted inventories rather than the return value of a refresh
+  onWorktreeInventory(listener: (event: WorktreeInventoryEvent) => void): () => void {
+    this.worktreeInventoryListeners.add(listener);
+    // seed a late subscriber only with the still-authoritative publication
+    if (this.worktreeInventory !== undefined) {
+      try { listener({ type: 'published', inventory: this.worktreeInventory }); } catch { /* observers cannot fail discovery */ }
+    }
+    // detach without changing the shared discovery cache
+    return () => { this.worktreeInventoryListeners.delete(listener); };
+  }
+
+  // emit a private projection only for the scan that was actually published
+  private publishWorktreeInventory(worktrees: readonly Worktree[], projects: readonly Project[], complete: ReadonlySet<string>): void {
+    const byProject = new Map<string, Array<{ id: string; path: string }>>();
+    // project only checkout identity and path
+    for (const { id, path, projectId } of worktrees) {
+      const group = byProject.get(projectId) ?? [];
+      group.push({ id, path });
+      byProject.set(projectId, group);
+    }
+    const inventory: WorktreeInventory = {
+      revision: ++this.worktreeInventoryRevision,
+      at: this.worktreesRefreshedAt,
+      projects: projects.filter(project => { /* directory projects have no git inventory */ return project.mode === 'repository'; }).map(project => {
+        // a failed git list leaves the project present but not authoritative
+        return { id: project.id, repository: project.identity, complete: complete.has(project.id), worktrees: byProject.get(project.id) ?? [] };
+      })
+    };
+    this.worktreeInventory = inventory;
+    this.notifyWorktreeInventory({ type: 'published', inventory });
+  }
+
+  // keep optional inventory observers isolated from the core refresh
+  private notifyWorktreeInventory(event: WorktreeInventoryEvent): void {
+    // one observer cannot prevent another from receiving a publication
+    for (const listener of this.worktreeInventoryListeners) {
+      try { listener(event); } catch { /* observers cannot fail discovery */ }
+    }
+  }
   /** The Places whose Workspace session the last scan found. */
   workspacePlaces(): ReadonlySet<string> { return new Set(this.sessionMarks.values()); }
 
@@ -905,6 +962,8 @@ export class DiscoveryService {
     this.workspaceRoots.clear();
     this.commonDirCache.clear();
     this.github.invalidateRepositories();
+    this.worktreeInventory = undefined;
+    this.notifyWorktreeInventory({ type: 'invalidated' });
   }
 
   // the branch's pull request as the poll last read it; the dashboard never waits on GitHub, and
@@ -915,7 +974,8 @@ export class DiscoveryService {
     return repository === undefined ? undefined : (await this.github.branch(repository, branch, meta.publication?.published ?? false, { includeUpstream: true, remoteHead: meta.publication?.remoteHead })).pullRequest;
   }
 
-  private async discoverWorktrees(): Promise<{ worktrees: Worktree[]; stale: Map<string, string[]>; pins: Record<string, boolean>; projects: readonly Project[] | undefined }> {
+  // retain the projects whose git inventory actually succeeded
+  private async discoverWorktrees(): Promise<{ worktrees: Worktree[]; stale: Map<string, string[]>; pins: Record<string, boolean>; projects: readonly Project[] | undefined; complete: Set<string> }> {
     const pins = (await this.pinStore?.pins()) ?? {};
     const labels = (await this.pinStore?.labels?.()) ?? {};
     const issues = (await this.pinStore?.issues?.()) ?? {};
@@ -924,10 +984,12 @@ export class DiscoveryService {
     const projects = await this.resolveImplicitProjects([...this.sessionMarks.values(), ...Object.keys(pins).filter(id => pins[id] === true), ...this.openedWorktreeIds]);
     const worktrees: Worktree[] = [];
     const stale = new Map<string, string[]>();
+    const complete = new Set<string>();
     for (const project of projects ?? this.configuredProjects) {
       if (!project.available) continue;
       const entries = await this.listWorktreesImpl(project.path);
       if (entries === undefined) continue;
+      complete.add(project.id);
       // git lists the Main worktree first; a bare repository lists its bare entry first
       const mainPath = entries[0] !== undefined && !entries[0].bare ? await realpath(entries[0].path).catch(() => entries[0]!.path) : undefined;
       // every path git lists (prunable included), so a record matching a prunable checkout
@@ -983,7 +1045,7 @@ export class DiscoveryService {
       });
       worktrees.push(...usable);
     }
-    return { worktrees, stale, pins, projects };
+    return { worktrees, stale, pins, projects, complete };
   }
 
   // build or reuse one dashboard view; freshAgents bypasses pane snapshots only. `steps` takes

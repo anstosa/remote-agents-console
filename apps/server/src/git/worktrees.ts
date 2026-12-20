@@ -23,7 +23,7 @@ export type WorktreeEntry = {
 };
 
 /** The injectable git runner, so discovery and config validation can stub it in tests. */
-export type GitRun = (command: string, args: string[]) => Promise<{ code: number; stdout: string }>;
+export type GitRun = (command: string, args: string[]) => Promise<{ code: number; stdout: string; stdoutTruncated?: boolean; timedOut?: boolean }>;
 const defaultRun: GitRun = (command, args) => run(command, args);
 /**
  * How to name a repository to git: a bare one by its git directory, since the console's git does
@@ -135,6 +135,7 @@ export async function gitCommonDir(path: string, command: GitRun = defaultRun): 
 /** Every checkout git lists for the repository at `path`, or `undefined` when git fails. */
 export async function listWorktrees(path: string, command: GitRun = defaultRun): Promise<WorktreeEntry[] | undefined> {
   const result = await command('/usr/bin/git', [...repositoryArgs(path), 'worktree', 'list', '--porcelain']);
-  if (result.code !== 0) return undefined;
+  // a partial tail cannot establish the absence of any worktree
+  if (result.code !== 0 || result.stdoutTruncated === true || result.timedOut === true) return undefined;
   return parseWorktreeList(result.stdout);
 }

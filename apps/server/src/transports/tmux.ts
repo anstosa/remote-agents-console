@@ -90,7 +90,7 @@ export type Delivery = { status: 'refused' } | { status: 'held'; failedDraft?: F
 export type SendIntent = { kind: AgentKind; prompt: string; baseline?: CompletionBaseline; socketFingerprint: string; socketPath: string; paneId: string; processId?: number; sentAt: string };
 // `intent` records the send once the draft is proven and before any key; an `arm` it returns is
 // sent in the same tmux batch as the keys
-export type DeliveryOptions = { discovered?: TmuxTarget; submission?: 'queue' | 'enter' | 'confirmed-enter'; durable?: boolean; resetAt?: number; queuedPromptId?: string; intent?: (send: SendIntent) => Promise<{ arm?: string }> };
+export type DeliveryOptions = { discovered?: TmuxTarget; submission?: 'queue' | 'enter' | 'confirmed-enter'; durable?: boolean; resetAt?: number; queuedPromptId?: string; intent?: (send: SendIntent) => Promise<{ arm?: string }>; observeDelivery?: (agent: Agent) => void };
 // what restart recovery reads back from the pane, including whether it matched the durable prompt
 export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string; correlation: 'exact' | 'heuristic' };
 // what the queue policy lends the Transport: its per-Agent input reservation, taken by every
@@ -462,6 +462,10 @@ export class TmuxTransport implements AgentTransport {
     if (submitted) this.discovery.invalidateMessageQuestion?.(agentId);
     // halt only when a durable prompt is still waiting
     if (!submitted) return abortBeforeKeys();
+    // proven composer acceptance is not a native turn clock
+    if (!instant && !shellMode && (settle || submission === 'confirmed-enter')) {
+      try { options.observeDelivery?.(deliveryTarget.agent); } catch { /* telemetry cannot block delivery */ }
+    }
     // hold follow-ups through startup and anchor their completion on the new thread
     const remembered = reset && this.resets !== undefined;
     if (remembered) await this.rememberReset(scope, { agentId, at: submittedAt, before: resetBefore, ...(queuedPromptId === undefined ? {} : { resetPromptId: queuedPromptId }) }, 'pending');

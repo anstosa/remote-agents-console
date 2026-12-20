@@ -1,3 +1,4 @@
+import { analyticsStamp, reportAnalytics, type AnalyticsActor, type AnalyticsPromptTerminal, type AnalyticsSourceObserver } from '../analytics/sources.js';
 import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -9,7 +10,7 @@ import type { PromptCalendarLifecycle, StructuredCalendarLifecycleEvent } from '
 import type { Agent } from '../domain/models.js';
 import type { PromptHistoryService } from '../prompt-history/service.js';
 import { agentAttentionState, type AgentAttentionState } from '../notifications.js';
-import { promptScope, QueuedPromptService, senderOf, type PromptSender, type QueuedPrompt, type QueuedPromptOrigin, type QueuedPromptSummary, type StablePromptIdentity } from './queue.js';
+import { isAnalyticsPrompt, promptScope, QueuedPromptService, senderOf, type PromptSender, type QueuedPrompt, type QueuedPromptOrigin, type QueuedPromptSummary, type StablePromptIdentity } from './queue.js';
 import { PromptOperationLedger, type AgentActivitySnapshot, type PromptOperationIdentity, type PromptOperationRecord } from './operations.js';
 import { validPrompt, type PromptAttachment } from './validation.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
@@ -66,7 +67,7 @@ export interface TurnTransport extends Pick<AgentTransport, 'answer' | 'interrup
 type TurnDelivery = Delivery | { status: 'busy' };
 // how a prompt is delivered (`waited`: it waited in the queue behind earlier work)
 type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: { agent: Agent }; waited?: true; sender?: PromptSender; identity?: StablePromptIdentity;
-  operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease; operatorPrompt?: CodexConductorQueuedPromptProof };
+  operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease; operatorPrompt?: CodexConductorQueuedPromptProof; analyticsActor?: AnalyticsActor };
 /** The structured Agents' Transport, which says which Agents are its own. */
 export type StructuredTurnTransport = TurnTransport & {
   owns(agentId: string): Promise<boolean>;
@@ -180,6 +181,37 @@ export class PromptService {
   private readonly davoOwnedTurns = new Map<string, { operationKey: string; promptId: string }>();
   // who sent the latest prompt each Agent's Turn started from, when not the operator
   private readonly senders = new Map<string, PromptSender>();
+  private analyticsObserver?: AnalyticsSourceObserver;
+  private analyticsWorktree?: (placeId: string) => string | undefined;
+
+  // attach optional observation without taking part in prompt admission
+  useAnalyticsSource(observer: AnalyticsSourceObserver, worktree: (placeId: string) => string | undefined): void {
+    this.analyticsObserver = observer;
+    this.analyticsWorktree = worktree;
+  }
+
+  // project only the current destination and trusted source
+  private observeAnalyticsPrompt(type: 'prompt-accepted' | 'prompt-delivered', agent: Agent, requestId: string, actor: AnalyticsActor, queued?: true): void {
+    // build metadata only while a collector is attached
+    if (this.analyticsObserver === undefined) return;
+    try {
+      const worktreeId = agent.worktreeId ?? (agent.placeId === undefined ? undefined : this.analyticsWorktree?.(agent.placeId));
+      reportAnalytics(this.analyticsObserver, {
+        type, ...analyticsStamp(), agentId: agent.id, kind: agent.kind, transport: agent.transport, requestId, actor,
+        ...(queued === undefined ? {} : { queued }),
+        ...(worktreeId === undefined ? {} : { worktreeId }),
+        ...(agent.conversationId === undefined ? {} : { conversationId: agent.conversationId })
+      });
+    } catch { /* metrics never veto queue receipts */ }
+  }
+
+  // observe only a committed terminal removal of an ordinary queued prompt
+  private observeAnalyticsTerminal(type: AnalyticsPromptTerminal['type'], scope: string, prompt: QueuedPrompt): void {
+    const prefix = promptScope('');
+    // legacy worktree queues do not identify any exact agent
+    if (this.analyticsObserver === undefined || !scope.startsWith(prefix) || !isAnalyticsPrompt(prompt.text, prompt.attachments ?? [], prompt.operatorAction)) return;
+    reportAnalytics(this.analyticsObserver, { ...analyticsStamp(), type, requestId: prompt.id, agentId: scope.slice(prefix.length) });
+  }
 
   // bind queue delivery and optional shared host staging
   // the Transport is built from the delivery arguments unless one is given, whose input
@@ -580,9 +612,9 @@ export class PromptService {
   }
 
   // expose the durable prompt identity without changing untracked dispatch policy
-  async submitWithReceipt(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number, browserOrigin?: CodexConductorBrowserPromptOrigin): Promise<SubmitRequestResult> {
+  async submitWithReceipt(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number, browserOrigin?: CodexConductorBrowserPromptOrigin, analyticsActor?: AnalyticsActor): Promise<SubmitRequestResult> {
     return await this.runPromptSource<SubmitRequestResult>(agentId, () => this.submitRequest(agentId, prompt, attachments, resetAt, false,
-      {}, undefined, undefined, undefined, browserOrigin), result => result.accepted, { accepted: false });
+      {}, undefined, undefined, undefined, browserOrigin, analyticsActor), result => result.accepted, { accepted: false });
   }
 
   // queue only a validated native clear action without granting controls to ordinary prompt text
@@ -614,7 +646,9 @@ export class PromptService {
 
   // share ordinary and tracked prompt admission without changing legacy results
   private async submitRequest(agentId: string, prompt: string, attachments: PromptAttachment[], resetAt: number | undefined, tracked: boolean, sender: PromptSender = {}, identity?: StablePromptIdentity, terminalOperation?: PromptOperationIdentity, operatorAction?: QueuedPrompt['operatorAction'],
-    browserOrigin?: CodexConductorBrowserPromptOrigin): Promise<SubmitRequestResult> {
+    browserOrigin?: CodexConductorBrowserPromptOrigin, actor?: AnalyticsActor): Promise<SubmitRequestResult> {
+    const ordinaryPrompt = isAnalyticsPrompt(prompt, attachments, operatorAction);
+    const analyticsActor: AnalyticsActor = actor ?? (sender.from !== undefined ? 'agent' : sender.label === undefined ? 'unknown' : 'automation');
     // reject invalid content before any durable effect
     if (!validPrompt(prompt, attachments)) return { accepted: false, failure: 'invalid' };
     const scope = promptScope(agentId);
@@ -641,8 +675,10 @@ export class PromptService {
       const stable = identity === undefined ? undefined : await queued.putIfAbsent(scope, prompt, attachments, origin, identity);
       if (stable?.kind === 'conflict') queueFailure = 'queue-conflict';
       else if (stable !== undefined && stable.kind !== 'inserted' && stable.kind !== 'existing') queueFailure = 'queue-rejected';
-      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction, browserOrigin) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
+      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction, browserOrigin, analyticsActor) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
       if (added === undefined) return undefined;
+      // deduplicate stable admissions before emitting another wall-clock receipt
+      if (ordinaryPrompt && stable?.kind !== 'existing') this.observeAnalyticsPrompt('prompt-accepted', first.agent, added.id, analyticsActor, true);
       // a record that cannot be kept loses only the report: the prompt is queued
       if (sender.from !== undefined) await this.dispatchHooks?.queued(agentId, added.id, senderOf(sender)).catch(error => { console.error('[prompts] a dispatch could not be recorded:', error); });
       await this.notifyQueued(agentId, added, senderOf(sender));
@@ -681,11 +717,13 @@ export class PromptService {
       }
       // direct deployments share the same handover fence as durable queue admission
       return await this.withQueueAdmission<SubmitRequestResult>(scope, handoverVersion, { accepted: false, failure: 'queue-rejected' }, async () => {
-        const requestId = tracked || this.calendar !== undefined ? randomBytes(18).toString('base64url') : undefined;
+        const requestId = tracked || this.calendar !== undefined || this.analyticsObserver !== undefined ? randomBytes(18).toString('base64url') : undefined;
         if (requestId !== undefined && operatorAction === undefined) await this.admitCalendar(transport, requestId, agentId, first.agent.kind, new Date().toISOString(), prompt, attachments);
         // direct deployments still receive a unique process-local identity
         if (requestId !== undefined) this.trackQueuedRequest(requestId, agentId, prompt, terminalOperation);
-        const delivery = await this.send(transport, agentId, prompt, attachments, { discovered: first, resetAt, ...(requestId === undefined ? {} : { queuedPromptId: requestId }), ...(identity === undefined ? {} : { identity }), ...(operatorAction === undefined ? {} : { operatorAction }), sender });
+        const delivery = await this.send(transport, agentId, prompt, attachments, { discovered: first, resetAt, ...(requestId === undefined ? {} : { queuedPromptId: requestId }), ...(identity === undefined ? {} : { identity }), ...(operatorAction === undefined ? {} : { operatorAction }), sender, analyticsActor });
+        // a direct deployment accepts only confirmed non-command submission
+        if (ordinaryPrompt && requestId !== undefined && delivery.status === 'submitted' && !delivery.instant) this.observeAnalyticsPrompt('prompt-accepted', first.agent, requestId, analyticsActor);
         // failed direct delivery has no durable queue to retain it
         if (delivery.status !== 'submitted' && requestId !== undefined) this.settleTrackedRequest(requestId, 'failed', 'prompt submission failed');
         return delivery.status === 'submitted'
@@ -1060,9 +1098,17 @@ export class PromptService {
   // consume one queued prompt only after its external save succeeds
   async consumeQueuedOnSuccess(agentId: string, promptId: string, use: (queued: QueuedPrompt) => Promise<boolean>): Promise<'missing' | 'failed' | 'consumed'> {
     return await this.withMaintenanceLease(() => 'failed' as const, async () => await this.withQueueClaim([promptScope(agentId)], 'failed' as const, async () => {
-      const result = await this.queued?.consumeOnSuccess(promptScope(agentId), promptId, use) ?? 'missing';
+      const scope = promptScope(agentId);
+      let saved: QueuedPrompt | undefined;
+      // retain the exact row consumed by the durable save
+      const result = await this.queued?.consumeOnSuccess(scope, promptId, queued => {
+        saved = queued;
+        return use(queued);
+      }) ?? 'missing';
       // a saved Note cannot later complete the original prompt action
       if (result === 'consumed') {
+        // publish only after the queue removal commits
+        if (saved !== undefined) this.observeAnalyticsTerminal('prompt-failed', scope, saved);
         this.settleTrackedRequest(promptId, 'failed', 'queue_saved');
         await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
       }
@@ -1082,13 +1128,15 @@ export class PromptService {
   async removeQueued(agentId: string, promptId: string, withdrawn = false): Promise<boolean> {
     return await this.withMaintenanceLease(() => false, async () => await this.withQueueClaim([promptScope(agentId)], false, async () => {
       const target = await this.target(agentId);
-      const removed = target !== undefined && this.queued !== undefined && await this.queued.remove(promptScope(agentId), promptId) !== undefined;
+      const scope = promptScope(agentId);
+      const removed = target === undefined ? undefined : await this.queued?.remove(scope, promptId);
       // removed tracked work can never be dispatched
-      if (removed) {
+      if (removed !== undefined) {
+        this.observeAnalyticsTerminal('prompt-cancelled', scope, removed);
         this.settleTrackedRequest(promptId, 'failed', withdrawn ? 'queue_withdrawn' : 'queue_removed');
         await this.calendar?.invalid(promptId, 'missing_lifecycle_evidence').catch(() => undefined);
       }
-      return removed;
+      return removed !== undefined;
     }));
   }
 
@@ -1435,6 +1483,7 @@ export class PromptService {
           if (result === 'failed') return false;
           // a durable note recovery is terminal failure for the requested action
           if (result === 'consumed') {
+            this.observeAnalyticsTerminal('prompt-failed', scope, prompt);
             this.settleTrackedRequest(prompt.id, 'failed', 'prompt_not_delivered');
             await this.calendar?.invalid(prompt.id, 'missing_lifecycle_evidence').catch(() => undefined);
           }
@@ -1465,7 +1514,7 @@ export class PromptService {
           const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
           // only the structured protected transport can redeem this durable accepted queue proof
           const operatorPrompt = transport === this.structured && prompt.browserProof !== undefined ? { promptId: prompt.id, proof: prompt.browserProof } : undefined;
-          const delivery = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt),
+          const delivery = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt), analyticsActor: prompt.analyticsActor ?? (prompt.from !== undefined ? 'agent' : prompt.label === undefined ? 'unknown' : 'automation'),
             ...(operatorPrompt === undefined ? {} : { operatorPrompt }), ...(identity === undefined ? {} : { identity }),
             ...(prompt.operatorAction === undefined ? {} : { operatorAction: prompt.operatorAction, ...(lease?.ok ? { maintenanceDispatch: lease } : {}) }), ...(waited ? { waited: true as const } : {}) });
           // exact tracked failures halt instead of replaying on a later observation; a busy Agent
@@ -1501,8 +1550,11 @@ export class PromptService {
     const calendar = this.calendar;
     // the Calendar records the exact send intent before the submit keys
     const intent = requestId === undefined || calendar === undefined || transport !== this.transport ? {} : { intent: (send: SendIntent) => calendar.beforeSend({ id: requestId, agentId, submittedAt: send.sentAt, ...send }) };
+    // use the owning transport's existing exact delivery receipt
+    const observeDelivery = this.analyticsObserver !== undefined && transport === this.transport && requestId !== undefined && options.operatorAction === undefined
+      ? (agent: Agent) => this.observeAnalyticsPrompt('prompt-delivered', agent, requestId, options.analyticsActor ?? 'unknown') : undefined;
     // hold the scope so a quick second submit queues behind this one while its draft renders
-    const delivery = await this.withLeasedTransport(agentId, () => transport.deliver(agentId, prompt, attachments, { ...options, ...intent }, historyPrompt => {
+    const delivery = await this.withLeasedTransport(agentId, () => transport.deliver(agentId, prompt, attachments, { ...options, ...intent, ...(observeDelivery === undefined ? {} : { observeDelivery }) }, historyPrompt => {
       this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt, ...(options.sender === undefined ? {} : { sender: options.sender }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
     }));
     // a rejected target cannot leave an admitted interval eligible for later delivery

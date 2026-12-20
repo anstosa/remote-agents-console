@@ -4,6 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import type { NativeQuestionField, PromptCommand, QuestionField } from '../adapters/types.js';
 import type { QuestionAnswer, TurnEvent } from './transport.js';
+import type { AnalyticsNativeObserver } from '../analytics/sources.js';
 import type { PromptLabel } from '../prompts/queue.js';
 import type { CodexConductorBrowserAnswer } from '../auth/codex-conductor-answer.js';
 
@@ -304,6 +305,8 @@ export type StructuredEvent =
   // the background tasks still running (the whole list each time)
   | { type: 'background'; tasks: BackgroundTask[] }
   | { type: 'conversation'; id: string; name?: string }
+  // prove new native conversations without treating a resume as creation
+  | { type: 'analytics-conversation-started'; id: string }
   | { type: 'model'; current: ModelSetting; native?: ModelInfo }
   // pending is not current until the native thread confirms it
   | { type: 'model-pending'; pending?: ModelSetting }
@@ -337,7 +340,7 @@ export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
 export interface StructuredConnection {
   /** Deliver a prompt as a Turn; an Agent already working answers `busy`. */
   deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string;
-    operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof }>): Promise<PromptDisposition>;
+    operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof }>, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   newConversation(): Promise<boolean>;
   /**
    * Switch to a Conversation by the reference its kind's store located; absent when the process
@@ -407,7 +410,7 @@ export interface StructuredConnection {
   /** The commands the Agent's process offers at its prompt, as typed there; absent when its protocol cannot list them. */
   commands?(): Promise<PromptCommand[]>;
   /** Revalidate an inferred short OMX alias against the same freshly selected skill. */
-  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>, requestedAlias?: string): Promise<PromptDisposition>;
+  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>, requestedAlias?: string, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   /** Redirect the working Agent with `prompt` (an idle one starts a Turn with it); false when refused. */
   steer(prompt: string): Promise<boolean>;
   /**

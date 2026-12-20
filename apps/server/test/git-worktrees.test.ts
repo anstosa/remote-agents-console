@@ -76,4 +76,15 @@ describe('gitCommonDir and listWorktrees', () => {
     expect(await gitCommonDir(plain)).toBeUndefined();
     expect(await listWorktrees(plain)).toBeUndefined();
   });
+
+  // a parseable tail from the output limit is not a complete inventory
+  it('rejects truncated and timed-out listings even when git reports success', async () => {
+    const stdout = 'worktree /repo/linked\nHEAD aaaa\nbranch refs/heads/linked\n\n';
+    await expect(listWorktrees('/repo', async () => {
+      return { code: 0, stdout, stdoutTruncated: true };
+    })).resolves.toBeUndefined();
+    await expect(listWorktrees('/repo', async () => {
+      return { code: 0, stdout, timedOut: true };
+    })).resolves.toBeUndefined();
+  });
 });
