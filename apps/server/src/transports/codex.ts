@@ -171,7 +171,7 @@ export function parseCodexRpcLine(line: string, historyResponse?: (id: string) =
   return 'error' in value ? { kind: 'error', id: value.id, error: value.error } : { kind: 'response', id: value.id, result: value.result };
 }
 
-type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; diagnoseStockSandboxProbe?: true };
+type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; diagnoseStockSandboxProbe?: true; observeResult?: (result: unknown) => void };
 
 /** Content-free client error that retains only a native JSON-RPC code. */
 export class CodexRpcRequestError extends Error {
@@ -262,13 +262,13 @@ export class CodexLineClient {
   }
 
   // send one client request without a user-question deadline
-  request(method: string, params?: unknown): Promise<unknown> {
+  request(method: string, params?: unknown, observeResult?: (result: unknown) => void): Promise<unknown> {
     if (this.closed || this.pending.size >= maxPendingRequests) return Promise.reject(new Error('Codex app-server client is unavailable'));
     const id = `${this.prefix}-${++this.nextId}`;
     return new Promise((resolve, reject) => {
       // only the injected fixture mode can project errors from this fixed request
       const diagnoseStockSandboxProbe = this.handlers.diagnoseStockSandboxProbe === true && isFixedStockSandboxProbe(method, params);
-      this.pending.set(id, { method, resolve, reject, ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
+      this.pending.set(id, { method, resolve, reject, ...(observeResult === undefined ? {} : { observeResult }), ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
       // treat a failed write as an uncertain transport failure
       try { this.channel.send(JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) })); }
       catch { this.fail(new Error('Codex app-server request write failed')); }
@@ -362,7 +362,11 @@ export class CodexLineClient {
             ? new StockOmxSandboxProbeRpcError(projectStockSandboxProbeRefusal(code, detail?.message))
             : new CodexRpcRequestError(code));
         }
-        else pending.resolve(message.result);
+        // observe the exact matched result before subsequent lines can overtake it
+        else {
+          try { pending.observeResult?.(message.result); } catch { /* observation is not authority */ }
+          pending.resolve(message.result);
+        }
       }
     } catch {
       this.fail(new Error('Codex app-server protocol could not be reconciled'));

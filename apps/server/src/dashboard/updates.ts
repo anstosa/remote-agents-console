@@ -15,19 +15,21 @@ import type { NotificationEvent, NotificationState } from '../notification-event
 
 // one Worktree on the wire, augmented with the per-Worktree state the loader adds:
 // its stack controls and its resolved Launch profile
-export type PayloadWorktree = DashboardWorktree & { stack?: StackState; launch?: LaunchResolution };
+export type PayloadWorktree = DashboardWorktree & { stack?: StackState; launch?: LaunchResolution; analyticsScopeId?: string };
 export type DashboardPayload = Omit<Dashboard, 'agents' | 'projects' | 'places'> & {
   // `launch` carries the agent's Worktree or Place resolution so the web does not rederive it.
   // `scratchLaunch` is the configured Scratch resolution and the fallback for unplaced agents.
   // completionId stays stable from pending detection through unread publication
   // `watches`: the Watches the Agent set (ADR 0019)
-  agents: Array<Agent & { unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; queuedPromptCount: number; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
+  agents: Array<Agent & { analyticsScopeId?: string; unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; queuedPromptCount: number; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
   // a non-git `directory` Project carries its own resolved Launch profile so the web renders
   // a Project-level Launch button (it has no Worktrees to launch through); omitted otherwise
   projects: Array<Omit<DashboardProject, 'worktrees'> & { worktrees: PayloadWorktree[]; launch?: LaunchResolution }>;
   // a directory Place uses its Project profile; configured Scratch shares `scratchLaunch`,
   // while an ad-hoc folder remembers only its own choice
   places: Array<DashboardPlace & { launch?: LaunchResolution }>;
+  // advertise the optional private analytics screen without granting access
+  analytics?: true;
   cleanupPending: number;
   cleanupTargets?: CleanupTarget[];
   cleanupVersion?: CleanupVersion;
@@ -50,7 +52,7 @@ export type DashboardPayload = Omit<Dashboard, 'agents' | 'projects' | 'places'>
 };
 
 // fingerprint every dashboard field that drives browser refreshes
-export const dashboardFingerprint = (dashboard: DashboardPayload): string => JSON.stringify([dashboard.tmuxOutage, dashboard.agents, dashboard.projects, dashboard.places, dashboard.cleanupPending, dashboard.cleanupTargets, dashboard.cleanupVersion, dashboard.notesRevision, dashboard.githubRevision, dashboard.githubBadge, dashboard.scratchLaunch, dashboard.reviewTour, dashboard.codeReview, dashboard.reviews, dashboard.screensaver, dashboard.buttons]);
+export const dashboardFingerprint = (dashboard: DashboardPayload): string => JSON.stringify([dashboard.analytics, dashboard.tmuxOutage, dashboard.agents, dashboard.projects, dashboard.places, dashboard.cleanupPending, dashboard.cleanupTargets, dashboard.cleanupVersion, dashboard.notesRevision, dashboard.githubRevision, dashboard.githubBadge, dashboard.scratchLaunch, dashboard.reviewTour, dashboard.codeReview, dashboard.reviews, dashboard.screensaver, dashboard.buttons]);
 
 // who asked for a dashboard: GET /api/dashboard, a /ws/dashboard connect, the server's poll,
 // its first build at boot, the cleanup scan, or anything else (mutation routes, job and

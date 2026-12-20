@@ -1,3 +1,4 @@
+import type { AnalyticsActor } from '../analytics/sources.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -13,7 +14,7 @@ export type PromptLabel = typeof promptLabels[number];
 /** Who sent a prompt, when not the operator: another Agent (`from`, its id), or the console (`label`). */
 export type PromptSender = { from?: string; label?: PromptLabel };
 export type StablePromptIdentity = { id: string; operationKey: string; davoRequestId: string };
-export type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: PromptAttachment[]; origin?: QueuedPromptOrigin; operationKey?: string; davoRequestId?: string; operatorAction?: 'clear'; browserProof?: string } & PromptSender;
+export type QueuedPrompt = { id: string; text: string; createdAt: string; attachments?: PromptAttachment[]; origin?: QueuedPromptOrigin; operationKey?: string; davoRequestId?: string; operatorAction?: 'clear'; browserProof?: string; analyticsActor?: AnalyticsActor } & PromptSender;
 // queued prompts and history belong to the Agent they were sent to, never to a sibling at its Worktree
 export const promptScope = (agentId: string) => `agent:${agentId}`;
 export type QueuedPromptSummary = { id: string; text: string; createdAt: string; attachments?: Array<{ name: string; size: number }>; operationKey?: string; davoRequestId?: string } & PromptSender;
@@ -33,6 +34,11 @@ const validSender = ({ from, label }: { from?: unknown; label?: unknown }): bool
 const validOperatorAction = (action: unknown, text: string, attachments: readonly unknown[], sender: { from?: unknown; label?: unknown }): boolean => action === undefined || action === 'clear' && text === '/clear' && attachments.length === 0 && sender.from === undefined && sender.label === undefined;
 // the sender fields a prompt carries, and none it does not
 export const senderOf = ({ from, label }: PromptSender): PromptSender => ({ ...(from === undefined ? {} : { from }), ...(label === undefined ? {} : { label }) });
+
+// operator commands do not represent model prompts
+export function isAnalyticsPrompt(text: string, attachments: readonly PromptAttachment[], operatorAction: QueuedPrompt['operatorAction']): boolean {
+  return operatorAction === undefined && !(attachments.length === 0 && text.startsWith('!'));
+}
 const validOrigin = (value: unknown): value is QueuedPromptOrigin => {
   if (value === null || typeof value !== 'object') return false;
   const origin = value as { home?: unknown; placeId?: unknown };
@@ -41,7 +47,7 @@ const validOrigin = (value: unknown): value is QueuedPromptOrigin => {
 // validate stored prompt routing before restoring durable entries
 const parsePrompt = (value: unknown): QueuedPrompt | undefined => {
   if (value === null || typeof value !== 'object') return undefined;
-  const prompt = value as { id?: unknown; text?: unknown; createdAt?: unknown; attachments?: unknown; origin?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown; operatorAction?: unknown; browserProof?: unknown };
+  const prompt = value as { id?: unknown; text?: unknown; createdAt?: unknown; attachments?: unknown; origin?: unknown; from?: unknown; label?: unknown; operationKey?: unknown; davoRequestId?: unknown; operatorAction?: unknown; browserProof?: unknown; analyticsActor?: unknown };
   if (typeof prompt.id !== 'string' || !validId(prompt.id) || typeof prompt.text !== 'string' || typeof prompt.createdAt !== 'string' || !Number.isFinite(Date.parse(prompt.createdAt))) return undefined;
   const rawAttachments = prompt.attachments ?? [];
   if (!Array.isArray(rawAttachments)) return undefined;
@@ -54,7 +60,8 @@ const parsePrompt = (value: unknown): QueuedPrompt | undefined => {
   // browser provenance is private queue metadata; malformed proofs cannot block normal delivery
   const browserProof = attachments.length === 0 && uncorrelated && prompt.operatorAction === undefined && prompt.from === undefined
     && prompt.label === undefined && validCodexConductorBrowserPromptProof(prompt.browserProof) ? prompt.browserProof : undefined;
-  return { id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...senderOf(prompt as PromptSender), ...(prompt.operatorAction === 'clear' ? { operatorAction: 'clear' as const } : {}),
+  const analyticsActor = prompt.analyticsActor === 'human' || prompt.analyticsActor === 'agent' || prompt.analyticsActor === 'automation' ? prompt.analyticsActor : undefined;
+  return { id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...(analyticsActor === undefined ? {} : { analyticsActor }), ...senderOf(prompt as PromptSender), ...(prompt.operatorAction === 'clear' ? { operatorAction: 'clear' as const } : {}),
     ...(browserProof === undefined ? {} : { browserProof }), ...(correlated ? { operationKey: prompt.operationKey as string, davoRequestId: prompt.davoRequestId as string } : {}), ...(attachments.length === 0 ? {} : { attachments }), ...(prompt.origin === undefined ? {} : { origin: { home: prompt.origin.home, ...(prompt.origin.placeId === undefined ? {} : { placeId: prompt.origin.placeId }) } }) };
 };
 const summarize = (prompt: QueuedPrompt): QueuedPromptSummary => ({ id: prompt.id, text: prompt.text, createdAt: prompt.createdAt, ...senderOf(prompt), ...(prompt.operationKey === undefined ? {} : { operationKey: prompt.operationKey }), ...(prompt.davoRequestId === undefined ? {} : { davoRequestId: prompt.davoRequestId }), ...(prompt.attachments === undefined ? {} : { attachments: prompt.attachments.map(attachment => ({ name: attachment.name, size: promptAttachmentBytes(attachment)! })) }) });
@@ -88,7 +95,7 @@ export class QueuedPromptService {
 
   // validate complete prompt content once before queue persistence
   async enqueue(scope: string, text: string, attachments: PromptAttachment[] = [], origin?: QueuedPromptOrigin, sender: PromptSender = {}, operatorAction?: QueuedPrompt['operatorAction'],
-    browserOrigin?: CodexConductorBrowserPromptOrigin): Promise<QueuedPromptSummary | undefined> {
+    browserOrigin?: CodexConductorBrowserPromptOrigin, analyticsActor?: AnalyticsActor): Promise<QueuedPromptSummary | undefined> {
     // prompt validation includes every attachment safeguard
     if (!validScope(scope) || !validPrompt(text, attachments) || origin !== undefined && !validOrigin(origin) || !validSender(sender)) return undefined;
     // callers must use the exact operator reset payload
@@ -99,7 +106,7 @@ export class QueuedPromptService {
       if (queue.length >= maxPromptsPerScope) return undefined;
       // the console's own prompts (held back by a budget) leave room for the operator's
       if (sender.label !== undefined && queue.filter(candidate => candidate.label !== undefined).length >= maxLabelledPerScope) return undefined;
-      const prompt: QueuedPrompt = { id: randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(operatorAction === undefined ? {} : { operatorAction }), ...(attachments.length === 0 ? {} : { attachments }), ...(origin === undefined ? {} : { origin }) };
+      const prompt: QueuedPrompt = { id: randomBytes(18).toString('base64url'), text, createdAt: new Date().toISOString(), ...senderOf(sender), ...(analyticsActor === undefined || analyticsActor === 'unknown' ? {} : { analyticsActor }), ...(operatorAction === undefined ? {} : { operatorAction }), ...(attachments.length === 0 ? {} : { attachments }), ...(origin === undefined ? {} : { origin }) };
       // only an explicitly authorized plain browser input receives a commitment to this exact accepted row
       if (browserOrigin !== undefined && scope.startsWith('agent:') && origin?.placeId !== undefined && attachments.length === 0
           && operatorAction === undefined && sender.from === undefined && sender.label === undefined) {

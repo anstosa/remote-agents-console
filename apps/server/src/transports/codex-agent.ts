@@ -1,3 +1,4 @@
+import { analyticsStamp, NativeAnalyticsAttempt, type AnalyticsNativeObserver, type AnalyticsTool } from '../analytics/sources.js';
 import { createHash, randomUUID } from 'node:crypto';
 import type { PromptCommand } from '../adapters/types.js';
 import { hasNativeOmxWorkflowHookFloor } from '../adapters/native-omx-hooks.js';
@@ -136,6 +137,7 @@ type NativeDialog = {
   published: boolean;
   resolving: boolean;
   recoveryUnknown?: true;
+  analytics?: { attempt: NativeAnalyticsAttempt; answering: number; submitted?: true; cancelling?: true; resolved?: true; terminal?: true };
 };
 
 type CancelWaiter = { turnId: string; resolve: (closed: boolean) => void };
@@ -1407,6 +1409,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let lastSettledTurnId: string | undefined;
     let working: boolean | undefined = context.attached === undefined ? false : undefined;
     let starting = false;
+    let analyticsAttempt: NativeAnalyticsAttempt | undefined;
     let cancelling = false;
     let selecting = false;
     let selectingThreadId: string | undefined;
@@ -1484,6 +1487,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // explicit client detach leaves the holder child running
       if (ownerClosed || exited) return;
       exited = true;
+      analyticsAttempt?.disconnect();
+      analyticsAttempt = undefined;
       finishReattach('Codex app-server reattach channel closed');
       // transport loss cannot leave an initialization waiting for a terminal receipt
       if (stockActivation !== undefined) {
@@ -1630,6 +1635,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (ownerClosed || exited || dialog.published || dialog.resolving || dialog.recoveryUnknown === true || dialogs.get(dialog.identity.questionId) !== dialog || [...dialogs.values()].some(pending => pending.resolving)) return;
       dialog.published = true;
       const first = dialog.native.questions[0]!;
+      // qualifications and resumed dialogs do not supply live answer latency
+      if (!reconciling && !('approval' in dialog.native) && analyticsAttempt?.conversationId === dialog.identity.threadId) {
+        dialog.analytics = { attempt: analyticsAttempt, answering: 0 };
+        analyticsAttempt.observe({ ...analyticsStamp(), type: 'question-opened', turnId: dialog.identity.turnId, questionId: dialog.identity.questionId });
+      }
       emit({
         type: 'question',
         question: {
@@ -1712,6 +1722,17 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (dialogByRequest.get(dialog.identity.requestId) === dialog) dialogByRequest.delete(dialog.identity.requestId);
     };
 
+    // close only questions opened by the same admitted attempt
+    const observeQuestionTerminal = (dialog: NativeDialog, type: 'question-answered' | 'question-cancelled' | 'question-closed'): void => {
+      const state = dialog.analytics;
+      // a replaced connection or already settled outcome cannot give fresh evidence
+      if (state === undefined || state.attempt !== analyticsAttempt || state.terminal || ownerClosed || exited) return;
+      // wait for exact owner completion before classifying a racing resolution
+      if (type === 'question-closed' && (!state.resolved || state.answering > 0 || state.cancelling)) return;
+      state.terminal = true;
+      state.attempt.observe({ ...analyticsStamp(), type, turnId: dialog.identity.turnId, questionId: dialog.identity.questionId });
+    };
+
     // durably record exact resolution before releasing any live input
     const recordNativeResolution = async (dialog: NativeDialog, replayed: boolean): Promise<void> => {
       // queued journal work cannot reopen a detached connection
@@ -1733,6 +1754,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (ownerClosed || exited) return;
       // historical dialogs were already removed in wire order
       if (!replayed) removeNativeQuestion(dialog);
+      // record exact closure even if the provider supplies no reason
+      if (dialog.analytics !== undefined) {
+        dialog.analytics.resolved = true;
+        observeQuestionTerminal(dialog, 'question-closed');
+      }
       nativeLifecycle({ type: 'question-resolved', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at: Date.now() });
       // exact native resolution retires an unknown recovery warning
       if (dialog.recoveryUnknown === true) clearRecoveryUnknown();
@@ -1764,7 +1790,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // publish one authoritative item snapshot or replacement
-    const itemEvent = (value: unknown, completed = false, notificationTurnId?: unknown): void => {
+    const itemEvent = (value: unknown, completed = false, notificationTurnId?: unknown, notificationThreadId?: unknown): void => {
       const nativeItem = isObject(value) ? value : undefined;
       // bind only an exact compaction item from the operation's own turn
       if (compactWaiter !== undefined && nativeItem?.type === 'contextCompaction' && typeof nativeItem.id === 'string' && typeof notificationTurnId === 'string' && (compactWaiter.turnId === undefined || compactWaiter.turnId === notificationTurnId)) {
@@ -1783,11 +1809,37 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const item = codexTranscriptItem(value);
       // ignore only native item kinds this schema does not map
       if (item === undefined) return;
+      // reuse the rendered item to project only fixed metadata from the exact wire turn
+      if (!reconciling && analyticsAttempt !== undefined && notificationThreadId === analyticsAttempt.conversationId && typeof notificationTurnId === 'string') {
+        // the transcript fallback for unknown status is not outcome evidence
+        const toolStatus = nativeItem?.status;
+        // an exact tool completion may arrive without its start
+        if (item.kind === 'tool') analyticsAttempt.observe({
+          ...analyticsStamp(), type: completed ? 'tool-ended' : 'tool-started', turnId: notificationTurnId,
+          toolId: item.id, tool: analyticsTool(nativeItem?.type),
+          ...(completed && (toolStatus === 'failed' || toolStatus === 'completed') ? { failed: toolStatus === 'failed' } : {}),
+          ...(completed && item.durationMs !== undefined && Number.isFinite(item.durationMs) ? { durationMs: item.durationMs } : {})
+        });
+        // an authored item can prove the first visible response
+        if (item.kind === 'message' && item.role === 'assistant' && item.text.trim() !== '') analyticsAttempt.observe({ ...analyticsStamp(), type: 'first-response', turnId: notificationTurnId });
+      }
       // retain final assistant prose for terminal turn settlement
       if (item.kind === 'message' && item.role === 'assistant' && activeTurnId !== undefined) assistantText.set(activeTurnId, item.text);
       // retain tool records so bounded output deltas replace the same item
       if (item.kind === 'tool') tools.set(item.id, item);
       emit({ type: 'transcript', item });
+    };
+
+    // classify only fixed protocol kinds without reading tool names or payloads
+    const analyticsTool = (value: unknown): AnalyticsTool => {
+      switch (value) {
+        case 'commandExecution': return 'shell';
+        case 'fileChange': return 'file-change';
+        case 'mcpToolCall': return 'mcp';
+        case 'webSearch': return 'search';
+        case 'collabAgentToolCall': return 'agent';
+        default: return 'other';
+      }
     };
 
     // publish only a stock settings event that follows the exact staged turn request
@@ -1959,22 +2011,37 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         case 'turn/started': {
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // require one native turn id
-          if (typeof turn?.id === 'string') turnStarted(turn.id, true);
+          if (typeof turn?.id === 'string') {
+            // only exact live thread notifications can measure a turn start
+            if (!reconciling && analyticsAttempt !== undefined && params?.threadId === analyticsAttempt.conversationId) analyticsAttempt.observe({ ...analyticsStamp(), type: 'turn-started', turnId: turn.id });
+            turnStarted(turn.id, true);
+          }
           return;
         }
         case 'turn/completed': {
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // reject no state for malformed completion snapshots
-          if (turn !== undefined) turnCompleted(turn);
+          if (turn !== undefined) {
+            // never derive a terminal outcome from an unlabeled snapshot
+            if (!reconciling && analyticsAttempt !== undefined && params?.threadId === analyticsAttempt.conversationId && typeof turn.id === 'string') {
+              const outcome = turn.status === 'interrupted' ? 'cancelled' : turn.status === 'completed' || turn.status === 'failed' ? turn.status : undefined;
+              // omit unsupported outcome classes
+              if (outcome !== undefined) analyticsAttempt.observe({ ...analyticsStamp(), type: 'turn-settled', turnId: turn.id, outcome });
+            }
+            turnCompleted(turn);
+          }
           return;
         }
         case 'item/started':
         case 'item/completed':
-          itemEvent(params?.item, notice.method === 'item/completed', params?.turnId);
+          // carry exact wire ownership into the optional projection
+          itemEvent(params?.item, notice.method === 'item/completed', params?.turnId, params?.threadId);
           return;
         case 'item/agentMessage/delta': {
           // append only one exact item's bounded text delta
           if (typeof params?.itemId !== 'string' || typeof params.delta !== 'string') return;
+          // no fallback to the browser's currently displayed turn
+          if (!reconciling && analyticsAttempt !== undefined && params.threadId === analyticsAttempt.conversationId && typeof params.turnId === 'string' && params.delta.trim() !== '') analyticsAttempt.observe({ ...analyticsStamp(), type: 'first-response', turnId: params.turnId });
           const value = bounded(`${assistantText.get(params.itemId) ?? ''}${params.delta}`);
           assistantText.set(params.itemId, value);
           // mirror the current turn's latest assistant frontier
@@ -2180,6 +2247,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // emit one validated thread snapshot and its authoritative history
     const observeThread = (snapshot: ThreadSnapshot): void => {
       const changedThread = threadId !== undefined && threadId !== snapshot.id;
+      // no pending evidence can move between conversations
+      if (changedThread) analyticsAttempt = undefined;
       // retire only local display caches when selecting another exact thread
       if (changedThread) {
         startedTurns.clear();
@@ -2509,6 +2578,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           else if (!waiting && recovery !== undefined && recovery !== 'none') throw new Error('Codex app-server native answer resume conflicted');
         }
         observeThread(snapshot);
+        // a proved new native thread is not a resume
+        if (!resumed && nativeContext?.kind === 'codex' && context.attached === undefined) emit({ type: 'analytics-conversation-started', id: snapshot.id });
         // a genuine stock resume may report effective settings without attributing them to an invented turn
         if (resumed) {
           const mode = nativeCodexResumedCollaboration(result, snapshot.id);
@@ -2734,11 +2805,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // start one native turn without promoting its pending model before observation
-    const startTurn = async (input: Json[], requestedClientId: string = randomUUID()): Promise<'started' | 'busy' | 'refused'> => {
+    const startTurn = async (input: Json[], requestedClientId: string = randomUUID(), observeAnalytics?: AnalyticsNativeObserver): Promise<'started' | 'busy' | 'refused'> => {
       // refuse delivery without one idle selected thread
       if (!stockAccountAuthenticated || !await ready() || !idle() || selectedSettingsAttempt !== undefined || threadId === undefined || requestedClientId.length === 0 || requestedClientId.length > 512 || /[\u0000-\u001f\u007f]/u.test(requestedClientId)) return working === true || starting || selectedSettingsAttempt !== undefined ? 'busy' : 'refused';
       starting = true;
       const selectedThreadId = threadId;
+      const attempt = observeAnalytics === undefined ? undefined : new NativeAnalyticsAttempt(selectedThreadId, observeAnalytics);
+      analyticsAttempt = attempt;
+      let analyticsAccepted = false;
       const attachedSetting = schema.turnStartModel ? pendingModel : undefined;
       const attachedTier = schema.turnStartServiceTier ? pendingServiceTier : undefined;
       const attachedSummary = schema.stockConfigSummaryStage ? pendingReasoningSummary : undefined;
@@ -2754,6 +2828,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           ...(attachedTier === undefined ? {} : { serviceTier: attachedTier }),
           ...(attachedSummary === undefined ? {} : { summary: attachedSummary }),
           ...(attachedMode === undefined ? {} : { collaborationMode: attachedMode.value })
+        }, attempt === undefined ? undefined : result => {
+          const receipt = isObject(result) && isObject(result.turn) ? result.turn : undefined;
+          // read the confirmation clock in wire order and only on the selected thread
+          if (threadId === selectedThreadId && !ownerClosed && !exited && typeof receipt?.id === 'string' && receipt.id.length > 0 && receipt.id.length <= 512) attempt.confirm(receipt.id);
         });
         const turn = isObject(result) && isObject(result.turn) ? result.turn : undefined;
         // require the exact native turn start response
@@ -2810,6 +2888,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             }
           }
         }
+        // publish only after the owning request accepted this exact turn
+        if (analyticsAttempt === attempt && threadId === selectedThreadId && !ownerClosed && !exited) {
+          attempt?.accept();
+          analyticsAccepted = true;
+        }
         return 'started';
       } catch {
         // a failed delivery retires only the exact attempted summary setting
@@ -2826,6 +2909,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         }
         return 'refused';
       } finally {
+        // a refusal cannot donate buffered evidence to another attempt
+        if (!analyticsAccepted && analyticsAttempt === attempt) analyticsAttempt = undefined;
         starting = false;
       }
     };
@@ -2836,8 +2921,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         return context.attached !== undefined && await ready() && threadId === conversationId;
       },
       // deliver one text prompt as a new native turn
-      async deliver(prompt, correlation) {
-        return await startTurn([{ type: 'text', text: prompt, text_elements: [] }], correlation?.clientUserMessageId);
+      async deliver(prompt, correlation, observeAnalytics) {
+        return await startTurn([{ type: 'text', text: prompt, text_elements: [] }], correlation?.clientUserMessageId, observeAnalytics);
       },
       // start a fresh thread only between turns
       async newConversation() {
@@ -2894,6 +2979,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             processFailed();
             return false;
           }
+          // an admitted distinct fork is a newly created native conversation
+          if (nativeContext?.kind === 'codex') emit({ type: 'analytics-conversation-started', id: fork.id });
           beginNativeContractDiscovery();
           return true;
         } catch {
@@ -3485,7 +3572,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       },
       commands,
       // invoke one exact enabled skill by its catalog path
-      async invokeSkill(name, prompt, correlation, requestedAlias) {
+      async invokeSkill(name, prompt, correlation, requestedAlias, observeAnalytics) {
         // typed input requires both catalog and input-shape proof
         if (!schema.skillsList || !schema.skillsTypedInput || !safeToken.test(name) || !await ready() || !idle()) return 'refused';
         try {
@@ -3500,7 +3587,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           const input: Json[] = [{ type: 'skill', name: selected.name, path: selected.path }];
           // retain optional accompanying prose as a separate typed block
           if (prompt !== undefined && prompt !== '') input.push({ type: 'text', text: prompt, text_elements: [] });
-          return await startTurn(input, correlation?.clientUserMessageId);
+          return await startTurn(input, correlation?.clientUserMessageId, observeAnalytics);
         } catch {
           // catalog failure starts no turn
           return 'refused';
@@ -3526,6 +3613,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         if (!await ready() || cancelling || threadId === undefined || activeTurnId === undefined || working !== true) return undefined;
         cancelling = true;
         const cancelledTurnId = activeTurnId;
+        // freeze only live unanswered dialogs of this exact interrupt attempt
+        const affected = [...dialogs.values()].filter(dialog => dialog.identity.turnId === cancelledTurnId && !dialog.resolving && dialog.analytics !== undefined && !dialog.analytics.terminal);
+        // defer an exact closure until the interrupt outcome is known
+        for (const dialog of affected) dialog.analytics!.cancelling = true;
         try {
           await rpc.request('turn/interrupt', { threadId, turnId: cancelledTurnId });
           const closed = await new Promise<boolean>(resolve => {
@@ -3533,12 +3624,27 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             cancelWaiter = { turnId: cancelledTurnId, resolve };
             settleCancel();
           });
+          // interrupted turn and exact unanswered request closure are both required
+          if (closed && turnOutcomes.get(cancelledTurnId) === 'interrupted') {
+            // never infer cancellation from a requested or uncertain answer
+            for (const dialog of affected) {
+              const state = dialog.analytics!;
+              // a matched owner resolution must have retired this precise request
+              if (state.resolved && state.answering === 0 && !state.submitted) observeQuestionTerminal(dialog, 'question-cancelled');
+            }
+          }
           return closed ? [] : undefined;
         } catch {
           // permit a later explicit cancel retry
           cancelling = false;
           cancelWaiter = undefined;
           return undefined;
+        } finally {
+          // ambiguous but confirmed closures remain distinct from cancellation
+          for (const dialog of affected) {
+            delete dialog.analytics!.cancelling;
+            observeQuestionTerminal(dialog, 'question-closed');
+          }
         }
       },
       // aggregate native questions cannot be answered through the legacy one-field API
@@ -3558,10 +3664,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           // repeated callback submission cannot create another response attempt
           if (submitted) throw new Error('Codex native answer was already submitted');
           submitted = true;
+          // remember attempted answer provenance without copying the answers
+          if (dialog.analytics !== undefined) dialog.analytics.submitted = true;
           // approvals use only the reviewed one-shot decision response
           if (approvalDecision === undefined) rpc.respondToQuestion(dialog.request, { answers });
           else rpc.respondToApproval(dialog.request, { decision: approvalDecision === 'grant' ? 'accept' : approvalDecision === 'deny' ? 'decline' : 'cancel' });
         };
+        // a durable resolution may arrive while the answer owner is still settling
+        if (dialog.analytics !== undefined) dialog.analytics.answering += 1;
         try {
           const accepted = await options.authorizeNativeAnswer(dialog.identity, answers, submit, operator);
           // a rejected operation after a write attempt has an uncertain upstream outcome
@@ -3569,6 +3679,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             rpc.close();
             processFailed();
           }
+          // only a confirmed operator answer to an explicit admitted question is a sample
+          if (accepted && submitted && approvalDecision === undefined) observeQuestionTerminal(dialog, 'question-answered');
           return accepted;
         } catch {
           // an exception after a write attempt also makes this connection unusable
@@ -3578,10 +3690,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           }
           // authority failure creates no direct fallback write
           return false;
+        } finally {
+          // a racing resolution without accepted proof remains unknown
+          if (dialog.analytics !== undefined) {
+            dialog.analytics.answering -= 1;
+            observeQuestionTerminal(dialog, 'question-closed');
+          }
         }
       },
       // detach this RAC client while leaving the holder child and unanswered request alive
       close() {
+        analyticsAttempt?.disconnect();
+        analyticsAttempt = undefined;
         ownerClosed = true;
         finishReattach('Codex app-server reattach detached');
         // an unfinished fixture login can no longer read the same-holder account
