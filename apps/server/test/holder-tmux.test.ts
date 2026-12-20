@@ -1,14 +1,28 @@
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';
-import { link, mkdir, mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, open, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 
-const { hostPiRuntime } = vi.hoisted(() => ({ hostPiRuntime: vi.fn() }));
+// allow one proc read to stop between its real open and read
+const { hostPiRuntime, procRead } = vi.hoisted(() => ({
+  hostPiRuntime: vi.fn(),
+  procRead: {} as { duringCensus?: (path: unknown) => Promise<string> | undefined },
+}));
 vi.mock('../src/adapters/pi-runtime.js', async (importOriginal) => ({ ...(await importOriginal<typeof import('../src/adapters/pi-runtime.js')>()), hostPiRuntime }));
+// keep all filesystem operations except the selected census read real
+vi.mock('node:fs/promises', async importOriginal => {
+  const fs = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...fs,
+    // let the fixture select only its own unrelated process
+    readFile: (...args: Parameters<typeof fs.readFile>) => procRead.duringCensus?.(args[0]) ?? fs.readFile(...args),
+  };
+});
 import { DiscoveryService } from '../src/discovery/service.js';
 import { LaunchService } from '../src/launch/service.js';
 import { TmuxAdapter } from '../src/tmux/adapter.js';
@@ -269,7 +283,7 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('the holder in a W
       expect(await readFile(transcript, 'utf8')).toBe(source);
     });
 
-  // the bridged client spelling and host tmux spelling must resolve to the same socket inode
+  // verify the alias and tolerate a task that exits during the complete census
   it('retires a bridged Conductor only through the independently verified mounted alias', async () => {
     const fixture = await workspace();
     const other = await workspace();
@@ -302,7 +316,36 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('the holder in a W
     expect((await run(tmux, ['-S', other.socketPath, 'list-panes', '-a', '-F', '#{pane_id}'])).stdout.trim()).toBe('%0');
     await unlink(client);
     await link(fixture.socketPath, client);
-    expect(await bridge.retireConductor(holder, proof!)).toBe(true);
+    const unrelated = spawn('/bin/cat', [], { stdio: ['pipe', 'ignore', 'ignore'] });
+    const exited = once(unrelated, 'exit');
+    let readError: string | undefined;
+    // leave all holder birth and alias observations untouched
+    procRead.duringCensus = path => {
+      // intercept only our process as reached by the held proc census root
+      if (typeof path !== 'string' || !/^\/proc\/self\/fd\/\d+\//u.test(path) || !path.endsWith(`/${unrelated.pid}/stat`)) return undefined;
+      procRead.duringCensus = undefined;
+      // reap between opening the stat file and reading from it
+      return (async () => {
+        const stat = await open(path, 'r');
+        try {
+          unrelated.stdin.end();
+          await exited;
+          return await stat.readFile('utf8');
+        } catch (error) {
+          readError = (error as NodeJS.ErrnoException).code;
+          throw error;
+        } finally { await stat.close(); }
+      })();
+    };
+    try {
+      const retired = await bridge.retireConductor(holder, proof!);
+      expect(readError).toBe('ESRCH');
+      expect(retired).toBe(true);
+    } finally {
+      procRead.duringCensus = undefined;
+      unrelated.stdin.end();
+      await exited;
+    }
     expect((await run(tmux, ['-S', fixture.socketPath, 'list-panes', '-a', '-F', '#{pane_id}'])).stdout.trim()).toBe('%0');
   });
 
