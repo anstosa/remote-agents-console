@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Agent } from '../src/domain/models.js';
-import { AgentUpdateAutomation } from '../src/agent-updates/automation.js';
+import { AgentUpdateAutomation, type AutomationReservation, type AutomationReservationResult } from '../src/agent-updates/automation.js';
 import { observedInstallationRoots, overlappingInstallations, resolveAutomationGroups } from '../src/agent-updates/automation-scope.js';
 import { AgentUpdateManagedGate } from '../src/agent-updates/managed-gate.js';
 import { reserveManagedAgentUpdate } from '../src/agent-updates/managed-runtime.js';
@@ -27,12 +27,19 @@ const codexAdapter = { program: '/tools/bin/codex', args: [], env: {}, launchabl
 const codexEntry = '/tools/lib/node_modules/@openai/codex/bin/codex.js';
 const codexBinary = '/tools/lib/node_modules/@openai/codex/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex';
 
+// require an actual lease when testing activation or guarded inspection
+function requireReservation(result: AutomationReservationResult | undefined): AutomationReservation {
+  // fail explicitly if preflight rejected the fixture
+  if (result === undefined || 'blocked' in result) throw new Error('Expected an update reservation');
+  return result;
+}
+
 // verify exact conversation activation and fail-closed deferrals without native process effects
 describe('managed update runtime', () => {
   // hold all alias input while replacement retains the source conversation
   it('reserves idle sources and confirms exact replacement before release', async () => {
     const f = fixture();
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured));
     const [selected] = (await lease.inspect())!;
     expect(selected?.state).toBe('idle');
     expect(f.gate.enter('codex')).toBeUndefined();
@@ -47,7 +54,7 @@ describe('managed update runtime', () => {
   it('never restarts a question or acquires its incompatible restart lock', async () => {
     const f = fixture();
     f.set({ ...f.get(), question: { id: 'pending-one' } as Agent['question'], attention: 'question' });
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured, 'activation'));
     const [selected] = (await lease.inspect())!;
     expect(selected?.state).toBe('question');
     await expect(lease.activate(selected!, { kind: 'codex', minimumVersion: '0.180.0' })).resolves.toBe(false);
@@ -57,10 +64,23 @@ describe('managed update runtime', () => {
     expect(f.get().question?.id).toBe('pending-one');
   });
 
+  // only an installer that preserves running holders may proceed past a native question
+  it('defers a disruptive install without taking the question owner admission', async () => {
+    const f = fixture();
+    const reserve = vi.spyOn(f.gate, 'reserve');
+    f.set({ ...f.get(), question: { id: 'pending-one' } as Agent['question'], attention: 'question' });
+    expect(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured)).toEqual({ blocked: 'pending_question' });
+    expect(reserve).not.toHaveBeenCalled();
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, { ...f.group, preservesRunning: true }, f.inventory, f.prompts, f.structured));
+    expect(await lease.inspect()).toMatchObject([{ state: 'question' }]);
+    expect(f.prompts.acquireRestartLock).not.toHaveBeenCalled();
+    lease.release();
+  });
+
   // a stale process or conversation cannot inherit an activation intent
   it('refuses a changed source and failed successor admission without retirement', async () => {
     const f = fixture();
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured));
     const [selected] = (await lease.inspect())!;
     f.set({ ...f.get(), conversationId: 'different' });
     await expect(lease.activate(selected!, { kind: 'codex', minimumVersion: '0.180.0' })).resolves.toBe(false);
@@ -76,10 +96,10 @@ describe('managed update runtime', () => {
   it('treats a refused prompt lock as working and missing inventory as unknown', async () => {
     const f = fixture();
     f.prompts.acquireRestartLock.mockResolvedValueOnce(undefined as never);
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured));
     expect(await lease.inspect()).toMatchObject([{ state: 'working' }]);
     lease.release();
-    expect(await reserveManagedAgentUpdate(f.gate, f.group, async () => undefined, f.prompts, f.structured)).toBeUndefined();
+    expect(await reserveManagedAgentUpdate(f.gate, f.group, async () => undefined, f.prompts, f.structured)).toEqual({ blocked: 'inventory_unavailable' });
   });
 
   // staged native controls must not be cleared by a supposedly preserving restart
@@ -94,7 +114,7 @@ describe('managed update runtime', () => {
   ])('defers staged controls %j', async staged => {
     const f = fixture();
     f.set({ ...f.get(), structured: { ...f.get().structured!, ...staged } as Agent['structured'] });
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured, 'activation'));
     const [selected] = (await lease.inspect())!;
     expect(selected?.state).toBe('working');
     await expect(lease.activate(selected!, { kind: 'codex', minimumVersion: '0.180.0' })).resolves.toBe(false);
@@ -106,12 +126,10 @@ describe('managed update runtime', () => {
   it('blocks unknown identity but distinguishes a proved idle holder without a saved conversation', async () => {
     const f = fixture();
     f.structured.automationIdentity.mockResolvedValue(undefined);
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
-    expect(await lease.inspect()).toMatchObject([{ state: 'unsupported' }]);
-    lease.release();
+    expect(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured)).toEqual({ blocked: 'unsupported_agent' });
     f.structured.automationIdentity.mockReset().mockResolvedValue({ generation: 'old', recoveryProcessKey: 'old', connected: true, versionKind: 'codex', installationRoots: ['root-a'] });
     f.set({ ...f.get(), conversationId: undefined });
-    const idle = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const idle = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured));
     expect(await idle.inspect()).toMatchObject([{ state: 'unrestartable' }]);
     idle.release();
   });
@@ -126,7 +144,7 @@ describe('managed update runtime', () => {
         version: recoveryProcessKey === 'new' ? '0.180.0' : '0.179.0', installationRoots: [id === unrelated.id ? 'root-b' : 'root-a'] };
     });
     const input = async () => [f.get(), unrelated];
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, input, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, input, f.prompts, f.structured));
     const selected = await lease.inspect();
     expect(selected).toMatchObject([{ id: f.get().id, state: 'idle' }]);
     const release = f.gate.enter(unrelated.id);
@@ -141,16 +159,20 @@ describe('managed update runtime', () => {
   // prove the active scheduler reaches no installer boundary for missing or unsettled evidence
   it.each([
     ['unknown birth', undefined],
+    ['protected Conductor', undefined],
     ['draft', { draft: { text: 'unsent', id: 1 } }],
     ['steer', { steers: ['queued input'] }],
     ['background', { background: [{ id: 'task' }] }],
     ['staged model', { pendingModel: { model: 'next-model' } }]
-  ] as const)('does not dispatch an automatic installation for %s', async (_case, pending) => {
+  ] as const)('does not dispatch an automatic installation for %s', async (fixtureCase, pending) => {
     const f = fixture();
+    const reserve = vi.spyOn(f.gate, 'reserve');
     const adapters = { codex: codexAdapter };
     const groups = await resolveAutomationGroups(adapters, async () => codexEntry);
     const roots = observedInstallationRoots('codex', codexEntry, codexBinary);
     expect(roots).toEqual(groups.get('codex')?.installationRoots);
+    // protected holders without ordinary install identity still block unresolved scope
+    if (fixtureCase === 'protected Conductor') f.set({ ...f.get(), structured: { ...f.get().structured!, role: 'conductor' } });
     // publish an unknown identity or an exact identity with unsettled native state
     if (pending === undefined) f.structured.automationIdentity.mockResolvedValue(undefined);
     else {
@@ -169,7 +191,47 @@ describe('managed update runtime', () => {
     try {
       await automation.tick();
       expect(startAutomaticUpdate).not.toHaveBeenCalled();
+      expect(reserve).not.toHaveBeenCalled();
       expect(automation.statuses()).toContainEqual({ kind: 'codex', state: 'waiting', reason: pending === undefined ? 'unsupported_agent' : 'working' });
+    } finally {
+      await automation.close();
+      await rm(checkout, { recursive: true, force: true });
+    }
+  });
+
+  // an eligible first observation never authorizes an installer after membership changes
+  it.each(['working', 'inventory_unavailable'] as const)('rechecks guarded inventory before dispatching (%s)', async blocked => {
+    const f = fixture();
+    const adapters = { codex: codexAdapter };
+    const groups = await resolveAutomationGroups(adapters, async () => codexEntry);
+    const roots = observedInstallationRoots('codex', codexEntry, codexBinary);
+    f.structured.automationIdentity.mockResolvedValue({ generation: 'old', recoveryProcessKey: 'old', connected: true, versionKind: 'codex', installationRoots: roots });
+    let guarded = false;
+    // let only the read-only pass see an idle consumer
+    const inventory = vi.fn<() => Promise<readonly Agent[] | undefined>>().mockResolvedValueOnce([f.get()]).mockImplementation(async () => {
+      const release = f.gate.enter('codex');
+      guarded = release === undefined;
+      release?.();
+      return blocked === 'working' ? [{ ...f.get(), attention: 'working' }] : undefined;
+    });
+    const checkout = await mkdtemp(join(tmpdir(), 'rac-automation-recheck-'));
+    const startAutomaticUpdate = vi.fn(async () => ({ outcome: 'unavailable' as const }));
+    const automation = new AgentUpdateAutomation({ checkout, adapters, resolve: async () => groups, enabled: () => true,
+      reserve: async (group, phase) => await reserveManagedAgentUpdate(f.gate, group, inventory, f.prompts, f.structured, phase),
+      updates: {
+        scopedStatus: async kind => ({ kind, currentVersion: '1.0.0', latestVersion: '2.0.0', updateAvailable: true }),
+        updateStatus: () => undefined, startAutomaticUpdate, cancelAutomaticPreparation: async () => false
+      }
+    });
+    try {
+      await automation.tick();
+      expect(inventory).toHaveBeenCalledTimes(2);
+      expect(guarded).toBe(true);
+      expect(startAutomaticUpdate).not.toHaveBeenCalled();
+      expect(automation.statuses()).toContainEqual({ kind: 'codex', state: 'waiting', reason: blocked });
+      const release = f.gate.enter('codex');
+      expect(release).toBeDefined();
+      release?.();
     } finally {
       await automation.close();
       await rm(checkout, { recursive: true, force: true });
@@ -196,11 +258,10 @@ describe('managed update runtime', () => {
   // boot must reconstruct a possible install fence before waiting for live discovery
   it('recovers a durable scope with inventory unavailable', async () => {
     const f = fixture();
-    const lease = await reserveManagedAgentUpdate(f.gate, f.group, async () => undefined, f.prompts, f.structured, 'recovery');
-    expect(lease).toBeDefined();
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, async () => undefined, f.prompts, f.structured, 'recovery'));
     expect(f.gate.enter('codex')).toBeUndefined();
-    expect(await lease!.inspect()).toBeUndefined();
-    lease!.release();
+    expect(await lease.inspect()).toBeUndefined();
+    lease.release();
     f.gate.enter('codex')?.();
   });
 
@@ -208,10 +269,8 @@ describe('managed update runtime', () => {
   it('blocks an observed native consumer without managed input coordination', async () => {
     const f = fixture();
     f.set({ ...f.get(), manualInputOnly: true });
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
-    expect(await lease.inspect()).toMatchObject([{ state: 'unsupported' }]);
+    expect(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured)).toEqual({ blocked: 'unsupported_agent' });
     expect(f.prompts.acquireRestartLock).not.toHaveBeenCalled();
-    lease.release();
   });
 
   // only known exited records lack active holders; uncertain replacements stay fenced
@@ -219,7 +278,7 @@ describe('managed update runtime', () => {
     const f = fixture();
     const agent = f.get();
     f.set({ ...agent, structured: { ...agent.structured!, lifecycle: 'exited' } });
-    const lease = (await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured))!;
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured));
     expect(await lease.inspect()).toEqual([]);
     f.set({ ...agent, structured: { ...agent.structured!, lifecycle: 'exited', nativeHolderReconnect: true } });
     expect(await lease.inspect()).toMatchObject([{ id: agent.id, state: 'unsupported' }]);

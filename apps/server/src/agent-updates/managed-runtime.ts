@@ -5,7 +5,7 @@ import type { Agent } from '../domain/models.js';
 import type { PromptService } from '../prompts/service.js';
 import type { StructuredAgents } from '../transports/structured-agents.js';
 import { AgentUpdateManagedGate } from './managed-gate.js';
-import type { AutomationGroup, AutomationMember, AutomationReservation } from './automation.js';
+import { installBlock, type AutomationGroup, type AutomationMember, type AutomationReservation, type AutomationReservationResult } from './automation.js';
 import { sameInstallationRoots } from './automation-scope.js';
 
 type UpdateIdentity = NonNullable<Awaited<ReturnType<StructuredAgents['automationIdentity']>>>;
@@ -40,10 +40,10 @@ export async function reserveManagedAgentUpdate(
   prompts: Pick<PromptService, 'acquireRestartLock' | 'mutating'>,
   structured: Pick<StructuredAgents, 'agent' | 'restart' | 'automationIdentity'>,
   phase: 'install' | 'recovery' | 'activation' = 'install'
-): Promise<AutomationReservation | undefined> {
+): Promise<AutomationReservationResult | undefined> {
   const initial = phase === 'recovery' ? [] : await inventory();
   // an unavailable socket or provider never represents an empty installation
-  if (initial === undefined) return undefined;
+  if (initial === undefined) return phase === 'install' ? { blocked: 'inventory_unavailable' } : undefined;
   const affectedRoots = group.affectedRoots ?? group.installationRoots;
   // confirmed exited agents retain queues but no longer hold an installation open
   const affectedKinds = (agent: Agent): boolean => group.kinds.includes(agent.kind)
@@ -57,9 +57,24 @@ export async function reserveManagedAgentUpdate(
     if (identity.installationRoots !== undefined) gate.bind(agent, identity.installationRoots);
     return identity;
   };
+  // classify both observations against the same proved installation scope
+  const observeMember = async (agent: Agent, target?: AutomationGroup['kind']): Promise<AutomationMember | undefined> => {
+    const identity = await identityFor(agent, target);
+    // proved disjoint holders cannot block or become activation targets for this updater
+    if (identity?.installationRoots !== undefined && affectedRoots !== undefined
+        && !identity.installationRoots.some(root => affectedRoots.includes(root))) return undefined;
+    return member(agent, group, prompts, identity);
+  };
   gate.observe(initial);
   // resolve launch-era holder bindings before testing admission for in-flight disjoint producers
-  await Promise.all(initial.filter(affectedKinds).map(agent => identityFor(agent)));
+  const candidates = initial.filter(affectedKinds);
+  // defer known blocked installs without touching admission for operators or managed consumers
+  if (phase === 'install') {
+    const members = await Promise.all(candidates.map(agent => observeMember(agent)));
+    const blocked = installBlock(group, members.filter(candidate => candidate !== undefined));
+    // the optimistic read may defer an install but cannot authorize one
+    if (blocked !== undefined) return { blocked };
+  } else await Promise.all(candidates.map(agent => identityFor(agent)));
   const reservation = gate.reserve(group.kinds, affectedRoots);
   // settle preexisting launches and input before freezing final membership
   if (reservation === undefined) return undefined;
@@ -87,11 +102,9 @@ export async function reserveManagedAgentUpdate(
     const members: AutomationMember[] = [];
     // inspect all aliases sharing the installation, not merely the selected updater kind
     for (const agent of agents.filter(affectedKinds)) {
-      const identity = await identityFor(agent, target?.kind);
-      // proved disjoint holders cannot block or become activation targets for this updater
-      if (identity?.installationRoots !== undefined && affectedRoots !== undefined
-          && !identity.installationRoots.some(root => affectedRoots.includes(root))) continue;
-      let observed = member(agent, group, prompts, identity);
+      let observed = await observeMember(agent, target?.kind);
+      // a disjoint source remains outside the managed operation
+      if (observed === undefined) continue;
       originals.set(agent.id, agent);
       // a pending native question stays on its original process and is never restart-locked
       if (observed.state === 'idle' && !locks.has(agent.id)) {

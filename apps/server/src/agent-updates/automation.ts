@@ -27,6 +27,9 @@ export type AutomationReservation = Readonly<{
   release(): void;
 }>;
 
+export type AutomationInstallBlockReason = 'inventory_unavailable' | 'unsupported_agent' | 'working' | 'pending_question';
+export type AutomationReservationResult = AutomationReservation | Readonly<{ blocked: AutomationInstallBlockReason }>;
+
 export type AutomationStatus = Readonly<{
   kind: AgentKind;
   state: 'current' | 'waiting' | 'installing' | 'restarting' | 'complete' | 'activation_pending' | 'deferred' | 'failed' | 'uncertain';
@@ -38,7 +41,7 @@ export type AgentUpdateAutomationOptions = Readonly<{
   adapters: AdapterConfigs;
   checkout: string;
   updates: Pick<AgentUpdateServiceLike, 'scopedStatus' | 'startAutomaticUpdate' | 'cancelAutomaticPreparation' | 'updateStatus' | 'automaticInstallerOutcome'>;
-  reserve(group: AutomationGroup, phase: 'install' | 'recovery' | 'activation'): Promise<AutomationReservation | undefined>;
+  reserve(group: AutomationGroup, phase: 'install' | 'recovery' | 'activation'): Promise<AutomationReservationResult | undefined>;
   resolve?: () => Promise<ReadonlyMap<AgentKind, AutomationGroup>>;
 }>;
 
@@ -93,7 +96,7 @@ function activationTarget(source: Source, installed: AutomationActivationTarget)
 }
 
 // classify uncertainty and states that cannot sit through this installer
-function installBlock(group: AutomationGroup, members: readonly AutomationMember[] | undefined): AutomationStatus['reason'] {
+export function installBlock(group: AutomationGroup, members: readonly AutomationMember[] | undefined): AutomationInstallBlockReason | undefined {
   // an unknown inventory never means an empty group
   if (members === undefined) return 'inventory_unavailable';
   // protected or unsafe agents block installation
@@ -228,7 +231,7 @@ export class AgentUpdateAutomation {
       const { group } = intent;
       const reservation = this.reservations.get(group.key) ?? await this.options.reserve(group, 'recovery').catch(() => undefined);
       // keep retrying the fence and observation without admitting new installers
-      if (reservation !== undefined) this.reservations.set(group.key, reservation);
+      if (reservation !== undefined && !('blocked' in reservation)) this.reservations.set(group.key, reservation);
       // an unpermitted preparation cannot dispatch and can be cancelled under the service lock
       if (await this.options.updates.cancelAutomaticPreparation?.(group.kind, intent.job, intent.state === 'preparing').catch(() => false)) {
         await this.save(intent, true);
@@ -245,7 +248,7 @@ export class AgentUpdateAutomation {
       }
       // leave the fence in place while the previous command may still run
       if (job.state === 'running') {
-        this.publish(group.kind, 'installing', reservation === undefined ? 'reservation_busy' : undefined);
+        this.publish(group.kind, 'installing', reservation === undefined || 'blocked' in reservation ? 'reservation_busy' : undefined);
         continue;
       }
       const observed = job.agent?.currentVersion;
@@ -280,7 +283,7 @@ export class AgentUpdateAutomation {
     const installed = { kind: group.kind, minimumVersion };
     const reservation = await this.options.reserve(group, 'activation').catch(() => undefined);
     // never act while another RAC mutation still holds the group
-    if (reservation === undefined) {
+    if (reservation === undefined || 'blocked' in reservation) {
       this.publish(group.kind, 'activation_pending', 'reservation_busy');
       return;
     }
@@ -348,6 +351,11 @@ export class AgentUpdateAutomation {
     // do not attempt an installation without exclusive RAC admission
     if (reservation === undefined) {
       this.publish(group.kind, 'waiting', 'reservation_busy');
+      return;
+    }
+    // an already blocked inventory must not acquire exclusive agent admission
+    if ('blocked' in reservation) {
+      this.publish(group.kind, 'waiting', reservation.blocked);
       return;
     }
     let retained = false;
