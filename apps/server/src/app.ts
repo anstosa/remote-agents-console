@@ -498,8 +498,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       if (current.tmuxOutage !== undefined) return undefined;
       return current.agents;
       }, prompts, structuredAgents, phase);
-      // startup recovery may have deferred reattachment until the physical installer settled
-      if (reservation === undefined) return undefined;
+      // preserve known blockers without taking or wrapping an installation fence
+      if (reservation === undefined || 'blocked' in reservation) return reservation;
       return { ...reservation, release: () => {
         reservation.release();
         // existing live connections are retained; only previously unfenced records are reattached
