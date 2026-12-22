@@ -596,11 +596,32 @@ test('stock provider refuses an unowned Resume before creating or claiming a roo
     compatibility: { prepareLaunch: async () => ({ state: 'admitted', admission: {} }), consumeLaunchAdmission: async () => proof, verifyLiveProof: async () => true, releaseLaunchProof },
     lifecycle: { reserve },
   } as unknown as StockOmxProviderDependencies);
+  await expect(provider.preflightResume(threadId)).rejects.toMatchObject({ reason: 'omx_stock_resume_unowned' });
+  expect(releaseLaunchProof).not.toHaveBeenCalled();
+  // a direct launch must still enforce the same boundary without a caller preflight
   await expect(provider.start({ id: 'fixture-agent', kind: 'omx', place: adhocScratchPlace('/workspace'), resume: threadId, sandboxed: false, nonce: 'fixture-nonce' }, () => {})).rejects.toMatchObject({ reason: 'omx_stock_resume_unowned' });
   expect(reserve).not.toHaveBeenCalled();
   expect(prepareNew).not.toHaveBeenCalled();
   expect(claimPrepared).not.toHaveBeenCalled();
   expect(releaseLaunchProof).toHaveBeenCalledWith(proof);
+});
+
+// preflight observes the exact owner but never obtains retirement or startup authority
+test('stock resume preflight admits the current owner without retiring it', async () => {
+  const stockOmx = { ...provisional('/private'), owner, generation: 2 };
+  const holder: HolderRef = { agentId: 'agent-1', socket: '/private/data.sock', pane: '%10', host: true, pid: wrapper.pid, startTime: wrapper.startTime, stockOmx };
+  const snapshot = vi.fn(async () => ({ records: [{ ...stockOmx, threadId, phase: 'committed', retirement: null }] }));
+  const retired = vi.fn();
+  const prepareColdResume = vi.fn();
+  const provider = new StockOmxProvider({ store: { snapshot, prepareColdResume }, lifecycle: { retired } } as unknown as StockOmxProviderDependencies);
+  await expect(provider.preflightResume(threadId, holder)).resolves.toBeUndefined();
+  // a stale route must not authorize replacement of the selected live writer
+  await expect(provider.preflightResume(threadId, { ...holder, stockOmx: { ...stockOmx, generation: 1 } })).rejects.toMatchObject({ reason: 'omx_workflow_launch_unproved' });
+  // unreadable ownership stays unproved without exposing the private filesystem error
+  snapshot.mockRejectedValueOnce(new Error('private routing file unavailable'));
+  await expect(provider.preflightResume(threadId, holder)).rejects.toMatchObject({ reason: 'omx_workflow_launch_unproved' });
+  expect(retired).not.toHaveBeenCalled();
+  expect(prepareColdResume).not.toHaveBeenCalled();
 });
 
 test.each(['no-effect', 'retryable-preparation', 'ambiguous'] as const)('stock OMX restart retains one exact pre-holder startup (%s)', async outcome => {
@@ -813,6 +834,9 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
         threadId, rootId: committed.record.rootId, recordGeneration: committed.record.generation,
         ownerId: owner.ownerId, wrapper: owner.wrapper, child: owner.child,
         basis: 'verified-process-exit', retiredAt: new Date(0).toISOString() } });
+    // a retired exact target can pass preflight without changing its durable record
+    await expect(provider.preflightResume(threadId)).resolves.toBeUndefined();
+    expect((await store.snapshot()).revision).toBe(retired.revision);
     // settled history on another conversation cannot block an exact unissued resume
     expect((await store.snapshot()).records).toEqual([retired.record]);
     for (const intent of [fresh, latest, unrelatedResume]) {

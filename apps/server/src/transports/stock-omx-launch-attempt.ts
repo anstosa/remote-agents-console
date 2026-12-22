@@ -226,7 +226,10 @@ async function requireControllerLock(attempt: StockOmxLaunchAttempt): Promise<vo
 }
 
 // hold the exact kernel open-file-description lock until the claim settles or its controller dies
-export async function acquireStockOmxAttemptController(attempt: StockOmxLaunchAttempt): Promise<(() => Promise<void>) | undefined> {
+// a child may inherit this exact open file description and keep the lease alive
+export type StockOmxAttemptControllerRelease = (() => Promise<void>) & { readonly descriptor: number };
+
+export async function acquireStockOmxAttemptController(attempt: StockOmxLaunchAttempt): Promise<StockOmxAttemptControllerRelease | undefined> {
   await validateStockOmxLaunchAttempt(attempt);
   const path = join(attempt.attemptDirectory, 'controller.lock');
   const handle = await open(path, fsConstants.O_RDWR | fsConstants.O_NOFOLLOW);
@@ -249,7 +252,9 @@ export async function acquireStockOmxAttemptController(attempt: StockOmxLaunchAt
     await requireControllerLock(attempt);
     let closed = false;
     // kernel release is idempotent and never unlinks the shared inode
-    return async () => { if (!closed) { closed = true; await handle.close(); } };
+    const release = async () => { if (!closed) { closed = true; await handle.close(); } };
+    // publish the descriptor only for an exact inherited-stdio handoff
+    return Object.defineProperty(release, 'descriptor', { value: handle.fd }) as StockOmxAttemptControllerRelease;
   } catch (error) {
     await handle.close().catch(() => undefined);
     throw error;

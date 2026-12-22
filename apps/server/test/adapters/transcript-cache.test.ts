@@ -175,7 +175,8 @@ describe('transcript parsed-result caches', () => {
     expect(callsFor(boundedReads.tail, fixture.index)).toHaveLength(1);
   });
 
-  it('does not read unindexed rollout contents while listing Codex conversations', async () => {
+  // unindexed legacy history needs metadata classification but not a content tail read
+  it('does not scan unindexed legacy rollout tails while listing Codex conversations', async () => {
     const home = await makeCodexHome();
     const { rollout, index } = await codexFixture(home, 'Indexed conversation');
     const unindexedId = '0198c444-4444-7444-8444-444444444444';
@@ -189,8 +190,8 @@ describe('transcript parsed-result caches', () => {
       { id: codexId, name: 'Indexed conversation', lastActiveAt: Date.parse('2026-10-07T12:02:00.000Z'), directory: '/workspace/codex' }
     ]);
 
-    // only the named rollout gets metadata and activity reads
-    expect(boundedReads.head.mock.calls.map(([path]) => path)).toEqual([rollout]);
+    // only the named rollout needs an activity read after metadata classification
+    expect(boundedReads.head.mock.calls.map(([path]) => path).sort()).toEqual([rollout, unindexed].sort());
     expect(boundedReads.tail.mock.calls.map(([path]) => path)).toEqual([index, rollout]);
   });
 

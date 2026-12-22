@@ -49,6 +49,7 @@ export type StockOmxOwnerLifecycleDependencies = Readonly<{
   store: Pick<StockOmxConversationStore, 'snapshot' | 'recordRetirement' | 'stageForkCreator' | 'armForkEffect' | 'recordForkResult'>;
   evidence: Pick<NativeCodexHostEvidence, 'inspectStockOmxChild'>;
   capture: Pick<StockOmxHostCapture, 'baseline' | 'exited'> & Readonly<{
+    preparePointer?: (root: StockOmxConversationRecord, workspace: string, attempt: StockOmxLaunchAttempt, wrapperProgram: string) => Promise<boolean>;
     inspectAttempt?: (attempt: StockOmxLaunchAttempt) => Promise<StockOmxLaunchAttemptSnapshot | undefined>;
     retirePreparedAttempt?: (attempt: StockOmxLaunchAttempt) => Promise<StockOmxHostAttemptRetirementEvidence>;
   }>;
@@ -176,7 +177,7 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
   private readonly createRetirementProof: typeof createStockOmxRetirementProof;
   private readonly requestTimeoutMs: number;
   private readonly pending = new Map<string, PendingOwner>();
-  private readonly attemptControllers = new Map<string, Readonly<{ attempt: StockOmxLaunchAttempt; release: () => Promise<void> }>>();
+  private readonly attemptControllers = new Map<string, { readonly attempt: StockOmxLaunchAttempt; readonly release: () => Promise<void>; retiring?: true; publication?: Promise<boolean> }>();
 
   // retain only fixed typed collaborators and one bounded RPC deadline
   constructor(private readonly dependencies: StockOmxOwnerLifecycleDependencies) {
@@ -202,10 +203,57 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
     return attempt;
   }
 
+  // transfer recovery to a host-owned lease and reacquire the exact claim before starting a holder
+  async prepareForLaunch(root: StockOmxConversationRecord, place: Place, spec: NativeStockOmxProcessSpec, attempt: StockOmxLaunchAttempt): Promise<boolean> {
+    // no process or native effect may precede this exact armed preparation
+    const current = async (): Promise<boolean> => {
+      const held = this.attemptControllers.get(attempt.attemptId);
+      if (held === undefined || held.retiring || !isDeepStrictEqual(held.attempt, attempt) || root.phase !== 'prepared' || root.owner !== null
+          || root.claimedBy !== attempt.claimId || !isDeepStrictEqual(root.launchAttempt, attempt)
+          || attempt.endpoint.stateRoot !== join(root.rootPath, '.omx', 'state')
+          || spec.stockOmx.omxRoot !== root.rootPath || spec.stockOmx.stateRoot !== attempt.endpoint.stateRoot) return false;
+      const snapshot = await this.dependencies.store.snapshot();
+      return isDeepStrictEqual(snapshot.records.find(record => record.reservationId === root.reservationId), root)
+        && await validateStockOmxLaunchAttempt(attempt) === 'armed';
+    };
+    try {
+      // the host helper must acquire its own kernel lease before any remote mutation
+      if (!await current() || this.dependencies.capture.preparePointer === undefined) return false;
+      const held = this.attemptControllers.get(attempt.attemptId)!;
+      this.attemptControllers.delete(attempt.attemptId);
+      await held.release();
+      let prepared = false;
+      try {
+        prepared = await this.dependencies.capture.preparePointer(root, place.home, attempt, spec.stockOmx.wrapperProgram);
+      } catch { /* a remote deadline cannot release a lease still held by the helper */ }
+      const release = await acquireStockOmxAttemptController(attempt);
+      // a surviving helper or competing controller must keep this launch closed
+      if (release === undefined) return false;
+      if (this.attemptControllers.has(attempt.attemptId)) { await release(); return false; }
+      this.attemptControllers.set(attempt.attemptId, { attempt, release });
+      return prepared && await current();
+    } catch { return false; }
+  }
+
+  // accept at most one owner publication while this exact launch still holds its lease
+  async publishForAttempt(attempt: StockOmxLaunchAttempt, publish: () => Promise<boolean>): Promise<boolean> {
+    const held = this.attemptControllers.get(attempt.attemptId);
+    // late bootstrap callbacks have no write authority after close begins
+    if (held === undefined || held.retiring || held.publication !== undefined || !isDeepStrictEqual(held.attempt, attempt)) return false;
+    // register the pending write before running it so retirement cannot overtake it
+    held.publication = Promise.resolve().then(() => held.retiring ? false : publish());
+    return await held.publication;
+  }
+
   // release only this exact controller lease and revoke a never-started reservation
   async releaseAttempt(attempt: StockOmxLaunchAttempt): Promise<void> {
     const held = this.attemptControllers.get(attempt.attemptId);
     if (held === undefined || !isDeepStrictEqual(held.attempt, attempt)) return;
+    // a pending owner write remains protected until it settles
+    held.retiring = true;
+    await held.publication?.catch(() => false);
+    // a concurrent releaser may already have consumed this entry
+    if (this.attemptControllers.get(attempt.attemptId) !== held) return;
     this.attemptControllers.delete(attempt.attemptId);
     try {
       // a delayed shell cannot start a writer once the controller abandons its armed attempt
@@ -231,6 +279,9 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
     const release = await acquireStockOmxAttemptController(attempt);
     if (release === undefined) return undefined;
     try {
+      // the previous controller may have committed an owner before releasing this lease
+      const selected = (await this.dependencies.store.snapshot()).records.find(record => record.reservationId === root.reservationId);
+      if (!isDeepStrictEqual(selected, root)) return undefined;
       const gate = await validateStockOmxLaunchAttempt(attempt);
       // retain the window service receiver when recovering its exact pane route
       const cleanupRoute = async (snapshot: StockOmxLaunchAttemptSnapshot): Promise<boolean> => {
@@ -257,19 +308,24 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
         && (forkOffset === undefined ? holder.stockOmx.generation === root.generation
           : holder.stockOmx.generation + forkOffset === root.generation
             && isDeepStrictEqual(root.forkEffect?.creatorHolder, holder));
+      // validate any supplied staged holder before host observation or containment retirement
+      if (holder !== undefined && (holder.host !== true || holder.nativeOmx !== undefined || holder.agentId !== attempt.agentId
+          || !isDeepStrictEqual(holder.stockOmxAttempt, attempt) || !isDeepStrictEqual(holder.stockOmxHolder, attempt.endpoint)
+          || !exactRouting)) return undefined;
       const observed = await this.dependencies.capture.inspectAttempt?.(attempt);
       if (observed === undefined || !isDeepStrictEqual(observed.attempt, attempt)) return undefined;
       const terminal = new Set(['absent', 'reused', 'boot-changed']);
       // process selectors live in the host namespace, not the server container's /proc
       const snapshot = terminal.has(observed.monitorState ?? '') && terminal.has(observed.namespaceInitState ?? '')
         ? observed : (await this.dependencies.capture.retirePreparedAttempt?.(attempt))?.snapshot;
-      if (snapshot === undefined) return undefined;
+      // only the exact independently terminal namespace permits removal of its pane
+      if (snapshot === undefined || !isDeepStrictEqual(snapshot.attempt, attempt)
+          || !terminal.has(snapshot.monitorState ?? '') || !terminal.has(snapshot.namespaceInitState ?? '')) return undefined;
       if (holder !== undefined) {
-        // a staged HolderRef retains the original exact cleanup branch
-        if (holder.host !== true || holder.nativeOmx !== undefined || holder.agentId !== attempt.agentId
-            || !isDeepStrictEqual(holder.stockOmxAttempt, attempt) || !isDeepStrictEqual(holder.stockOmxHolder, attempt.endpoint)
-            || !exactRouting) return undefined;
+        // a staged holder retains the original exact cleanup branch
         await this.dependencies.windows.closeHolder(holder);
+        // same-process recovery releases only the terminal holder's cached baseline
+        if (this.pendingOwner(holder, root) !== undefined) this.pending.delete(attempt.endpoint.generation);
       } else {
         // without a staged HolderRef, only the pre-respawn route plus terminal kernel proof may clean the pane
         if (snapshot.holderRoute === undefined || !await cleanupRoute(snapshot)) return undefined;
@@ -352,6 +408,18 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
   async close(holder: HolderRef, root: StockOmxConversationRecord, workspace?: string): Promise<void> {
     let stage = 'durable_read';
     try {
+      // a provisional contained owner cannot begin graceful eof while activation may still publish
+      if (root.phase === 'prepared' && root.launchAttempt !== undefined) {
+        const attempt = root.launchAttempt;
+        const held = this.attemptControllers.get(attempt.attemptId);
+        // a missing local lease requires the independent prepared recovery path
+        if (held === undefined || !isDeepStrictEqual(held.attempt, attempt)) throw new Error('Stock OMX prepared close lease unavailable');
+        held.retiring = true;
+        await held.publication?.catch(() => false);
+        const selected = (await this.dependencies.store.snapshot()).records.find(record => record.reservationId === root.reservationId);
+        // an already committed owner cannot be retired through stale prepared authority
+        if (this.attemptControllers.get(attempt.attemptId) !== held || !isDeepStrictEqual(selected, root)) throw new Error('Stock OMX prepared close changed');
+      }
       let durable = await this.durableRetirement(root);
       // a retained proof skips EOF retries after an interrupted pane cleanup
       if (durable === undefined) {
@@ -434,6 +502,8 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
     const spec = this.dependencies.specFor(root.rootPath, place);
     // a spec callback may not redirect the store-generated fork root
     if (spec.stockOmx.omxRoot !== root.rootPath || spec.stockOmx.stateRoot !== join(root.rootPath, '.omx', 'state')) return undefined;
+    // a contained fork creator owes the same prepared-pointer gate as an ordinary successor
+    if (root.launchAttempt !== undefined && !await this.prepareForLaunch(root, place, spec, root.launchAttempt)) return undefined;
     const opened = root.launchAttempt === undefined ? await this.open(place, `fork-${root.rootId.slice('root-'.length)}`, spec) : await this.open(place, `fork-${root.rootId.slice('root-'.length)}`, spec, root.launchAttempt);
     if (opened === undefined) return undefined;
     const endpoint = decodeStockOmxHolderEndpoint(opened.holder.stockOmxHolder);

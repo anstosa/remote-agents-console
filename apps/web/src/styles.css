@@ -1229,6 +1229,7 @@ button.schedule-slot:disabled { cursor: default; opacity: .7; }
 .code-pane-view-check input { margin: 0; accent-color: var(--mauve); }
 .code-pane-view-check small { color: var(--subtext-0); font-size: .65rem; }
 .code-pane-status { margin: 0; padding: 1rem .75rem; color: var(--subtext-0); font-size: .8rem; }
+.holder-preview-output { overflow: auto; margin: 0; padding: .8rem .75rem; font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .code-pane-retry { padding: .15rem .5rem; border: 1px solid var(--surface-1); border-radius: var(--control-radius); background: transparent; color: var(--text); font: inherit; font-size: .75rem; }
 .code-pane-notice { margin: 0; padding: .5rem .75rem; border-bottom: 1px solid var(--surface-0); color: var(--peach); font-size: .72rem; }
 .code-pane-placeholders { margin: 0; padding: .4rem .5rem; list-style: none; border-bottom: 1px solid var(--surface-0); display: flex; flex-direction: column; gap: .3rem; }

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test';
 import { installPaneMock, paneConnectCount, paneInputText, pushBytes, seedPaneSize } from './pane-stream-mock.js';
 import { expectSplitProgressBorder } from './progress-border-assertions.js';
 
-type MockAgent = { attention?: 'working' | 'finished' | 'question'; kind?: 'claude' | 'codex' | 'omx' | 'pi'; manualInputOnly?: true; panel?: 'terminal' | 'transcript'; question?: { id: string; text: string; field: { kind: 'choice'; choices: string[] }; source: 'structured' | 'parsed' }; structured?: { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; reason?: string; revision: number }; newTaskConfigured?: boolean };
+type MockAgent = { attention?: 'working' | 'finished' | 'question'; kind?: 'claude' | 'codex' | 'omx' | 'pi'; manualInputOnly?: true; panel?: 'terminal' | 'transcript'; question?: { id: string; text: string; field: { kind: 'choice'; choices: string[] }; source: 'structured' | 'parsed' }; structured?: { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; reason?: string; revision: number; nativeHolderReconnect?: true }; newTaskConfigured?: boolean };
 type MockOptions = { conversationName?: string; notes?: Array<{ id: string; text: string }>; requests?: string[]; transcript?: { items: unknown[]; stderr?: string } };
 const nativeCapability = { launchable: true, program: '/bin/codex', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false } as const;
 const nativeOptions = { kinds: [{ kind: 'codex', optionsRevision: 'native-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable', message: 'Codex uses its native default.' }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported' } }] };
@@ -39,6 +39,39 @@ async function mockConsole(page: Page, agent: MockAgent | undefined, { conversat
 
 const agentPanel = (page: Page) => page.locator('.log-split > .log-output');
 const workspaceControls = (page: Page) => page.getByRole('region', { name: 'Workspace toolbar' });
+
+// show a disconnected holder in the workspace and retry an unavailable snapshot
+test('opens a read-only holder window in Preview instead of a modal', async ({ page }) => {
+  await mockConsole(page, { panel: 'transcript', kind: 'omx', structured: { lifecycle: 'failed', nativeHolderReconnect: true, revision: 1 } }, { transcript: { items: [] } });
+  let reads = 0;
+  await page.route('**/api/agents/agent-1/holder-window', route => {
+    expect(route.request().method()).toBe('GET');
+    // fail the first snapshot without changing the agent
+    if (++reads === 1) return route.fulfill({ status: 404, json: { error: 'target unavailable' } });
+    // an empty stderr snapshot does not prove process exit
+    if (reads > 2) return route.fulfill({ json: { pane: '%55', text: '' } });
+    return route.fulfill({ json: { pane: '%55', text: 'holder is waiting\nfor its connection' } });
+  });
+  await page.goto('/');
+  await agentPanel(page).getByRole('button', { name: 'Open holder window' }).click();
+  const preview = page.getByRole('region', { name: 'Holder window preview' });
+  await expect(preview.getByRole('alert')).toContainText('Holder window unavailable');
+  await preview.getByRole('button', { name: 'Retry' }).click();
+  await expect(preview.getByText('Holder window · tmux pane %55')).toBeVisible();
+  await expect(preview.locator('pre')).toHaveText('holder is waiting\nfor its connection');
+  await expect(page.getByRole('dialog', { name: /Holder window/u })).toHaveCount(0);
+  await expect(preview.getByRole('button', { name: 'Download file' })).toHaveCount(0);
+  await expect(agentPanel(page).getByRole('button', { name: 'Reconnect' })).toBeVisible();
+  await preview.getByRole('button', { name: 'Close holder preview' }).click();
+  await expect(preview).toHaveCount(0);
+  await agentPanel(page).getByRole('button', { name: 'Open holder window' }).click();
+  await expect(preview.getByText('No stderr output. The holder may still be running.')).toBeVisible();
+  await expect(page.getByRole('dialog', { name: /Holder window/u })).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(preview.getByText('No stderr output. The holder may still be running.')).toBeVisible();
+  await preview.getByRole('button', { name: 'Close holder preview' }).click();
+  await expect(preview).toHaveCount(0);
+});
 
 test('the agent output is a panel with a floating header and the composer at its foot', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });

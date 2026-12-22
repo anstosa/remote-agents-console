@@ -1103,9 +1103,12 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
         await this.collectLiveStock(context, selected, hello, initialized, request, true));
     } catch (error) {
       // preserve only safe stage distinctions
-      if (error instanceof NativeCodexHostEvidenceError || error instanceof NativeQuestionDiscoveryProblem) throw error;
-      const stage = error instanceof NativeStockMetadataError ? error.stage : 'context';
-      throw new NativeCodexHostEvidenceError(`host_evidence_stock_${stage}`);
+      if (error instanceof NativeQuestionDiscoveryProblem) throw error;
+      const failure = error instanceof NativeCodexHostEvidenceError ? error
+        : new NativeCodexHostEvidenceError(`host_evidence_stock_${error instanceof NativeStockMetadataError ? error.stage : 'context'}`);
+      // retain the fixed metadata stage in server logs without publishing private helper output
+      console.warn(`[native stock OMX metadata] ${failure.reason}`);
+      throw failure;
     }
   }
 

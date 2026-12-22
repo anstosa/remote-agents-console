@@ -38,6 +38,9 @@ const maxStartupRecoveryAttempts = 4;
 export interface StockOmxOwnerLifecycle {
   reserve?(place: Place, agentId: string, spec: NativeStockOmxProcessSpec): Promise<StockOmxLaunchAttempt | undefined>;
   releaseAttempt?(attempt: StockOmxLaunchAttempt): Promise<void>;
+  publishForAttempt?(attempt: StockOmxLaunchAttempt, publish: () => Promise<boolean>): Promise<boolean>;
+  /** Reconcile only terminal prepared pointers under the successor's exact armed claim. */
+  prepareForLaunch?(root: StockOmxConversationRecord, place: Place, spec: NativeStockOmxProcessSpec, attempt: StockOmxLaunchAttempt): Promise<boolean>;
   recoverPrepared?(root: StockOmxConversationRecord, workspace: string, holder?: HolderRef): Promise<StockOmxLaunchAttemptSnapshot | undefined>;
   open(place: Place, agentId: string, spec: NativeStockOmxProcessSpec, attempt?: StockOmxLaunchAttempt): Promise<StockConnection | undefined>;
   attach(holder: HolderRef, signal?: AbortSignal): Promise<StockConnection['connected'] | undefined>;
@@ -94,6 +97,14 @@ function control(record: StockOmxConversationRecord): StockOmxHolderControl {
     reservationId: record.reservationId, generation: record.generation, ...(record.owner === null ? {} : { owner: record.owner }) };
 }
 
+// a readable Codex rollout does not establish a registered stock OMX root
+function resumeRoot(records: readonly StockOmxConversationRecord[], conversation: string): StockOmxConversationRecord {
+  const selected = records.find(record => record.threadId === conversation);
+  // an external thread is never adopted as a genuine stock continuation
+  if (selected === undefined) throw new NativeStructuredLaunchError('omx_stock_resume_unowned');
+  return selected;
+}
+
 // retired history is startup evidence only for its exact resume conversation
 function hasStartupAgentEvidence(record: StockOmxConversationRecord, agentId: string, intent: StockOmxStartupIntent): boolean {
   const exactResume = intent.operation === 'resume' && record.threadId === intent.conversation;
@@ -110,6 +121,20 @@ function exactAttempt(holder: HolderRef, record: StockOmxConversationRecord, req
   return isDeepStrictEqual(holderAttempt, recordAttempt)
     && holder.stockOmxHolder !== undefined && isDeepStrictEqual(holderAttempt.endpoint, holder.stockOmxHolder)
     && holderAttempt.agentId === holder.agentId && holderAttempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state');
+}
+
+// an archived exact attempt can be acknowledged again after a RAC write failure
+function settledStagedPreparation(holder: HolderRef, records: readonly StockOmxConversationRecord[]): boolean {
+  const provisional = holder.stockOmx;
+  const attempt = holder.stockOmxAttempt;
+  // only the exact staged holder and its unclaimed successor can reuse settlement
+  if (provisional === undefined || provisional.owner !== undefined || attempt === undefined || attempt.agentId !== holder.agentId
+      || !isDeepStrictEqual(attempt.endpoint, holder.stockOmxHolder)) return false;
+  return records.filter(record => record.rootId === provisional.rootId && record.rootPath === provisional.rootPath
+    && record.reservationId === provisional.reservationId && record.phase === 'prepared' && record.owner === null
+    && record.claimedBy === undefined && record.launchAttempt === undefined && record.generation === provisional.generation + 1
+    && attempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state')
+    && isDeepStrictEqual(record.retiredPreparations?.at(-1)?.attempt, attempt)).length === 1;
 }
 
 // resolve the one maintained plugin initializer from manifest-verified native discovery
@@ -206,6 +231,18 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   // release the same immutable compatibility proof lease
   release(proof: NativeQuestionProcessCompatibility): void { this.deps.compatibility.releaseLaunchProof(proof); }
 
+  // reject an unowned target before the caller detaches its current writer
+  async preflightResume(conversation: string, source?: HolderRef): Promise<void> {
+    // unreadable routing metadata cannot establish ownership
+    const { records } = await this.deps.store.snapshot().catch(() => { throw new NativeStructuredLaunchError('omx_workflow_launch_unproved'); });
+    const selected = resumeRoot(records, conversation);
+    // the exact same owner is still live here and is retired only after preflight
+    if (source?.stockOmx?.owner?.threadId === conversation
+        && (await this.exactRoot(source, conversation, records) !== selected || !isDeepStrictEqual(source.stockOmx, control(selected)))) {
+      throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
+    }
+  }
+
   // one exact prepared root for New, bound Fork, or independently retired cold Resume
   private async prepareRoot(workspace: string, agentId: string, resume?: string): Promise<StockOmxConversationRecord> {
     let snapshot = await this.deps.store.snapshot();
@@ -233,9 +270,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       if (previous.length > 1) throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
       return (await this.deps.store.prepareNew({ expectedRevision: snapshot.revision, ...(this.deps.containedLaunches === true ? { agentId } : {}) })).record;
     }
-    const selected = snapshot.records.find(record => record.threadId === resume);
-    // an unproved external root is never adopted as a genuine OMX continuation
-    if (selected === undefined) throw new NativeStructuredLaunchError('omx_stock_resume_unowned');
+    // reselect from the authoritative startup snapshot even after a caller preflight
+    const selected = resumeRoot(snapshot.records, resume);
     if (selected.phase === 'prepared' && (selected.operation === 'fork' || selected.operation === 'cold-resume') && selected.owner === null && selected.claimedBy === undefined) return selected;
     const retirement = selected.phase === 'committed' ? await this.deps.lifecycle.retired(selected, workspace) : undefined;
     if (retirement === undefined) throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
@@ -289,6 +325,10 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       // commit the exact preparation claim before any holder process can start
       root = (await this.deps.store.claimPrepared({ reservationId: root.reservationId, expectedGeneration: root.generation, expectedRevision: claimSnapshot.revision, claimId, ...(attempt === undefined ? {} : { attempt }) })).record;
       const prepared = root;
+      // a stale provisional pointer must be resolved before any replacement pane or process exists
+      if (attempt !== undefined && await this.deps.lifecycle.prepareForLaunch?.(prepared, launch.place, spec, attempt) !== true) {
+        throw new NativeStructuredLaunchError('omx_stock_launch_recovery_required');
+      }
       opened = attempt === undefined ? await this.deps.lifecycle.open(launch.place, launch.id, spec) : await this.deps.lifecycle.open(launch.place, launch.id, spec, attempt);
       if (opened === undefined || opened.holder.host !== true || opened.connected.hello.startTime === undefined) throw new NativeStructuredLaunchError('native_holder_open_failed');
       const { holder, connected } = opened;
@@ -359,13 +399,19 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
               observation: (baseline, thread) => this.deps.capture.observation(baseline, thread),
               persist: async owner => {
                 // commit only the actual native owner receipt to the still-selected reservation
-                const snapshot = await this.deps.store.snapshot();
-                const committed = await this.deps.store.commitPrepared({ reservationId: prepared.reservationId, expectedGeneration: prepared.generation, expectedRevision: snapshot.revision, owner, claimId });
-                // retain the exact store-decoded owner for the later supervisor request
-                if (committed.record.owner !== null && isDeepStrictEqual(committed.record.owner, owner)) committedOwner = committed.record.owner;
-                // the controller lease remains held until actual owner publication completes
-                if (attempt !== undefined) await this.deps.lifecycle.releaseAttempt?.(attempt);
-                return committedOwner !== undefined;
+                const publish = async () => {
+                  const snapshot = await this.deps.store.snapshot();
+                  const committed = await this.deps.store.commitPrepared({ reservationId: prepared.reservationId, expectedGeneration: prepared.generation, expectedRevision: snapshot.revision, owner, claimId });
+                  // retain the exact store-decoded owner for the later supervisor request
+                  if (committed.record.owner !== null && isDeepStrictEqual(committed.record.owner, owner)) committedOwner = committed.record.owner;
+                  return committedOwner !== undefined;
+                };
+                // a contained activation cannot publish after its exact lease is closing
+                if (attempt === undefined) return await publish();
+                const persisted = await this.deps.lifecycle.publishForAttempt?.(attempt, publish) === true;
+                // release outside the tracked publication so close can safely wait for it
+                if (persisted) await this.deps.lifecycle.releaseAttempt?.(attempt);
+                return persisted;
               }, reattach: async () => false });
             runtimeStage = 'capabilities';
             const capabilities = await this.deps.evidence.featureCapabilities(initialized, context.cwd, request);
@@ -447,16 +493,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     return await this.retryStartupRecovery(async () => {
       // do not read through another local recovery's publication
       const { records } = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
-      // match only the latest archived exact attempt for this staged holder
-      const settled = records.filter(record => record.rootId === provisional.rootId && record.rootPath === provisional.rootPath
-        && record.reservationId === provisional.reservationId && record.phase === 'prepared' && record.owner === null
-        && record.claimedBy === undefined && record.launchAttempt === undefined && record.generation === provisional.generation + 1
-        && holder.stockOmxAttempt !== undefined && holder.stockOmxAttempt.agentId === holder.agentId
-        && isDeepStrictEqual(holder.stockOmxAttempt.endpoint, holder.stockOmxHolder)
-        && holder.stockOmxAttempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state')
-        && isDeepStrictEqual(record.retiredPreparations?.at(-1)?.attempt, holder.stockOmxAttempt));
       // an already archived exact attempt makes holder clearing idempotent after a rac write failure
-      if (provisional.owner === undefined && settled.length === 1) return { state: 'settled-preparation' };
+      if (settledStagedPreparation(holder, records)) return { state: 'settled-preparation' };
       const root = await this.exactRoot(holder, undefined, records);
       // a replacement claim or another owner must never inherit the retry
       if (root === undefined || selected !== undefined && !isDeepStrictEqual(root, selected)) return undefined;
@@ -694,9 +732,56 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
 
   // retain the committed lineage for cold Resume; exact holder closure is delegated only to its host owner
   async stop(holder: HolderRef, workspace: string): Promise<void> {
+    // reject invalid workspaces before any host operation
+    if (!workspace.startsWith('/')) throw new Error('Stock OMX owner retirement is unavailable');
+    const provisional = holder.stockOmx;
+    // a started but uncommitted contained holder must also release its durable preparation claim
+    if (this.deps.containedLaunches === true && provisional !== undefined && provisional.owner === undefined) {
+      await this.stopStagedPreparation(holder, workspace);
+      return;
+    }
     const root = await this.exactRoot(holder);
-    if (root === undefined || !workspace.startsWith('/')) throw new Error('Stock OMX owner retirement is unavailable');
+    // committed or legacy stops retain their existing retirement path
+    if (root === undefined) throw new Error('Stock OMX owner retirement is unavailable');
     await this.deps.lifecycle.close(holder, root, workspace);
+  }
+
+  // settle one staged claim before allowing the controller to forget its exact holder
+  private async stopStagedPreparation(holder: HolderRef, workspace: string): Promise<void> {
+    const provisional = holder.stockOmx;
+    const attempt = holder.stockOmxAttempt;
+    // an incomplete or conflicting route cannot retire a process or settle a claim
+    if (holder.host !== true || holder.nativeOmx !== undefined || attempt === undefined || !validStockOmxHolderControl(provisional, holder)
+        || provisional.owner !== undefined) throw new Error('Stock OMX prepared holder retirement is unavailable');
+    let selected: StockOmxConversationRecord | undefined;
+    // retry snapshot publication only for the same prepared attempt
+    const settled = await this.retryStartupRecovery(async () => {
+      const { records } = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
+      // a previous close may have settled the attempt before its RAC record write failed
+      if (settledStagedPreparation(holder, records)) return { state: 'settled-preparation' };
+      const root = await this.exactRoot(holder, undefined, records);
+      // a staged holder cannot retire a committed or displaced owner
+      if (root === undefined || root.phase !== 'prepared' || root.owner !== null || root.generation !== provisional.generation
+          || root.claimedBy !== attempt.claimId || selected !== undefined && !isDeepStrictEqual(selected, root)) return undefined;
+      // preserve graceful eof as the first attempt while its original baseline is available
+      if (selected === undefined) {
+        selected = root;
+        try {
+          await this.deps.lifecycle.close(holder, root, workspace);
+        } catch {
+          // a lost graceful receipt is resolved only by exact contained recovery below
+        }
+        // even failed graceful retirement must release this controller's attempt lease
+        await this.deps.lifecycle.releaseAttempt?.(attempt);
+        const fresh = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
+        // graceful retirement may yield while another controller publishes settlement or ownership
+        if (settledStagedPreparation(holder, fresh.records)) return { state: 'settled-preparation' };
+        if (!isDeepStrictEqual(fresh.records.find(record => record.reservationId === root.reservationId), root)) return undefined;
+      }
+      return await this.recoverPreparation(root, holder.agentId, workspace, holder) ? { state: 'settled-preparation' } : undefined;
+    });
+    // pane loss or a disconnected protocol cannot authorize removal of the durable selector
+    if (settled?.state !== 'settled-preparation') throw new Error('Stock OMX prepared holder retirement is unproved');
   }
 
   // create, retire and bind the exact fork creator before a new child owner can resume it

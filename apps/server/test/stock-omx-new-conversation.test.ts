@@ -1,8 +1,9 @@
-import { chmod, mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { adhocScratchPlace } from '../src/places/places.js';
+import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { StructuredAgents, type StructuredLaunch, type StructuredRecord, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
@@ -54,12 +55,13 @@ vi.mock('node:fs/promises', async importOriginal => {
 
 const original = '019b0053-f4c5-7e19-8000-000000000003';
 const replacement = '019b0053-f4c5-7e19-8000-000000000004';
+const external = '019b0053-f4c5-7e19-8000-000000000005';
 const model = { model: 'gpt-test', effort: 'high' };
 const security = { filesystem: 'danger-full-access', approvals: 'on-request' };
 const proof = { kind: 'omx' as const, processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64), processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString() };
 
 // model one stock owner per launch without starting native processes
-async function fixture() {
+async function fixture({ resumePreflight = true } = {}) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'rac-omx-clear-')));
   const file = join(root, 'agents.json');
   const launches: StructuredLaunch[] = [];
@@ -89,12 +91,19 @@ async function fixture() {
   // admit the replacement unless the scenario revokes proof
   const admitNative = vi.fn(async () => proof as typeof proof | undefined);
   const releaseNative = vi.fn();
+  // a legacy Codex rollout is readable but cannot select a stock owner
+  const preflightStockOmxResume = vi.fn(async (threadId: string) => {
+    if (threadId === external) throw new NativeStructuredLaunchError('omx_stock_resume_unowned');
+  });
   // retire successfully unless the scenario injects uncertainty
   const stop = vi.fn(async () => {});
   let fail = false;
   let hookTrustDrift = false;
   const processes: StructuredProcesses = {
     stockOmxStartup: true, admitNative, releaseNative, stop,
+    ...(resumePreflight ? { preflightStockOmxResume } : {}),
+    // use only the trimmed fixture history for resume
+    conversationEnvironment: () => ({ CODEX_HOME: root }),
     // retain each startup intent before emitting the new owner's selected thread
     start: async (launch, receive) => {
       launches.push(launch);
@@ -104,7 +113,8 @@ async function fixture() {
       // failed preparation must leave the fresh intent retryable
       if (fail) return undefined;
       emit = receive;
-      const threadId = launches.length === 1 ? original : replacement;
+      // preserve exact selected thread on an owned resume
+      const threadId = launch.resume ?? (launches.length === 1 ? original : replacement);
       const wrapper = { pid: 100 + launches.length, startTime: '10', bootId: '00000000-0000-0000-0000-000000000000', uid: 1000 };
       const stockOmx: StockOmxHolderControl = {
         schema: 'rac-stock-omx-holder/v1', rootId: `root-019b0053-f4c5-4e19-8000-00000000000${launches.length}`,
@@ -141,7 +151,13 @@ async function fixture() {
   const id = (await agents.launch(place, 'omx', { model, security }))!;
   expect(id).toBeDefined();
   expect((await agents.agent(id))?.structured?.lifecycle).toBe('live');
-  return { agents, id, launches, persisted, connection, admitNative, releaseNative, stop, root,
+  return { agents, id, launches, persisted, connection, admitNative, releaseNative, preflightStockOmxResume, stop, root,
+    // write a rollout that the configured native reader can actually locate
+    writeRollout: async (threadId: string) => {
+      const directory = join(root, 'sessions', '2026', '12', '21');
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, `rollout-2026-12-21T00-00-00-${threadId}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: threadId, cwd: root, originator: 'codex-tui' } }));
+    },
     // discard controller memory while retaining the same provider boundary
     recreate: () => { const next = create(); next.usePlaces(async id => id === place.id ? place : undefined); return next; },
     // simulate unavailable durable storage without mocking lifecycle persistence
@@ -158,6 +174,60 @@ async function fixture() {
     cleanup: async () => { await agents.saved(); await rm(root, { recursive: true, force: true }); }
   };
 }
+
+// reject an unowned target or a missing provider check without disturbing the current writer
+test.each([true, false])('stock OMX preserves its current owner when resume preflight cannot proceed (checker=%s)', async resumePreflight => {
+  const f = await fixture({ resumePreflight });
+  try {
+    await f.writeRollout(external);
+    const before = await f.read();
+    const sourceProcessKey = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    await expect(f.agents.switchConversation(f.id, external)).rejects.toMatchObject({
+      reason: resumePreflight ? 'omx_stock_resume_unowned' : 'omx_workflow_launch_unproved'
+    });
+    expect(f.connection.close).not.toHaveBeenCalled();
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.launches).toHaveLength(1);
+    expect((await f.agents.agent(f.id))?.structured?.lifecycle).toBe('live');
+    expect((await f.agents.agent(f.id))?.recoveryProcessKey).toBe(sourceProcessKey);
+    await f.agents.saved();
+    expect(await f.read()).toEqual(before);
+  } finally { await f.cleanup(); }
+});
+
+// preflight must allow the current owner before ordinary retirement physically stops it
+test('stock OMX checks ownership before retiring an exact current owner for restart', async () => {
+  const f = await fixture();
+  try {
+    await f.writeRollout(original);
+    expect(await f.agents.restart(f.id, { requireConversation: true })).toBe(true);
+    expect(f.preflightStockOmxResume).toHaveBeenCalledExactlyOnceWith(original, expect.objectContaining({ stockOmx: expect.objectContaining({ owner: expect.objectContaining({ threadId: original }) }) }));
+    expect(f.preflightStockOmxResume).toHaveBeenCalledBefore(f.stop);
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(f.launches[1]?.resume).toBe(original);
+  } finally { await f.cleanup(); }
+});
+
+// ownerless retry preserves its exact unresolved intent rather than starting a fresh owner
+test('stock OMX refuses an unowned retained resume intent without replacing it', async () => {
+  const f = await fixture();
+  try {
+    await f.writeRollout(external);
+    expect(await f.agents.stop(f.id, 'Fixture process exited')).toBe(true);
+    await f.agents.saved();
+    const exited = await f.read();
+    delete exited.conversationId;
+    exited.stockOmxIntent = { schema: 'rac-stock-omx-startup-intent/v1', operation: 'resume', conversation: external };
+    await writeFile(join(f.root, 'agents.json'), JSON.stringify([exited]));
+    const recovered = f.recreate();
+    await expect(recovered.resume(f.id)).rejects.toMatchObject({ reason: 'omx_stock_resume_unowned' });
+    expect(f.preflightStockOmxResume).toHaveBeenCalledExactlyOnceWith(external, undefined);
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(f.launches).toHaveLength(1);
+    await recovered.saved();
+    expect(await f.read()).toEqual(exited);
+  } finally { await f.cleanup(); }
+});
 
 // intentional clear replaces the owner without sending a model prompt or inheriting history
 test('stock OMX clear starts a distinct owner and preserves model and security', async () => {
@@ -392,6 +462,37 @@ test('stock OMX clear leaves the original owner untouched when admission fails',
     expect(f.stop).not.toHaveBeenCalled();
     expect(f.connection.close).not.toHaveBeenCalled();
     expect(await f.read()).toMatchObject({ conversationId: original, lifecycle: 'live' });
+  } finally { await f.cleanup(); }
+});
+
+// ordinary reset callers retain their refusal result and original owner for later reuse
+test('ordinary stock OMX reset keeps its refusal contract on typed admission failure', async () => {
+  const f = await fixture();
+  try {
+    f.admitNative.mockRejectedValueOnce(new NativeStructuredLaunchError('native_admission_probe_unavailable'));
+    await expect(f.agents.newConversation(f.id)).resolves.toBe('refused');
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(await f.read()).toMatchObject({ conversationId: original, lifecycle: 'live' });
+  } finally { await f.cleanup(); }
+});
+
+// preserve safe launch diagnostics without exposing private discovery errors or retiring the owner
+test.each([
+  { error: new NativeStructuredLaunchError('native_admission_probe_unavailable'), detail: 'Native compatibility discovery is unavailable (native_admission_probe_unavailable).' },
+  { error: new NativeQuestionAdmissionError('omx_hook_trust_required'), detail: 'Native hook trust review is required (omx_hook_trust_required).' },
+  { error: new Error('private probe payload'), detail: 'The reset was refused.' }
+])('queued stock OMX clear preserves its owner and reports $detail', async ({ error, detail }) => {
+  const f = await fixture();
+  try {
+    f.admitNative.mockRejectedValueOnce(error);
+    expect(await f.agents.turns.deliver(f.id, '/clear', [], { operatorAction: 'clear' }, () => {})).toEqual({ status: 'held' });
+    expect(f.stop).not.toHaveBeenCalled();
+    expect(f.connection.close).not.toHaveBeenCalled();
+    expect(f.launches).toHaveLength(1);
+    expect(await f.read()).toMatchObject({ conversationId: original, lifecycle: 'live' });
+    expect((await f.agents.transcript(f.id, 100))?.items).toContainEqual(expect.objectContaining({
+      kind: 'notice', tone: 'warning', text: `Queued /clear could not start a fresh conversation. ${detail} Later queued work has not been sent.`
+    }));
   } finally { await f.cleanup(); }
 });
 
