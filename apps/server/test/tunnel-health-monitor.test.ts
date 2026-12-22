@@ -147,6 +147,35 @@ describe('continuous tunnel health monitor', () => {
     expect(requester).not.toHaveBeenCalled();
   });
 
+  // let tls attach its error forwarding before an unreachable pinned connection fails
+  it.each([true, false])('contains unreachable pinned connections with all=%s', async all => {
+    const failure = Object.assign(new Error('network unreachable'), { code: 'ENETUNREACH' });
+    let pinned: unknown[] = [];
+    // reproduce socket failure during lookup before the request constructor finishes
+    const requester = ((options: Record<string, unknown>) => {
+      const socket = new EventEmitter();
+      const request = Object.assign(new EventEmitter(), { end: vi.fn(), destroy: vi.fn() });
+      const lookup = options.lookup as (hostname: string, options: { all: boolean }, callback: (...args: unknown[]) => void) => void;
+      // an immediate connect failure emits before tls can register its listener
+      lookup('agents.example.com', { all }, (...args) => {
+        pinned = args;
+        socket.emit('error', failure);
+      });
+      // tls installs forwarding only after its connection factory returns
+      socket.on('error', error => request.emit('error', error));
+      return request;
+    }) as never;
+    const outcome = await probeTunnelRoute({ localOrigin: 'http://127.0.0.1:8787', hostname: 'agents.example.com' }, {
+      // return one valid local proof
+      fetch: vi.fn(async () => new Response(JSON.stringify({ ok: true, proof: 'a'.repeat(64) }))) as typeof fetch,
+      // resolve one fixed public address
+      lookup: async () => [{ address: '8.8.8.8', family: 4 }],
+      httpsRequest: requester
+    });
+    expect(outcome).toEqual({ outcome: 'public-failed', canReconnect: true });
+    expect(pinned).toEqual(all ? [null, [{ address: '8.8.8.8', family: 4 }]] : [null, '8.8.8.8', 4]);
+  });
+
   // pin proof to the exact configured public port and host
   it('checks the exact nondefault public origin', async () => {
     let requested: Record<string, unknown> | undefined;
