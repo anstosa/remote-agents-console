@@ -877,7 +877,8 @@ test('the transcript reads at the terminal font size', async ({ page }) => {
   await expect(log(page).locator('.transcript-answer p')).toHaveCSS('font-size', '17px');
 });
 
-test('⋮ offers Raw events and Open holder window, each in a dialog', async ({ page }) => {
+// raw events retain their dialog while holder diagnostics use the workspace preview
+test('⋮ offers Raw events in a dialog and Open holder window in Preview', async ({ page }) => {
   await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Hi' }] });
   await page.goto('/');
   const more = page.locator('.log-split > .log-output').getByRole('button', { name: 'More agent output actions' });
@@ -890,9 +891,13 @@ test('⋮ offers Raw events and Open holder window, each in a dialog', async ({ 
 
   await more.click();
   await page.getByRole('button', { name: 'Open holder window' }).click();
-  await expect(page.getByRole('dialog', { name: 'Holder window · tmux pane %12' }).locator('pre')).toContainText('pi: out of memory');
+  const preview = page.getByRole('region', { name: 'Holder window preview' });
+  await expect(preview.getByText('Holder window · tmux pane %12')).toBeVisible();
+  await expect(preview.locator('pre')).toContainText('pi: out of memory');
+  await expect(page.getByRole('dialog', { name: /Holder window/u })).toHaveCount(0);
 });
 
+// exited agents retain resume controls while holder output opens beside the transcript
 test('an Exited Agent shows its stderr tail with Resume, Open holder window and Close in place of the composer', async ({ page }) => {
   let resumes = 0;
   await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'user', text: 'Run it' }, { id: 'e1', kind: 'settled', outcome: 'failed' }], stderr: 'pi: out of memory' }, { lifecycle: 'exited', resumed: () => { resumes += 1; } });
@@ -905,7 +910,10 @@ test('an Exited Agent shows its stderr tail with Resume, Open holder window and 
   await exited.getByRole('button', { name: 'Resume' }).click();
   await expect.poll(() => resumes).toBe(1);
   await exited.getByRole('button', { name: 'Open holder window' }).click();
-  await expect(page.getByRole('dialog', { name: 'Holder window · tmux pane %12' })).toBeVisible();
+  const preview = page.getByRole('region', { name: 'Holder window preview' });
+  await expect(preview.getByText('Holder window · tmux pane %12')).toBeVisible();
+  await expect(preview.locator('pre')).toContainText('pi: out of memory');
+  await expect(page.getByRole('dialog', { name: /Holder window/u })).toHaveCount(0);
 });
 
 // retain exact in-place reconnect without offering process replacement
