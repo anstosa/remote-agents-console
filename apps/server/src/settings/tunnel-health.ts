@@ -131,9 +131,12 @@ function publicProof(hostname: string, port: number, record: DnsRecord, challeng
       path: `/healthz?racChallenge=${challenge}`,
       headers: { host: port === 443 ? hostname : `${hostname}:${port}`, 'cache-control': 'no-store' },
       lookup: (_hostname, lookupOptions, callback) => {
-        // satisfy node's address-list lookup contract
-        if (lookupOptions.all) callback(null, [record]);
-        else callback(null, record.address, record.family);
+        // defer connect until tls has attached socket error forwarding
+        queueMicrotask(() => {
+          // satisfy node's address-list lookup contract without resolving again
+          if (lookupOptions.all) callback(null, [record]);
+          else callback(null, record.address, record.family);
+        });
       }
     }, incoming => {
       response = incoming;
