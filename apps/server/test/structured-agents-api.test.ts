@@ -210,7 +210,8 @@ async function consoleWith(fake: ReturnType<typeof fakeAgent>, options: { report
   const allowed = options.allowedModels ?? (options.conductor === undefined ? [] : [{ model: 'openai/gpt-5.6' }]);
   const conductor: ConductorConfig | undefined = options.conductor === undefined ? undefined : { kind: 'pi', projectId: 'home', model: 'openai/gpt-5.6', spawnKinds: ['pi'], maxWorkers: 4, maxSelfStartedTurnsPerHour: 30, scriptDeadlineMinutes: 10, ...options.conductor };
   if (conductor !== undefined) await mkdir(home);
-  const config = testConfig({ scratchDirectory: root, projects: [project, ...(conductor === undefined ? [] : [testProject({ id: 'home', label: 'Conductor', path: home, identity: home, mode: 'directory' })])], adapters: { pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, ...(options.allowedModels === undefined && conductor === undefined ? {} : { allowedModels: allowed }) } }, ...(conductor === undefined ? {} : { conductor }), ...options.config });
+  // keep lifecycle fixtures fresh unless a first-launch resume case opts in
+  const config = testConfig({ agentsResumeFirstConversation: false, scratchDirectory: root, projects: [project, ...(conductor === undefined ? [] : [testProject({ id: 'home', label: 'Conductor', path: home, identity: home, mode: 'directory' })])], adapters: { pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, ...(options.allowedModels === undefined && conductor === undefined ? {} : { allowedModels: allowed }) } }, ...(conductor === undefined ? {} : { conductor }), ...options.config });
   const worktreeStore = new WorktreeLaunchStore({ file: join(root, 'worktrees.json') });
   const worktrees = async (path: string) => path === project.path ? [{ path: project.path, branch: 'refs/heads/main', detached: false, bare: false, locked: false, prunable: false }, ...(options.linked === true ? [{ path: join(root, 'feat'), branch: 'refs/heads/feat', detached: false, bare: false, locked: false, prunable: false }] : [])] : undefined;
   const discovery = new DiscoveryService(socketFinder(options.panes === undefined ? [] : [testSocket]), paneLister(options.panes ?? []) as never, processInspector({ kind: 'claude' }), { repositoryAt: async () => undefined, branch: async () => ({}), invalidateRepositories: () => {} } as never, config.adapters, config.projects, worktreeStore, worktrees, root);
@@ -2074,13 +2075,15 @@ describe('a structured Agent\'s Allowed models', () => {
   // in-place conversation changes must report policy-enforcement failure
   it('refuses a conversation switch when no allowed restored model can be applied', async () => {
     const fake = fakeAgent({ models: [gpt, opus], switchedTo: { model: 'openai/forbidden' }, unavailable: [gpt.id, opus.id] });
-    const { app, headers, root, dashboardAgent } = await consoleWith(fake, { allowedModels });
+    const { app, headers, root, dashboardAgent } = await consoleWith(fake, { allowedModels, config: { agentsResumeFirstConversation: false } });
     try {
       const conversationId = '01a188d1-e7d9-711a-aba8-381b96066aa5';
       vi.stubEnv('PI_CODING_AGENT_DIR', join(root, 'pi'));
       await piSession(join(root, 'pi'), join(root, 'repo'), conversationId, 'Switch policy fixture');
       const worktreeId = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects[0].worktrees[0].id;
       const launched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(worktreeId)}/launch`, headers, payload: { kind: 'pi' } });
+      expect(launched.statusCode).toBe(201);
+      expect(fake.launches[0]?.continue).toBeUndefined();
       const id = launched.json().agentId;
       fake.emit({ type: 'conversation', id: 'current' });
       fake.emit({ type: 'model', current: { model: gpt.id, effort: 'medium' } });
@@ -2093,10 +2096,29 @@ describe('a structured Agent\'s Allowed models', () => {
     } finally { await app.close(); }
   });
 
+  // an already active selection needs no model change but mismatches remain enforced
+  it.each([
+    { initialModel: { model: gpt.id, effort: 'medium' }, status: 201, changes: 0 },
+    { initialModel: { model: gpt.id, effort: 'low' }, status: 409, changes: 1 },
+    { initialModel: { model: opus.id, effort: 'medium' }, status: 409, changes: 1 }
+  ])('checks the initial resume model $initialModel.model/$initialModel.effort', async ({ initialModel, status, changes }) => {
+    const fake = fakeAgent({ models: [gpt, opus], initialModel, refuses: true });
+    const { app, headers } = await consoleWith(fake, { allowedModels, config: { agentsResumeFirstConversation: true } });
+    try {
+      const dashboard = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json();
+      const worktreeId = dashboard.projects[0].worktrees[0].id;
+      const launched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(worktreeId)}/launch`, headers, payload: { kind: 'pi' } });
+      expect(launched.statusCode).toBe(status);
+      expect(fake.launches[0]?.continue).toBe(true);
+      // count only attempted native model changes
+      expect(fake.operations.filter(operation => operation.startsWith('model '))).toHaveLength(changes);
+    } finally { await app.close(); }
+  });
+
   // failed post-resume model selection is a failed handoff with recovery facts
   it('does not report a failed replacement model as a successful restart', async () => {
     const fake = fakeAgent({ models: [gpt, opus], initialModel: { model: gpt.id, effort: 'medium' }, refuses: true });
-    const { app, headers, dashboardAgent } = await consoleWith(fake, { allowedModels });
+    const { app, headers, dashboardAgent } = await consoleWith(fake, { allowedModels, config: { agentsResumeFirstConversation: true } });
     try {
       const dashboard = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json();
       const worktreeId = dashboard.projects[0].worktrees[0].id;

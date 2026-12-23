@@ -5303,18 +5303,67 @@ Tokens used: ${goal.tokensUsed}`;
     if (result.status === 'skipped') return reply.code(result.reason === 'unavailable' ? 404 : 409).send({ error: result.error });
     return reply.code(result.reason === 'timed-out' ? 504 : 409).send({ error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }) });
   });
+  // resume only a first manual launch; prompt-driven and explicit lifecycle routes keep their mode
+  const startManualWorktreeAgent = async (worktreeId: string, manual: PreparedManual, firstAgent: boolean): Promise<boolean> => {
+    const { choice, context } = manual;
+    const { kind } = choice;
+    // use the prepared model and security for a new conversation
+    const fresh = () => launch.launch(worktreeId, kind, choice.model, manualSandbox(choice), undefined, choice);
+    // a sibling can already be writing the latest conversation
+    if (!config.agentsResumeFirstConversation || !firstAgent) return await fresh();
+    const worktree = configuredWorktree(worktreeId);
+    // aliased checkout roots cannot prove the latest conversation is unattended
+    if (worktree === undefined || (await conversationWorktreeScope()).get(worktreeHostRoot(worktree)) !== worktreeId) return await fresh();
+    const stockOmx = kind === 'omx' ? nativeCodexRuntime?.stockOmx : undefined;
+    const structured = launchTransport(kind, config.adapters) === 'structured';
+    // most structured adapters handle an empty history in their native continuation flow
+    if (structured && stockOmx === undefined) return await launch.resume(worktreeId, kind, choice);
+    // avoid a terminal continue with no history and never offer stock OMX a plain Codex rollout
+    const env = structured
+      ? structuredAgents.conversationEnvironment(kind)
+      : conversationEnvironment(kind, config.adapters[kind]?.env, context.home, config.launchHome ?? undefined);
+    const latest = await structuredAdapterFor(kind)?.conversations.latest?.(context.hostCwd ?? context.cwd, env);
+    // a runtime with no resumable conversation starts normally
+    if (latest === undefined) return await fresh();
+    // use only an OMX-owned thread and leave the provider's final resume admission intact
+    if (stockOmx !== undefined) {
+      try {
+        await stockOmx.preflightResume(latest);
+      } catch (error) {
+        // skip an unrelated Codex thread but surface uncertain ownership evidence
+        if (error instanceof NativeStructuredLaunchError && error.reason === 'omx_stock_resume_unowned') return await fresh();
+        throw error;
+      }
+    }
+    return await launch.resumeConversation(worktreeId, latest, kind, choice);
+  };
+  const manualWorktreeLaunches = new Set<string>();
+  // a manual launch can continue the latest conversation when no agent is open
   app.post('/api/worktrees/:id/launch', async (request, reply) => {
     controlled(request, true);
     const worktreeId = (request.params as { id: string }).id;
-    const manual = await prepareManual({ type: 'worktree', id: worktreeId }, body(request));
-    const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
-    // require a successful launch handoff (refuses an unconfigured or unlaunchable kind)
-    await confirmManual(manual);
-    const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => launch.launch(worktreeId, manual.choice.kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice));
-    if ('agent' in launched) return reply.code(201).send({ agentId: launched.agent.id });
-    if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not start the worktree agent.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
-    // report a true timeout
-    return reply.code(504).send({ error: `The worktree session started, but Codex did not become ready within ${launchReadyTimeoutSeconds} seconds.` });
+    // never let parallel requests both claim the first slot
+    if (manualWorktreeLaunches.has(worktreeId)) return reply.code(409).send({ error: 'A worktree agent launch is already in progress.' });
+    manualWorktreeLaunches.add(worktreeId);
+    try {
+      const manual = await prepareManual({ type: 'worktree', id: worktreeId }, body(request));
+      await confirmManual(manual);
+      // refresh discovery before choosing whether the latest conversation is safe to resume
+      const dashboard = await discovery.dashboard(true, true);
+      const current = [...dashboard.agents, ...(dashboard.tmuxLastKnownAgents ?? [])];
+      const before = new Set(current.map(agent => agent.id));
+      // an unavailable socket or occupied checkout cannot prove that resume is safe
+      const firstAgent = dashboard.tmuxOutage === undefined && !current.some(agent => agent.worktreeId === worktreeId);
+      // observe the new agent through the same handoff for both launch modes
+      const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => startManualWorktreeAgent(worktreeId, manual, firstAgent));
+      // report only the new agent observed during this request
+      if ('agent' in launched) return reply.code(201).send({ agentId: launched.agent.id });
+      // retain an exact failed agent for recovery
+      if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not start the worktree agent.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
+      return reply.code(504).send({ error: `The worktree session started, but Codex did not become ready within ${launchReadyTimeoutSeconds} seconds.` });
+    } finally {
+      manualWorktreeLaunches.delete(worktreeId);
+    }
   });
   // the Run target that launches at a Place, as its launcher row does; an ad-hoc Scratch folder
   // has no launch of its own, only the configured Scratch folder does

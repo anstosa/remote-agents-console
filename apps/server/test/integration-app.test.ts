@@ -37,7 +37,7 @@ describe('application integration surfaces', () => {
       mcpTools: {},
       agentsEnabled: false,
       agentsAutoUpdate: false,
-      agentsAutoTrustHooks: false,
+      agentsAutoTrustHooks: false, agentsResumeFirstConversation: true,
       projects: []
     };
     const auth = new AuthService('$argon2id$unused', secret);
@@ -88,7 +88,7 @@ describe('application integration surfaces', () => {
       mcpTools: { bind_davo_target: { davo: true }, answer_davo_choice: { davo: true }, relay_agent_question_answer: { davo: true }, list_notes: { davo: false } },
       agentsEnabled: false,
       agentsAutoUpdate: false,
-      agentsAutoTrustHooks: false,
+      agentsAutoTrustHooks: false, agentsResumeFirstConversation: true,
       projects: []
     };
     const auth = new AuthService('$argon2id$unused', secret);
