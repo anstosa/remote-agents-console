@@ -23,7 +23,7 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
   let agentUpdates = options.agentUpdates ?? [];
   const settingsStatus = { pending: false, targets: [], effective: 'known', restartAvailable: true };
   const applicationSchema = applicationSettingsSchema();
-  const automationValues: { autoUpdate?: boolean; autoTrustHooks?: boolean } = {};
+  const automationValues: { autoUpdate?: boolean; autoTrustHooks?: boolean; resumeFirstConversation?: boolean } = {};
   const appSource = {
     id: 'app', label: 'Application config', path: '/fixture/config/config.json', format: 'json', exists: true, writable: true, protected: false, tracked: false, revisionId: `app-voice-r${settingsRevision}`, apply: 'rac-restart',
     value: { agents: automationValues, integrations: { realtime: { enabled: davo.enabled, name: davo.name, context: davo.context } } },
@@ -62,7 +62,7 @@ async function openSettings(page: import('@playwright/test').Page, adapters: unk
       for (const patch of appPatches) {
         const [scope, key] = patch.path;
         // avoid changing the mcp caller or neighboring settings
-        if (patch.op === 'set' && scope === 'agents' && (key === 'autoUpdate' || key === 'autoTrustHooks') && typeof patch.value === 'boolean') automationValues[key] = patch.value;
+        if (patch.op === 'set' && scope === 'agents' && (key === 'autoUpdate' || key === 'autoTrustHooks' || key === 'resumeFirstConversation') && typeof patch.value === 'boolean') automationValues[key] = patch.value;
       }
       const voicePatches = appPatches.filter(patch => patch.op === 'set' && patch.path[0] === 'integrations' && patch.path[1] === 'realtime');
       const enabled = voicePatches.find(patch => patch.path[2] === 'enabled')?.value;
@@ -1402,4 +1402,23 @@ test('does not retry an agent update POST after an HTML 524 response', async ({ 
   await page.waitForTimeout(1_100);
   expect({ posts, polls }).toEqual({ posts: 1, polls: 0 });
   await expect(page.getByRole('alert', { name: 'Reconnecting to console' })).toHaveCount(0);
+});
+
+// stage an installation-wide opt-out without changing the default or neighboring policies
+test('first worktree conversation resumes by default and can be disabled globally', async ({ page }) => {
+  const saves: SettingsSave[] = [];
+  const settings = await openSettings(page, {}, { onSettingsSave: saved => { /* retain the committed patch */ saves.push(saved); } });
+  await settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'Agents', exact: true }).click();
+  const resume = settings.getByRole('switch', { name: 'Resume conversation for first worktree agent', exact: true });
+  await expect(resume).toBeChecked();
+  await resume.click();
+  expect(saves).toHaveLength(0);
+  await settings.getByRole('searchbox', { name: 'Search settings', exact: true }).fill('resume latest');
+  const result = page.getByRole('listbox', { name: 'Settings search results', exact: true }).getByRole('option').filter({ hasText: 'Resume conversation for first worktree agent' });
+  await result.click();
+  await expect(settings.locator('[data-settings-path="agents.resumeFirstConversation"]')).toHaveAttribute('data-settings-search-highlight', 'true');
+  await settings.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  expect(saves[0]!.changes[0]!.patches).toEqual([expect.objectContaining({ op: 'set', path: ['agents', 'resumeFirstConversation'], value: false })]);
+  await expect(resume).not.toBeChecked();
 });

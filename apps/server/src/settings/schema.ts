@@ -81,6 +81,11 @@ export function applicationSettingsSchema(presentation: ApplicationSettingsPrese
   }
   Object.assign(schema.properties!.agents!, { label: 'Agents' });
   Object.assign(schema.properties!.agents!.properties!.enabled!, { label: 'Agents use console tools', description: 'Let ordinary structured Agents call the console tools the Agents column allows, on their own Worktree only.' });
+  // explain the first manual launch without changing explicit conversation actions
+  Object.assign(schema.properties!.agents!.properties!.resumeFirstConversation!, {
+    label: 'Resume conversation for first worktree agent',
+    description: 'Resume the latest conversation when manually opening the first agent on a worktree. Turn off to start a new conversation. Additional agents and task runs start new conversations; explicit resume and restart actions are unchanged. Save and restart RAC to apply.'
+  });
   // disclose host commands and the limits of automatic restart and trust
   Object.assign(schema.properties!.agents!.properties!.autoUpdate!, {
     label: 'Automatically update agents',

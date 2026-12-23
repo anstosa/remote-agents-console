@@ -41,3 +41,24 @@ describe('global agent automation settings', () => {
     expect(fields?.autoTrustHooks).toMatchObject({ type: 'boolean', default: false, apply: 'rac-restart' });
   });
 });
+
+// preserve the global default and an installation's explicit fresh-launch preference
+describe('first worktree conversation setting', () => {
+  // default installs resume and explicit opt-outs start fresh
+  it.each([undefined, true, false])('validates resume preference %s', async resumeFirstConversation => {
+    const agents = resumeFirstConversation === undefined ? {} : { resumeFirstConversation };
+    await expect(validateConfig({ ...source, agents })).resolves.toMatchObject({ agentsResumeFirstConversation: resumeFirstConversation ?? true });
+  });
+
+  // reject malformed launch policies rather than guessing
+  it('rejects nonboolean preferences', async () => {
+    await expect(validateConfig({ ...source, agents: { resumeFirstConversation: 'false' } })).rejects.toThrow();
+  });
+
+  // expose the same default and persistence boundary to the settings editor
+  it('publishes a restart-applied enabled switch', () => {
+    expect(applicationSettingsSchema().properties?.agents?.properties?.resumeFirstConversation).toMatchObject({ type: 'boolean', default: true, apply: 'rac-restart' });
+    const staged = applyPatch({ ...source, agents: { enabled: true, autoUpdate: true } }, { op: 'set', path: ['agents', 'resumeFirstConversation'], value: false });
+    expect(staged.agents).toEqual({ enabled: true, autoUpdate: true, resumeFirstConversation: false });
+  });
+});

@@ -1442,3 +1442,19 @@ See ADR 0011.
 ## Operational checks
 
 Run `pnpm lint && pnpm typecheck && pnpm test && pnpm build`. On a disposable Linux host, start Codex in tmux and confirm it appears; start an ordinary shell/HUD pane and confirm it does not. Verify the configured active worktree is not duplicated, prompt Tab/newline/Ctrl+Enter behavior, and explicitly confirm the session-scoped terminal warning before using terminal access.
+
+### First worktree conversation
+
+In **Global settings → Agents**, **Resume conversation for first worktree
+agent** defaults to On. Opening the first agent on a worktree resumes the latest
+conversation if it is resumable, or starts fresh when none is available. OMX
+starts fresh if the latest shared Codex conversation is not OMX-owned. Turn it Off to
+always start a new conversation for that launch. Additional agents and task runs
+start fresh; explicit resume and restart actions are unchanged. The setting
+applies across worktrees on that RAC server after saving and restarting RAC.
+
+The equivalent application configuration is:
+
+```json
+{ "agents": { "resumeFirstConversation": false } }
+```

@@ -88,10 +88,10 @@ const pendingSourceFormats = { app: 'json', env: 'env', installation: 'installat
 const pendingSourceNavigation: Pick<SettingsSource, 'id' | 'label' | 'format' | 'path'>[] = Object.entries(pendingSourceFormats).map(([id, format]) => ({ id, label: sourceLabels[id] ?? id, format }));
 // keep dedicated, derived and removed legacy controls out of the application field tree
 const dedicatedApplicationPaths = new Set(['defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
-const agentAutomationKeys = ['autoUpdate', 'autoTrustHooks'] as const;
+const agentAutomationKeys = ['resumeFirstConversation', 'autoUpdate', 'autoTrustHooks'] as const;
 // route shared container changes and automation leaves to the agents page
 const isAgentAutomationPath = ([section, key]: string[]): boolean =>
-  section === 'agents' && (key === undefined || key === 'autoUpdate' || key === 'autoTrustHooks');
+  section === 'agents' && (key === undefined || (agentAutomationKeys as readonly string[]).includes(key));
 // keep dedicated source selectors with their application and tmux consumers
 const dedicatedInstallationPaths = new Set(['version', 'sources']);
 
@@ -2523,7 +2523,8 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   const voiceSource = sources.find(source => source.id === 'app');
   const agentAdaptersValue = valueAt(voiceSource?.value, ['adapters']);
   const automationFields = voiceSource?.schema?.properties?.agents?.properties;
-  const hasAutomationFields = automationFields?.autoUpdate !== undefined || automationFields?.autoTrustHooks !== undefined;
+  // show automation only when the current catalog provides a known field
+  const hasAutomationFields = agentAutomationKeys.some(key => automationFields?.[key] !== undefined);
   const updateAutomationPath = ['agents', 'autoUpdate'];
   const savedAutomation = valueAt(snapshot?.sources.find(source => source.id === 'app')?.value, updateAutomationPath) === true;
   const stagedAutomation = valueAt(voiceSource?.value, updateAutomationPath) === true;
@@ -2669,13 +2670,13 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
     {voiceSource !== undefined && voiceSource.value !== undefined && hasAutomationFields && <section className="settings-schema-section" aria-label="Agent automation">
       <header><h3>Agent automation</h3></header>
       {agentAutomationKeys.map(key => {
-        const schema = automationFields[key];
+        const schema = automationFields?.[key];
         const path = ['agents', key];
         // leave older settings catalogs usable without synthetic controls
         if (schema === undefined) return null;
         return <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, path)} path={path} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={applicationFieldsDisabled || applicationRaw} onPatch={patch} onReveal={reveal} onRemask={remask} />;
       })}
-      {active && selectedId === 'agents' && automationFields.autoUpdate !== undefined && <AgentAutomationStatus saved={savedAutomation} staged={stagedAutomation} />}
+      {active && selectedId === 'agents' && automationFields?.autoUpdate !== undefined && <AgentAutomationStatus saved={savedAutomation} staged={stagedAutomation} />}
     </section>}
     {voiceSource === undefined ? <p role="note">Load Application configuration before editing agents.</p>
       : voiceSource.value === undefined ? <p role="note">Repair the Application whole source before editing agents.</p>

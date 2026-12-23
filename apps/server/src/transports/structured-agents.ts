@@ -4866,13 +4866,16 @@ export class StructuredAgents {
     if (desired !== undefined) {
       delete live.desiredModel;
       const entry = allowed.find(candidate => candidate.model === desired.model);
+      // native continuation can start fresh on the already requested selection
+      const matchesCurrent = current.model === desired.model && (desired.effort === undefined || current.effort === desired.effort);
       // never release delivery after a failed or disallowed override
-      if ((entry === undefined && live.desiredNativeDefault !== true) || !await live.connection.setModel(desired)) {
+      if ((entry === undefined && live.desiredNativeDefault !== true) || !matchesCurrent && !await live.connection.setModel(desired)) {
         await this.fail(record, live, 'The selected model could not be applied.', true);
         return;
       }
       delete live.desiredNativeDefault;
-      this.notice(live, `Model → ${this.modelName(live, desired.model)}`, 'warning');
+      // report only a selection that actually changed
+      if (!matchesCurrent) this.notice(live, `Model → ${this.modelName(live, desired.model)}`, 'warning');
       return;
     }
     // an empty authored policy must also stop recovered processes
