@@ -234,12 +234,25 @@ test('opens global, worktree and agent analytics without leaking display names',
   expect(harness.mutationPaths).toEqual([]);
 });
 
+// hide the top-row entry only at mobile widths
+test('hides top-row analytics on mobile and restores it on desktop', async ({ page }) => {
+  await mount(page);
+  const trigger = page.locator('.tab-row-lead .analytics-trigger');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(trigger).toBeHidden();
+  await page.setViewportSize({ width: 600, height: 844 });
+  await expect(trigger).toBeHidden();
+  await page.setViewportSize({ width: 601, height: 844 });
+  await expect(trigger).toBeVisible();
+});
+
 // reject unsupported filters, show stale page recovery and keep mobile layout bounded
 test('renders responsive coverage, pagination and superseded filter states', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const harness = await mount(page);
   const release = harness.hold('claude');
-  await page.getByRole('button', { name: 'Analytics', exact: true }).click();
+  await toolbar(page).click();
+  await page.getByRole('button', { name: 'View worktree analytics' }).click();
   await dialog(page).getByRole('tab', { name: 'Worktrees' }).click();
   await expect(dialog(page).getByText('Partial coverage')).toBeVisible();
   expect(await dialog(page).evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true);
@@ -267,7 +280,7 @@ test('renders responsive coverage, pagination and superseded filter states', asy
   harness.status(401);
   await dialog(page).getByRole('button', { name: 'Refresh' }).click();
   await expect(dialog(page)).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Analytics', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Log in', exact: true })).toBeVisible();
 });
 
 // retain a previously opened opaque cohort while refusing a locally retained placeholder

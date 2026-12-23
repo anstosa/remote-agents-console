@@ -72,5 +72,6 @@
   .analytics-header { gap: .45rem; }
   .analytics-header button { font-size: .75rem; }
   .analytics-cards, .analytics-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .analytics-trigger span { display: none; }
+  /* keep the top row compact while retaining contextual analytics */
+  .tab-row-lead .analytics-trigger { display: none; }
 }
