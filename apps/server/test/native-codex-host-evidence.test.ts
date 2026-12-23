@@ -248,6 +248,18 @@ describe('native Codex host evidence', () => {
     expect(result.stockOmx).toEqual({ root: '/host/rac/state/omx/conversation-1', wrapperPid: 4000, wrapperStartTime: '555', codexConfiguredProgram: executable('/host/bin/codex', 'd') });
   });
 
+  // report the fixed failed stage without logging private host errors
+  it('logs the stock metadata failure stage without private helper output', async () => {
+    const fixture = source('omx', []);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const spec = nativeStockOmxProcessSpec(configs, { omxRoot: '/host/rac/state/omx/probe-1', hostCheckout: '/host/rac' });
+    vi.mocked(fixture.hostInspector.inspectProcess).mockRejectedValueOnce(new Error('private probe payload'));
+    try {
+      await expect(fixture.evidence.collectStock(nativeStockOmxLaunchContext('/host/workspace', spec), spec)).rejects.toMatchObject({ reason: 'host_evidence_stock_process_identity' });
+      expect(warning.mock.calls).toEqual([['[native stock OMX metadata] host_evidence_stock_process_identity']]);
+    } finally { warning.mockRestore(); }
+  });
+
   it('collects stock OMX metadata through its isolated wrapper without starting a turn', async () => {
     const methods: string[] = [];
     const fixture = source('omx', methods);

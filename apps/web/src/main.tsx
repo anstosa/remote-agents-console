@@ -74,7 +74,7 @@ import { ScheduleEditor, defaultScheduleCron, lastRunNeedsAttention, scheduleInv
 import { useBrowserPermissionBroker } from './browser-permissions.js';
 import { FilesPanel } from './files-panel/files-panel.js';
 import { WorkspaceMentionDialog } from './workspace-mention.js';
-import { useFilePreview, type FilePreviewController } from './file-preview.js';
+import { useFilePreview, type FilePreviewController, type HolderPreviewView } from './file-preview.js';
 import { saveFilesOpen, useFilesController, type FilesController } from './files-panel/controller.js';
 import type { FileEntry } from './files-panel/contracts.js';
 import { SettingsCenter, useSettingsSession, type SettingsCloseGuard } from './settings/settings-center.js';
@@ -7154,12 +7154,28 @@ function CodePaneRecovery({ panelKey, onClose }: CodePaneRecoveryProps) {
   </section>;
 }
 
+// show holder diagnostics without attaching a terminal or inventing a file path
+function HolderPreviewPane({ view, onClose, onRetry }: { view: HolderPreviewView; onClose: () => void; onRetry: () => void }) {
+  const expanded = usePanelExpand('preview')?.expanded === true;
+  const title = view.state === 'ready' ? `Holder window · tmux pane ${view.pane}` : 'Holder window';
+  return <section className={`code-pane preview-pane${expanded ? ' expanded' : ''}`} role="region" aria-label="Holder window preview" onAuxClickCapture={event => { /* match other preview close gestures */ closeOnMiddleClick(event, onClose); }}>
+    <PanelHeader panelKey="preview" label="holder preview" title={title} close={{ key: 'close', label: 'Close holder preview', title: 'Close', icon: <PanelIcon path={panelIcons.close} />, onSelect: onClose }} />
+    <div className="code-pane-body">
+      {view.state === 'loading' && <p className="code-pane-status" role="status" aria-busy="true">Loading holder window…</p>}
+      {view.state === 'error' && <p className="code-pane-status" role="alert">Holder window unavailable. <button type="button" className="code-pane-retry" onClick={onRetry}>Retry</button></p>}
+      {view.state === 'ready' && (view.text === '' ? <p className="code-pane-status">No stderr output. The holder may still be running.</p> : <pre className="holder-preview-output">{view.text}</pre>)}
+    </div>
+  </section>;
+}
+
 // render one transient preview beside any retained code comparison
 function PreviewPane({ controller, onReturnToFiles, onReturnToSettings, onOpenInEditor }: { controller: FilePreviewController; onReturnToFiles?: () => void; onReturnToSettings?: () => void; onOpenInEditor?: (target: EditorTarget) => void }) {
   const editorConfigured = useContext(EditorConfiguredContext);
   const view = controller.view;
   // closed previews mount no lazy renderer
   if (view === undefined) return null;
+  // holder output is a snapshot rather than an editable workspace file
+  if (view.source === 'holder') return <HolderPreviewPane view={view} onClose={controller.close} onRetry={controller.refresh} />;
   // return to the original split without discarding its local draft
   const back = () => {
     controller.close();
@@ -9904,17 +9920,19 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
   // a transcript Agent has no pane to stream: its Panel shows its transcript
   if (agent.panel === 'transcript') {
+    // inspect the holder through the regular workspace Preview split
+    const openHolder = () => workspace.preview.openHolderPreview(agent.id);
     const menu = () => <>
       {nativeTranscriptAction !== undefined && <><button type="button" className="panel-header-action panel-header-row" onClick={() => void nativeTranscriptAction('/copy').then(ok => { if (!ok) onOperationFeedback({ tone: 'error', message: 'No complete response could be copied', detail: 'Wait for a completed native answer or select transcript text.', worktreeId: agent.worktreeId }); })}>Copy latest response</button><button type="button" className="panel-header-action panel-header-row" onClick={() => void nativeTranscriptAction('/export').then(ok => { if (!ok) onOperationFeedback({ tone: 'error', message: 'Complete conversation messages could not be exported', detail: 'The native history is unavailable, incomplete or exceeds the export limit.', worktreeId: agent.worktreeId }); })}>Export complete conversation messages</button></>}
       <button type="button" className="panel-header-action panel-header-row" aria-pressed={showThinking} onClick={() => setShowThinking(value => !value)}><span>Show thinking</span></button>
       <button type="button" className="panel-header-action panel-header-row" onClick={() => setDebugView('raw')}><span>Raw events</span></button>
-      <button type="button" className="panel-header-action panel-header-row" onClick={() => setDebugView('holder')}><span>Open holder window</span></button>
+      <button type="button" className="panel-header-action panel-header-row" onClick={openHolder}><span>Open holder window</span></button>
     </>;
     const openDiff = agent.worktreeId === undefined ? undefined : (path: string) => workspace.code.openChanges('working', path.startsWith(`${agent.home}/`) ? path.slice(agent.home.length + 1) : path);
     // disconnected recovery owns any verified restart rather than exposing an unguarded resume
-    const disconnected = hasDisconnectedNativeHolder(agent) ? <DisconnectedNativeHolder agent={agent} closing={deleting || deactivating} {...(conductor ? {} : { onClose: turnOff })} onOpenHolder={() => setDebugView('holder')} onOperationFeedback={onOperationFeedback} /> : undefined;
+    const disconnected = hasDisconnectedNativeHolder(agent) ? <DisconnectedNativeHolder agent={agent} closing={deleting || deactivating} {...(conductor ? {} : { onClose: turnOff })} onOpenHolder={openHolder} onOperationFeedback={onOperationFeedback} /> : undefined;
     // reserve the separate resume control for a positively exited agent
-    const exited = disconnected === undefined && agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={() => setDebugView('holder')} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
+    const exited = disconnected === undefined && agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={openHolder} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
     // keep background tasks and native question controls outside optional status preferences
     const statusSettings = statusSettingsOpen && <section className="native-transcript-status-settings" aria-label="Status line settings">
       <strong>Status line</strong>
@@ -10637,16 +10655,19 @@ function NativeChildrenDialog({ agentId, onClose }: { agentId: string; onClose: 
   </div></div>, document.body);
 }
 
-// a structured Agent's debugging views: its Raw events, or what its holder window shows
-type AgentDebugView = 'transcript' | 'raw' | 'holder';
+// a structured agent's transcript and protocol debugging views
+type AgentDebugView = 'transcript' | 'raw';
+// keep transcript and raw events separate from holder previews
 function AgentDebugDialog({ agentId, view, onClose }: { agentId: string; view: AgentDebugView; onClose: () => void }) {
   const [content, setContent] = useState<{ title: string; text: string }>();
   const [failed, setFailed] = useState(false);
   const [copied, setCopied] = useState(false);
+  // read the requested transcript or raw protocol events
   useEffect(() => {
     let cancelled = false;
-    const url = view === 'transcript' ? `/api/agents/${encodeURIComponent(agentId)}/native-history-export?format=text` : `/api/agents/${encodeURIComponent(agentId)}/${view === 'raw' ? 'raw-events' : 'holder-window'}`;
-    void request(url).then(response => response.ok ? response.json() : undefined).then((payload: { scope?: unknown; complete?: unknown; lines?: Array<{ from: string; line: string }>; pane?: string; text?: unknown } | undefined) => {
+    const url = `/api/agents/${encodeURIComponent(agentId)}/${view === 'transcript' ? 'native-history-export?format=text' : 'raw-events'}`;
+    // publish only the current debug view's response
+    void request(url).then(response => response.ok ? response.json() : undefined).then((payload: { scope?: unknown; complete?: unknown; lines?: Array<{ from: string; line: string }>; text?: unknown } | undefined) => {
       if (cancelled) return;
       if (payload === undefined) { setFailed(true); return; }
       // plain transcript requires a proved complete authored-message export
@@ -10657,13 +10678,11 @@ function AgentDebugDialog({ agentId, view, onClose }: { agentId: string; view: A
         setContent({ title: 'Plain transcript', text });
         return;
       }
-      setContent(view === 'raw'
-        ? { title: 'Raw events', text: (payload.lines ?? []).map(line => `${line.from === 'agent' ? '←' : '→'} ${line.line}`).join('\n') || 'No events since the console connected.' }
-        : { title: `Holder window · tmux pane ${payload.pane ?? ''}`, text: typeof payload.text === 'string' && payload.text.length > 0 ? payload.text : 'The holder window shows nothing.' });
+      setContent({ title: 'Raw events', text: (payload.lines ?? []).map(line => `${line.from === 'agent' ? '←' : '→'} ${line.line}`).join('\n') || 'No events since the console connected.' });
     }).catch(() => { if (!cancelled) setFailed(true); });
     return () => { cancelled = true; };
   }, [agentId, view]);
-  const title = content?.title ?? (view === 'transcript' ? 'Plain transcript' : view === 'raw' ? 'Raw events' : 'Holder window');
+  const title = content?.title ?? (view === 'transcript' ? 'Plain transcript' : 'Raw events');
   return createPortal(<div className="dialog response-file-dialog agent-debug-dialog" role="dialog" aria-modal="true" aria-label={title} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); onClose(); } }}><div>
     <header><strong title={title}>{title}</strong><span>{view === 'transcript' && content !== undefined && <button type="button" aria-label="Copy plain transcript" onClick={() => { /* copy only the rendered prose snapshot */ void copyText(content.text).then(() => setCopied(true), () => setCopied(false)); }}>{copied ? 'Copied' : 'Copy'}</button>}<button type="button" autoFocus aria-label={`Close ${title}`} title="Close" onClick={onClose}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></span></header>
     {failed ? <div className="response-file-message error" role="alert">Unavailable</div> : content === undefined ? <div className="response-file-message progress-border progress-loading progress-blue" role="status" aria-busy="true"><ProgressRing busy />Loading…</div> : <pre>{content.text}</pre>}

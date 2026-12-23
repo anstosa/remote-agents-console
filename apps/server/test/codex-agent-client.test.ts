@@ -126,6 +126,27 @@ async function startFresh(f: ReturnType<typeof fixture>, result: unknown = threa
   }
 }
 
+// represent a fresh or resumed conversation without a native name
+function unnamedThread(id = 'thread-a') {
+  const result = threadResult(id);
+  return { ...result, thread: { ...result.thread, name: null } };
+}
+
+// use actual accepted turns and authoritative completion notifications for naming
+async function completePrompt(f: ReturnType<typeof fixture>, prompt: string, { threadId = 'thread-a', turnId = 'turn-name', status = 'completed', early = false } = {}) {
+  const delivery = f.connection.deliver(prompt);
+  await settle();
+  // simulate both permitted orderings of native turn completion
+  const complete = () => f.incoming({ method: 'turn/completed', params: { threadId, turn: { id: turnId, status, items: [] } } });
+  // the notification may overtake its correlated start response
+  if (early) complete();
+  f.respond('turn/start', { turn: { id: turnId, status: 'inProgress', items: [] } });
+  await expect(delivery).resolves.toBe('started');
+  // a normal terminal arrives after start acceptance
+  if (!early) complete();
+  await settle();
+}
+
 // answer one successful stock history export with a stable newest-turn recheck
 async function respondHistoryExport(f: ReturnType<typeof fixture>, turns: Record<string, unknown>[]): Promise<void> {
   const exact = turns.map(turn => ({ ...turn, itemsView: 'full' }));
@@ -1566,6 +1587,59 @@ describe('structured Codex agent client', () => {
     }
   });
 
+  // represent the installed public usage notification, including both accounting buckets
+  const historicalUsage = {
+    threadId: 'thread-a',
+    turnId: 'past-turn',
+    tokenUsage: {
+      last: { cachedInputTokens: 400, inputTokens: 1_200, outputTokens: 50, reasoningOutputTokens: 20, totalTokens: 1_250 },
+      total: { cachedInputTokens: 2_000, cacheWriteInputTokens: 0, inputTokens: 6_400, outputTokens: 500, reasoningOutputTokens: 190, totalTokens: 6_900 },
+      modelContextWindow: 196_000,
+    },
+  };
+
+  // bad metadata and an unproved selection must retain the pre-owner fence
+  it.each([
+    { name: 'foreign thread', params: { ...historicalUsage, threadId: 'thread-other' } },
+    { name: 'missing turn', params: { ...historicalUsage, turnId: undefined } },
+    { name: 'unknown payload key', params: { ...historicalUsage, extra: true } },
+    { name: 'unknown usage key', params: { ...historicalUsage, tokenUsage: { ...historicalUsage.tokenUsage, extra: true } } },
+    { name: 'unknown counter', params: { ...historicalUsage, tokenUsage: { ...historicalUsage.tokenUsage, last: { ...historicalUsage.tokenUsage.last, extra: 0 } } } },
+    { name: 'fractional counter', params: { ...historicalUsage, tokenUsage: { ...historicalUsage.tokenUsage, last: { ...historicalUsage.tokenUsage.last, totalTokens: 1.5 } } } },
+    { name: 'unbounded counter', params: { ...historicalUsage, tokenUsage: { ...historicalUsage.tokenUsage, last: { ...historicalUsage.tokenUsage.last, totalTokens: Number.MAX_SAFE_INTEGER + 1 } } } },
+    { name: 'invalid window', params: { ...historicalUsage, tokenUsage: { ...historicalUsage.tokenUsage, modelContextWindow: 'untrusted' } } },
+    { name: 'unsolicited before selection', params: historicalUsage, early: true },
+    { name: 'fresh start', params: historicalUsage, fresh: true },
+  ])('refuses historical token usage before ownership for $name', async ({ params, early, fresh }) => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const prepare = vi.fn(async () => []);
+    try {
+      const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: '0.179.0',
+        ...(fresh ? {} : { resume: 'thread-a' }) } };
+      const f = fixture({ stockOmxActivation: { prepare, prove: async () => false, reattach: async () => false } }, context);
+      f.respond('initialize', { serverInfo: { version: '0.179.0' } });
+      await settle();
+      // an exact thread id is not sufficient before a resume is actually issued
+      if (early) f.incoming({ method: 'thread/tokenUsage/updated', params });
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      await settle();
+      f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+      f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+      await settle();
+      // exercise invalid metadata inside the exact selection request
+      if (!early) f.incoming({ method: 'thread/tokenUsage/updated', params });
+      f.respond(fresh ? 'thread/start' : 'thread/resume', threadResult('thread-a'));
+      await settle();
+      expect(prepare).not.toHaveBeenCalled();
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      expect(f.events.some(event => event.type === 'usage' || event.type === 'conversation' || event.type === 'report')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      expect(warning).toHaveBeenCalledWith('[native stock OMX launch] pre_owner_notice_thread_usage');
+    } finally {
+      warning.mockRestore();
+    }
+  });
+
   // a coalesced mcp refresh must be proved against the response before any owner setup
   it.each([
     { threads: ['thread-a', 'thread-a'], extra: {}, early: false, permitted: true },
@@ -1627,14 +1701,20 @@ describe('structured Codex agent client', () => {
     expect(f.sent.some(message => message.method?.includes('trust'))).toBe(false);
   });
 
-  it.each([false, true])('withholds stock OMX readiness until proof and rejects late activity (late=%s)', async late => {
+  it.each([
+    { late: false, restored: false, activationUsage: false },
+    { late: true, restored: false, activationUsage: false },
+    { late: false, restored: true, activationUsage: false },
+    { late: false, restored: true, activationUsage: true },
+  ])('withholds stock OMX readiness until proof (late=$late restored=$restored activationUsage=$activationUsage)', async ({ late, restored, activationUsage }) => {
     const hooks: StockOmxActivationHook[] = [
       { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
       { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 },
     ];
     let resolveProof!: (proved: boolean) => void;
     const prove = vi.fn(async () => await new Promise<boolean>(resolve => { resolveProof = resolve; }));
-    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer' } };
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer',
+      ...(restored ? { resume: 'thread-a' } : {}) } };
     const f = fixture({ stockOmxActivation: { prepare: async () => hooks, prove, reattach: async () => false } }, context);
     f.respond('initialize', { serverInfo: { version: 'newer' } });
     await settle();
@@ -1655,8 +1735,15 @@ describe('structured Codex agent client', () => {
       { method: 'deprecationNotice', params: { summary: 'stock notice', details: null } },
       { method: 'warning', params: { threadId: null, message: 'stock warning' } },
     ]) f.incoming(notice);
-    expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
-    f.respond('thread/start', threadResult());
+    // historical usage is received before the cold resume response and must not be published
+    if (restored) {
+      expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a' });
+      f.incoming({ method: 'thread/tokenUsage/updated', params: historicalUsage });
+      // the public schema also permits absent turn identity and signed counters
+      f.incoming({ method: 'thread/tokenUsage/updated', params: { ...historicalUsage, turnId: '',
+        tokenUsage: { ...historicalUsage.tokenUsage, modelContextWindow: null, last: { ...historicalUsage.tokenUsage.last, totalTokens: -1 } } } });
+    } else expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
+    f.respond(restored ? 'thread/resume' : 'thread/start', threadResult());
     // the actual holder can deliver a selected-thread refresh in this same batch
     f.incoming({ method: 'mcpServer/startupStatus/updated', params: { threadId: 'thread-a', name: 'stock-mcp', status: 'starting' } });
     await settle();
@@ -1665,6 +1752,8 @@ describe('structured Codex agent client', () => {
     const turn = { id: 'bootstrap', status: 'inProgress', items: [] };
     f.respond('turn/start', { turn });
     f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    // usage from the current activation is evidence and cannot use the resume exception
+    if (activationUsage) f.incoming({ method: 'thread/tokenUsage/updated', params: { ...historicalUsage, turnId: 'bootstrap' } });
     // the exact global display-only refresh may race the stopped activation turn
     f.incoming({ method: 'deprecationNotice', params: { summary: 'stock notice', details: null } });
     // skill invalidation cannot alter the activation receipt
@@ -1678,6 +1767,14 @@ describe('structured Codex agent client', () => {
     await settle();
     f.respond('thread/read', { thread: { id: 'thread-a', cwd: '/repo', status: { type: 'idle' }, turns: [] } });
     await settle();
+    expect(f.events.some(event => event.type === 'usage' || event.type === 'history')).toBe(false);
+    // a token-consuming activation without a proved compaction fails closed
+    if (activationUsage) {
+      expect(prove).not.toHaveBeenCalled();
+      expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
     expect(prove).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thread-a', turnId: 'bootstrap', terminalTurn: 'completed-empty' }), expect.any(Function));
     expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
     expect(f.events.some(event => event.type === 'turn')).toBe(false);
@@ -2536,6 +2633,180 @@ describe('structured Codex agent client', () => {
 
     expect(f.events.find(event => event.type === 'question')).toBeUndefined();
     expect(f.events.some(event => event.type === 'exited')).toBe(false);
+  });
+
+  // require one exact native write only after the accepted first turn settles
+  it.each([false, true])('names a new conversation once without delaying delivery (early completion: %s)', async early => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+    await completePrompt(f, 'Add a Ferry email importer\n\nAttached files:\n@/work/private.csv', { early });
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-a', name: 'Add a Ferry email importer' });
+
+    // naming does not own the prompt path even without a reply or notification
+    await completePrompt(f, 'Improve upload validation', { turnId: 'turn-next' });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(1);
+    expect(f.events).not.toContainEqual({ type: 'conversation', id: 'thread-a', name: 'Add a Ferry email importer' });
+    f.respond('thread/name/set', {});
+    f.incoming({ method: 'thread/name/updated', params: { threadId: 'thread-a', threadName: 'Add a Ferry email importer' } });
+    expect(f.events).toContainEqual({ type: 'conversation', id: 'thread-a', name: 'Add a Ferry email importer' });
+    f.connection.close();
+  });
+
+  // an unsafe label or unsuccessful turn does not name a conversation
+  it('skips private, attachment-only, and interrupted inputs', async () => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    await completePrompt(f, 'Read /home/user/secret.txt', { turnId: 'turn-path' });
+    await completePrompt(f, 'Attached files:\n@/work/private.csv', { turnId: 'turn-attachment' });
+    await completePrompt(f, 'The password is private', { turnId: 'turn-secret' });
+    await completePrompt(f, 'Improve upload validation', { turnId: 'turn-interrupted', status: 'interrupted' });
+    await completePrompt(f, 'Improve upload validation', { turnId: 'turn-failed', status: 'failed' });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+    await completePrompt(f, 'Fix token refresh handling');
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-a', name: 'Fix token refresh handling' });
+    f.connection.close();
+  });
+
+  // segmented identifiers must never become durable conversation labels
+  it.each([
+    'Review card 4111 1111 1111 1111',
+    'Review card 4111-1111-1111-1111',
+    'Check SSN 123-45-6789',
+    'Call customer 555-123-4567',
+    'Call customer (555) 123-4567',
+    'Check account 1234 5678'
+  ])('leaves segmented private input unnamed: %s', async prompt => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    await completePrompt(f, prompt);
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+    await completePrompt(f, 'Plan release for May 2026', { turnId: 'turn-safe' });
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-a', name: 'Plan release for May 2026' });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(1);
+    f.connection.close();
+  });
+
+  // short order references remain useful labels rather than ambiguous long identifiers
+  it('names ordinary prose containing a short order number', async () => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    await completePrompt(f, 'Review order 1234');
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-a', name: 'Review order 1234' });
+    f.connection.close();
+  });
+
+  // a restored thread is never retroactively named from a follow-up prompt
+  it('leaves existing names and resumes unchanged but names a fresh replacement', async () => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f);
+    await completePrompt(f, 'Add a Ferry email importer');
+    const switched = f.connection.switchConversation?.('thread-b');
+    await settle();
+    f.respond('thread/resume', unnamedThread('thread-b'));
+    await expect(switched).resolves.toBe(true);
+    await completePrompt(f, 'Follow up on code review', { threadId: 'thread-b', turnId: 'turn-follow-up' });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+    const created = f.connection.newConversation();
+    await settle();
+    f.respond('thread/start', unnamedThread('thread-c'));
+    await expect(created).resolves.toBe(true);
+    await completePrompt(f, 'Explain our billing report', { threadId: 'thread-c', turnId: 'turn-fresh' });
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-c', name: 'Explain our billing report' });
+    f.connection.close();
+  });
+
+  // a reattached client can create a genuinely fresh conversation after recovery
+  it('names a fresh conversation created after reattaching a holder', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0 }, nativeCodex: { kind: 'codex', resume: 'thread-a' } };
+    const f = fixture({ verifyReattachedCapabilities: async () => ({ threadSetName: true }) }, context);
+    f.respond('thread/resume', unnamedThread());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    await completePrompt(f, 'Follow up on the older conversation', { turnId: 'turn-resumed' });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+
+    const created = f.connection.newConversation();
+    await settle();
+    f.respond('thread/start', unnamedThread('thread-b'));
+    await expect(created).resolves.toBe(true);
+    await completePrompt(f, 'Improve Ferry import reliability', { threadId: 'thread-b' });
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-b', name: 'Improve Ferry import reliability' });
+    f.connection.close();
+  });
+
+  // unsupported methods and protected roles must not receive optional background writes
+  it.each([false, true])('skips naming without ordinary naming authority (protected: %s)', async protectedRole => {
+    const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'codex', nonce: 'launch-nonce', runtimeVersion: 'newer' }, ...(protectedRole ? { role: 'conductor' } : {}) };
+    const f = fixture({ schema: { threadSetName: protectedRole } }, context);
+    await startFresh(f, unnamedThread());
+    await completePrompt(f, 'Add a Ferry email importer');
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+    f.connection.close();
+  });
+
+  // a refused start or detached candidate cannot publish a name
+  it('does not name a refused start or accept a terminal after detach', async () => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    const refused = f.connection.deliver('Add a Ferry email importer');
+    await settle();
+    f.incoming({ id: f.request('turn/start').id, error: { code: -32602, message: 'refused' } });
+    await expect(refused).resolves.toBe('refused');
+    const started = f.connection.deliver('Explain our billing report');
+    await settle();
+    f.respond('turn/start', { turn: { id: 'turn-detached', status: 'inProgress', items: [] } });
+    await expect(started).resolves.toBe('started');
+    f.connection.close();
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-detached', status: 'completed' } } });
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(0);
+  });
+
+  // an operator rename is ordered after the in-flight automatic write
+  it('lets the manual name win and ignores a foreign name event', async () => {
+    const f = fixture({ schema: { threadSetName: true } });
+    await startFresh(f, unnamedThread());
+    await completePrompt(f, 'Add a Ferry email importer');
+    const renamed = f.connection.renameConversation('My Ferry imports');
+    await settle();
+    expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(1);
+    f.respond('thread/name/set', {});
+    await settle();
+    expect(f.request('thread/name/set').params).toEqual({ threadId: 'thread-a', name: 'My Ferry imports' });
+    f.respond('thread/name/set', {});
+    f.incoming({ method: 'thread/name/updated', params: { threadName: 'My Ferry imports' } });
+    f.incoming({ method: 'thread/name/updated', params: { threadId: 'thread-old', threadName: 'My Ferry imports' } });
+    expect(f.events).not.toContainEqual({ type: 'conversation', id: 'thread-a', name: 'My Ferry imports' });
+    f.incoming({ method: 'thread/name/updated', params: { threadId: 'thread-a', threadName: 'My Ferry imports' } });
+    await expect(renamed).resolves.toBe(true);
+    f.connection.close();
+  });
+
+  // a lost auto receipt refuses only a racing manual write to the same thread
+  it('bounds manual name ordering without unblocking an ambiguous older write', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const f = fixture({ schema: { threadSetName: true } });
+      await startFresh(f, unnamedThread());
+      await completePrompt(f, 'Add a Ferry email importer');
+      const oldWrite = f.request('thread/name/set');
+      const renamed = f.connection.renameConversation('My Ferry imports');
+      await settle();
+      await vi.advanceTimersByTimeAsync(2_000);
+      await expect(renamed).resolves.toBe(false);
+      await expect(f.connection.renameConversation('My Ferry imports')).resolves.toBe(false);
+      const switched = f.connection.switchConversation?.('thread-b');
+      await settle();
+      f.respond('thread/resume', unnamedThread('thread-b'));
+      await expect(switched).resolves.toBe(true);
+      f.incoming({ id: oldWrite.id, result: {} });
+      f.incoming({ method: 'thread/name/updated', params: { threadId: 'thread-a', threadName: 'Add a Ferry email importer' } });
+      // the old native event is fenced after selection changes
+      expect(f.sent.filter(message => message.method === 'thread/name/set')).toHaveLength(1);
+      expect(f.events).not.toContainEqual({ type: 'conversation', id: 'thread-b', name: 'Add a Ferry email importer' });
+      f.connection.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('uses proved native methods for model, naming, and compaction operations', async () => {

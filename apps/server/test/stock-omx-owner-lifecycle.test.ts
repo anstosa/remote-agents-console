@@ -16,7 +16,7 @@ import type {
 } from '../src/transports/stock-omx-owner.js';
 import type { HolderRef, HolderWindows } from '../src/transports/structured-agents.js';
 import type { HolderHello, LineChannel } from '../src/transports/structured.js';
-import { persistStockOmxContainedHolderRoute, reserveStockOmxLaunchAttempt, transitionStockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from '../src/transports/stock-omx-launch-attempt.js';
+import { acquireStockOmxAttemptController, persistStockOmxContainedHolderRoute, reserveStockOmxLaunchAttempt, transitionStockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from '../src/transports/stock-omx-launch-attempt.js';
 
 const rootId = 'root-019b0053-f4c5-4e19-8000-000000000001';
 const reservationId = 'reservation-019b0053-f4c5-4e19-8000-000000000002';
@@ -454,9 +454,11 @@ describe('stock OMX owner lifecycle', () => {
       });
       const fx = fixture();
       const windows = { ...fx.windows, closeHolder, closeStockOmxAttemptRoute } as HolderWindows;
+      // record any host observation made after the exact claim is no longer present
+      const inspectAttempt = vi.fn(async () => observed);
       const lifecycle = new StockOmxOwnerLifecycleService({
         windows, store: fx.store, evidence: fx.evidence,
-        capture: { ...fx.capture, inspectAttempt: vi.fn(async () => observed) }, specFor: spec,
+        capture: { ...fx.capture, inspectAttempt }, specFor: spec,
       });
       const pending = { ...record({ phase: 'prepared', operation: 'new', owner: null, generation: 2 }),
         rootPath: generated, claimedBy: attempt.claimId, launchAttempt: attempt };
@@ -465,6 +467,7 @@ describe('stock OMX owner lifecycle', () => {
           schema: 'rac-stock-omx-holder/v1', rootId: pending.rootId, rootPath: pending.rootPath,
           reservationId: pending.reservationId, generation: pending.generation,
         } };
+      fx.setStored(pending);
       await expect(lifecycle.recoverPrepared(pending, workspace)).resolves.toEqual(observed);
       expect(closeStockOmxAttemptRoute).toHaveBeenCalledWith(attempt, holderRoute);
       expect(closeHolder).not.toHaveBeenCalled();
@@ -484,10 +487,81 @@ describe('stock OMX owner lifecycle', () => {
         },
       };
       // the immutable staged holder generation precedes only the exact arm CAS for this crash point
+      fx.setStored(forkPending);
       await expect(lifecycle.recoverPrepared(forkPending, workspace, forkHolder)).resolves.toEqual(observed);
       expect(closeHolder).toHaveBeenLastCalledWith(forkHolder);
+      // a committed owner published before the recovery lease was acquired blocks all host actions
+      fx.setStored({ ...pending, phase: 'committed', owner, threadId: owner.threadId, generation: pending.generation + 1 });
+      const ordinarySnapshot = fx.store.snapshot.getMockImplementation()!;
+      // prove the freshness check happens with the exact controller lease held
+      fx.store.snapshot.mockImplementationOnce(async () => {
+        const competing = await acquireStockOmxAttemptController(attempt);
+        await competing?.();
+        expect(competing).toBeUndefined();
+        return await ordinarySnapshot();
+      });
+      inspectAttempt.mockClear();
+      closeHolder.mockClear();
+      await expect(lifecycle.recoverPrepared(pending, workspace, holder)).resolves.toBeUndefined();
+      expect(inspectAttempt).not.toHaveBeenCalled();
+      expect(closeHolder).not.toHaveBeenCalled();
     } finally {
       await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // the local startup lease must serialize owner publication against prepared retirement
+  it.each(['close first', 'publication in flight'])('fences prepared EOF against a late owner write (%s)', async order => {
+    const home = await realpath(await mkdtemp(join(tmpdir(), 'rac-stock-omx-publication-lease-')));
+    const attempts = join(home, 'attempts');
+    const holders = join(home, 'holders');
+    const generated = join(home, 'stock-omx-roots', rootId);
+    await Promise.all([attempts, holders, generated].map(path => mkdir(path, { recursive: true, mode: 0o700 })));
+    try {
+      const fx = fixture();
+      const place = adhocScratchPlace(home);
+      const attempt = await reserveStockOmxLaunchAttempt(attempts, { agentId: fx.baseHolder.agentId, holderDirectory: holders, stateRoot: join(generated, '.omx', 'state') });
+      const target = { ...spec(), stockOmx: { ...spec().stockOmx, omxRoot: generated, stateRoot: attempt.endpoint.stateRoot } };
+      const root = { ...record({ phase: 'prepared', operation: 'new', owner: null, generation: 2 }), rootPath: generated, claimedBy: attempt.claimId, launchAttempt: attempt };
+      fx.setStored(root);
+      const lifecycle = new StockOmxOwnerLifecycleService({
+        // keep the exact real test lease without spawning its holder process
+        windows: { ...fx.windows, reserveStockOmxAttempt: async () => attempt },
+        store: fx.store, evidence: fx.evidence, capture: fx.capture, specFor: spec, retireCreator: fx.retireCreator,
+      });
+      expect(await lifecycle.reserve(place, attempt.agentId, target)).toEqual(attempt);
+      const holder = { ...fx.baseHolder, stockOmxHolder: attempt.endpoint, stockOmxAttempt: attempt };
+      const entering = Promise.withResolvers<void>();
+      const complete = Promise.withResolvers<void>();
+      // a write already in flight may settle, but retirement must not overtake it
+      const write = vi.fn(async () => {
+        entering.resolve();
+        await complete.promise;
+        fx.setStored({ ...root, phase: 'committed', owner, threadId: owner.threadId, generation: root.generation + 1 });
+        return true;
+      });
+      const publishing = order === 'publication in flight' ? lifecycle.publishForAttempt(attempt, write) : undefined;
+      // allow the first write to pass the lease fence before racing close
+      if (publishing !== undefined) await entering.promise;
+      const closed = expect(lifecycle.close(holder, root, workspace)).rejects.toThrow();
+      try {
+        const late = vi.fn(async () => true);
+        await expect(lifecycle.publishForAttempt(attempt, late)).resolves.toBe(false);
+        expect(late).not.toHaveBeenCalled();
+        // independently prove the lease is retained until the started write can settle
+        if (publishing !== undefined) {
+          const competing = await acquireStockOmxAttemptController(attempt);
+          await competing?.();
+          expect(competing).toBeUndefined();
+        }
+      } finally { complete.resolve(); }
+      await publishing;
+      await closed;
+      expect(fx.retireCreator).not.toHaveBeenCalled();
+      expect(fx.closeHolder).not.toHaveBeenCalled();
+      await expect(lifecycle.publishForAttempt(attempt, write)).resolves.toBe(false);
+    } finally {
+      await rm(home, { recursive: true, force: true });
     }
   });
 });

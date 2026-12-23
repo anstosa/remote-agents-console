@@ -60,6 +60,8 @@ export interface StockOmxRuntimeProvider {
   launchContext(cwd: string, choice: StockOmxLaunchChoice): NativeQuestionLaunchContext;
   readiness(context: NativeQuestionLaunchContext): Promise<NativeQuestionReadiness>;
   admit(place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined>;
+  /** Refuse an unowned resume target without retiring or preparing an owner. */
+  preflightResume(conversation: string, source?: HolderRef): Promise<void>;
   release(proof: NativeQuestionProcessCompatibility): void;
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
   attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;

@@ -46,6 +46,8 @@ const maxRolloutEntries = 4_096;
 // effectively always among the newest, so a smaller bound keeps the per-turn scan
 // cheap on a host with deep history
 const maxCwdRolloutScans = 512;
+// unnamed discovery has its own read budget and never stops the named lookup
+const maxUnindexedCatalogScans = 512;
 // a catalog slot belongs to a listed conversation, not a scanned file
 const maxListedConversations = 512;
 // overlap filesystem latency without opening the whole account's rollouts at once
@@ -55,7 +57,7 @@ const catalogReadBatchSize = 16;
 const maxListTailBytes = 256 * 1024;
 
 type RolloutRef = { id: string; relativePath: string };
-type RolloutMetadata = { id: string; cwd: string; parentThreadId?: string; createdAt?: number };
+type RolloutMetadata = { id: string; cwd: string; managed: boolean; parentThreadId?: string; createdAt?: number };
 type SidecarName = { id: string; name: string };
 type SessionIndex = { byId: Record<string, string>; named: Record<string, string> };
 
@@ -178,11 +180,12 @@ function parseRolloutMetadata(lines: readonly string[]): RolloutMetadata | undef
     if (record.type !== 'session_meta' || record.payload === null || typeof record.payload !== 'object') return undefined;
     const payload = record.payload as { id?: unknown; cwd?: unknown; originator?: unknown; source?: unknown; parent_thread_id?: unknown; timestamp?: unknown };
     // recognize the managed app-server client as interactive without listing diagnostic canaries or other clients
-    const interactive = payload.originator === 'codex-tui' || payload.originator === 'remote-agent-console' && payload.source === 'vscode';
+    const managed = payload.originator === 'remote-agent-console' && payload.source === 'vscode';
+    const interactive = payload.originator === 'codex-tui' || managed;
     if (typeof payload.id !== 'string' || !validCodexThreadId(payload.id) || typeof payload.cwd !== 'string' || !interactive) return undefined;
     // the recorded session start, epoch ms; used to tell a post-reset rollout from the pre-reset one
     const createdAt = typeof payload.timestamp === 'string' ? Date.parse(payload.timestamp) : NaN;
-    return { id: payload.id, cwd: payload.cwd, ...(typeof payload.parent_thread_id === 'string' ? { parentThreadId: payload.parent_thread_id } : {}), ...(Number.isFinite(createdAt) ? { createdAt } : {}) };
+    return { id: payload.id, cwd: payload.cwd, managed, ...(typeof payload.parent_thread_id === 'string' ? { parentThreadId: payload.parent_thread_id } : {}), ...(Number.isFinite(createdAt) ? { createdAt } : {}) };
   } catch {
     return undefined;
   }
@@ -198,6 +201,8 @@ const rolloutMetadataCache = new FileChangeCache<RolloutMetadata | undefined>(
 function messageTitle(text: string): string | undefined {
   const normalized = text.replace(/\s+/gu, ' ').trim();
   if (normalized.startsWith('# AGENTS.md instructions') || normalized.startsWith('<environment_context>')) return undefined;
+  // the stock wrapper's visible activation input is not an operator request
+  if (normalized === 'RAC visible no-model initialization; this startup input must be stopped before inference.') return undefined;
   return compactName(normalized);
 }
 
@@ -788,18 +793,23 @@ async function rolloutLastActiveAt(file: string): Promise<number> {
   return rolloutLastActiveAtCache.get(file).catch(() => 0);
 }
 
+// label unnamed history without exposing the operator's prompt or attachments
+function unnamedConversationLabel(id: string, createdAt?: number): string {
+  const day = createdAt === undefined ? '' : ` · ${new Date(createdAt).toISOString().slice(0, 10)}`;
+  return `Conversation${day} · ${id.slice(-8)}`;
+}
+
 /**
- * The Named Codex/OMX conversations started under the given directories. Walk active
- * rollout filenames newest-first, opening only IDs present in the name index. Unnamed
- * threads, children and out-of-scope directories don't consume the listing budget.
- * Order the selected conversations by last activity, using a bounded tail read.
+ * List named Codex/OMX conversations and recent substantive managed conversations.
+ * Walk filenames newest-first; a separate budget bounds reads of unindexed histories.
+ * Children and out-of-scope rollouts do not consume the result budget.
  * `directory` is the given path that matched, so the row resolves back to its Worktree.
  */
 export async function codexConversationSummaries(directories: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<ConversationSummary[]> {
-  // skip stores that cannot contribute a named conversation
+  // an empty directory selection needs no store reads
   if (directories.length === 0) return [];
   const names = await codexConversationNames(env);
-  if (Object.keys(names).length === 0) return [];
+  const hasNames = Object.keys(names).length > 0;
   // map a recorded cwd (raw or canonical) back to the given directory it should report as
   const directoryByPath = new Map<string, string>();
   for (const directory of directories) {
@@ -808,27 +818,44 @@ export async function codexConversationSummaries(directories: readonly string[],
     if (!directoryByPath.has(canonical)) directoryByPath.set(canonical, directory);
   }
   const summaries: ConversationSummary[] = [];
-  const batch: Array<{ file: string; id: string; name: string }> = [];
+  const batch: Array<{ file: string; id: string; name: string | undefined }> = [];
+  let unindexedScans = 0;
   // keep eligibility, cap, and equal-activity tie breaks in newest-first scan order
   const readBatch = async () => {
-    // resolve each named candidate independently
-    const eligible = (await Promise.all(batch.splice(0).map(async candidate => {
-      const metadata = await rolloutMetadataCache.get(candidate.file).catch(() => undefined);
+    // resolve each candidate independently
+    const eligible = (await Promise.all(batch.splice(0).map(async ({ file, id, name }) => {
+      const metadata = await rolloutMetadataCache.get(file).catch(() => undefined);
       // verify identity, parentage and scope before reading activity
-      if (metadata === undefined || metadata.id !== candidate.id || metadata.parentThreadId !== undefined) return undefined;
+      if (metadata === undefined || metadata.id !== id || metadata.parentThreadId !== undefined) return undefined;
       const directory = directoryByPath.get(metadata.cwd);
-      return directory === undefined ? undefined : { ...candidate, directory };
+      // a different worktree cannot contribute even a named history
+      if (directory === undefined) return undefined;
+      // explicit titles keep their existing precedence and avoid any prompt scan
+      if (name !== undefined) return { file, id, name, directory };
+      // legacy unnamed histories and managed bootstrap-only rows remain hidden
+      if (!metadata.managed || await rolloutTitleCache.get(file).catch(() => undefined) === undefined) return undefined;
+      return { file, id, name: unnamedConversationLabel(id, metadata.createdAt), directory, automatic: true as const };
     }))).filter(candidate => candidate !== undefined);
-    // read tails only for rows that will be published
-    summaries.push(...await Promise.all(eligible.map(async ({ file, id, name, directory }) =>
-      ({ id, name, directory, lastActiveAt: await rolloutLastActiveAt(file) }))));
+    // read activity tails only for rows that will be published
+    summaries.push(...await Promise.all(eligible.map(async ({ file, ...row }) =>
+      ({ ...row, lastActiveAt: await rolloutLastActiveAt(file) }))));
   };
-  // walk past unmatched filenames without reading their transcripts
+  // continue searching named history after the bounded unnamed discovery
   for await (const file of rolloutFiles(codexHome(env))) {
     const id = /-([0-9a-f-]{36})\.jsonl$/iu.exec(file)?.[1];
-    // skip missing or unindexed IDs before queuing reads
-    if (id === undefined || names[id] === undefined) continue;
-    batch.push({ file, id, name: names[id] });
+    // malformed rollout filenames cannot contribute a catalog row
+    if (id === undefined || !validCodexThreadId(id)) continue;
+    const name = names[id];
+    // bound only the new work of classifying unindexed files
+    if (name === undefined) {
+      if (unindexedScans >= maxUnindexedCatalogScans) {
+        // no sidecar entries means there are no older named rows to look for
+        if (!hasNames) break;
+        continue;
+      }
+      unindexedScans += 1;
+    }
+    batch.push({ file, id, name });
     // near capacity read no further than the remaining eligible slots
     if (batch.length === Math.min(catalogReadBatchSize, maxListedConversations - summaries.length)) {
       await readBatch();

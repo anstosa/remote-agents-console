@@ -381,6 +381,16 @@ their reattachment requires the stock provider. Do not change the sandbox
 or trust policy to enable the preview. Perform upgrades only in a settled
 maintenance window, preserving existing holder identities.
 
+Before a contained replacement starts, prepared-wrapper recovery checks for a
+stale, unreconciled OMX session pointer under the same generated conversation
+root. Recovery requires fresh host proof that the exact archived namespace has
+exited, matching wrapper birth and native history, and the successor's armed
+controller lease. A verified pointer is quarantined with its forensic bytes;
+the conversation, root-local state and native history are retained. Numeric PIDs
+alone never authorize recovery. An existing pointer lock, changed evidence or
+uncertain recovery journal blocks the launch rather than deleting state or
+starting another writer. This narrow path does not qualify other crash cases.
+
 ## Remote deployment
 
 Keep `.env`, `compose.override.yaml`, `config/cloudflared.yml`, tunnel

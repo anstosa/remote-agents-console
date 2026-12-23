@@ -17,11 +17,15 @@ import {
   type StockOmxVerifiedProcessExitReceipt,
 } from './stock-omx-owner.js';
 import type { StockOmxLaunchAttempt, StockOmxLaunchAttemptSnapshot } from './stock-omx-launch-attempt.js';
+import type { StockOmxConversationRecord } from './stock-omx-conversation-store.js';
+import { stockOmxPreparedPointerSelection } from './stock-omx-prepared-pointer.js';
 
 const ownerModule = 'transports/stock-omx-owner.js';
 const attemptModule = 'transports/stock-omx-launch-attempt.js';
 const holderControlModule = 'transports/stock-omx-holder-control.js';
-const hostCaptureModules = [ownerModule, attemptModule, holderControlModule] as const;
+const preparedPointerModule = 'transports/stock-omx-prepared-pointer.js';
+const conversationStoreModule = 'transports/stock-omx-conversation-store.js';
+const hostCaptureModules = [ownerModule, attemptModule, holderControlModule, preparedPointerModule, conversationStoreModule] as const;
 const maximumOutputBytes = 256 * 1024;
 
 // the only inputs come from the already verified wrapper and native child inspection
@@ -63,6 +67,14 @@ export class StockOmxHostCapture {
     // accept only the fixed boolean result from the verified helper
     if (Object.keys(value).length !== 1 || typeof value.eligible !== 'boolean') throw new Error('Stock OMX host workspace response is invalid');
     return value.eligible;
+  }
+
+  // recover only a successor-leased generated root through the exact host namespace verifier
+  async preparePointer(root: StockOmxConversationRecord, workspace: string, attempt: StockOmxLaunchAttempt, wrapperProgram: string): Promise<boolean> {
+    const value = await this.invoke('prepareStockOmxPointerForLaunch', [stockOmxPreparedPointerSelection(root), workspace, attempt, wrapperProgram]);
+    // no unstructured helper output can authorize starting a replacement
+    if (Object.keys(value).length !== 1 || typeof value.ready !== 'boolean') throw new Error('Stock OMX pointer preparation response is invalid');
+    return value.ready;
   }
 
   // inspect only the exact generated root and already-proved child births
@@ -135,14 +147,15 @@ export class StockOmxHostCapture {
   }
 
   // these fixed compiled operations are the entire host capture surface
-  private async invoke(method: 'captureStockOmxWorkspaceEligibility' | 'captureStockOmxOwnerBaseline' | 'captureStockOmxOwnerObservation' | 'captureStockOmxRetainedOwnerObservation' | 'captureStockOmxVerifiedProcessExitReceipt' | 'captureStockOmxLaunchAttemptSnapshot' | 'retireStockOmxStartedLaunchAttempt', inputs: readonly unknown[]): Promise<Record<string, unknown>> {
+  private async invoke(method: 'captureStockOmxWorkspaceEligibility' | 'captureStockOmxOwnerBaseline' | 'captureStockOmxOwnerObservation' | 'captureStockOmxRetainedOwnerObservation' | 'captureStockOmxVerifiedProcessExitReceipt' | 'captureStockOmxLaunchAttemptSnapshot' | 'retireStockOmxStartedLaunchAttempt' | 'prepareStockOmxPointerForLaunch', inputs: readonly unknown[]): Promise<Record<string, unknown>> {
     const runtime = hostHolderRuntime(this.environment, undefined, hostCaptureModules);
     // recheck the exact compiled verifier and holder closure before every observation
     if (runtime?.fingerprint !== this.runtime.fingerprint || runtime.node !== this.runtime.node || runtime.modules !== this.runtime.modules) throw new Error('Stock OMX host capture runtime changed');
     const args = JSON.stringify(inputs);
     if (Buffer.byteLength(args) > 64 * 1024) throw new Error('Stock OMX host capture input is too large');
-    const module = pathToFileURL(join(runtime.modules, ownerModule)).href;
-    const script = `import(${JSON.stringify(module)}).then(async m=>{const value=await m.${method}(...${args});process.stdout.write(JSON.stringify(value))}).catch(()=>{process.exitCode=1})`;
+    const module = pathToFileURL(join(runtime.modules, method === 'prepareStockOmxPointerForLaunch' ? preparedPointerModule : ownerModule)).href;
+    const resultExpression = method === 'prepareStockOmxPointerForLaunch' ? '{ready:value}' : 'value';
+    const script = `import(${JSON.stringify(module)}).then(async m=>{const value=await m.${method}(...${args});process.stdout.write(JSON.stringify(${resultExpression}))}).catch(()=>{process.exitCode=1})`;
     const timeoutMs = method === 'retireStockOmxStartedLaunchAttempt' ? 25_000 : 15_000;
     const result = await run(this.tmux, ['-S', this.socket, 'run-shell', tmuxFormatLiteral(`${quote(runtime.node)} -e ${quote(script)}`)], undefined, timeoutMs);
     // never publish private helper output or infer proof from an exit status

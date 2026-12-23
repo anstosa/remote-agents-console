@@ -13,7 +13,9 @@ const workerFiles = [
   'reply-suggestions/prompt.js', 'reply-suggestions/validation.js', 'adapters/codex-processes.js',
   'adapters/omx-processes.js', 'adapters/program-names.js', 'adapters/response-urls.js', 'adapters/stock-omx-bootstrap-hook.js'
 ];
-const hostFiles = ['transports/holder.js', ...hostRuntime.stockOmxContainedHolderModules, 'transports/stock-omx-owner.js', ...workerFiles];
+// mirror the full executed host closure including prepared-pointer recovery dependencies
+const hostFiles = ['transports/holder.js', ...hostRuntime.stockOmxContainedHolderModules, 'transports/stock-omx-owner.js',
+  'transports/stock-omx-prepared-pointer.js', 'transports/stock-omx-conversation-store.js', ...workerFiles];
 const serverFiles = ['transports/structured-agents.js', 'reply-suggestions/native-process.js', 'reply-suggestions/diagnostics.js'];
 const roots: string[] = [];
 

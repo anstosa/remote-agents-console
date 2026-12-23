@@ -3,9 +3,10 @@ import { isFilePreview, type FilePreviewView } from './code-panel/comparison.js'
 
 type PreviewRequest = (url: string, init?: RequestInit) => Promise<Response>;
 type PreviewOptions = { body?: unknown; source?: 'files' | 'notes'; onReturn?: () => void; onEdit?: () => void; onDownload?: () => Promise<void> };
-type PreviewView = FilePreviewView & { onEdit?: () => void };
+export type HolderPreviewView = { source: 'holder' } & ({ state: 'loading' | 'error' } | { state: 'ready'; pane: string; text: string });
+type PreviewView = (FilePreviewView & { onEdit?: () => void }) | HolderPreviewView;
 
-// own transient file previews independently of git comparisons
+// own transient previews independently of git comparisons
 export function useFilePreview(scope: string | undefined, request: PreviewRequest, onOpen?: () => void) {
   const [view, setView] = useState<PreviewView>();
   const generation = useRef(0);
@@ -33,35 +34,58 @@ export function useFilePreview(scope: string | undefined, request: PreviewReques
     return () => { generation.current += 1; destination.current += 1; pending.current?.abort(); };
   }, [scope, close]);
 
-  // fetch only through the existing authenticated scoped preview routes
-  const openFilePreview = useCallback((path: string, url: string, options?: PreviewOptions) => {
+  // give each preview request and retry the same cancellation boundary
+  const loadPreview = useCallback((loading: PreviewView, read: (signal: AbortSignal) => Promise<PreviewView>) => {
     const id = ++generation.current;
     destination.current += 1;
     pending.current?.abort();
     const abort = new AbortController();
     pending.current = abort;
-    const origin = { source: options?.source, onReturn: options?.onReturn, onEdit: options?.onEdit, onDownload: options?.onDownload };
-    retry.current = () => openFilePreview(path, url, options);
-    setView({ path, state: 'loading', ...origin });
+    retry.current = () => loadPreview(loading, read);
+    setView(loading);
     onOpen?.();
     // settle only the latest surviving workspace request
     void (async () => {
       try {
-        const response = await request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(options?.body ?? { path }), signal: abort.signal });
-        // rejected responses never become file content
-        if (!response.ok) throw new Error('preview unavailable');
-        const payload: unknown = await response.json();
-        // validate text and bounded raster envelopes before rendering
-        if (!isFilePreview(payload)) throw new Error('invalid preview');
+        const loaded = await read(abort.signal);
         // a closed or superseded preview cannot reopen itself
         if (id !== generation.current) return;
-        setView({ path: payload.path, state: 'ready', preview: payload, ...origin });
+        setView(loaded);
       } catch {
         // aborted requests leave the new preview untouched
-        if (id === generation.current) setView({ path, state: 'error', ...origin });
+        if (id === generation.current) setView({ ...loading, state: 'error' });
       }
     })();
-  }, [request, onOpen]);
+  }, [onOpen]);
+
+  // fetch only through the existing authenticated scoped preview routes
+  const openFilePreview = useCallback((path: string, url: string, options?: PreviewOptions) => {
+    const origin = { source: options?.source, onReturn: options?.onReturn, onEdit: options?.onEdit, onDownload: options?.onDownload };
+    // preserve file actions and source navigation through a retry
+    loadPreview({ path, state: 'loading', ...origin }, async signal => {
+      const response = await request(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(options?.body ?? { path }), signal });
+      // rejected responses never become file content
+      if (!response.ok) throw new Error('preview unavailable');
+      const payload: unknown = await response.json();
+      // validate text and bounded raster envelopes before rendering
+      if (!isFilePreview(payload)) throw new Error('invalid preview');
+      return { path: payload.path, state: 'ready', preview: payload, ...origin };
+    });
+  }, [request, loadPreview]);
+
+  // read the selected agent's holder snapshot without attaching a terminal
+  const openHolderPreview = useCallback((agentId: string) => {
+    // keep holder content separate from file paths and editor actions
+    loadPreview({ source: 'holder', state: 'loading' }, async signal => {
+      const response = await request(`/api/agents/${encodeURIComponent(agentId)}/holder-window`, { signal });
+      // an unavailable holder has no snapshot to display
+      if (!response.ok) throw new Error('holder window unavailable');
+      const payload = await response.json() as { pane?: unknown; text?: unknown } | null;
+      // render only the expected pane label and plain output
+      if (typeof payload?.pane !== 'string' || typeof payload.text !== 'string') throw new Error('invalid holder snapshot');
+      return { source: 'holder', state: 'ready', pane: payload.pane, text: payload.text };
+    });
+  }, [request, loadPreview]);
 
   // preview already-redacted settings bytes without another host read
   const openContentPreview = useCallback((path: string, content: string) => {
@@ -71,7 +95,7 @@ export function useFilePreview(scope: string | undefined, request: PreviewReques
   }, [close, onOpen]);
   // retry the original capability rather than reconstructing a host path
   const refresh = useCallback(() => { retry.current?.(); }, []);
-  return { open: view !== undefined, view, beginFileAction, openFilePreview, openContentPreview, close, refresh };
+  return { open: view !== undefined, view, beginFileAction, openFilePreview, openHolderPreview, openContentPreview, close, refresh };
 }
 
 export type FilePreviewController = ReturnType<typeof useFilePreview>;

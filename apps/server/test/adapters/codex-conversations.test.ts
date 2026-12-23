@@ -7,6 +7,7 @@ import { DiscoveryService } from '../../src/discovery/service.js';
 import { screensaverRuntimeIdentity } from '../../src/screensaver/identity.js';
 import { TmuxTransport } from '../../src/transports/tmux.js';
 import { paneLister, socketFinder, testSocket } from '../helpers/discovery-stubs.js';
+import { stockOmxActivationInput } from '../../src/transports/stock-omx-activation.js';
 
 // observe only the filesystem boundaries that govern catalog work
 const catalogRead = vi.hoisted(() => vi.fn((_phase: 'head' | 'tail', _file: string, read: () => Promise<string[]>) => read()));
@@ -420,11 +421,13 @@ describe('Codex latest completed response', () => {
 
 // write one listable Codex rollout under a date partition, with a top-level `timestamp` per
 // record (the last of which is its last-active time), returning its absolute path
-async function writeListRollout(home: string, ymd: [string, string, string], id: string, session: { cwd: string; lastActiveAt: string; parentThreadId?: string }): Promise<string> {
+async function writeListRollout(home: string, ymd: [string, string, string], id: string, session: { cwd: string; lastActiveAt: string; parentThreadId?: string; originator?: string; source?: string; prompts?: readonly string[] }): Promise<string> {
   const directory = join(home, 'sessions', ...ymd);
   await mkdir(directory, { recursive: true });
   const lines = [
-    { timestamp: '2026-08-01T00:00:00.000Z', ordinal: 0, type: 'session_meta', payload: { id, cwd: session.cwd, originator: 'codex-tui', ...(session.parentThreadId === undefined ? {} : { parent_thread_id: session.parentThreadId }) } },
+    { timestamp: '2026-08-01T00:00:00.000Z', ordinal: 0, type: 'session_meta', payload: { id, cwd: session.cwd, timestamp: `${ymd.join('-')}T00:00:00.000Z`, originator: session.originator ?? 'codex-tui', source: session.source, ...(session.parentThreadId === undefined ? {} : { parent_thread_id: session.parentThreadId }) } },
+    // exercise the same response item shape as an app-server submission
+    ...(session.prompts ?? []).map(prompt => ({ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: prompt }] } })),
     { timestamp: session.lastActiveAt, ordinal: 1, type: 'event_msg', payload: { type: 'task_complete', last_agent_message: 'done' } },
   ];
   const file = join(directory, `rollout-${ymd.join('-')}T00-00-00-${id}.jsonl`);
@@ -433,27 +436,53 @@ async function writeListRollout(home: string, ymd: [string, string, string], id:
 }
 
 describe('Codex conversation listing', () => {
-  it('finds an older named conversation behind a full pane scan of newer child rollouts', async () => {
+  // keep unnamed managed history discoverable without exposing its prompt as the label
+  it('lists substantive unnamed RAC history without a name index and honors later renames', async () => {
+    const home = await codexHome();
+    const env = { CODEX_HOME: home };
+    const cwd = '/wt/cora';
+    const id = '0198c111-1111-7111-8111-111111111111';
+    const lastActiveAt = '2026-09-05T13:00:00.000Z';
+    const day: [string, string, string] = ['2026', '09', '04'];
+    const managed = { originator: 'remote-agent-console', source: 'vscode', cwd, lastActiveAt };
+    const prompt = 'Review the private customer details in /private/attachment.txt';
+    await writeListRollout(home, day, id, { ...managed, prompts: [prompt, stockOmxActivationInput] });
+    await writeListRollout(home, day, '0198c222-2222-7222-8222-222222222222', { ...managed, prompts: [stockOmxActivationInput, '# AGENTS.md instructions for /wt/cora\nlocal guidance', '<environment_context>\nprivate environment\n</environment_context>'] });
+    await writeListRollout(home, day, '0198c333-3333-7333-8333-333333333333', { ...managed, prompts: [prompt], parentThreadId: id });
+    await writeListRollout(home, day, '0198c444-4444-7444-8444-444444444444', { ...managed, prompts: [prompt], cwd: '/wt/other' });
+    await writeListRollout(home, day, '0198c555-5555-7555-8555-555555555555', { ...managed, prompts: [prompt], originator: 'diagnostic-client' });
+    await writeListRollout(home, day, '0198c666-6666-7666-8666-666666666666', { ...managed, prompts: [prompt], originator: 'codex-tui' });
+    await writeListRollout(home, day, '0198c777-7777-7777-8777-777777777777', managed);
+    const base = { id, directory: cwd, lastActiveAt: Date.parse(lastActiveAt) };
+    await expect(codexConversationSummaries([cwd], env)).resolves.toEqual([
+      { ...base, name: 'Conversation · 2026-09-04 · 11111111', automatic: true }
+    ]);
+    await writeSessionIndex(home, [{ id, thread_name: 'My explicit title' }]);
+    await expect(codexConversationSummaries([cwd], env)).resolves.toEqual([{ ...base, name: 'My explicit title' }]);
+  });
+
+  // scanning recent unindexed children must not exhaust or unbound the named catalog
+  it('finds an older named conversation beyond the unindexed rollout budget', async () => {
     const home = await codexHome();
     const cwd = '/wt/cora';
     const parent = '0198c111-1111-7111-8111-111111111111';
     const lastActiveAt = '2026-08-18T10:00:00.000Z';
     await writeListRollout(home, ['2026', '08', '18'], parent, { cwd, lastActiveAt });
-    const names = [{ id: parent, thread_name: 'Older conversation' }];
-    // fill the whole live-pane window with newer named children in the same folder
-    for (let index = 0; index < 512; index++) {
+    // fill more than the entire unindexed window with managed children
+    for (let index = 0; index <= 512; index++) {
       const id = `0198c222-2222-7222-8222-${index.toString(16).padStart(12, '0')}`;
-      await writeListRollout(home, ['2026', '09', '02'], id, { cwd, lastActiveAt: '2026-09-02T10:00:00.000Z', parentThreadId: parent });
-      names.push({ id, thread_name: 'Child conversation' });
+      await writeListRollout(home, ['2026', '09', '02'], id, { cwd, lastActiveAt: '2026-09-02T10:00:00.000Z', parentThreadId: parent, originator: 'remote-agent-console', source: 'vscode' });
     }
-    await writeSessionIndex(home, names);
+    await writeSessionIndex(home, [{ id: parent, thread_name: 'Older conversation' }]);
     process.env.CODEX_HOME = home;
     process.env.RAC_HOST_PROC = await fakeProc(123, []);
+    catalogRead.mockClear();
 
     await expect(discoverCodexConversation({ pid: 123, cwd })).resolves.toBeUndefined();
     await expect(codexConversationSummaries([cwd])).resolves.toEqual([
       { id: parent, name: 'Older conversation', lastActiveAt: Date.parse(lastActiveAt), directory: cwd }
     ]);
+    expect(catalogRead.mock.calls.some(([, file]) => file.endsWith('-0198c222-2222-7222-8222-000000000000.jsonl'))).toBe(false);
   });
 
   it('lists Named top-level conversations under the given directories, newest-active first', async () => {

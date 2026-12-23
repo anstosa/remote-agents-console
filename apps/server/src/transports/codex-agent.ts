@@ -28,7 +28,26 @@ const maxPendingNativeResolutions = 32;
 const defaultReattachTimeoutMs = 30_000;
 const backgroundTerminalReceiptPollWindowMs = 5_000;
 const backgroundTerminalReceiptPollIntervalMs = 250;
+const automaticNameReceiptWaitMs = 2_000;
 const safeToken = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,255}$/u;
+
+// use a short prose topic without copying staged paths or obvious credentials
+function automaticConversationName(prompt: string): string | undefined {
+  const rawLine = prompt.slice(0, 512).trimStart().split(/\r?\n/u, 1)[0] ?? '';
+  const line = rawLine.trim().replace(/\s+/gu, ' ');
+  // skip operator commands, injected startup text and potentially private references
+  if (/^(?:[#<$!]|attached files:)/iu.test(line) || line === stockOmxActivationInput
+      || /[\p{Cf}\u0000-\u001f\u007f]/u.test(rawLine) || /[\\/@`<>=:]|\w\.\w|[\w-]{24,}|\d{5,}/iu.test(line)) return undefined;
+  // spaced or punctuated numeric identifiers remain private even without a long individual group
+  if (/\d{5,}/u.test(line.replace(/[\s()+-]/gu, ''))) return undefined;
+  // reject credential assignments without rejecting ordinary topics about authentication
+  if (/\b(?:bearer (?!token\b)\S|(?:password|passphrase|secret|token|api[- ]?key) (?:is|value)\b|(?:use|using|paste|enter|set) (?:(?:the|my|your) )?(?:password|passphrase|secret|token|api[- ]?key) \S|(?:sk-|gh[pousr]_)[\w-]{8,})/iu.test(line)) return undefined;
+  const name = line.replace(/[.!?]+$/u, '');
+  // a short acknowledgment or nontext input makes an unhelpful topic
+  if (name.length < 8 || !/\p{L}/u.test(name)) return undefined;
+  const prefix = name.slice(0, 79).replace(/[\uD800-\uDBFF]$/u, '');
+  return name.length <= 80 ? name : `${prefix.replace(/\s+\S*$/u, '')}…`;
+}
 
 /** Exact native request identity, before process and holder authority fields are added by the owner. */
 export type CodexNativeRequestIdentity = {
@@ -142,6 +161,16 @@ type NativeDialog = {
 
 type CancelWaiter = { turnId: string; resolve: (closed: boolean) => void };
 type NameWaiter = { name: string; resolve: (observed: boolean) => void };
+type AutomaticNameWrite = { threadId: string; settled: Promise<void>; manualWait?: Promise<boolean> };
+
+// order manual naming behind one prior write without accumulating waiters
+function awaitEarlierAutomaticName(write: AutomaticNameWrite): Promise<boolean> {
+  return write.manualWait ??= new Promise<boolean>(resolve => {
+    const timer = setTimeout(() => resolve(false), automaticNameReceiptWaitMs);
+    // retain the wire effect fence even if this bounded manual wait has expired
+    void write.settled.then(() => { clearTimeout(timer); resolve(true); });
+  });
+}
 
 type CompactWaiter = {
   turnId?: string;
@@ -191,6 +220,27 @@ function validStockMcpStartupParams(params: Json): boolean {
     && (duration === null || duration === undefined || Number.isSafeInteger(duration) && Number(duration) >= 0 && Number(duration) <= 86_400_000)
     && (params.error === null || params.error === undefined || typeof params.error === 'string' && params.error.length <= 16_384)
     && (params.failureReason === null || params.failureReason === undefined || params.failureReason === 'reauthenticationRequired');
+}
+
+const stockUsageCounters = ['cachedInputTokens', 'inputTokens', 'outputTokens', 'reasoningOutputTokens', 'totalTokens'] as const;
+const stockUsageFields = [...stockUsageCounters, 'cacheWriteInputTokens'] as const;
+
+// check integer shape without assigning meaning to discarded accounting values
+function stockUsageCounter(value: unknown): boolean {
+  return typeof value === 'number' && Number.isSafeInteger(value);
+}
+
+// discard only the installed passive resume envelope, never arbitrary history metadata
+function validStockResumeUsage(params: Json): boolean {
+  const usage = isObject(params.tokenUsage) ? params.tokenUsage : undefined;
+  // both accounting buckets use the same closed public schema
+  const breakdown = (value: unknown): boolean => isObject(value)
+    && exactStockLifecycleKeys(value, stockUsageCounters, stockUsageFields) && Object.values(value).every(stockUsageCounter);
+  return exactStockLifecycleKeys(params, ['threadId', 'turnId', 'tokenUsage'])
+    && typeof params.turnId === 'string' && Buffer.byteLength(params.turnId) <= 256
+    && usage !== undefined && exactStockLifecycleKeys(usage, ['last', 'total'], ['last', 'total', 'modelContextWindow'])
+    && (usage.modelContextWindow == null || stockUsageCounter(usage.modelContextWindow))
+    && breakdown(usage.last) && breakdown(usage.total);
 }
 
 // accept only source-pinned harmless lifecycle refresh shapes before a stock thread owns turns
@@ -1405,6 +1455,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let collaborationCatalog: NativeCollaborationCatalog | undefined;
     const backgroundTerminalStops = new Map<string, PendingBackgroundTerminalStop>();
     let currentName: string | undefined;
+    let freshNamingEpoch: number | undefined;
+    let nameCandidate: { name: string; turnId: string } | undefined;
+    let exactCompletedNamingTurn: string | undefined;
+    let automaticNameWrite: AutomaticNameWrite | undefined;
     let activeTurnId: string | undefined;
     let lastSettledTurnId: string | undefined;
     let working: boolean | undefined = context.attached === undefined ? false : undefined;
@@ -1946,6 +2000,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             && exactStockLifecycleKeys(params, ['threadId']) && params.threadId === nativeContext.resume) {
           // stock resume reports the selected goal absence before the owner is established
           return;
+        } else if (notice.method === 'thread/tokenUsage/updated' && nativeContext?.kind === 'omx'
+            && nativeContext.resume !== undefined && selecting && stockBootstrapStage === 'select_thread'
+            && selectingThreadId === nativeContext.resume && params?.threadId === nativeContext.resume && validStockResumeUsage(params)) {
+          // historical usage can precede the cold resume reply and conveys no turn or owner authority
+          return;
         } else if (notice.method !== 'thread/started' && notice.method !== 'thread/status/changed' && notice.method !== 'warning' && notice.method !== 'configWarning') {
           stockActivationViolation = true;
           // only the bounded native method name may diagnose an unknown pre-owner notice
@@ -2022,6 +2081,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // reject no state for malformed completion snapshots
           if (turn !== undefined) {
+            // only the selected thread's successful notification qualifies a topic
+            if (freshNamingEpoch === selectionEpoch && threadId !== undefined && params?.threadId === threadId
+                && typeof turn.id === 'string' && !settledTurns.has(turn.id) && turn.status === 'completed') exactCompletedNamingTurn = turn.id;
             // never derive a terminal outcome from an unlabeled snapshot
             if (!reconciling && analyticsAttempt !== undefined && params?.threadId === analyticsAttempt.conversationId && typeof turn.id === 'string') {
               const outcome = turn.status === 'interrupted' ? 'cancelled' : turn.status === 'completed' || turn.status === 'failed' ? turn.status : undefined;
@@ -2029,6 +2091,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
               if (outcome !== undefined) analyticsAttempt.observe({ ...analyticsStamp(), type: 'turn-settled', turnId: turn.id, outcome });
             }
             turnCompleted(turn);
+            nameSettledConversation();
           }
           return;
         }
@@ -2077,10 +2140,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         }
         case 'thread/name/updated':
           // publish only the current thread's bounded native name
-          if (typeof params?.threadName === 'string') {
+          if (threadId !== undefined && params?.threadId === threadId && typeof params.threadName === 'string') {
             currentName = bounded(params.threadName);
-            // bind the name to a selected conversation
-            if (threadId !== undefined) emit({ type: 'conversation', id: threadId, name: currentName });
+            emit({ type: 'conversation', id: threadId, name: currentName });
             // resolve only the exact requested name after native read-back
             if (nameWaiter?.name === currentName) {
               const waiter = nameWaiter;
@@ -2495,8 +2557,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // start or resume one exact thread and validate pending input reconciliation
     const selectThread = async (resume?: string): Promise<boolean> => {
       const resumed = resume !== undefined;
+      const previousThreadId = threadId;
       // every selection attempt invalidates reads begun against the prior frontier
       selectionEpoch += 1;
+      nameCandidate = undefined;
+      exactCompletedNamingTurn = undefined;
       backgroundTerminalStops.clear();
       selecting = true;
       selectingThreadId = resume;
@@ -2578,6 +2643,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           else if (!waiting && recovery !== undefined && recovery !== 'none') throw new Error('Codex app-server native answer resume conflicted');
         }
         observeThread(snapshot);
+        // initial reattach is a resume but a later new selection can supply a topic
+        freshNamingEpoch = !resumed && snapshot.id !== previousThreadId && nativeContext !== undefined
+          && context.role === undefined && options.qualifyStockOmxDeviceLogin === undefined && options.qualifyStockOmxSandboxProbe === undefined
+          && options.qualifyStockOmxWorkflowCancel === undefined ? selectionEpoch : undefined;
         // a proved new native thread is not a resume
         if (!resumed && nativeContext?.kind === 'codex' && context.attached === undefined) emit({ type: 'analytics-conversation-started', id: snapshot.id });
         // a genuine stock resume may report effective settings without attributing them to an invented turn
@@ -2766,6 +2835,22 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // require a fully idle selected thread for between-turn operations
     const idle = (): boolean => working === false && !starting && !cancelling && !selecting && compactWaiter === undefined && nameWaiter === undefined && dialogs.size === 0 && activeTurnId === undefined;
 
+    // consume one exact successful candidate without delaying turns or other threads
+    function nameSettledConversation(): void {
+      const candidate = nameCandidate;
+      // completion may be received before the start request releases its reservation
+      if (candidate === undefined || starting || !settledTurns.has(candidate.turnId)) return;
+      nameCandidate = undefined;
+      // unproved, busy or already named selections receive no background write
+      if (candidate.turnId !== exactCompletedNamingTurn || freshNamingEpoch !== selectionEpoch || threadId === undefined
+          || currentName !== undefined || !schema.threadSetName || ownerClosed || exited || !idle() || automaticNameWrite !== undefined) return;
+      freshNamingEpoch = undefined;
+      const write = { threadId, settled: rpc.request('thread/name/set', { threadId, name: candidate.name }).then(() => undefined, () => undefined) };
+      automaticNameWrite = write;
+      // retain ambiguous writes for ordering but never retry them or infer a name from an ack
+      void write.settled.then(() => { if (automaticNameWrite === write) automaticNameWrite = undefined; });
+    }
+
     // list all bounded native model pages from the proved schema
     const models = async (): Promise<ModelInfo[]> => {
       // a missing method proof permits only the already observed current model
@@ -2805,11 +2890,14 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // start one native turn without promoting its pending model before observation
-    const startTurn = async (input: Json[], requestedClientId: string = randomUUID(), observeAnalytics?: AnalyticsNativeObserver): Promise<'started' | 'busy' | 'refused'> => {
+    const startTurn = async (input: Json[], requestedClientId: string = randomUUID(), observeAnalytics?: AnalyticsNativeObserver, namingPrompt?: string): Promise<'started' | 'busy' | 'refused'> => {
       // refuse delivery without one idle selected thread
       if (!stockAccountAuthenticated || !await ready() || !idle() || selectedSettingsAttempt !== undefined || threadId === undefined || requestedClientId.length === 0 || requestedClientId.length > 512 || /[\u0000-\u001f\u007f]/u.test(requestedClientId)) return working === true || starting || selectedSettingsAttempt !== undefined ? 'busy' : 'refused';
       starting = true;
       const selectedThreadId = threadId;
+      const selectedEpoch = selectionEpoch;
+      const topic = namingPrompt !== undefined && freshNamingEpoch === selectedEpoch && currentName === undefined && schema.threadSetName
+        ? automaticConversationName(namingPrompt) : undefined;
       const attempt = observeAnalytics === undefined ? undefined : new NativeAnalyticsAttempt(selectedThreadId, observeAnalytics);
       analyticsAttempt = attempt;
       let analyticsAccepted = false;
@@ -2858,6 +2946,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           return 'refused';
         }
         managedStartCorrelations.set(turn.id, requestedClientId);
+        // only an accepted delivery on the original fresh thread may supply the topic
+        if (topic !== undefined && freshNamingEpoch === selectedEpoch && selectionEpoch === selectedEpoch && threadId === selectedThreadId
+            && currentName === undefined && schema.threadSetName && !ownerClosed && !exited) nameCandidate = { name: topic, turnId: turn.id };
         publishLifecycleStart(turn.id);
         turnStarted(turn.id);
         // acceptance consumes the next-turn preference without fabricating observed settings
@@ -2912,6 +3003,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         // a refusal cannot donate buffered evidence to another attempt
         if (!analyticsAccepted && analyticsAttempt === attempt) analyticsAttempt = undefined;
         starting = false;
+        nameSettledConversation();
       }
     };
 
@@ -2922,7 +3014,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       },
       // deliver one text prompt as a new native turn
       async deliver(prompt, correlation, observeAnalytics) {
-        return await startTurn([{ type: 'text', text: prompt, text_elements: [] }], correlation?.clientUserMessageId, observeAnalytics);
+        return await startTurn([{ type: 'text', text: prompt, text_elements: [] }], correlation?.clientUserMessageId, observeAnalytics, prompt);
       },
       // start a fresh thread only between turns
       async newConversation() {
@@ -2994,9 +3086,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       async renameConversation(name) {
         // missing proof or active work refuses rename
         if (!schema.threadSetName || name.length > 64 * 1024 || !await ready() || !idle() || threadId === undefined) return false;
+        const selectedThreadId = threadId;
+        const selectedEpoch = selectionEpoch;
+        const automatic = automaticNameWrite;
+        // do not let an earlier uncertain write overtake an explicit operator name
+        if (automatic?.threadId === selectedThreadId) {
+          const settled = await awaitEarlierAutomaticName(automatic);
+          // a technical deadline never clears the underlying write identity
+          if (!settled || ownerClosed || exited || !idle() || threadId !== selectedThreadId || selectionEpoch !== selectedEpoch) return false;
+        }
         const observed = new Promise<boolean>(resolve => { nameWaiter = { name, resolve }; });
         try {
-          await rpc.request('thread/name/set', { threadId, name });
+          await rpc.request('thread/name/set', { threadId: selectedThreadId, name });
           return await observed;
         } catch {
           // preserve the prior observed name and retire this exact wait
