@@ -114,7 +114,7 @@ async function fixture(scope: 'scratch' | 'worktree', viewed: boolean): Promise<
   const socket: SocketRef = { fingerprint: `${scope}-fixture`, path: socketPath, device: 0, inode: 0 };
   const project = testProject({ id: 'weather', label: 'Weather', path: worktreeRoot, hostPath: worktreeRoot });
   const config = testConfig({
-    adapters: { claude: { program: fakeAgent, args: [], env: { RAC_READY_FILE: readyFile }, launchable: true } },
+    adapters: { claude: { transport: 'tmux', program: fakeAgent, args: [], env: { RAC_READY_FILE: readyFile }, launchable: true } },
     projects: [project],
     scratchDirectory: scratchRoot
   } as never);

@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { Project, StackCommands, WorktreeOverride } from '../domain/models.js';
 import { declaredProcesses, dependencyCycle } from '../domain/stack-processes.js';
 import { gitCommonDir, listWorktrees } from '../git/worktrees.js';
-import { adapterFor, conductorEfforts, conductorKinds, structuredAdapterFor, type ConductorKind } from '../adapters/registry.js';
+import { adapterFor, conductorEfforts, conductorKinds, launchTransport, structuredAdapterFor, type ConductorKind } from '../adapters/registry.js';
 import { codexProgramName, omxProgramName } from '../adapters/program-names.js';
 import { hostVisibleRepoRoot } from '../adapters/files.js';
 import { agentKinds, type AdapterConfigs, type AdapterLaunchConfig, type AgentKind, type SandboxSettings } from '../adapters/types.js';
@@ -131,13 +131,13 @@ const sandboxDomain = z.string().min(1).max(253).regex(/^[^\s/:@]+(?::\d{1,5})?$
 const sandboxLists = z.object({ allowedDomains: z.array(sandboxDomain).max(256).optional(), deniedDomains: z.array(sandboxDomain).max(256).optional(), allowWrite: z.array(sandboxPath).max(256).optional(), denyWrite: z.array(sandboxPath).max(256).optional(), denyRead: z.array(sandboxPath).max(256).optional(), env: z.array(adapterEnvName).max(256).optional() }).strict();
 // the console pins Pi and supplies its program (ADR 0017), so `adapters.pi` only enables the kind
 const piEntry = adapterEntry.omit({ program: true, updates: true, allowedModels: true }).extend({ allowedModels: piAllowedModels.optional(), sandbox: sandboxLists.optional() }).strict('adapters.pi takes only args, env, setup, teardown, allowedModels and sandbox: Pi is pinned by the console as its own dependency, so it has no program or update commands');
-// Claude launches over either Transport (ADR 0021): `transport` picks the one new launches use;
-// a kind with one Transport has no such key
+// preserve omitted choices so the registry owns the default for dual transport adapters
+const dualTransportEntry = adapterEntry.extend({ transport: z.enum(['tmux', 'structured']).optional() });
 // `sandbox` confines only a Claude Conductor (ADR 0022), whose commands get the CLI's environment,
 // so it names no variables; the operator's other Claude Agents run under their own settings
-const claudeEntry = adapterEntry.extend({ transport: z.enum(['tmux', 'structured']).optional(), sandbox: sandboxLists.omit({ env: true }).strict().optional() }).strict();
+const claudeEntry = dualTransportEntry.extend({ sandbox: sandboxLists.omit({ env: true }).strict().optional() });
 // keyed by kind, one strict entry each; an omitted block is observe-only (nothing launches)
-const adaptersSchema = z.object({ codex: adapterEntry.optional(), omx: adapterEntry.optional(), claude: claudeEntry.optional(), pi: piEntry.optional(), opencode: adapterEntry.optional() }).strict();
+const adaptersSchema = z.object({ codex: dualTransportEntry.optional(), omx: dualTransportEntry.optional(), claude: claudeEntry.optional(), pi: piEntry.optional(), opencode: adapterEntry.optional() }).strict();
 // name an icon in the library; an absent one renders the terminal icon
 const instanceIcon = z.string().regex(instanceIconPattern, 'an icon name is lowercase letters, digits and hyphens');
 // icon is deprecated: any value is accepted so older configs load, and ignored (a remote's icon is what it publishes)
@@ -491,9 +491,8 @@ async function resolveAdapters(parsed: ParsedAdapters, checkExecutables: boolean
         warn(`adapters.${kind}: ignoring reserved argument${dropped.length === 1 ? '' : 's'} ${dropped.join(', ')}`);
       }
     }
-    // a structured launch drops what it composes itself every time it composes one (an Agent may
-    // outlive a change of Transport); said here once for the configured one
-    const structuredReserved = config.transport === 'structured' ? structuredAdapterFor(kind)?.conflictingArgs : undefined;
+    // warn for the effective transport without mutating arguments retained by other launches
+    const structuredReserved = launchTransport(kind, { [kind]: config }) === 'structured' ? structuredAdapterFor(kind)?.conflictingArgs : undefined;
     const ignored = structuredReserved === undefined ? [] : config.args.filter(argument => argument.startsWith('-') && structuredReserved.has(argument.includes('=') ? argument.slice(0, argument.indexOf('=')) : argument));
     if (ignored.length > 0) warn(`adapters.${kind}: structured launches ignore the argument${ignored.length === 1 ? '' : 's'} ${ignored.join(', ')}`);
     // an Adapter that renders host-path files (Claude's hooks) needs a host-visible

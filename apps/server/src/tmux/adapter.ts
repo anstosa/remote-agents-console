@@ -1,3 +1,5 @@
+import { rendererChoiceKeys } from '../adapters/omx-renderer.js';
+import { encodeTerminalReceipt, omxQuestionRendererBirth, parseTerminalReceipt, terminalGenerationOption, terminalPolicyOption, type TerminalBirth, type TerminalInputReceipt } from '../launch/terminal-policy.js';
 import type { TmuxCommandRegistry } from './command-registry.js';
 import type { Pane, PaneListingSnapshot, SocketRef, TmuxSocketHealth } from '../domain/models.js';
 import { lastPromptFromHistory, latestAgentMessageFromHistory, latestCompletedAssistantMessage } from '../adapters/codex-turns.js';
@@ -349,7 +351,7 @@ export class TmuxAdapter {
 
   // publish an observation only while its exact socket read is still current
   private async readPaneInventory(socket: SocketRef): Promise<PaneListingSnapshot> {
-    const format = `#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_title}\t#{@rac_display_label}\t#{pane_start_command}\t#{@rac_attention}\t#{@rac_session}\t#{@rac_session_processes}\t#{@rac_sandboxed}\t#{@rac_question}\t#{@rac_console_managed}\t#{@rac_role}\t#{@rac_pane_name}\t#{window_id}\t#{?pane_in_mode,#{pane_mode},}\t#{@rac_place}\t#{${processNameOption}}\t#{@rac_review_run}\t#{pane_dead}\t#{pane_dead_status}\t#{@rac_key_binding}\t#{@rac_spawned_by}\t${cleanupActivityFormat}\t#{${processWorktreeOption}}`;
+    const format = `#{pane_id}\t#{session_id}\t#{session_name}\t#{pane_pid}\t#{pane_current_path}\t#{pane_current_command}\t#{pane_title}\t#{@rac_display_label}\t#{pane_start_command}\t#{@rac_attention}\t#{@rac_session}\t#{@rac_session_processes}\t#{@rac_sandboxed}\t#{@rac_question}\t#{@rac_console_managed}\t#{@rac_role}\t#{@rac_pane_name}\t#{window_id}\t#{?pane_in_mode,#{pane_mode},}\t#{@rac_place}\t#{${processNameOption}}\t#{@rac_review_run}\t#{pane_dead}\t#{pane_dead_status}\t#{@rac_key_binding}\t#{@rac_spawned_by}\t${cleanupActivityFormat}\t#{${terminalGenerationOption}}\t#{${terminalPolicyOption}}\t#{${processWorktreeOption}}`;
     const entry: { fingerprint: string; at: number; status: 'pending'|'available'|'unavailable'; panes?: Pane[]; retryAt?: number } = { fingerprint: socket.fingerprint, at: Date.now(), status: 'pending' };
     this.paneSnapshots.set(socket.path, entry);
     const previous = this.paneReadLifetimes.get(socket.path);
@@ -368,13 +370,13 @@ export class TmuxAdapter {
     }
     const lines = out.stdout.split('\n').filter(Boolean);
     const panes: Pane[] = lines.flatMap((line) => {
-      const [id, session, name, pid, path, command, title, displayLabel, startCommand, attention, sessionRef, sessionProcesses, sandboxed, question, consoleManaged, role, paneName, windowId, mode, placeMark, processName, reviewRun, dead, status, keyBinding, spawnedBy, activity, ...worktree] = line.split('\t');
+      const [id, session, name, pid, path, command, title, displayLabel, startCommand, attention, sessionRef, sessionProcesses, sandboxed, question, consoleManaged, role, paneName, windowId, mode, placeMark, processName, reviewRun, dead, status, keyBinding, spawnedBy, activity, terminalGeneration, terminalInputReceipt, ...worktree] = line.split('\t');
       const exitCode = status && /^\d+$/u.test(status) ? Number(status) : undefined;
       // unsupported or malformed activity fields are never cleanup evidence
       const cleanupActivity = cleanupActivityPattern.test(activity ?? '') ? activity : undefined;
       // dead remain-on-exit panes may have neither cwd nor a live pid
       if (!paneId.test(id) || !sessionId.test(session) || !name || (dead !== '1' && (!/^\d+$/.test(pid) || !path))) return [];
-      return [{ paneId: id, sessionId: session, sessionName: name, pid: Number(pid) || 0, path: path ?? '', command: command ?? '', title: title ?? '', ...(displayLabel ? { displayLabel } : {}), ...(startCommand ? { startCommand } : {}), ...(attention ? { reportedAttention: attention } : {}), ...(sessionRef ? { reportedSession: sessionRef } : {}), ...(sessionProcesses ? { reportedSessionProcesses: sessionProcesses } : {}), ...(sandboxed ? { reportedSandboxed: sandboxed } : {}), ...(question ? { reportedQuestion: question } : {}), ...(consoleManaged === '1' ? { consoleManaged: true } : {}), ...(role ? { role } : {}), ...(role === processPaneRole && processName ? { processName } : {}), ...(paneName ? { paneName } : {}), ...(windowId ? { windowId } : {}), ...(mode && !inputBlockingPaneModes.has(mode) ? { paneMode: mode } : {}), ...(placeMark ? { placeMark } : {}), ...(reviewRun ? { reviewRun } : {}), ...(dead === '0' || dead === '1' ? { dead: dead === '1' } : {}), ...(exitCode === undefined ? {} : { exitCode }), ...(keyBinding ? { keyBinding } : {}), ...(spawnedBy ? { spawnedBy } : {}), ...(cleanupActivity === undefined ? {} : { cleanupActivity }), ...(worktree.length === 0 ? {} : { processWorktree: worktree.join('\t') }), socket }];
+      return [{ paneId: id, sessionId: session, sessionName: name, pid: Number(pid) || 0, path: path ?? '', command: command ?? '', title: title ?? '', ...(displayLabel ? { displayLabel } : {}), ...(startCommand ? { startCommand } : {}), ...(attention ? { reportedAttention: attention } : {}), ...(sessionRef ? { reportedSession: sessionRef } : {}), ...(sessionProcesses ? { reportedSessionProcesses: sessionProcesses } : {}), ...(sandboxed ? { reportedSandboxed: sandboxed } : {}), ...(question ? { reportedQuestion: question } : {}), ...(consoleManaged === '1' ? { consoleManaged: true } : {}), ...(role ? { role } : {}), ...(role === processPaneRole && processName ? { processName } : {}), ...(paneName ? { paneName } : {}), ...(windowId ? { windowId } : {}), ...(mode && !inputBlockingPaneModes.has(mode) ? { paneMode: mode } : {}), ...(placeMark ? { placeMark } : {}), ...(reviewRun ? { reviewRun } : {}), ...(dead === '0' || dead === '1' ? { dead: dead === '1' } : {}), ...(exitCode === undefined ? {} : { exitCode }), ...(keyBinding ? { keyBinding } : {}), ...(spawnedBy ? { spawnedBy } : {}), ...(cleanupActivity === undefined ? {} : { cleanupActivity }), ...(terminalGeneration ? { terminalGeneration } : {}), ...(terminalInputReceipt ? { terminalInputReceipt } : {}), ...(worktree.length === 0 ? {} : { processWorktree: worktree.join('\t') }), socket }];
     });
     // retain only a complete reply; a malformed row must not hide a running process
     entry.status = panes.length === lines.length ? 'available' : 'unavailable';
@@ -628,15 +630,54 @@ export class TmuxAdapter {
     return (await run(this.binary, ['-S', socket.path, 'set-option', '-w', '-t', target, '-u', 'window-size'])).code === 0;
   }
 
+  // read the actual pane and server without falling back to another pane on lookup failure
+  async terminalPane(socket: SocketRef, pane: string): Promise<{ panePid: number; serverPid: number; generation: string; receipt?: TerminalInputReceipt } | undefined> {
+    // require one exact live socket and a numeric pane selector
+    if (!paneId.test(pane) || !await socketIsCurrent(socket)) return undefined;
+    const format = `#{pane_id}\t#{pane_pid}\t#{pid}\t#{pane_dead}\t#{@rac_console_managed}\t#{${terminalGenerationOption}}\t#{${terminalPolicyOption}}`;
+    const result = await run(this.binary, ['-S', socket.path, 'display-message', '-p', '-t', pane, format]);
+    const [actual, panePid, serverPid, dead, managed, generation, encoded] = result.stdout.trimEnd().split('\t');
+    // refuse absent, reused or unmanaged locations
+    if (result.code !== 0 || actual !== pane || dead !== '0' || managed !== '1' || !/^[A-Za-z0-9_-]{24}$/u.test(generation ?? '') || !/^\d{1,10}$/u.test(panePid ?? '') || !/^\d{1,10}$/u.test(serverPid ?? '')
+      || !await socketIsCurrent(socket)) return undefined;
+    const receipt = parseTerminalReceipt(encoded);
+    return { panePid: Number(panePid), serverPid: Number(serverPid), generation: generation!, ...(receipt === undefined ? {} : { receipt }) };
+  }
+
+  // locate a question renderer only in the admitted source's same tmux session
+  async omxQuestionRenderer(socket: SocketRef, pane: string, source: TerminalInputReceipt, session: string, path: string): Promise<TerminalBirth | undefined> {
+    // a foreign session or nonnumeric pane cannot be a renderer
+    if (!paneId.test(pane) || !sessionId.test(session) || socket.fingerprint !== source.socket || !await socketIsCurrent(socket)) return undefined;
+    const format = '#{pane_id}\t#{pane_pid}\t#{pid}\t#{session_id}\t#{pane_dead}';
+    const result = await run(this.binary, ['-S', socket.path, 'display-message', '-p', '-t', pane, format]);
+    const [actual, pid, serverPid, actualSession, dead] = result.stdout.trimEnd().split('\t');
+    // verify physical coordinates before reading a renderer lifetime
+    if (result.code !== 0 || actual !== pane || serverPid !== String(source.server.pid) || actualSession !== session || dead !== '0'
+      || !/^\d{1,10}$/u.test(pid ?? '') || !await socketIsCurrent(socket)) return undefined;
+    return await omxQuestionRendererBirth(Number(pid), path, source.pane);
+  }
+
+  // publish a launch receipt only in the exact pane read by the launch owner
+  async markTerminalInput(socket: SocketRef, receipt: TerminalInputReceipt): Promise<boolean> {
+    // keep malformed selectors out of tmux format conditions
+    if (!paneId.test(receipt.pane) || !/^[A-Za-z0-9_-]{24}$/u.test(receipt.generation) || !await socketIsCurrent(socket)) return false;
+    const selector = `${receipt.pane}:${receipt.panePid}:${receipt.server.pid}:0:1:${receipt.generation}`;
+    const match = `#{==:#{pane_id}:#{pane_pid}:#{pid}:#{pane_dead}:#{@rac_console_managed}:#{${terminalGenerationOption}},${selector}}`;
+    const encoded = encodeTerminalReceipt(receipt);
+    const command = `set-option -p -t ${receipt.pane} ${terminalPolicyOption} ${encoded}`;
+    const result = await run(this.binary, ['-S', socket.path, 'if-shell', '-F', '-t', receipt.pane, match, command]);
+    return result.code === 0;
+  }
+
   // paste one named buffer into the live process
-  async pastePrompt(socket: SocketRef, pane: string, buffer: string, prompt: string): Promise<boolean> {
+  async pastePrompt(socket: SocketRef, pane: string, buffer: string, prompt: string, authorize?: () => Promise<boolean>): Promise<boolean> {
     // require safe tmux coordinates
     if (!paneId.test(pane) || !/^rac-[a-zA-Z0-9_-]+$/.test(buffer)) return false;
     const load = await run(this.binary, ['-S', socket.path, 'load-buffer', '-b', buffer, '-'], prompt);
     // stop on buffer failure
     if (load.code !== 0) return false;
-    // restore the live pane before pasting
-    if (!await this.preparePaneInput(socket, pane)) {
+    // restore the live pane and recheck its recipient before pasting
+    if (!await this.preparePaneInput(socket, pane) || authorize !== undefined && (!await authorize().catch(() => false) || !await socketIsCurrent(socket))) {
       await run(this.binary, ['-S', socket.path, 'delete-buffer', '-b', buffer]);
       return false;
     }
@@ -657,7 +698,7 @@ export class TmuxAdapter {
    * being read as Meta, and a key following `Escape` waits so the same does not
    * happen across the pair (Claude's interrupt is `Escape` then `C-c`).
    */
-  async sendKeys(socket: SocketRef, pane: string, keys: readonly TmuxKey[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }): Promise<boolean> {
+  async sendKeys(socket: SocketRef, pane: string, keys: readonly (TmuxKey | typeof rendererChoiceKeys[number])[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }): Promise<boolean> {
     // distinguish a rejected write from a command with an ambiguous outcome
     const veto = () => { guard?.onVeto?.(); return false; };
     // require one writable pane

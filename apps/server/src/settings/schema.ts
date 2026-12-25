@@ -3,6 +3,7 @@ import type { SettingsSchema } from './contracts.js';
 import { keyActions } from '../config/keys.js';
 import { appApply, composeOptionSettings, protectedPath } from './catalog.js';
 import { sourceSchema } from '../config/schema.js';
+import { defaultDualTransport } from '../adapters/registry.js';
 import { builtInTourPrompt } from '../review-runs/config.js';
 import { mcpPermissionCapabilities, mcpToolCallers } from '../integrations/mcp/permissions.js';
 
@@ -192,7 +193,7 @@ function describeButtonList(list: SettingsSchema): void {
   }
 }
 
-// mark application-level shell command controls
+// annotate application shell commands and adapter controls
 function describeApplicationCommands(schema: SettingsSchema): void {
   Object.assign(schema.properties!.editor!, { editor: 'shell' as const, singleLine: true });
   const adapters = schema.properties!.adapters!.properties!;
@@ -212,11 +213,13 @@ function describeApplicationCommands(schema: SettingsSchema): void {
     }
     Object.assign(adapter.properties!.args!, { default: [] });
     Object.assign(adapter.properties!.env!, { label: 'Environment & keys' });
-    // only a kind with both Transports (Claude) has the choice
+    // describe the same choice and default used by new ordinary launches
     if (adapter.properties!.transport !== undefined) Object.assign(adapter.properties!.transport, {
       label: 'Interface',
-      default: 'tmux',
-      description: 'Terminal runs Claude Code’s own screen in a tmux pane. Transcript drives it in print mode (-p) and shows its transcript, with steer, questions and the model picker, but no ! commands and no /model or /resume pickers. Applies to new launches; resume a Conversation to move it over.'
+      default: defaultDualTransport,
+      description: kind === 'claude'
+        ? 'Terminal runs Claude Code’s own screen in tmux. Transcript runs Claude in print mode and shows the conversation with steering, inline questions and a model picker. Applies to new launches only.'
+        : 'Terminal runs the interactive agent in tmux with RAC’s terminal controls. Transcript uses the native app-server and displays the conversation in RAC. Applies to new launches only.'
     });
     // distinguish additional sandbox rules from launch security and variable values; Claude's rules
     // confine only a Claude Conductor, whose sandbox the console writes (ADR 0022)

@@ -43,9 +43,8 @@ export function adapterFor(kind: AgentKind): Adapter | undefined {
 
 /**
  * The kinds driven through a protocol client (ADR 0015). A kind here only is never recognised in
- * a pane; a kind also in `adapters` (Claude, ADR 0021) can launch over either Transport.
+ * a pane; a kind also in `adapters` can launch over either Transport.
  */
-// retain legacy pane discovery without offering it for new managed native launches
 const structuredRegistered = [codexStructuredAdapter, omxStructuredAdapter, claudeStructuredAdapter, piAdapter] as const;
 export const structuredAdapters: readonly StructuredAdapter[] = structuredRegistered;
 
@@ -61,17 +60,15 @@ export function structuredAdapterFor(kind: AgentKind): StructuredAdapter | undef
   return structuredAdapters.find(adapter => adapter.kind === kind);
 }
 
-/**
- * The Transport a launch of `kind` uses, undefined for an unregistered kind: the only one it has,
- * or for a kind with both, the one its config names (`adapters.<kind>.transport`, else tmux).
- * Every decision to launch over a structured Transport is made here.
- */
+// share the default for dual transport adapters with settings
+export const defaultDualTransport = 'structured' satisfies Transport;
+
+// select the configured transport or the registered default for a new ordinary launch
 export function launchTransport(kind: AgentKind, configs: AdapterConfigs): Transport | undefined {
   const tmux = adapterFor(kind) !== undefined;
   const structured = structuredAdapterFor(kind) !== undefined;
-  // native input is a hard launch requirement for both Codex-family kinds
-  if (kind === 'codex' || kind === 'omx') return 'structured';
-  if (tmux && structured) return configs[kind]?.transport ?? 'tmux';
+  // honor an explicit choice only where both adapters are registered
+  if (tmux && structured) return configs[kind]?.transport ?? defaultDualTransport;
   return tmux ? 'tmux' : structured ? 'structured' : undefined;
 }
 

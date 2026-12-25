@@ -10856,14 +10856,14 @@ function CodeToggle({ code }: { code: CodePanelController }) {
 // what a tmux mode holding the Agent's pane looks like to the operator; the stream never
 // shows it (tmux draws a mode for attached terminals, not into the pane's output)
 const paneModeLabels: Record<string, string> = { 'tree-mode': 'tmux’s session picker', 'client-mode': 'tmux’s client picker', 'buffer-mode': 'tmux’s paste buffer picker', 'options-mode': 'tmux’s options editor', 'clock-mode': 'tmux’s clock' };
-// explain the retired managed-input path without hiding the live terminal or local prompt state
+// explain legacy input policy without promising a different configured interface
 function ManualInputNotice({ active, pending, kind, label, resolution, target, onRestart }: { active: boolean; pending: boolean; kind: 'codex' | 'omx'; label: string; resolution?: LaunchResolution; target: LaunchSelectionTarget; onRestart?: (choice?: LaunchChoice) => void }) {
   const adapters = useContext(AdaptersContext);
   const adapter = adapters?.[kind];
   const restartAdapters: AdapterCapabilities = adapter === undefined ? {} : { [kind]: adapter };
   const disabledReason = active ? 'Cancel the agent’s work before restarting it' : undefined;
   const sameKindResolution: LaunchResolution = { ...resolution, kind };
-  return <div className="pane-mode-notice" role="alert"><p><strong>This existing session accepts terminal Input only.</strong> Managed prompts are off. Restart it to switch to structured input. Your unsent draft, history, and queue stay available.</p>{onRestart !== undefined && <AdaptersContext.Provider value={restartAdapters}><LaunchSplitButton verb="Restart" label={label} resolution={sameKindResolution} target={target} onLaunch={onRestart} disabled={active} disabledReason={disabledReason} pending={pending} compact alwaysShowMenu /></AdaptersContext.Provider>}</div>;
+  return <div className="pane-mode-notice" role="alert"><p><strong>This existing session accepts terminal Input only.</strong> Managed prompts are off for this existing session. Restart it to use the configured agent interface. Your unsent draft, history, and queue stay available.</p>{onRestart !== undefined && <AdaptersContext.Provider value={restartAdapters}><LaunchSplitButton verb="Restart" label={label} resolution={sameKindResolution} target={target} onLaunch={onRestart} disabled={active} disabledReason={disabledReason} pending={pending} compact alwaysShowMenu /></AdaptersContext.Provider>}</div>;
 }
 // a pane held by a tmux mode refuses prompts and keystrokes alike; offer the way out
 function PaneModeNotice({ agentId, mode, worktreeId, onOperationFeedback }: { agentId: string; mode: string; worktreeId?: string; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {

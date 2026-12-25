@@ -110,13 +110,7 @@ async function setupAgentModels(page: Page, options: AgentModelsFixtureOptions =
     return route.fulfill({ status: 404, json: { error: `not mocked: ${path}` } });
   });
   await page.goto('/');
-  await page.getByRole('button', { name: 'Global settings' }).first().click();
-  const settings = page.getByRole('dialog', { name: 'Settings' });
-  const agentsNavigation = settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'Agents', exact: true });
-  // use the responsive section control when desktop navigation is hidden
-  if (await agentsNavigation.isVisible()) await agentsNavigation.click();
-  else await chooseOption(settings.getByRole('combobox', { name: 'Settings section', exact: true }), 'agents');
-  await expect(settings.getByRole('heading', { name: 'Agents', level: 2 })).toBeVisible();
+  const settings = await openAgentsSettings(page);
   const piCard = settings.locator('details[data-settings-path="adapters.pi"]');
   await expect(piCard).toBeVisible();
   // open only the adapter required by focused field-editing scenarios
@@ -125,6 +119,18 @@ async function setupAgentModels(page: Page, options: AgentModelsFixtureOptions =
     await expect(settings.locator('[data-settings-path="adapters.pi.allowedModels"]')).toBeVisible();
   }
   return { settings, saves, source, reveals, remasks, launchRequestCount: () => launchRequests };
+}
+
+// reopen the same rendered agents section after a browser reload
+async function openAgentsSettings(page: Page): Promise<Locator> {
+  await page.getByRole('button', { name: 'Global settings' }).first().click();
+  const settings = page.getByRole('dialog', { name: 'Settings' });
+  const agentsNavigation = settings.getByRole('navigation', { name: 'Settings sources' }).getByRole('button', { name: 'Agents', exact: true });
+  // use the responsive section control when desktop navigation is hidden
+  if (await agentsNavigation.isVisible()) await agentsNavigation.click();
+  else await chooseOption(settings.getByRole('combobox', { name: 'Settings section', exact: true }), 'agents');
+  await expect(settings.getByRole('heading', { name: 'Agents', level: 2 })).toBeVisible();
+  return settings;
 }
 
 // open one checkbox picker from its settings field
@@ -546,6 +552,57 @@ test('shows OMX sandbox off and disabled without affecting Pi sandbox settings',
   await expect(settings.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
   expect(source.value.adapters.omx).toEqual({});
   expect(saves).toEqual([]);
+});
+
+// exercise the real interface controls and round-trip their three authored leaves
+test('defaults Claude, Codex, and OMX to Transcript and saves explicit Terminal choices', async ({ page }) => {
+  const { settings, saves, source } = await setupAgentModels(page, {
+    conductorEnabled: false,
+    expandPi: false,
+    adapters: { claude: { program: '/fixture/bin/claude' }, codex: { program: '/fixture/bin/codex' }, omx: { program: '/fixture/bin/omx' } }
+  });
+  const kinds = ['claude', 'codex', 'omx'] as const;
+  const sandbox = settings.locator('details[data-settings-path="adapters.omx"]').getByRole('switch', { name: 'Sandbox', exact: true });
+  // bring every interface into view and confirm the omitted value is not authored
+  for (const kind of kinds) {
+    const card = settings.locator(`details[data-settings-path="adapters.${kind}"]`);
+    await card.locator('summary h3').click();
+    const field = card.locator(`[data-settings-path="adapters.${kind}.transport"]`);
+    const toggle = field.getByRole('switch', { name: 'Interface', exact: true });
+    await expect(toggle).toBeChecked();
+    await expect(toggle.locator('[data-selected="true"]')).toHaveText('Transcript');
+    await expect(field).not.toContainText('/resume');
+    expect(source.value.adapters[kind]).not.toHaveProperty('transport');
+    // ensure the fixed sandbox note belongs to transcript before editing it
+    if (kind === 'omx') await expect(sandbox).toBeVisible();
+    await toggle.click();
+    await expect(toggle).not.toBeChecked();
+    await expect(toggle.locator('[data-selected="true"]')).toHaveText('Terminal');
+  }
+  await expect(sandbox).toHaveCount(0);
+  await settings.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await expect.poll(() => saves.length).toBe(1);
+  const patches = saves[0]!.changes.flatMap(change => change.patches ?? []);
+  expect(patches).toHaveLength(3);
+  // require exact paths and values without constraining transport patch ordering
+  for (const kind of kinds) expect(patches).toContainEqual(expect.objectContaining({ op: 'set', path: ['adapters', kind, 'transport'], value: 'tmux' }));
+  await expect(settings.getByRole('button', { name: 'Save changes', exact: true })).toHaveCount(0);
+
+  // clear the settings hash so reload starts with a closed editor
+  await settings.getByRole('button', { name: 'Close settings', exact: true }).click();
+  await expect(settings).toHaveCount(0);
+  await page.reload();
+  const reloaded = await openAgentsSettings(page);
+  // reread the server snapshot instead of trusting in-memory draft values
+  for (const kind of kinds) {
+    const card = reloaded.locator(`details[data-settings-path="adapters.${kind}"]`);
+    await card.locator('summary h3').click();
+    const toggle = card.getByRole('switch', { name: 'Interface', exact: true });
+    await expect(toggle).not.toBeChecked();
+    await expect(toggle.locator('[data-selected="true"]')).toHaveText('Terminal');
+  }
+  await expect(sandbox).toHaveCount(0);
+  expect(saves).toHaveLength(1);
 });
 
 // sandbox policy lists stay flat while argument ordering remains editable

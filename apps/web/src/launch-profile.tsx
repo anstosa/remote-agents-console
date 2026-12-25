@@ -69,11 +69,12 @@ export const resolvedLaunchChoice = (adapters: AdapterCapabilities | undefined, 
 // POST body for a launch-family route: the chosen kind and whether to confine it
 export const launchRequestInit = (choice: LaunchChoice): RequestInit => ({ method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(choice) });
 
-// sandbox line per kind and state — copy from the effort's Launch profile section
-export const sandboxCopy = (kind: AgentKind, capability: TransportCapability | undefined, sandboxed: boolean): string => {
+// describe only the default transport when a proven launch manifest is unavailable
+export const sandboxCopy = (kind: AgentKind, capability: AdapterCapability | undefined, sandboxed: boolean): string => {
+  // return no fallback when there is no advertised transport
   if (capability === undefined) return '';
   // disclose the fixed OMX v1 filesystem mode separately from Codex
-  if (kind === 'omx') return 'OMX v1 tools run without filesystem confinement.';
+  if (kind === 'omx' && capability.transport === 'structured') return 'OMX v1 tools run without filesystem confinement.';
   // codex names its native sandbox while unsupported kinds say nothing
   if (!capability.sandbox) return kind === 'codex' ? "Uses Codex's own sandbox" : '';
   if (capability.sandboxUnavailableReason !== undefined) return kind === 'claude' ? `Sandbox as configured in Claude — ${capability.sandboxUnavailableReason}` : `Sandbox unavailable — ${capability.sandboxUnavailableReason}`;
@@ -152,7 +153,7 @@ export type LaunchMenuEntry = { key: string; label: string; detail: string; icon
 // build a truthful compatibility manifest while the lazy endpoint is loading
 function capabilityManifest(
   kind: AgentKind,
-  capability: TransportCapability,
+  capability: AdapterCapability,
   verb: LaunchVerb,
 ): LaunchKindManifest {
   const allowed = capability.allowedModels ?? [];

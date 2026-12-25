@@ -436,8 +436,9 @@ test('mobile Launch remains one menu button beside a running Agent', async ({ pa
   expect(posts).toEqual([]);
 });
 
+// preserve the separate kind and its transcript fallback security message
 test('OMX is its own kind: badged ◈, listed beside Codex, and launched as omx', async ({ page }) => {
-  const omx = adapter('/bin/omx', { stateSource: 'title', turnCapture: true, inlineQuestions: true });
+  const omx = adapter('/bin/omx', { sandbox: false }, 'structured');
   const posts = await mount(page, { generation: 1, adapters: { codex, omx }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] });
   const primary = toolbar(page).getByRole('button', { name: 'Launch OMX' });
   await expect(primary).toBeEnabled();
@@ -455,6 +456,15 @@ test('OMX is its own kind: badged ◈, listed beside Codex, and launched as omx'
   await expect(menu.getByRole('button', { name: 'Codex security', exact: true })).toHaveAttribute('title', "Uses Codex's own sandbox");
   await omxRow.click();
   await expect.poll(() => posts).toEqual([{ path: '/api/worktrees/cora/launch', body: { kind: 'omx', sandboxed: false } }]);
+});
+
+// do not label a terminal launch unsandboxed without a native manifest
+test('Terminal OMX uses neutral security copy when launch options are unavailable', async ({ page }) => {
+  await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] });
+  await toolbar(page).getByRole('button', { name: 'Choose agent' }).click();
+  const security = page.getByRole('group', { name: 'OMX agent' }).getByRole('button', { name: 'OMX security', exact: true });
+  await expect(security).toBeDisabled();
+  await expect(security).toHaveAttribute('title', 'Native security options are unavailable.');
 });
 
 test('one click on the primary launches the resolved kind unsandboxed', async ({ page }) => {
@@ -1202,7 +1212,7 @@ test('OMX v1 shows fixed full access and configurable approvals', async ({ page 
     { id: 'approvals', label: 'Approvals', icon: 'hand', options: [{ id: 'inherit', label: 'Default', risk: 'normal', detail: 'Use the configured approval policy.' }, { id: 'on-request', label: 'On request', risk: 'warning', detail: 'Let the Agent request elevated execution.' }, { id: 'never', label: 'Never prompt', risk: 'danger', detail: 'Never request approval.' }] }
   ];
   const options = { kinds: [{ kind: 'omx', optionsRevision: 'omx-v1-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable' }, security: { controls, defaults: { filesystem: 'danger-full-access', approvals: 'inherit' }, constraints: [], status: 'ready' } }] };
-  const posts = await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] }, options);
+  const posts = await mount(page, { generation: 1, adapters: { omx: adapter('/bin/omx', { sandbox: false }, 'structured') }, agents: [], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [pinnedWorktree({ kind: 'omx', origin: 'worktree' })] }] }, options);
   await toolbar(page).getByRole('button', { name: 'Choose agent' }).click();
   const card = page.getByRole('group', { name: 'OMX agent' });
   const securityTrigger = card.getByRole('button', { name: /^OMX security/u });

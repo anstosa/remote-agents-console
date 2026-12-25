@@ -9,6 +9,7 @@ import { applicationSettingsSchema, installationSettingsPresentationSchema, sett
 import { applicationHash } from '../src/settings/proof.js';
 import { installationSettingsSchema } from '../src/settings/validation.js';
 import { conductorSpawnKinds } from '../src/integrations/auth/types.js';
+import { applyPatch } from '../src/settings/patches.js';
 
 describe('settings environment source model', () => {
   // preserve dotenv literal semantics without mutating process.env
@@ -228,6 +229,25 @@ describe('settings catalog classification', () => {
 });
 
 describe('settings schema metadata', () => {
+  // publish the same interface contract for all dual transport adapters
+  it.each(['claude', 'codex', 'omx'] as const)('offers Transcript by default and persists an explicit Terminal for %s', kind => {
+    const adapter = applicationSettingsSchema().properties!.adapters!.properties![kind]!;
+    expect(adapter.properties!.transport).toMatchObject({ type: 'enum', label: 'Interface', optional: true, default: 'structured', options: ['tmux', 'structured'] });
+    expect(adapter.properties!.transport!.description).not.toContain('/resume');
+    const entry = { program: `/fixture/bin/${kind}` };
+    const source = { projects: [], publicOrigin: 'https://agents.example.com', adapters: { [kind]: entry } };
+    expect(sourceSchema.parse(source).adapters?.[kind]?.transport).toBeUndefined();
+    const patched = applyPatch(source, { op: 'set', path: ['adapters', kind, 'transport'], value: 'tmux' });
+    expect(sourceSchema.parse(JSON.parse(JSON.stringify(patched))).adapters?.[kind]).toEqual({ ...entry, transport: 'tmux' });
+  });
+
+  // do not expose meaningless controls for other adapters
+  it('leaves the Interface selector off Pi and OpenCode', () => {
+    const adapters = applicationSettingsSchema().properties!.adapters!.properties!;
+    expect(adapters.pi!.properties!.transport).toBeUndefined();
+    expect(adapters.opencode!.properties!.transport).toBeUndefined();
+  });
+
   // string literals expose only the runtime-supported dropdown choices
   it('presents literal strings as single-option enums', () => {
     expect(settingsSchema(z.literal('pi'))).toEqual({ type: 'enum', options: ['pi'] });

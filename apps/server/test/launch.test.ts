@@ -41,8 +41,8 @@ const codexMcp = reviewRunsFor('codex').interactive.mcp!;
 // `discoveredWorktrees` provider (its 6th constructor argument), not config.
 const codexProgram = '/usr/local/bin/codex';
 const codex = { adapters: { codex: { program: codexProgram, args: [] as string[], env: {}, launchable: true } }, projects: [] } as never;
-// pane-oriented launch tests use a kind whose managed transport remains tmux
-const tmuxAgent = { adapters: { claude: { program: codexProgram, args: [] as string[], env: {}, launchable: true } }, projects: [] } as never;
+// pane-oriented launch tests explicitly select the terminal transport
+const tmuxAgent = { adapters: { claude: { transport: 'tmux', program: codexProgram, args: [] as string[], env: {}, launchable: true } }, projects: [] } as never;
 const cora = (over: Partial<Worktree> = {}) => testWorktree({ id: 'cora', projectId: 'proj', label: 'Cora', path: '/worktrees/cora', hostPath: '/home/ubuntu/cora', pinned: false, ...over });
 
 const codexBin = process.env.RAC_CODEX_BIN;
@@ -230,7 +230,7 @@ describe('LaunchService', () => {
     process.env.RAC_ADAPTER_FILES_DIR = join(files, '.data/rendered');
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-session') ? '%5' : '', stderr: '' }));
     const worktree = cora(origin === undefined ? {} : { projectUrl: origin, projectPort: 4173 });
-    const config = { adapters: { [kind]: { program: `/usr/local/bin/${kind}`, args: [], env: { RAC_RESPONSE_URL_INSTRUCTIONS: 'stale-operator-context', KEEP: 'operator-value' }, launchable: true } }, projects: [] };
+    const config = { adapters: { [kind]: { transport: 'tmux', program: `/usr/local/bin/${kind}`, args: [], env: { RAC_RESPONSE_URL_INSTRUCTIONS: 'stale-operator-context', KEEP: 'operator-value' }, launchable: true } }, projects: [] };
     const service = new LaunchService(config as never, { find: async () => [] }, undefined, undefined, undefined, () => [worktree]);
 
     await expect(service.launch(worktree.id, kind)).resolves.toBe(true);
@@ -390,7 +390,7 @@ describe('LaunchService', () => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
-    const config = { adapters: { claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true } }, projects: [] };
+    const config = { adapters: { claude: { transport: 'tmux', program: '/usr/local/bin/claude', args: [], env: {}, launchable: true } }, projects: [] };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree], undefined, undefined, join(filesDir, 'launch'));
 
@@ -1203,7 +1203,7 @@ describe('LaunchService', () => {
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const remembered: Array<[string, string]> = [];
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async (key: string, kind: string) => { remembered.push([key, kind]); } };
-    const config = { adapters: { claude: { program: '/usr/local/bin/codex', args: ['--search'], env: { RAC_X: '1' }, launchable: true } }, projects: [] };
+    const config = { adapters: { claude: { transport: 'tmux', program: '/usr/local/bin/codex', args: ['--search'], env: { RAC_X: '1' }, launchable: true } }, projects: [] };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree]);
 
     await expect(service.launch('cora')).resolves.toBe(true);
@@ -1226,7 +1226,7 @@ describe('LaunchService', () => {
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(async () => true), enter: vi.fn(async () => true) };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: async () => {} };
-    const config = { adapters: { claude: { program: '/usr/local/bin/codex', args: [], env: {}, launchable: true, setup: 'rm -f .omx/state/session.json' } }, projects: [] };
+    const config = { adapters: { claude: { transport: 'tmux', program: '/usr/local/bin/codex', args: [], env: {}, launchable: true, setup: 'rm -f .omx/state/session.json' } }, projects: [] };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree]);
 
     await expect(service.launch('cora')).resolves.toBe(true);
@@ -1870,7 +1870,7 @@ describe('Review run launches', () => {
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('new-window') ? '%9\n' : '', stderr: '' }));
     const worktree = cora();
     const panes = { listPanes: async () => [{ paneId: '%4', sessionId: '$1', pid: 123, path: worktree.hostPath!, command: 'zsh', title: '', placeMark: worktree.id, socket }], pastePrompt: vi.fn(), enter: vi.fn() };
-    const config = { adapters: { claude: { program: '/usr/local/bin/claude', args: ['--model', 'opus', '--verbose'], env: {}, launchable: true, allowedModels: [{ model: 'sonnet' }] } }, projects: [] };
+    const config = { adapters: { claude: { transport: 'tmux', program: '/usr/local/bin/claude', args: ['--model', 'opus', '--verbose'], env: {}, launchable: true, allowedModels: [{ model: 'sonnet' }] } }, projects: [] };
     const store = { launchProfiles: async () => ({}), rememberLaunchProfile: vi.fn(async () => {}) };
     const service = new LaunchService(config as never, { find: async () => [socket] }, panes as never, undefined, store as never, () => [worktree], undefined, undefined, filesDir);
 
@@ -2247,7 +2247,7 @@ describe('the console\'s private directory', () => {
   it('runs host teardown only after this instance verified and closed the exact holder', async () => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
     run.mockImplementation(async (_binary: string, args: string[]) => ({ code: 0, stdout: args.includes('display-message') ? 'holder agent-1 0 ' : '', stderr: '' }));
-    const service = new LaunchService({ adapters: { claude: { program: codexProgram, args: [], env: {}, launchable: true, teardown: 'remove-state #(literal)' } }, projects: [] } as never);
+    const service = new LaunchService({ adapters: { claude: { transport: 'tmux', program: codexProgram, args: [], env: {}, launchable: true, teardown: 'remove-state #(literal)' } }, projects: [] } as never);
     const exact = { agentId: 'agent-1', socket: '/shared/agent-1.sock', pane: '%8', host: true as const, tmuxSocket: '/host-tmux/default' };
 
     await expect(service.runHolderTeardown(exact, 'claude', '/host/cora')).resolves.toBe(false);

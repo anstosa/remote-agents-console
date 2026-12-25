@@ -114,6 +114,15 @@ describe('native launch option compilation', () => {
     expect(nativeSecurityManifest('codex').defaults).toEqual({});
   });
 
+  // terminal OMX inherits configured confinement rather than transcript-only defaults
+  it('keeps native terminal OMX filesystem policy and proves optional controls', () => {
+    const unproved = nativeSecurityManifest('omx', {}, 'tmux');
+    expect(unproved.defaults).toEqual({});
+    expect(unproved.controls).toEqual([]);
+    expect(compileNativeLaunch('omx', fresh, ['--sandbox', 'read-only'], { security: unproved.defaults }, { args: ['--direct'] }).args).toEqual(['--direct', '--sandbox', 'read-only']);
+    expect(nativeSecurityManifest('omx', { filesystem: true, approvals: true, bypass: true }, 'tmux')).toEqual(nativeSecurityManifest('codex', { filesystem: true, approvals: true, bypass: true }));
+  });
+
   // advertise only controls proven by installed native help
   it('fails closed for unproven native security and keeps Pi sandbox-only', () => {
     expect(nativeSecurityManifest('codex')).toMatchObject({ status: 'unsupported', controls: [] });

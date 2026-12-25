@@ -1,7 +1,11 @@
+import { pendingOmxRendererRecord } from '../adapters/omx-questions.js';
+import { paneTmuxSession } from '../domain/models.js';
+import { terminalReceiptMatches } from '../launch/terminal-policy.js';
 import { randomBytes } from 'node:crypto';
 import { isAbsolute, join } from 'node:path';
 import type { DiscoveryService } from '../discovery/service.js';
 import type { TmuxAdapter } from '../tmux/adapter.js';
+import { rendererChoiceKeys } from '../adapters/omx-renderer.js';
 import { codexLatestWriterResponse } from '../adapters/codex-conversations.js';
 import { claudeLatestResponse } from '../adapters/claude-conversations.js';
 import { codexCollapsedPasteLabel, codexOutputFromCapture, codexOutputStartRow, failedTurnFromCapture, lastPromptFromHistory, latestCompletedAssistantTurn, queueReadyPrompt } from '../adapters/codex-turns.js';
@@ -64,7 +68,7 @@ export type AdapterView = Pick<Adapter, 'stateSource' | 'submission' | 'turns' |
 export const reportsOwnState = (adapter: AdapterView) => adapter.stateSource !== 'title';
 export type TmuxTarget = NonNullable<Awaited<ReturnType<DiscoveryService['target']>>> & { processId?: number };
 // bind destructive restart to this target and its resolved conversation
-export type RestartPaneTarget = TmuxTarget & { conversation: string };
+export type RestartPaneTarget = TmuxTarget & { conversation?: string };
 // distinguish an unavailable observation from proof of a different native target
 type SubmissionTargetObservation = TmuxTarget | 'missing' | 'replaced';
 type SubmissionRecovery = { gaps: number; recipient?: string };
@@ -151,6 +155,37 @@ export class TmuxTransport implements AgentTransport {
     return await this.discovery.target(agentId, force);
   }
 
+  // a retired generation cannot fall back to the unmarked legacy input route
+  private terminalReceiptInvalid(target: TmuxTarget): boolean {
+    return target.terminalGeneration !== undefined && target.terminalInput?.generation !== target.terminalGeneration;
+  }
+
+  // check the receipt captured with the original target after tmux prepares input
+  private terminalGuard(expected: TmuxTarget): (() => Promise<boolean>) | undefined {
+    // guard delayed input too when a refresh has already disproved this receipt
+    if (this.terminalReceiptInvalid(expected)) return async () => false;
+    const receipt = expected.terminalInput;
+    // unaffected adapters retain their established input path
+    return receipt === undefined ? undefined : async () => await this.discovery.terminalInputCurrent(expected.socket, receipt);
+  }
+
+  // managed terminal pastes must still target their admitted native process
+  private async pasteInput(target: TmuxTarget, buffer: string, text: string, expected = target, pane = target.agent.pane.paneId): Promise<boolean> {
+    const authorize = this.terminalGuard(expected);
+    // a separate host pane has no authority from the agent's receipt
+    if (this.terminalReceiptInvalid(expected) || authorize !== undefined && pane !== expected.agent.pane.paneId) return false;
+    return authorize === undefined ? await this.tmux.pastePrompt(target.socket, pane, buffer, text)
+      : await this.tmux.pastePrompt(target.socket, pane, buffer, text, authorize);
+  }
+
+  // revalidate managed terminal input at each individual key mutation
+  private async sendInput(target: TmuxTarget, keys: readonly TmuxKey[], expected = target, pane = target.agent.pane.paneId): Promise<boolean> {
+    const authorize = this.terminalGuard(expected);
+    // the launch receipt grants no control of a popup's separate pane
+    if (this.terminalReceiptInvalid(expected) || authorize !== undefined && pane !== expected.agent.pane.paneId) return false;
+    return authorize === undefined ? await this.tmux.sendKeys(target.socket, pane, keys) : await this.tmux.sendKeys(target.socket, pane, keys, { authorize });
+  }
+
   // Paste and submit a new-conversation reset command (`/clear`, `/new`) through the
   // Adapter's own submission path, without the history and completion tracking a real
   // prompt gets. The Run primitive drives the settle polling itself over the Adapter's
@@ -164,13 +199,14 @@ export class TmuxTransport implements AgentTransport {
     if (adapter === undefined || reset === undefined) return false;
     const composed = adapter.submission.prepare(reset, 'prompt');
     const buffer = `rac-${randomBytes(18).toString('base64url')}`;
-    if (!await this.tmux.pastePrompt(first.socket, first.agent.pane.paneId, buffer, composed.text)) return false;
+    // paste only into the original admitted recipient
+    if (!await this.pasteInput(first, buffer, composed.text)) return false;
     // re-read so the submit keys reflect send-time state and the pane is still the same one
     const submitTarget = await this.discovery.target(agentId, true);
     if (submitTarget === undefined || submitTarget.socket.fingerprint !== first.socket.fingerprint || submitTarget.agent.pane.paneId !== first.agent.pane.paneId) return false;
     // an idle pane takes the Adapter's idle keys (Codex submits `/new` with Enter, not Tab)
     const keys = agentAttentionState(submitTarget.agent) === 'finished' ? composed.idleKeys ?? composed.keys : composed.keys;
-    const submitted = await this.tmux.sendKeys(submitTarget.socket, submitTarget.agent.pane.paneId, keys);
+    const submitted = await this.sendInput(submitTarget, keys, first);
     // clear stale prose questions after delivery
     if (submitted) this.discovery.invalidateMessageQuestion?.(agentId);
     return submitted;
@@ -190,8 +226,9 @@ export class TmuxTransport implements AgentTransport {
     const release = this.policy.begin(agentId);
     if (release === undefined) return 'busy';
     try {
-      if (!again && !await this.tmux.pastePrompt(target.socket, target.agent.pane.paneId, `rac-${randomBytes(18).toString('base64url')}`, rename.text)) return 'unsent';
-      return await this.tmux.sendKeys(target.socket, target.agent.pane.paneId, rename.keys) ? 'sent' : 'stuck';
+      // retry and submit cannot send keys into a successor to the pasted draft
+      if (!again && !await this.pasteInput(target, `rac-${randomBytes(18).toString('base64url')}`, rename.text)) return 'unsent';
+      return await this.sendInput(target, rename.keys) ? 'sent' : 'stuck';
     } finally { release(); }
   }
 
@@ -203,7 +240,7 @@ export class TmuxTransport implements AgentTransport {
     const release = submission === undefined ? undefined : this.policy.begin(target.agent.id);
     if (submission === undefined || release === undefined) return;
     const composed = submission.prepare(prompt, 'prompt');
-    try { await this.tmux.sendKeys(target.socket, target.agent.pane.paneId, composed.idleKeys ?? composed.keys).catch(() => false); }
+    try { await this.sendInput(target, composed.idleKeys ?? composed.keys).catch(() => false); }
     finally { release(); }
   }
 
@@ -353,7 +390,7 @@ export class TmuxTransport implements AgentTransport {
       return { status: 'refused' };
     }
     // a rejected paste does not establish ownership of pre-existing native text
-    if (!await this.tmux.pastePrompt(pasteTarget.socket, pasteTarget.agent.pane.paneId, buffer, composed.text)) {
+    if (!await this.pasteInput(pasteTarget, buffer, composed.text, first)) {
       await removeStagedAttachments(workspace, staged);
       return { status: 'refused' };
     }
@@ -437,15 +474,15 @@ export class TmuxTransport implements AgentTransport {
     const submittedAt = Date.now();
     const resetBefore = paneSnapshot(submitTarget.agent);
     // arm and submit Claude in one ordered tmux batch after exact draft ownership
-    const submittedWithArm = calendarIntent?.arm === undefined ? undefined : await this.tmux.armAndSendKeys(submitTarget.socket, submitTarget.agent.pane.paneId, calendarIntent.arm, keys).catch(() => false);
+    const submittedWithArm = first.terminalInput !== undefined || calendarIntent?.arm === undefined ? undefined : await this.tmux.armAndSendKeys(submitTarget.socket, submitTarget.agent.pane.paneId, calendarIntent.arm, keys).catch(() => false);
     // use the final validated target at the adapter's input boundary
     const deliveryTarget = submitTarget;
     let vetoed = false;
     const submittedKeys = async () => {
       // preserve the original calling convention for non-queued sends such as advisors
-      if (!settle) return await this.tmux.sendKeys(deliveryTarget.socket, deliveryTarget.agent.pane.paneId, keys);
+      if (!settle) return await this.sendInput(deliveryTarget, keys, first);
       return await this.tmux.sendKeys(deliveryTarget.socket, deliveryTarget.agent.pane.paneId, keys, {
-        authorize: () => this.submissionInputCurrent(agentId, deliveryTarget, recovery, submitWait?.until),
+        authorize: () => this.submissionInputCurrent(agentId, first, recovery, submitWait?.until),
         onVeto: () => { vetoed = true; }
       });
     };
@@ -717,6 +754,9 @@ export class TmuxTransport implements AgentTransport {
     // reject positively observed replacement sockets, panes, and agent kinds
     if (current !== undefined && (current.socket.fingerprint !== expected.socket.fingerprint || current.socket.path !== expected.socket.path
       || current.agent.pane.paneId !== expected.agent.pane.paneId || current.agent.kind !== expected.agent.kind)) return 'replaced';
+    // a managed terminal operation cannot be adopted by another launch receipt
+    if (current !== undefined && expected.terminalInput !== undefined
+      && (current.terminalInput === undefined || !terminalReceiptMatches(current.terminalInput, expected.terminalInput))) return 'replaced';
     const processId = this.discovery.agentProcessId?.(agentId);
     const expectedKey = expected.agent.recoveryProcessKey;
     const key = current?.agent.recoveryProcessKey;
@@ -752,7 +792,9 @@ export class TmuxTransport implements AgentTransport {
       if (recovery.recipient === undefined || target.processId === undefined
         || await this.discovery.submissionRecipient(agentId, target.agent.kind, target.processId) !== recovery.recipient) return false;
     }
-    return Date.now() < until && this.submissionProcessCurrent(agentId, target);
+    const authorize = this.terminalGuard(target);
+    // check after other draft checks so the proof is adjacent to the adapter mutation
+    return (authorize === undefined || await authorize()) && Date.now() < until && this.submissionProcessCurrent(agentId, target);
   }
 
   // prefer strict adapter evidence after losing track of native input
@@ -1060,8 +1102,8 @@ export class TmuxTransport implements AgentTransport {
   async openQueuedQuestion(agentId: string, observedCapture: string, mayOpen: () => boolean): Promise<boolean> {
     const first = await this.discovery.target(agentId);
     const queued = first === undefined ? undefined : this.resolveAdapter(first.agent.kind)?.questions?.queued;
-    // unsupported adapters never receive automatic keystrokes
-    if (first === undefined || queued === undefined) return false;
+    // unsupported adapters and retired terminals never receive automatic keystrokes
+    if (first === undefined || first.agent.manualInputOnly === true || queued === undefined) return false;
     const question = queued(observedCapture);
     // rearm after completion, not when the operator merely collapses the editor
     if (question === undefined) {
@@ -1085,13 +1127,40 @@ export class TmuxTransport implements AgentTransport {
       // require the same live target, viewer lease, and untouched input generation
       if (second === undefined || second.socket.fingerprint !== first.socket.fingerprint || second.agent.pane.paneId !== first.agent.pane.paneId
         || second.agent.kind !== first.agent.kind || !mayOpen() || this.policy.version(agentId) !== version) return false;
-      const opened = await this.tmux.sendKeys(second.socket, second.agent.pane.paneId, [key]);
+      const opened = await this.sendInput(second, [key], first);
       // suppress duplicate opening shortcuts until the native dialog changes the footer
       if (opened) this.openedQueuedQuestions.add(agentId);
       return opened;
     } finally {
       release();
     }
+  }
+
+  // answer in a separate renderer only after proving its exact pending state and recipient
+  private async answerOmxRenderer(target: TmuxTarget, pane: string, workspace: string, questionId: string, index: number,
+    stillCurrent: () => Promise<boolean>): Promise<boolean> {
+    const source = target.terminalInput;
+    const authorizeSource = this.terminalGuard(target);
+    // the source receipt cannot itself authorize input into a second pane
+    if (source?.kind !== 'omx' || authorizeSource === undefined) return false;
+    const expected = await pendingOmxRendererRecord(workspace, source.pane);
+    const key = rendererChoiceKeys[index];
+    // bind the same simple question and never confirm an assumed cursor selection
+    if (expected?.directChoice !== true || expected.question.id !== questionId || expected.question.pane?.targetPaneId !== pane || key === undefined) return false;
+    const session = paneTmuxSession(target.agent.pane);
+    const renderer = await this.tmux.omxQuestionRenderer(target.socket, pane, source, session, expected.path);
+    // never act on an unverified pane id from the workspace record
+    if (renderer === undefined) return false;
+    return await this.tmux.sendKeys(target.socket, pane, [key], { authorize: async () => {
+      // a closed source or a changed browser input generation ends delivery
+      if (!await stillCurrent() || !await authorizeSource()) return false;
+      const pending = await pendingOmxRendererRecord(workspace, source.pane);
+      // require the same live state file, return pane, question and renderer birth before each key
+      if (pending?.directChoice !== true || pending.recordId !== expected.recordId || pending.path !== expected.path || pending.question.id !== questionId
+        || pending.question.pane?.targetPaneId !== pane) return false;
+      const current = await this.tmux.omxQuestionRenderer(target.socket, pane, source, session, pending.path);
+      return current?.pid === renderer.pid && current.startTime === renderer.startTime;
+    } });
   }
 
   // answer the current question directly without queueing a new agent turn; a pane question
@@ -1147,7 +1216,10 @@ export class TmuxTransport implements AgentTransport {
       if (!await stillCurrent()) return false;
       // preserve cursor-aware numbered selection
       if (!textAnswer) {
-        const sent = await this.tmux.sendKeys(first.socket, targetPane, adapter.submission.selectOption(question.pane?.rows?.[answer] ?? answer, question.pane?.selectedIndex));
+        const keys = adapter.submission.selectOption(question.pane?.rows?.[answer] ?? answer, question.pane?.selectedIndex);
+        const separateRenderer = first.terminalInput !== undefined && targetPane !== first.agent.pane.paneId;
+        const sent = separateRenderer ? operator && await this.answerOmxRenderer(first, targetPane, workspace, question.id, answer, stillCurrent)
+          : await this.sendInput(first, keys, first, targetPane);
         // rearm the next follow-up without requiring an observed empty queue
         if (sent && queuedQuestion !== undefined && queuedQuestion.key === undefined) this.openedQueuedQuestions.delete(agentId);
         return sent;
@@ -1156,15 +1228,15 @@ export class TmuxTransport implements AgentTransport {
       // unsupported menus must not receive a normal prompt or an implicit default
       if (keys === undefined) return false;
       // navigate without submitting a recommended option
-      if (keys.length > 0 && !await this.tmux.sendKeys(first.socket, targetPane, keys)) return false;
+      if (keys.length > 0 && !await this.sendInput(first, keys, first, targetPane)) return false;
       // recheck after navigation before inserting the answer
       if (!await stillCurrent()) return false;
       const buffer = `rac-${randomBytes(18).toString('base64url')}`;
       // bracketed paste keeps multiline answers and leading digits out of menu shortcuts
-      if (!await this.tmux.pastePrompt(first.socket, targetPane, buffer, adapter.questions.textAnswer?.(answer) ?? answer)) return false;
+      if (!await this.pasteInput(first, buffer, adapter.questions.textAnswer?.(answer) ?? answer, first, targetPane)) return false;
       // never submit into a replacement pane after a slow paste
       if (!await stillCurrent()) return false;
-      const sent = await this.tmux.sendKeys(first.socket, targetPane, ['Enter']);
+      const sent = await this.sendInput(first, ['Enter'], first, targetPane);
       // text answers release the same follow-up suppression as numbered choices
       if (sent && queuedQuestion !== undefined && queuedQuestion.key === undefined) this.openedQueuedQuestions.delete(agentId);
       return sent;
@@ -1175,14 +1247,15 @@ export class TmuxTransport implements AgentTransport {
   // it can never send a chord that exits the agent or opens a Rewind dialog
   async interrupt(agentId: string, _returned?: (steers: string[]) => void, mayDispatch?: () => boolean): Promise<InterruptOutcome> {
     const target = await this.discovery.target(agentId);
-    if (target === undefined) return 'unavailable';
+    // never send cancellation to a successor under a retired launch generation
+    if (target === undefined || this.terminalReceiptInvalid(target)) return 'unavailable';
     const adapter = this.resolveAdapter(target.agent.kind);
     if (adapter === undefined) return 'unavailable';
     // the interrupt is sent only while the Agent is working or a question is pending
     if (agentAttentionState(target.agent) === 'finished') return 'not-working';
     // bind integration cancellation to the same Turn after asynchronous target discovery
     if (mayDispatch !== undefined && !mayDispatch()) return 'not-working';
-    if (!await this.tmux.sendKeys(target.socket, target.agent.pane.paneId, adapter.submission.interrupt)) return 'unavailable';
+    if (!await this.sendInput(target, adapter.submission.interrupt)) return 'unavailable';
     // a reported-state Agent fires no Stop hook on an interrupt; write `finished`
     // ourselves so the pane does not keep looking busy (Codex's title already stops)
     if (reportsOwnState(adapter)) await this.tmux.setReportedAttention(target.socket, target.agent.pane.paneId, 'finished').catch(() => false);
@@ -1193,8 +1266,8 @@ export class TmuxTransport implements AgentTransport {
   // then gets a best-effort post-stop cleanup in the stopped agent's home
   // (never on cleanup or new-task pane kills, which bypass this path)
   async close(agentId: string, expected?: RestartPaneTarget): Promise<boolean> {
-    // resolve history before the last forced scan so a slow rollout read cannot age the idle check
-    if (expected !== undefined && await this.discovery.restartConversationId(agentId) !== expected.conversation) return false;
+    // verify a supplied source conversation before the forced idle and lifetime check
+    if (expected?.conversation !== undefined && await this.discovery.restartConversationId(agentId) !== expected.conversation) return false;
     const target = await this.discovery.target(agentId, expected !== undefined);
     // never let a new process in the same pane inherit restart authority
     if (target === undefined || expected !== undefined && (
@@ -1203,6 +1276,11 @@ export class TmuxTransport implements AgentTransport {
       || target.agent.pane.paneId !== expected.agent.pane.paneId || target.agent.pane.sessionId !== expected.agent.pane.sessionId
       || target.socket.fingerprint !== expected.socket.fingerprint || target.agent.conversationId !== expected.agent.conversationId
     )) return false;
+    // neither ordinary close nor exact restart may inherit a retired terminal generation
+    if (this.terminalReceiptInvalid(target) || expected !== undefined && target.terminalGeneration !== expected.terminalGeneration) return false;
+    const authorize = this.terminalGuard(expected ?? target);
+    // prove the original native recipient just before closing its pane
+    if (authorize !== undefined && !await authorize().catch(() => false)) return false;
     // close with the pane facts from that scan, not an unconditional second lookup
     if (expected !== undefined) {
       const pane = this.discovery.restartPane(agentId);

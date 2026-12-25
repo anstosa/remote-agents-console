@@ -139,7 +139,8 @@ export class CleanupService {
       if (seenPanes.has(id)) duplicates.add(id);
       seenPanes.add(id);
     }
-    const activeAgents = new Set(agents.map(agent => agent.id));
+    // protect visible terminals by physical pane even when their agent ids carry a generation
+    const activePanes = new Set(agents.flatMap(agent => agent.transport !== 'tmux' || agent.pane === undefined ? [] : [`${agent.pane.socketFingerprint}:${agent.pane.paneId}`]));
     const paneByPid = new Map(panes.map(pane => [pane.pid, pane]));
     const processByPid = new Map(processes.map(process => [process.pid, process]));
     const paneAncestor = (pid: number): Pane | undefined => {
@@ -159,7 +160,8 @@ export class CleanupService {
       processes,
       identity: paneIdentity,
       sessionIdentity: pane => `${pane.socket.fingerprint}:${pane.sessionId}`,
-      active: pane => activeAgents.has(paneIdentity(pane)),
+      // compare only physical pane identities in adapter cleanup rules
+      active: pane => activePanes.has(paneIdentity(pane)),
       recognizedKind: pane => recognizedByPane.get(paneIdentity(pane))?.kind,
       excluded: paneExcluded,
       paneAncestor

@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { createCodexProtocolClient, initializeCodexProtocol, type CodexProtocolClient, type CodexProtocolClientFactory } from '../accounts/protocol.js';
+import { launchTransport } from '../adapters/registry.js';
 import { agentKinds, type AdapterConfigs, type AdapterLaunchConfig, type AgentKind, type AllowedModel } from '../adapters/types.js';
 import { agentModel, agentChoiceProblem } from './agent-choice.js';
 import { ConductorModelCatalog, type PiModelSource } from '../settings/conductor-models.js';
@@ -665,7 +666,7 @@ export class LaunchOptionsService {
   // derive current local state without mutating an existing revision
   private manifestState(kind: AgentKind, config: AdapterLaunchConfig, context: LaunchOptionsContext, catalog: LaunchCatalogSnapshot, capabilities: NativeLaunchCapabilities, invalidation: number): { revisionKey: string; fingerprint: string; modelPolicy: LaunchModelPolicy; security: LaunchSecurityManifest } {
     const modelPolicy = resolveLaunchModelPolicy(config.allowedModels, catalog, context, kind);
-    const security = nativeSecurityManifest(kind, capabilities);
+    const security = nativeSecurityManifest(kind, capabilities, launchTransport(kind, this.configs));
     // opaque coupled presets require deliberate replacement of inherited axes
     if ((kind === 'codex' || kind === 'omx') && config.args.some(argument => ['--approve-for-me', '--full-auto', '--yolo'].includes(argument))) security.message = [security.message, 'Some partial overrides are unavailable for coupled native presets. Choose both filesystem and approval settings to replace them.'].filter(Boolean).join(' ');
     const fingerprint = JSON.stringify({ invalidation, program: config.program, args: config.args, allowedModels: config.allowedModels, catalog, capabilities, currentKind: context.currentKind, currentModel: context.currentModel, restart: context.restart, modelPolicy, security });

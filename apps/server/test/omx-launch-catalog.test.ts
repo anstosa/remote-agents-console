@@ -132,6 +132,13 @@ describe('OMX launch catalog projection', () => {
     expect(JSON.stringify(manifest)).not.toContain('codex-secret');
   });
 
+  // terminal preparation never injects the structured-only unsandboxed default
+  it('prepares Terminal OMX without replacing configured native filesystem policy', async () => {
+    const service = new LaunchOptionsService({ omx: omxConfig({ transport: 'tmux', args: ['--sandbox', 'read-only'], allowedModels: undefined }) }, { omxProbe: vi.fn(async () => validProbe()) });
+    const prepared = await service.prepare('omx', { kind: 'omx' }, { cwd: '/repo', home: '/accounts/omx' });
+    expect(prepared.security).toEqual({});
+  });
+
   // keep model discovery independent from the explicit unsandboxed v1 default
   it('prepares a model and effort with the explicit unsandboxed OMX v1 default', async () => {
     const probe = vi.fn(async () => validProbe({

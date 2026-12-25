@@ -1999,7 +1999,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // use the same effective model selection as the structured child launcher
   const nativeLaunchSelection = (manual: PreparedManual): { kind: 'codex' | 'omx'; context: ReturnType<typeof nativeCodexLaunchContext> } | undefined => {
     const { kind, security, model, keepCurrent } = manual.choice;
-    if (kind !== 'codex' && kind !== 'omx') return undefined;
+    // terminal launches do not borrow structured readiness, hook trust or path restrictions
+    if ((kind !== 'codex' && kind !== 'omx') || launchTransport(kind, config.adapters) !== 'structured') return undefined;
     // a host alias cannot share exact thread and filesystem identity
     if (manual.context.hostCwd !== undefined && manual.context.hostCwd !== manual.context.cwd) throw new LaunchOptionsError(409, 'launch_target_unavailable');
     const selected = model ?? (keepCurrent === true ? manual.context.currentModel : config.adapters[kind]?.allowedModels?.[0]);
@@ -2013,6 +2014,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // check current installed readiness before ending an existing agent or creating a child
   const requireNativeLaunchReady = async (manual: PreparedManual): Promise<void> => {
     if (manual.target.type === 'new-worktree') return; // the future path is inspected after creation
+    // every structured holder requires one canonical host workspace before source closure
+    if (launchTransport(manual.choice.kind, config.adapters) === 'structured' && manual.context.hostCwd !== undefined && manual.context.hostCwd !== manual.context.cwd) throw new LaunchOptionsError(409, 'launch_target_unavailable');
     const selected = nativeLaunchSelection(manual);
     if (selected === undefined) return;
     const trust = selected.kind === 'omx' && nativeCodexRuntime?.stockOmx !== undefined
@@ -2023,6 +2026,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       ? await nativeCodexRuntime.stockOmx.readiness(selected.context)
       : await nativeCodexRuntime?.compatibility.readiness(selected.kind, selected.context);
     if (readiness?.state !== 'ready') throw new LaunchOptionsError(409, readiness?.reason ?? 'compatibility_probe_unavailable');
+  };
+  // exact stock resume ownership is separate from installed runtime readiness
+  const requireStockResumeReady = async (kind: AgentKind, conversation: string, source?: Agent): Promise<void> => {
+    // terminal resumes and non-stock providers retain their own existing contracts
+    if (kind !== 'omx' || launchTransport(kind, config.adapters) !== 'structured' || nativeCodexRuntime?.stockOmx === undefined) return;
+    await structuredAgents.preflightReplacementResume(conversation, source?.kind === 'omx' && source.transport === 'structured' ? source.id : undefined);
   };
   // keep console and launch-host namespaces explicit for native discovery
   const nativeContext = (cwd: string, home: string | undefined, hostCwd = cwd, responseOrigin?: string): LaunchOptionsContext => ({ cwd, home, ...(process.env.RAC_HOST_TMUX_DIR === undefined ? {} : { hostCwd }), ...(responseOrigin === undefined ? {} : { responseOrigin }) });
@@ -4212,14 +4221,20 @@ Tokens used: ${goal.tokensUsed}`;
     // a structured Agent has no pane to read, and its Transport holds a prompt until it is live
     if (agent.transport === 'structured') return { state: 'ready' };
     const ready = adapterFor(agent.kind)?.newConversation?.ready;
-    // no readiness rule: the fresh launch may take its first prompt immediately
-    if (ready === undefined) return { state: 'ready' };
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       // force a fresh read each poll so the reported id/title/attention (and a vanished pane)
       // reflect this instant, not the ~2s background snapshot — mirrors the prompt service
       const target = await discovery.target(agent.id, true);
       // a pane that vanished before it settled is a launch that did not survive
       if (target === undefined) return { state: 'blocked', reason: 'the agent closed before it was ready' };
+      // a visible terminal must first bind its managed input lifetime before screen readiness counts
+      if (target.agent.manualInputOnly === true) {
+        // bounded launch polling does not resolve or answer an operator question
+        if (attempt + 1 < attempts) await launchPollDelay();
+        continue;
+      }
+      // no screen rule is required once managed input is admitted
+      if (ready === undefined) return { state: 'ready' };
       const capture = await transport.capture(target) ?? '';
       const readiness = ready(runSnapshot(target.agent), capture);
       // ready to paste, or blocked on something only the operator can clear
@@ -4809,26 +4824,30 @@ Tokens used: ${goal.tokensUsed}`;
       const queued = await queuedPrompts.list(promptScope(observed.id)).then(prompts => prompts?.length).catch(() => undefined);
       // preserve queued or unreadable prompt work
       if (queued === undefined || queued > 0) return { status: 'skipped', worktreeId, reason: 'not-idle', error: 'The agent has queued prompts.' };
-      // With other Agents at the Worktree, "continue the latest" could pick up a sibling's
-      // Conversation, and a structured Agent (or launch) never leaves it to the CLI: a restart
-      // resumes this Agent's own, and starts fresh when it cannot (another kind, no Conversation
-      // reported yet, or a structured one never written, as before its first prompt).
+      // resolve the destination independently of the live source's transport and kind
       const hasSiblings = worktreeAgents(current.agents, worktree.id).some(agent => agent.id !== id);
-      const structuredRestart = observed.transport === 'structured' || launchTransport(observed.kind, config.adapters) === 'structured';
-      // migrate a retired pane only with its exact process-bound conversation
-      const migrateLegacy = observed.manualInputOnly === true && kind === observed.kind && threadId === undefined;
-      const legacyTarget = migrateLegacy ? await discovery.target(id, true) : undefined;
-      const legacyThread = legacyTarget === undefined ? undefined : await discovery.restartConversationId(id);
-      if (migrateLegacy && (legacyTarget?.agent.recoveryProcessKey === undefined || legacyTarget.agent.recoveryProcessKey !== observed.recoveryProcessKey || legacyThread === undefined)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The exact legacy conversation could not be verified. Keep the terminal open to preserve its history.' };
-      const candidate = migrateLegacy ? legacyThread : threadId === undefined && (hasSiblings || structuredRestart) && (kind === undefined || kind === observed.kind) && observed.conversationId !== undefined && (adapterFor(observed.kind) ?? structuredAdapterFor(observed.kind))?.conversations?.validId(observed.conversationId) === true ? observed.conversationId : undefined;
-      const store = structuredRestart ? structuredAdapterFor(observed.kind)?.conversations : undefined;
-      // check the current runtime's store before deciding to start fresh
-      const unwritten = candidate !== undefined && store !== undefined && await store.locate(candidate, observed.home, structuredAgents.conversationEnvironment(observed.kind)) === undefined;
-      // a migration cannot silently become a new conversation
-      if (migrateLegacy && (store === undefined || unwritten)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The legacy conversation is not available to the native agent.' };
-      const ownConversation = unwritten ? undefined : candidate;
-      const resumeThread = threadId ?? ownConversation;
-      const resumeKind = ownConversation === undefined ? kind : observed.kind;
+      const structuredRestart = launchTransport(kind, config.adapters) === 'structured';
+      const sameKind = kind === observed.kind;
+      // bind terminal conversation handoffs to the original foreground lifetime
+      const verifySource = observed.manualInputOnly === true && sameKind && threadId === undefined
+        || codexFamily(observed.kind) && observed.transport === 'tmux' && (sameKind || threadId !== undefined);
+      const sourceTarget = verifySource ? await discovery.target(id, true) : undefined;
+      const sourceThread = sourceTarget === undefined ? undefined : await discovery.restartConversationId(id);
+      // a missing or replaced source cannot authorize a destructive history handoff
+      if (verifySource && (sourceTarget?.agent.recoveryProcessKey === undefined || sourceTarget.agent.recoveryProcessKey !== observed.recoveryProcessKey || threadId === undefined && sourceThread === undefined)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The exact terminal conversation could not be verified. Keep the terminal open to preserve its history.' };
+      // an explicit picker target wins over source history, including a different destination kind
+      const candidate = threadId ?? (sameKind ? sourceThread ?? observed.conversationId : undefined);
+      const store = structuredAdapterFor(kind)?.conversations;
+      const destinationEnv = structuredRestart
+        ? structuredAgents.conversationEnvironment(kind)
+        : conversationEnvironment(kind, config.adapters[kind]?.env, manual.context.home, config.launchHome ?? undefined);
+      // Pi keeps its established fresh-on-unwritten continuation behavior in the same transport
+      const piContinuation = kind === 'pi' && sameKind && observed.transport === 'structured';
+      const unwritten = candidate !== undefined && threadId === undefined && (store === undefined || !store.validId(candidate) || await store.locate(candidate, worktreeHostRoot(worktree), destinationEnv) === undefined);
+      // inferred exact history cannot silently move to a different account or interface
+      if (unwritten && !piContinuation) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'The exact conversation is not available to the selected agent interface. Keep the current agent open to preserve its history.' };
+      const resumeThread = unwritten ? undefined : candidate;
+      const resumeKind = kind;
       // validate exact resume before closing the current agent
       if (resumeThread !== undefined && !launch.canResumeConversation(worktree.id)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'Exact chat resume is not configured for this worktree.' };
       const before = new Set(current.agents.map(agent => agent.id));
@@ -4838,15 +4857,25 @@ Tokens used: ${goal.tokensUsed}`;
       // reject stale choices while the lifecycle lock is held
       await confirmManual(manual);
       // preserve the old process if the replacement is not ready for native launch
-      try { await requireNativeLaunchReady(manual); } catch (error) {
-        return { status: 'failed', worktreeId, reason: 'launch-failed', error: error instanceof LaunchOptionsError ? error.code : 'Native launch capability check is unavailable.' };
+      try {
+        await requireNativeLaunchReady(manual);
+        // a readable stock thread must also belong to the selected OMX owner before closure
+        if (resumeThread !== undefined) await requireStockResumeReady(kind, resumeThread, observed);
+      } catch (error) {
+        return { status: 'failed', worktreeId, reason: 'launch-failed', error: error instanceof LaunchOptionsError ? error.code : error instanceof NativeStructuredLaunchError ? error.reason : 'Native launch capability check is unavailable.' };
       }
-      // require the original agent to close
-      if (!await prompts.close(id, legacyTarget !== undefined && legacyThread !== undefined ? { ...legacyTarget, conversation: legacyThread } : undefined)) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
+      // a native source must retain the exact idle conversation captured before preflight
+      const nativeSource = observed.transport === 'structured';
+      if (nativeSource && (observed.recoveryProcessKey === undefined || observed.structured?.lifecycle !== 'live')) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The structured source changed before restart.' };
+      // exact structured and terminal closure share prompt-owned settlement without stale id-only fallback
+      const closed = nativeSource
+        ? await prompts.close(id, undefined, { replacement: { recoveryProcessKey: observed.recoveryProcessKey!, conversationId: observed.conversationId, lifecycle: 'live' } })
+        : await prompts.close(id, sourceTarget === undefined ? undefined : { ...sourceTarget, ...(sourceThread === undefined ? {} : { conversation: sourceThread }) });
+      if (!closed) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
       // the model kept, for a kind whose resume does not restore it
       const kept = manual.choice.keepCurrent === true && observed.structured?.model !== undefined ? { model: observed.structured.model.id, ...(observed.structured.model.effort === undefined ? {} : { effort: observed.structured.model.effort }) } : undefined;
       const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept)
-        : hasSiblings || unwritten ? launch.launch(worktree.id, kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice) : launch.resume(worktree.id, kind, manual.choice, kept));
+        : hasSiblings || !sameKind || unwritten || observed.transport === 'structured' && codexFamily(kind) ? launch.launch(worktree.id, kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice) : launch.resume(worktree.id, kind, manual.choice, kept));
       // require the resumed agent to start, and retain recovery controls after a timeout
       if (!('agent' in launched)) {
         await dashboardUpdates.refresh().catch(() => undefined);
@@ -4914,11 +4943,14 @@ Tokens used: ${goal.tokensUsed}`;
       // revalidate the launch under the handoff guard before closing the source
       if (releaseAccountRestart === undefined) return reply.code(409).send({ error: activeAccountBusy });
       await confirmManual(manual);
-      // a managed Codex-family replacement has no pane fallback and must preserve the source until admitted
+      const history = structuredAdapterFor(agent.kind)?.conversations;
+      const destinationEnv = structuredReplacement ? structuredAgents.conversationEnvironment(agent.kind) : conversationEnvironment(agent.kind, config.adapters[agent.kind]?.env, manual.context.home, config.launchHome ?? undefined);
+      // validate the exact scratch conversation in the selected account before either mode closes
+      if (history === undefined || await history.locate(conversationId, placeHostRoot(place), destinationEnv) === undefined) return reply.code(409).send({ error: 'This scratch conversation is not available to the selected agent interface.' });
+      // a structured replacement has no pane fallback and must preserve its source until admitted
       if (structuredReplacement) {
-        const history = structuredAdapterFor(agent.kind)?.conversations;
-        if (history === undefined || await history.locate(conversationId, place.home, structuredAgents.conversationEnvironment(agent.kind)) === undefined) return reply.code(409).send({ error: 'This scratch conversation is not available to the structured agent.' });
         await requireNativeLaunchReady(manual);
+        await requireStockResumeReady(agent.kind, conversationId, agent);
         if (!await prompts.close(id, { ...target, conversation: conversationId })) return reply.code(409).send({ error: 'The scratch agent changed before restart.' });
         const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) }).catch(async error => {
           // publish the closed source before propagating a replacement failure
@@ -5205,21 +5237,27 @@ Tokens used: ${goal.tokensUsed}`;
     const homeDirectory = worktreeHostRoot(worktree);
     // reject ambiguous roots before a direct request can trigger a destructive handoff
     if ((await conversationWorktreeScope()).get(homeDirectory) !== worktree.id) return reply.code(409).send({ error: 'This conversation has no unique worktree to resume into.' });
-    const homed = await listedConversationAvailable(resumeKind, conversationId, homeDirectory, nativeHome(worktree.projectId));
-    if (!homed) return reply.code(409).send({ error: 'This conversation is not available to the current agent in this worktree.' });
-    // fail before any destructive handoff
-    if (!launch.canResumeConversation(worktree.id)) return reply.code(409).send({ error: 'Exact chat resume is not configured for this worktree.' });
     const chosenAt = prompts.mutationGeneration();
     const current = await discovery.dashboard(true);
     const open = worktreeAgents(current.agents, worktree.id);
+    // retained native records use their actual provider even when future launches use terminal
+    const retainedNative = open.length === 1 && open[0]?.kind === resumeKind && open[0].transport === 'structured' && (!withoutProcess(open[0]) || open[0].structured?.lifecycle === 'exited');
+    const homed = await listedConversationAvailable(resumeKind, conversationId, homeDirectory, nativeHome(worktree.projectId), retainedNative || launchTransport(resumeKind, config.adapters) === 'structured');
+    if (!homed) return reply.code(409).send({ error: 'This conversation is not available to the current agent in this worktree.' });
+    // fail before any destructive handoff
+    if (!launch.canResumeConversation(worktree.id)) return reply.code(409).send({ error: 'Exact chat resume is not configured for this worktree.' });
     // avoid an ambiguous destructive handoff
     if (open.length > 1) return reply.code(409).send({ error: 'Close duplicate worktree agents before switching chats.' });
     let activeAgent: Agent | undefined = open[0];
     let sourceClosed = false;
-    // only a child-creating native handoff requires current installed admission; live switches do not
-    const nativeReplacement = (resumeKind === 'codex' || resumeKind === 'omx') && (activeAgent === undefined || withoutProcess(activeAgent) && !(activeAgent.kind === resumeKind && activeAgent.structured?.lifecycle === 'exited'));
-    const replacementChoice = nativeReplacement ? await prepareManual({ type: 'worktree', id: worktree.id }, { kind: resumeKind }) : undefined;
-    if (replacementChoice !== undefined) await requireNativeLaunchReady(replacementChoice);
+    // every child-creating structured handoff validates its destination before source closure
+    const structuredReplacement = launchTransport(resumeKind, config.adapters) === 'structured' && (activeAgent === undefined || withoutProcess(activeAgent) && !(activeAgent.kind === resumeKind && activeAgent.structured?.lifecycle === 'exited'));
+    // every structured adapter shares the holder's canonical-path requirement
+    if (structuredReplacement && process.env.RAC_HOST_TMUX_DIR !== undefined && worktreeHostRoot(worktree) !== worktree.identity) return reply.code(409).send({ error: 'launch_target_unavailable' });
+    // preserve Pi and Claude's existing model preparation while proving native Codex-family admission
+    const replacementChoice = structuredReplacement && codexFamily(resumeKind) ? await prepareManual({ type: 'worktree', id: worktree.id }, { kind: resumeKind }) : undefined;
+    // new stock OMX writers must own the selected conversation before any failed record closes
+    if (replacementChoice !== undefined) { await requireNativeLaunchReady(replacementChoice); await requireStockResumeReady(resumeKind, conversationId, activeAgent); }
     // an Exited structured Agent of the row's kind resumes onto the Conversation, keeping its id
     // and queue; one of another kind, or one that failed, is closed and replaced
     if (activeAgent !== undefined && withoutProcess(activeAgent)) {
@@ -5228,9 +5266,19 @@ Tokens used: ${goal.tokensUsed}`;
         await dashboardUpdates.refresh().catch(() => undefined);
         return reply.code(201).send({ agentId: activeAgent.id });
       }
-      if (!await prompts.close(activeAgent.id)) return reply.code(409).send({ error: 'The worktree agent could not be closed.' });
-      sourceClosed = true;
-      activeAgent = undefined;
+      const source = activeAgent;
+      const releaseRestart = await prompts.acquireRestartLock(source.id, prompts.mutationVersion(source.id), chosenAt);
+      // a failed record cannot discard queued or pending work during replacement
+      if (releaseRestart === undefined) return reply.code(409).send({ error: 'The worktree agent is no longer idle.' });
+      try {
+        const queued = await queuedPrompts.list(promptScope(source.id)).catch(() => undefined);
+        const refreshed = await structuredAgents.agent(source.id);
+        // retain the exact failed source while its work or lifecycle has changed
+        if (queued === undefined || queued.length > 0 || refreshed === undefined || !withoutProcess(refreshed) || refreshed.recoveryProcessKey !== source.recoveryProcessKey || agentAttentionState(refreshed) !== 'finished') return reply.code(409).send({ error: 'The worktree agent has pending work or has changed.' });
+        if (!await prompts.close(source.id, undefined, { replacement: { recoveryProcessKey: source.recoveryProcessKey!, conversationId: source.conversationId, lifecycle: source.structured!.lifecycle as 'failed' | 'exited' } })) return reply.code(409).send({ error: 'The worktree agent could not be closed.' });
+        sourceClosed = true;
+        activeAgent = undefined;
+      } finally { releaseRestart(); }
     }
     // a structured Agent of the row's kind switches in place, between Turns, keeping its queue
     if (activeAgent?.transport === 'structured') {
@@ -5314,8 +5362,9 @@ Tokens used: ${goal.tokensUsed}`;
     const worktree = configuredWorktree(worktreeId);
     // aliased checkout roots cannot prove the latest conversation is unattended
     if (worktree === undefined || (await conversationWorktreeScope()).get(worktreeHostRoot(worktree)) !== worktreeId) return await fresh();
-    const stockOmx = kind === 'omx' ? nativeCodexRuntime?.stockOmx : undefined;
     const structured = launchTransport(kind, config.adapters) === 'structured';
+    // terminal continuation never borrows native stock OMX ownership admission
+    const stockOmx = structured && kind === 'omx' ? nativeCodexRuntime?.stockOmx : undefined;
     // most structured adapters handle an empty history in their native continuation flow
     if (structured && stockOmx === undefined) return await launch.resume(worktreeId, kind, choice);
     // avoid a terminal continue with no history and never offer stock OMX a plain Codex rollout
@@ -5692,9 +5741,7 @@ Tokens used: ${goal.tokensUsed}`;
   };
   // shape one Worktree pane for the wire: its id, session, role/name markers (a Stack
   // process's pane is named for its process) and the busy flag for a Console shell, and
-  // whether it is a live Agent's own pane (the picker disables it). `agentIds` holds Agent
-  // ids, which are `${fingerprint}:${paneId}` — the same key this rebuilds from the pane, so
-  // a pane backing a live Agent is matched.
+  // whether it is a live agent pane, keyed by physical coordinates rather than generation ids
   const worktreePaneView = (pane: Pane, agentIds: ReadonlySet<string>) => {
     const name = pane.paneName ?? pane.processName;
     return {
@@ -5715,8 +5762,8 @@ Tokens used: ${goal.tokensUsed}`;
     const place = await resolvePlace((request.params as { id: string }).id);
     if (place === undefined) return reply.code(404).send({ error: 'place unavailable' });
     const [panes, dashboard] = await Promise.all([launch.placePanes(place), discovery.dashboard()]);
-    // every live Agent's pane, whatever its Place: the Place pane socket refuses them all
-    const agentIds = new Set(dashboard.agents.map(agent => agent.id));
+    // generation-scoped agent ids still reserve their physical pane from the place stream
+    const agentIds = new Set(dashboard.agents.flatMap(agent => agent.transport === 'structured' || agent.pane === undefined ? [] : [`${agent.pane.socketFingerprint}:${agent.pane.paneId}`]));
     return { panes: panes.map(pane => worktreePaneView(pane, agentIds)) };
   });
   // open a Console shell at the Place: beside its live Agent, else the session holding its

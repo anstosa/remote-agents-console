@@ -1,14 +1,15 @@
 import { expect, test, type Page } from '@playwright/test';
 import { installPaneMock, paneConnectCount, paneInputText, pushBytes, seedPaneSize } from './pane-stream-mock.js';
 import { expectSplitProgressBorder } from './progress-border-assertions.js';
+import type { AdapterCapabilities } from '../src/launch-profile.js';
 
 type MockAgent = { attention?: 'working' | 'finished' | 'question'; kind?: 'claude' | 'codex' | 'omx' | 'pi'; manualInputOnly?: true; panel?: 'terminal' | 'transcript'; question?: { id: string; text: string; field: { kind: 'choice'; choices: string[] }; source: 'structured' | 'parsed' }; structured?: { lifecycle: 'starting' | 'live' | 'exited' | 'failed'; reason?: string; revision: number; nativeHolderReconnect?: true }; newTaskConfigured?: boolean };
-type MockOptions = { conversationName?: string; notes?: Array<{ id: string; text: string }>; requests?: string[]; transcript?: { items: unknown[]; stderr?: string } };
+type MockOptions = { conversationName?: string; notes?: Array<{ id: string; text: string }>; requests?: string[]; transcript?: { items: unknown[]; stderr?: string }; defaultAdapters?: AdapterCapabilities };
 const nativeCapability = { launchable: true, program: '/bin/codex', stateSource: 'reported', turnCapture: true, conversations: true, naming: false, inlineQuestions: true, steer: false, commands: false, sandbox: false } as const;
 const nativeOptions = { kinds: [{ kind: 'codex', optionsRevision: 'native-rev', modelPolicy: { state: 'native-default', allowed: [], defaultSelection: { mode: 'native-default' }, catalog: [], catalogStatus: 'unavailable', message: 'Codex uses its native default.' }, security: { controls: [], defaults: {}, constraints: [], status: 'unsupported' } }] };
 
 // stub the routes a live Worktree agent (or, with no agent, its pinned Worktree) preloads
-async function mockConsole(page: Page, agent: MockAgent | undefined, { conversationName, notes = [], requests, transcript }: MockOptions = {}) {
+async function mockConsole(page: Page, agent: MockAgent | undefined, { conversationName, notes = [], requests, transcript, defaultAdapters }: MockOptions = {}) {
   await page.route('**/api/**', route => {
     const request = route.request();
     const url = new URL(request.url());
@@ -18,7 +19,8 @@ async function mockConsole(page: Page, agent: MockAgent | undefined, { conversat
     if (url.pathname === '/api/dashboard') {
       const worktree = { id: 'cora', projectId: 'app', label: 'Cora', path: '/worktrees/cora', main: false, detached: false, locked: false, branch: 'cora', available: true, pinned: true, order: 0 };
       const agents = agent === undefined ? [] : [{ id: 'agent-1', panel: agent.panel ?? 'terminal', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', worktreeId: 'cora', projectId: 'app', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', branch: 'cora', gitStatus: { files: 0, staged: 0, unstaged: 0, untracked: 0, conflicted: 0 }, kind: agent.kind ?? 'claude', ...(agent.attention === undefined ? {} : { attention: agent.attention }), ...(agent.manualInputOnly === undefined ? {} : { manualInputOnly: agent.manualInputOnly, launch: { kind: agent.kind, origin: 'worktree' } }), ...(agent.question === undefined ? {} : { question: agent.question }), ...(agent.structured === undefined ? {} : { structured: agent.structured }), ...(agent.newTaskConfigured === undefined ? {} : { newTaskConfigured: agent.newTaskConfigured }), queuedPromptCount: 0 }];
-      const adapters = agent?.manualInputOnly === true ? { codex: { ...nativeCapability, transport: 'structured', transports: { tmux: nativeCapability, structured: nativeCapability } }, claude: { ...nativeCapability, program: '/bin/claude', transport: 'tmux', transports: { tmux: nativeCapability } } } : undefined;
+      // publish the configured default independently of the live agent panel
+      const adapters = defaultAdapters ?? (agent?.manualInputOnly === true ? { codex: { ...nativeCapability, transport: 'structured', transports: { tmux: nativeCapability, structured: nativeCapability } }, claude: { ...nativeCapability, program: '/bin/claude', transport: 'tmux', transports: { tmux: nativeCapability } } } : undefined);
       return route.fulfill({ json: { generation: 1, agents, projects: [{ id: 'app', label: 'App', available: true, worktrees: [worktree] }], ...(adapters === undefined ? {} : { adapters }) } });
     }
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
@@ -150,6 +152,7 @@ test('a working agent offers Cancel beside its hidden power menu', async ({ page
   await expect(agentPanel(page).locator('.agent-state-pill')).toHaveText('Working');
 });
 
+// keep the retired terminal controls and name the configured restart destination
 test('a manual-only Codex pane keeps terminal Input and draft state without managed prompt actions', async ({ page }) => {
   const requests: string[] = [];
   await installPaneMock(page);
@@ -160,7 +163,7 @@ test('a manual-only Codex pane keeps terminal Input and draft state without mana
 
   const panel = agentPanel(page);
   const notice = panel.getByRole('alert').filter({ hasText: 'terminal Input only' });
-  await expect(notice).toContainText('Restart it to switch to structured input');
+  await expect(notice).toContainText('Restart it to use the configured agent interface');
   await expect(notice.getByRole('group', { name: 'Restart agent' })).toBeVisible();
   // stale managed questions cannot replace the draft with answer controls
   await expect(panel.getByRole('region', { name: 'Agent question' })).toHaveCount(0);
@@ -195,6 +198,30 @@ test('a manual-only Codex pane keeps terminal Input and draft state without mana
   expect(requests).not.toContain('POST /api/agents/agent-1/prompt');
 });
 
+// retain managed terminal controls even if future launches default to transcript
+test('a managed Terminal OMX keeps the prompt and lifecycle controls under a Transcript default', async ({ page }) => {
+  await installPaneMock(page);
+  await mockConsole(page, { kind: 'omx', panel: 'terminal', attention: 'finished' }, { defaultAdapters: { omx: { ...nativeCapability, transport: 'structured', transports: { tmux: nativeCapability, structured: nativeCapability } } } });
+  const posted: unknown[] = [];
+  // accept one managed prompt from the rendered composer
+  await page.route('**/api/agents/agent-1/prompt', route => {
+    posted.push(route.request().postDataJSON());
+    return route.fulfill({ status: 202, json: { status: 'queued' } });
+  });
+  await page.goto('/');
+  const panel = agentPanel(page);
+  await expect(panel.locator('.log-canvas')).toBeVisible();
+  await expect(panel.getByRole('alert').filter({ hasText: 'terminal Input only' })).toHaveCount(0);
+  const composer = panel.getByRole('region', { name: 'Prompt composer' });
+  await composer.getByRole('textbox', { name: 'Prompt' }).fill('managed terminal prompt');
+  const queue = composer.getByRole('button', { name: 'Queue', exact: true });
+  await expect(queue).toBeEnabled();
+  await queue.click();
+  await expect.poll(() => posted).toEqual([{ prompt: 'managed terminal prompt', attachments: [] }]);
+  await panel.getByRole('button', { name: 'Agent power options' }).click();
+  await expect(page.getByRole('menu', { name: 'Agent power options' }).getByRole('menuitem', { name: 'Clear', exact: true })).toBeVisible();
+});
+
 test('the composer stays inside the agent panel on a phone', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await mockConsole(page, { attention: 'finished' });
@@ -204,10 +231,10 @@ test('the composer stays inside the agent panel on a phone', async ({ page }) =>
   await expect(workspaceControls(page).getByRole('button', { name: 'More options' })).toBeVisible();
 });
 
-// an Agent driven without a pane shows its transcript, never a pane stream
-test('an Agent whose Panel is a transcript opens no terminal', async ({ page }) => {
+// use the retained transcript panel rather than the new launch default
+test('a retained Transcript OMX opens no terminal under a Terminal default', async ({ page }) => {
   await installPaneMock(page);
-  await mockConsole(page, { attention: 'finished', panel: 'transcript' });
+  await mockConsole(page, { kind: 'omx', attention: 'finished', panel: 'transcript' }, { defaultAdapters: { omx: { ...nativeCapability, transport: 'tmux', transports: { tmux: nativeCapability, structured: nativeCapability } } } });
   await page.goto('/');
   const panel = agentPanel(page);
   await expect(panel.getByRole('region', { name: 'Prompt composer' })).toBeVisible();
