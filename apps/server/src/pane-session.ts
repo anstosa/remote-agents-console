@@ -102,7 +102,7 @@ export function openPaneSession(deps: PaneSessionDependencies, transport: PaneTr
       const member = (await launch.placePanes(place)).find(candidate => candidate.paneId === requestedPane);
       if (member === undefined) throw new Error();
       // use the Agent stream for a known Agent pane rather than exposing its terminal twice
-      if (await discovery.snapshotTarget(`${member.socket.fingerprint}:${member.paneId}`) !== undefined) throw new Error();
+      if (discovery.snapshotPaneAgent(member.socket.fingerprint, member.paneId) !== undefined) throw new Error();
       socketRef = member.socket;
       session = member.sessionId;
       pane = requestedPane;

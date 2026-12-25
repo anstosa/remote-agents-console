@@ -8,12 +8,15 @@ import type { InlineQuestion, ShapedQuestion } from './types.js';
  * and the Claude question the Agent reports through its pane (`claude-questions.ts`).
  *
  * The operator answers the question they saw, and a re-derive at answer time
- * refuses a stale id. Text plus choices is the identity — the same NUL-joined
- * hash the socket fingerprints use — so the same dialog captured at two pane
- * widths yields the same id.
+ * refuses a stale id. Pane captures retain their NUL-joined text/choices
+ * identity so the same dialog at two widths yields the same ID. A structured
+ * source with an authored record ID additionally scopes the question to
+ * that record, even when its successor repeats the same text and choices.
  */
-export function inlineQuestionId(text: string, choices: readonly string[]): string {
-  return createHash('sha256').update([text, ...choices].join('\0')).digest('base64url').slice(0, 22);
+export function inlineQuestionId(text: string, choices: readonly string[], authoredScope?: string): string {
+  // preserve the existing unscoped digest and frame structured question fields unambiguously
+  const payload = authoredScope === undefined ? [text, ...choices].join('\0') : JSON.stringify([authoredScope, text, choices]);
+  return createHash('sha256').update(payload).digest('base64url').slice(0, 22);
 }
 
 /** A pane question with its Transport-neutral answer field: one of its choices. */

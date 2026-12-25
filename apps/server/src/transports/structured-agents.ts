@@ -26,7 +26,7 @@ import { validPrompt } from '../prompts/validation.js';
 import { nativeOperatorCommand, nativeServiceTierCatalog, type NativeCommandRow } from '../commands/native-actions.js';
 import { nativeSkillSelection } from './native-skill-selection.js';
 import { removeStagedAttachments, stagePromptAttachments, withAttachedFiles, type AttachmentStagingWorkspace } from '../prompts/attachments.js';
-import type { StructuredTurnTransport } from '../prompts/service.js';
+import type { StructuredRestartTarget, StructuredTurnTransport } from '../prompts/service.js';
 import { promptScope, type PromptLabel } from '../prompts/queue.js';
 import { setAside } from '../set-aside.js';
 import { writePrivate } from '../settings/files.js';
@@ -3245,6 +3245,8 @@ export class StructuredAgents {
     close: async id => await this.close(id),
     // operator closes atomically fence either idle work or one exact disconnected holder
     closeOperator: async (id, recoveryProcessKey) => await this.close(id, { operator: true, ...(recoveryProcessKey === undefined ? {} : { recoveryProcessKey }) }),
+    // ordinary replacements keep the exact displayed inactive generation fenced
+    closeReplacement: async (id, expected) => expected !== undefined && typeof expected.recoveryProcessKey === 'string' && await this.close(id, { replacement: expected }),
     // managed reconciliation uses only its already-held settlement
     closeScheduledRun: async id => await this.closeScheduledRun(id)
   };
@@ -3779,7 +3781,7 @@ export class StructuredAgents {
    * Close an Agent: stop its process, remove its holder and forget it. The Conductor is closed only
    * when it is `retired` (its configuration removed), never by an operation on Agents.
    */
-  async close(id: string, options: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
+  async close(id: string, options: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string; replacement?: StructuredRestartTarget } = {}): Promise<boolean> {
     return await this.withMaintenanceAdmission(id, false, async () => await this.closeRecord(id, options));
   }
 
@@ -3875,13 +3877,23 @@ export class StructuredAgents {
   }
 
   // close only the selected record after admission or settlement is established
-  private async closeRecord(id: string, { retired = false, requireConductorRetirement, expectedGeneration, requireIdle = false, operator, recoveryProcessKey }: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string } = {}): Promise<boolean> {
+  private async closeRecord(id: string, { retired = false, requireConductorRetirement, expectedGeneration, requireIdle = false, operator, recoveryProcessKey, replacement }: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string; replacement?: StructuredRestartTarget } = {}): Promise<boolean> {
     const records = await this.load();
     const record = records.find(candidate => candidate.id === id);
     if (record === undefined || record.role === 'conductor' && !retired) return false;
     const selected = this.live.get(id);
     // an in-flight startup or recovery owns the record until its exact CAS settles
     if (selected?.busy) return false;
+    // replacement binds the exact idle conversation and process, never reconnect shutdown
+    const replacementAllowed = (): boolean => records.includes(record) && this.live.get(id) === selected
+      && record.lifecycle === replacement?.lifecycle && record.conversationId === replacement.conversationId
+      && (record.lifecycle !== 'live' || selected?.connection !== undefined)
+      && selected?.nativeHolderReconnect !== true && selected?.working !== true && selected?.resyncing !== true
+      && selected?.compacting !== true && (selected?.questions.length ?? 0) === 0
+      && (selected?.background?.length ?? 0) === 0 && (selected?.scripts?.size ?? 0) === 0
+      && this.projectAgent(record).recoveryProcessKey === replacement?.recoveryProcessKey;
+    // a stale replacement cannot stop a newer holder or remove its queued work
+    if (replacement !== undefined && !replacementAllowed()) return false;
     // native operator closes preserve connected work while explicit recovery closes bind its exact key
     const operatorCloseAllowed = (): boolean => selected?.compacting !== true && (recoveryProcessKey === undefined
       ? selected?.nativeHolderReconnect !== true && (!codexFamily(record.kind) || !selected?.working && !selected?.resyncing && (selected?.questions.length ?? 0) === 0)
@@ -3951,6 +3963,8 @@ export class StructuredAgents {
       if (live !== undefined) live.busy = true;
       try {
         if (!await this.save()) throw new Error('The native holder could not be safely recorded before Close.');
+        // persistence cannot release the exact inactive replacement fence
+        if (replacement !== undefined && !replacementAllowed()) return false;
         // recheck the operator fence after persistence without releasing its busy admission
         if (operator && (this.live.get(id) !== selected || !operatorCloseAllowed())) return false;
         // recheck the idle task fence after the durable write
@@ -3972,6 +3986,8 @@ export class StructuredAgents {
         return true;
       } finally { if (live !== undefined) live.busy = false; }
     }
+    // a replacement may not acquire a newer conversation or lifecycle before removal
+    if (replacement !== undefined && !replacementAllowed()) return false;
     // nothing is stopped or forgotten until the Close is recorded: an Agent whose Close cannot be
     // written stays, its queue with it
     const index = records.indexOf(record);
@@ -4039,6 +4055,17 @@ export class StructuredAgents {
       if (item?.kind === 'message') return item.role === 'assistant' && item.text.trim() !== '';
     }
     return false;
+  }
+
+  // prove stock resume ownership before an external replacement retires its exact source
+  async preflightReplacementResume(conversation: string, sourceId?: string): Promise<void> {
+    const source = sourceId === undefined ? undefined : (await this.load()).find(record => record.id === sourceId);
+    // a stale source selector cannot silently weaken ownership validation
+    if (sourceId !== undefined && (source === undefined || source.kind !== 'omx')) throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
+    const preflight = this.processes.preflightStockOmxResume;
+    // stock replacement never bypasses the provider's exact ownership boundary
+    if (preflight === undefined) throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
+    await preflight(conversation, legacyHolder(source?.holder));
   }
 
   /** Read one content-free store snapshot without contacting or changing any holder. */

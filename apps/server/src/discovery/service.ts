@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { run } from '../tmux/command.js';
 import { TmuxAdapter } from '../tmux/adapter.js';
+import { parseTerminalReceipt, terminalAgentId, terminalProcessBirth, terminalReceiptMatches, type TerminalInputReceipt } from '../launch/terminal-policy.js';
 import { ProcInspector, type ProcessInspector } from './processes.js';
 import { GithubService } from '../github/service.js';
 import { messageAsksQuestion, parseReportedAttention, resolveAttention } from '../adapters/attention.js';
@@ -46,6 +47,9 @@ export type WorktreeInventory = {
 
 // invalidation withdraws authority without retiring any checkout
 export type WorktreeInventoryEvent = { type: 'published'; inventory: WorktreeInventory } | { type: 'invalidated' };
+// keep the input policy even when no process can satisfy its launch receipt
+type DiscoveredTmuxTarget = { agent: TmuxAgent; socket: SocketRef; terminalGeneration?: string; terminalInput?: TerminalInputReceipt };
+
 /** one atomic recognized tmux source target, kept private from dashboard payloads */
 export type TmuxReplySuggestionTarget = {
   id: string;
@@ -342,7 +346,9 @@ export class DiscoveryService {
   // named a Worktree that set does not list yet, which the caller re-scans for.
   private async claimSessions(agents: readonly Agent[], places: readonly Place[]): Promise<boolean> {
     let unlisted = false;
-    const agentHomes = new Map(agents.filter(agent => !isUpdateAdvisorLabel(agent.displayLabel)).map(agent => [agent.id, agent.home]));
+    // join physical panes by socket and pane id, not by durable agent generation
+    const agentHomes = new Map(agents.flatMap(agent => agent.pane === undefined || isUpdateAdvisorLabel(agent.displayLabel) ? []
+      : [[`${agent.pane.socketFingerprint}:${agent.pane.paneId}`, agent.home] as const]));
     await Promise.all([...this.unmarkedSessions].map(async ([key, sessionPanes]) => {
       const agentHome = sessionPanes.map(pane => agentHomes.get(`${pane.socket.fingerprint}:${pane.paneId}`)).find(home => home !== undefined);
       const claimant = sessionPanes.find(pane => pane.role === 'shell') ?? sessionPanes.find(pane => pane.consoleManaged === true);
@@ -526,7 +532,10 @@ export class DiscoveryService {
         return undefined;
       }
       const home = await this.cachedWorkspaceRoot(pane.path);
-      const id = `${pane.socket.fingerprint}:${pane.paneId}`;
+      // only deliberate ordinary terminal launches opt into distinct queue ids
+      const ordinaryCodexPane = codexFamily(recognized.kind) && pane.reviewRun === undefined && !isUpdateAdvisorLabel(pane.displayLabel);
+      const generation = ordinaryCodexPane && pane.consoleManaged === true ? pane.terminalGeneration : undefined;
+      const id = terminalAgentId(pane.socket.fingerprint, pane.paneId, generation);
       panePids.set(id, pane.pid);
       restartPanes.set(id, pane);
       agentPids.set(id, recognized.pid);
@@ -552,8 +561,9 @@ export class DiscoveryService {
       const agentPane: AgentPane = { paneId: pane.paneId, sessionId: `${pane.socket.fingerprint}:${pane.sessionId}`, socketFingerprint: pane.socket.fingerprint, ...(pane.paneMode === undefined ? {} : { paneMode: pane.paneMode }) };
       // expose only an opaque match hint when discovery proved one exact process lifetime
       const processKey = recognized.startTime === undefined ? {} : { recoveryProcessKey: recoveryProcessKey(recognized.kind, recognized.pid, recognized.startTime) };
-      // ordinary existing codex panes remain manually interactive until resumed natively
-      const manualInputOnly = codexFamily(recognized.kind) && pane.reviewRun === undefined && !isUpdateAdvisorLabel(pane.displayLabel);
+      // only the deliberately launched lifetime can restore managed terminal input
+      const terminal = ordinaryCodexPane ? await this.paneTerminalReceipt(pane, recognized) : undefined;
+      const manualInputOnly = ordinaryCodexPane && terminal === undefined;
       const agent: Agent = { id, home, title: pane.title, kind: recognized.kind, attention, ...processKey, ...(pane.reportedSandboxed === '1' ? { sandboxed: true } : {}), ...(conversationId === undefined ? {} : { conversationId }), ...(previewConversationId === undefined ? {} : { previewConversationId }), ...(pane.displayLabel === undefined ? {} : { displayLabel: pane.displayLabel }), ...(pane.reviewRun === undefined ? {} : { reviewRun: pane.reviewRun }), ...(pane.spawnedBy === undefined ? {} : { spawnedBy: pane.spawnedBy }), transport: 'tmux', panel: agentPanel('tmux'), pane: agentPane, ...(manualInputOnly ? { manualInputOnly: true as const } : {}) };
       // reply inference requires a closed native kind and a proven process lifetime
       if ((recognized.kind === 'codex' || recognized.kind === 'omx' || recognized.kind === 'claude') && recognized.startTime !== undefined) {
@@ -625,7 +635,7 @@ export class DiscoveryService {
     this.tmuxOutageSince = undefined;
   }
   // resolve known panes without blocking on dashboard enrichment
-  async target(id: string, force = false): Promise<{ agent: TmuxAgent; socket: SocketRef } | undefined> {
+  async target(id: string, force = false): Promise<DiscoveredTmuxTarget | undefined> {
     // refresh launch-sensitive pane state on demand
     if (force) await this.refresh(true);
     // discover only targets absent from the runtime snapshot
@@ -633,17 +643,46 @@ export class DiscoveryService {
     return await this.snapshotTarget(id);
   }
   // resolve a pane from the current snapshot only, for callers that must not wait on a scan
-  async snapshotTarget(id: string): Promise<{ agent: TmuxAgent; socket: SocketRef } | undefined> {
+  async snapshotTarget(id: string): Promise<DiscoveredTmuxTarget | undefined> {
     const agent = this.snapshot.find((candidate): candidate is TmuxAgent => candidate.id === id && candidate.pane !== undefined);
     if (agent === undefined) return undefined;
+    // retain the generation marker alongside the exact atomic agent snapshot even when its receipt failed
+    const pane = this.restartPanes.get(id);
+    const physicalId = terminalAgentId(agent.pane.socketFingerprint, agent.pane.paneId);
+    const terminalGeneration = id === physicalId ? undefined : pane?.terminalGeneration;
+    const terminalInput = terminalGeneration === undefined || agent.manualInputOnly === true ? undefined : parseTerminalReceipt(pane?.terminalInputReceipt);
     const socket = (await this.sockets()).find(candidate => candidate.fingerprint === agent.pane.socketFingerprint);
-    return socket === undefined ? undefined : { agent, socket };
+    return socket === undefined ? undefined : { agent, socket, ...(terminalGeneration === undefined ? {} : { terminalGeneration }),
+      ...(terminalInput === undefined ? {} : { terminalInput }) };
+  }
+
+  // accepted lifetime evidence remains valid even while a tool temporarily owns the foreground
+  private async paneTerminalReceipt(pane: Pane, leader: { kind: AgentKind; pid: number; startTime?: string }): Promise<TerminalInputReceipt | undefined> {
+    const receipt = parseTerminalReceipt(pane.terminalInputReceipt);
+    // an old pane, copied receipt or replaced launcher must not inherit managed input
+    if (receipt === undefined || pane.consoleManaged !== true || receipt.generation !== pane.terminalGeneration || receipt.socket !== pane.socket.fingerprint || receipt.pane !== pane.paneId
+      || receipt.panePid !== pane.pid || receipt.kind !== leader.kind || receipt.leader.pid !== leader.pid || receipt.leader.startTime !== leader.startTime) return undefined;
+    const [server, recipient] = await Promise.all([terminalProcessBirth(receipt.server.pid), terminalProcessBirth(receipt.recipient.pid)]);
+    return server?.startTime === receipt.server.startTime && recipient?.startTime === receipt.recipient.startTime ? receipt : undefined;
+  }
+
+  // prove the original launch and its exact foreground recipient at the mutation boundary
+  async terminalInputCurrent(socket: SocketRef, expected: TerminalInputReceipt): Promise<boolean> {
+    // refuse another server before querying its pane
+    if (socket.fingerprint !== expected.socket) return false;
+    const pane = await this.tmux.terminalPane(socket, expected.pane);
+    // require the same durable policy and exact live coordinates
+    if (pane?.receipt === undefined || pane.generation !== expected.generation || pane.panePid !== expected.panePid || pane.serverPid !== expected.server.pid || !terminalReceiptMatches(pane.receipt, expected)) return false;
+    const [server, leader] = await Promise.all([terminalProcessBirth(pane.serverPid), this.processes.recognizeAgent(pane.panePid)]);
+    // verify the matching launch lifetime before resolving its foreground recipient
+    if (server?.startTime !== expected.server.startTime || leader?.kind !== expected.kind || leader.pid !== expected.leader.pid || leader.startTime !== expected.leader.startTime) return false;
+    const recipient = await this.processes.recognizeAgent(pane.panePid, { foregroundNative: 'codex', inputAncestor: leader.pid });
+    return recipient?.kind === 'codex' && recipient.pid === expected.recipient.pid && recipient.startTime === expected.recipient.startTime;
   }
 
   // resolve a stream's actual pane without yielding to another inventory publication
   snapshotPaneAgent(socketFingerprint: string, paneId: string): TmuxAgent | undefined {
-    const id = `${socketFingerprint}:${paneId}`;
-    return this.snapshot.find((candidate): candidate is TmuxAgent => candidate.id === id && candidate.stale !== true
+    return this.snapshot.find((candidate): candidate is TmuxAgent => candidate.stale !== true
       && candidate.pane?.socketFingerprint === socketFingerprint && candidate.pane.paneId === paneId);
   }
 

@@ -1150,14 +1150,14 @@ describe('pane stream Worktree target', () => {
   // can resolve a live Agent (so the handler refuses that pane) and `prompts` is wired in so the
   // no-lock assertions on a raw pane are load-bearing. `forcedTarget` stands in for the
   // scanning lookup alone, when a test must tell it apart from the snapshot one.
-  async function connectWorktree(pane: string | undefined, placePanes: () => Promise<unknown[]>, stream: ReturnType<typeof fakePaneStream>, tmuxOverride: unknown, deps: { target?: (id: string) => Promise<unknown>; forcedTarget?: (id: string) => Promise<unknown>; prompts?: unknown; placeId?: string } = {}) {
+  async function connectWorktree(pane: string | undefined, placePanes: () => Promise<unknown[]>, stream: ReturnType<typeof fakePaneStream>, tmuxOverride: unknown, deps: { paneAgent?: (fingerprint: string, pane: string) => unknown; target?: (id: string) => Promise<unknown>; forcedTarget?: (id: string) => Promise<unknown>; prompts?: unknown; placeId?: string } = {}) {
     const placeId = deps.placeId ?? 'cora';
     const control = { connect: () => true, active: () => true } as never;
     const port = await freePort();
     const tickets = new TicketStore();
     // the dashboard lists a directory-Project and a Scratch Place beside the Worktree
     const target = deps.target ?? (async () => undefined);
-    const discovery = { target: deps.forcedTarget ?? target, snapshotTarget: target, snapshotPaneAgent: () => undefined, worktreesNow: () => [worktree], place: async (id: string) => [notesPlace, scratchPlace].find(place => place.id === id) } as never;
+    const discovery = { target: deps.forcedTarget ?? target, snapshotTarget: target, snapshotPaneAgent: deps.paneAgent ?? (() => undefined), worktreesNow: () => [worktree], place: async (id: string) => [notesPlace, scratchPlace].find(place => place.id === id) } as never;
     const launch = { placePanes } as never;
     const app = await buildApp(
       testConfig({ publicOrigin: new URL(`http://127.0.0.1:${port}`), projects: [testProject({ id: 'proj' })] as never }),
@@ -1207,7 +1207,7 @@ describe('pane stream Worktree target', () => {
     const stream = fakePaneStream();
     const { tmux } = fakeTmux(stream);
     const agentPane = { paneId: '%1', sessionId: '$1', pid: 1, path: '/repo', command: 'claude', title: '', socket };
-    const conn = await connectWorktree('%1', async () => [agentPane, member], stream, tmux, { target: async (id: string) => id === `${socket.fingerprint}:%1` ? { agent: agentOf('claude'), socket } : undefined });
+    const conn = await connectWorktree('%1', async () => [agentPane, member], stream, tmux, { paneAgent: (fingerprint, pane) => fingerprint === socket.fingerprint && pane === '%1' ? { ...agentOf('claude'), id: `${fingerprint}:${pane}:launch-generation` } : undefined, target: async (id: string) => id === `${socket.fingerprint}:%1` ? { agent: agentOf('claude'), socket } : undefined });
     await waitFor(() => conn.closeCode() !== undefined);
     expect(conn.closeCode()).toBe(1008);
   });

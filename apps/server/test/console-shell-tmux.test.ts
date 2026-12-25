@@ -223,7 +223,7 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('Console shells (r
     const before = (await windowIds()).length;
 
     const store = { rememberLaunchProfile: async () => {}, launchProfiles: async () => ({}) } as never;
-    const config = testConfig({ adapters: { claude: { program: '/bin/echo', args: [], env: {}, launchable: true } } } as never);
+    const config = testConfig({ adapters: { claude: { transport: 'tmux', program: '/bin/echo', args: [], env: {}, launchable: true } } } as never);
     bridgeToFixture(fixture);
     const launch = new LaunchService(config as never, { find: async () => [fixture.socket] }, new TmuxAdapter(), undefined, store, () => [worktree], () => new Set());
 
@@ -248,7 +248,7 @@ describe.skipIf(!tmuxSocketsWork || loginShell === undefined)('Console shells (r
 
       const store = { rememberLaunchProfile: async () => {}, launchProfiles: async () => ({}) } as never;
       const notes = testProject({ id: 'notes', label: 'Notes', mode: 'directory', path: home, identity: home });
-      const config = testConfig({ adapters: { claude: { program: '/bin/echo', args: [], env: {}, launchable: true } }, ...(kind === 'directory' ? { projects: [notes] } : { projects: [], scratchDirectory: kind === 'scratch' ? home : '/nonexistent-scratch' }) } as never);
+      const config = testConfig({ adapters: { claude: { transport: 'tmux', program: '/bin/echo', args: [], env: {}, launchable: true } }, ...(kind === 'directory' ? { projects: [notes] } : { projects: [], scratchDirectory: kind === 'scratch' ? home : '/nonexistent-scratch' }) } as never);
       bridgeToFixture(fixture);
       const launch = new LaunchService(config as never, { find: async () => [fixture.socket] }, new TmuxAdapter(), undefined, store, () => [], () => new Set());
 

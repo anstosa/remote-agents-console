@@ -427,6 +427,8 @@ describe('protected codex conductor provider routing', () => {
     const f = await fixture();
     const first = f.console();
     const id = (await first.launch(f.place, 'codex', protectedLaunch))!;
+    // drain the launch cursor before comparing immutable reattach identity
+    await first.saved();
     const before = (await f.saved())[0]?.holder;
     f.attachMismatch();
     const second = f.console();

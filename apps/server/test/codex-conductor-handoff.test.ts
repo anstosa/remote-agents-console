@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { codexFocusedHandoffInputBudget, codexFocusedHandoffInstructions, parseCodexHistoricalCheckpoint, prepareCodexFocusedHandoff, type CodexFocusedHandoffInput } from '../src/transports/codex-conductor-handoff.js';
+import { codexHistoricalOutputSchema, codexFocusedHandoffInputBudget, codexFocusedHandoffInstructions, parseCodexHistoricalCheckpoint, prepareCodexFocusedHandoff, type CodexFocusedHandoffInput } from '../src/transports/codex-conductor-handoff.js';
 
 const selection = { model: { model: 'native-model', effort: 'high' }, nativeModel: { provider: 'openai', id: 'native-model' } };
 const metadata = { id: 'native-model', supportedReasoningEfforts: [{ reasoningEffort: 'high' }], contextWindow: 128000 };
@@ -14,6 +14,13 @@ const input: CodexFocusedHandoffInput = { records: [{ id: 'message-1', turnId: '
 function sha(value: string): string { return createHash('sha256').update(value).digest('hex'); }
 
 describe('focused Codex Conductor handoff data', () => {
+  // retain every live worker identity across historical checkpoint contracts
+  it.each(['abcdefghijklmnopqrstuv:%123', 'abcdefghijklmnopqrstuv:%123:abcdefghijklmnopqrstuvwx'])('retains terminal worker %s', worker => {
+    const value = { ...checkpoint, workerIds: [worker] };
+    expect(parseCodexHistoricalCheckpoint(JSON.stringify(value))?.workerIds).toEqual([worker]);
+    expect(new RegExp(codexHistoricalOutputSchema.properties.workerIds.items.pattern, 'u').test(worker)).toBe(true);
+  });
+
   // the focused summary is separate from native compaction and has no role context or tools
   it('uses the exact selected model and effort in a no-effect helper plan', () => {
     const plan = prepareCodexFocusedHandoff(selection, metadata, features, input)!;

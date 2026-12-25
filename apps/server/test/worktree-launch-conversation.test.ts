@@ -59,7 +59,7 @@ async function launchWorktree({
   if (stockOmx) nativeCodexRuntime.stockOmx = { preflightResume } as never;
   const store = structuredAdapterFor(kind)!.conversations;
   const latest = vi.spyOn(store, 'latest').mockResolvedValue(history);
-  const app = await buildApp(testConfig({ adapters: { [kind]: adapter }, agentsResumeFirstConversation: enabled }), {
+  const app = await buildApp(testConfig({ adapters: { [kind]: { ...adapter, ...(kind === 'claude' ? { transport: 'tmux' as const } : {}) } }, agentsResumeFirstConversation: enabled }), {
     auth: await testAuthService(), discovery: discovery as never, launch: launch as never, nativeCodexRuntime,
     launchPollDelay: async () => { markHandoff(); await gate; }
   });

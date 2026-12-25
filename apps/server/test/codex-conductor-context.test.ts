@@ -86,6 +86,23 @@ describe('Codex Conductor context refresh controller', () => {
     expect(f.respond).toHaveBeenCalledTimes(1);
   });
 
+  // preserve deliberately launched terminal workers without widening the identifier grammar
+  it('projects generation-scoped Terminal ids alongside legacy panes and structured workers', async () => {
+    const terminal = `${paneAgentId}:${'A'.repeat(24)}`;
+    const initial = handoff();
+    const f = fixture(() => ({
+      ...initial,
+      workers: [...initial.workers, { id: terminal, state: 'working' }, { id: `${terminal}?`, state: 'working' }],
+      dispatches: [...initial.dispatches, { promptId, to: terminal, delivered: false }],
+      busy: [...initial.busy, { id: terminal, state: 'working', worktreeId: 'PRIVATE_WORKTREE' }]
+    }));
+    expect(await f.controller.handleRequest(f.owner, request())).toBe('sent');
+    const snapshot = JSON.parse(f.respond.mock.calls[0]![1].context.value);
+    expect(snapshot.workers).toEqual({ entries: [{ id: workerId, state: 'working' }, { id: terminal, state: 'working' }], omitted: 1 });
+    expect(snapshot.dispatches.entries.map((row: { to: string }) => row.to)).toEqual([paneAgentId, terminal]);
+    expect(snapshot.busy.entries.map((row: { id: string }) => row.id)).toEqual([paneAgentId, terminal]);
+  });
+
   // cap the snapshot and keep only the defined identifiers and fields
   it('bounds inventories and omits unknown ids and watch kinds', async () => {
     // include an injection attempt among otherwise valid projected rows

@@ -33,7 +33,7 @@ import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { StructuredAgents } from '../src/transports/structured-agents.js';
 const config: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen:{host:'127.0.0.1',port:8787},publicOrigin:new URL('https://agents.example.com'),trustedProxyIps:new Set(['127.0.0.1']),pollIntervalMs:500,adapters:{},projects:[] };
-const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true } };
+const launchAdapters = { codex: { program: '/bin/false', args: [], env: {}, launchable: true }, claude: { program: '/bin/false', args: [], env: {}, launchable: true, transport: 'tmux' as const } };
 
 it('does not miss an abort that lands before drain waiting registers', async () => {
   const response = new EventEmitter() as EventEmitter & { destroyed: boolean };
@@ -1584,7 +1584,7 @@ describe('configured worktree deactivation', () => {
         // do not synthesize a replacement after second admission fails
         dashboard: async () => ({ generation: 1, places: [], projects: [], agents: sourceClosed ? [] : [first] })
       } as never,
-      launch: { resume } as never,
+      launch: { launch: resume } as never,
       tmux: { close } as never,
       queuedPrompts: new QueuedPromptService(join(directory, 'queue.json')),
       nativeCodexRuntime,
@@ -1619,7 +1619,7 @@ describe('configured worktree deactivation', () => {
     const conversationId = '0f8fad5b-d9cb-469f-a165-70867728950e';
     const restarting = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', title: 'Ready', worktreeId: 'cora', conversationId, ...(manualOnly ? { manualInputOnly: true as const, recoveryProcessKey: 'exact-fixture-process' } : {}) });
     const sibling = { ...restarting, id: 'agent-3', pane: { ...restarting.pane, paneId: '%3' }, conversationId: '7c9e6679-7425-40de-944b-e07fc1f90ae7' };
-    const replacement = { ...restarting, id: 'agent-2', pane: { ...restarting.pane, paneId: '%2' } };
+    const replacement = { ...restarting, id: 'agent-2', manualInputOnly: undefined, pane: { ...restarting.pane, paneId: '%2' } };
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
     const pane = { socket, paneId: '%1', sessionId: '$1', reportedSession: conversationId };
     const events: string[] = [];

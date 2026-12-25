@@ -2758,12 +2758,13 @@ describe('a structured Agent\'s queued prompts', () => {
     await app.close();
   });
 
-  it('offers the Steer capability for Pi only', async () => {
+  // publish steering for the effective interface while retaining terminal capabilities
+  it('offers Steer for Pi and Transcript Claude, but not Terminal Claude', async () => {
     const fake = fakeAgent();
     const { app, headers } = await consoleWith(fake);
     const adapters = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().adapters;
     expect(adapters.pi).toMatchObject({ steer: true, inlineQuestions: true });
-    expect(adapters.claude).toMatchObject({ steer: false });
+    expect(adapters.claude).toMatchObject({ transport: 'structured', steer: true, transports: { tmux: { steer: false } } });
     await app.close();
   });
 
@@ -4400,7 +4401,12 @@ describe('the Conductor\'s dispatches', () => {
     // for a prompt once it reports its session
     vi.spyOn(LaunchService.prototype, 'launch').mockImplementation(async (...args) => { launches.push(args); panes.push({ paneId: '%9', sessionId: '$1', sessionName: 'repo', pid: 4242, path: checkout, command: 'claude', title: '', consoleManaged: true, reportedSession: '0b6c1f9a-2d3e-4f50-8a1b-2c3d4e5f6a7b', spawnedBy: args[4]!, socket: testSocket }); return true; });
     vi.spyOn(TmuxAdapter.prototype, 'capture').mockResolvedValue('Ready to help.');
-    const { app, headers, call, conductor, dashboardAgent } = await conducting(fake, { conductor: { spawnKinds: ['pi', 'claude'], maxWorkers: 2 }, panes });
+    // select terminal explicitly for the pane-based worker fixture
+    const adapters = {
+      pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, allowedModels: [{ model: 'openai/gpt-5.6' }] },
+      claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true, transport: 'tmux' as const }
+    };
+    const { app, headers, call, conductor, dashboardAgent } = await conducting(fake, { conductor: { spawnKinds: ['pi', 'claude'], maxWorkers: 2 }, panes, adapters });
     const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects.find((project: { id: string }) => project.id !== 'home').worktrees[0];
     checkout = worktree.path;
 

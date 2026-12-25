@@ -1,5 +1,6 @@
 import type { AgentKind, LaunchInput, LaunchSpec } from '../adapters/types.js';
 import type { ModelSetting } from '../transports/structured.js';
+import type { Transport } from '../transports/transport.js';
 import type { LaunchSecurityManifest, NativeLaunchSecurity } from './options-types.js';
 
 /** one native launch after semantic overrides are compiled. */
@@ -206,8 +207,10 @@ export function compileNativeLaunch(kind: AgentKind, input: Pick<LaunchInput, 'm
 }
 
 /** describe actual native execution controls without claiming RAC/MCP authority. */
-export function nativeSecurityManifest(kind: AgentKind, capabilities: NativeLaunchCapabilities = {}): LaunchSecurityManifest {
-  // v1 defers OMX sandboxing without changing independently discovered approval controls
+export function nativeSecurityManifest(kind: AgentKind, capabilities: NativeLaunchCapabilities = {}, transport: Transport = 'structured'): LaunchSecurityManifest {
+  // terminal OMX preserves the native CLI's proven confinement and inherited settings
+  if (kind === 'omx' && transport === 'tmux') return nativeSecurityManifest('codex', capabilities);
+  // v1 structured OMX defers sandboxing without changing discovered approval controls
   if (kind === 'omx') {
     const native = nativeSecurityManifest('codex', capabilities);
     return {

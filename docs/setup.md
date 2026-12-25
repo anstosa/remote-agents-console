@@ -269,9 +269,9 @@ global:
 }
 ```
 
-Each entry is `{ program, args?, env?, setup?, teardown?, updates? }`. `program` must be an
-**absolute path to a real executable** (not a version-manager shim that needs a
-shell); `args` (≤64) and `env` (names `^[A-Za-z_][A-Za-z0-9_]*$`) are the
+An executable adapter entry takes `{ program, args?, env?, setup?, teardown?, updates? }`.
+`program` must be an **absolute path to a real executable**, not a version-manager
+shim that needs a shell. `args` (≤64) and `env` (names `^[A-Za-z_][A-Za-z0-9_]*$`) are the
 operator's additions. Values are never shell-expanded — the console shell-quotes
 them — so there are no placeholders, and `env` is not a place for secrets.
 Configuring zero adapters — an empty or omitted block — is valid: the console
@@ -279,6 +279,12 @@ then only observes hand-started agents. Adding a kind whose program is missing
 or not executable does not stop the server; that kind shows as unavailable in
 **Global settings → Agents** with the reason, and every other kind still
 launches. `pnpm config:check` reports the same non-fatal warning.
+
+**Interface.** Under **Settings → Agents**, Claude, Codex, and OMX each offer
+**Transcript** (`transport: "structured"`, the default) or **Terminal**
+(`transport: "tmux"`) in their corresponding `adapters.<kind>` entry. The
+setting applies to new launches after the console restarts; running agents and
+Conductor hosts keep their own interface.
 
 `setup` and `teardown` are optional shell-interpreted lifecycle commands for
 host- or operator-specific shims. `setup` runs in the launched pane through the
@@ -319,22 +325,22 @@ OMX (oh-my-codex) is its own kind, configured under `adapters.omx` with the real
 OMX executable — for a mise install that is `node_modules/.bin/omx` inside the
 install, not the mise shim. Codex and OMX sit side by side, so some worktrees
 can run plain Codex and others OMX: the Launch menu offers both, and the console
-remembers which one each worktree used last. Existing legacy OMX terminal panes
-used `--direct` (OMX's direct policy, which runs the Codex TUI in the pane and
+remembers which one each worktree used last. Terminal OMX launches use
+`--direct` (OMX's direct policy, which runs the Codex TUI in the pane and
 manages no HUD panes). `--direct` and `--tmux` are reserved, so a copy in `args`
 is dropped with a boot warning. An OMX pane is badged OMX, the plain-Codex team
 workers OMX spawns stay hidden from the dashboard, and a listed Codex Conversation
 resumes under the kind the worktree last used (codex or omx).
 
-New managed Codex and OMX sessions use the native app-server transport, not the
-terminal paste-and-submit path. RAC automatically inspects the selected launch
-context and verifies the actual initialized process, without a separate question
-validation or test answer. Existing terminal sessions
-remain visible and accept direct terminal Input mode, but no longer receive
-managed prompts or reset commands. Restart an idle session to resume its exact
-conversation through the native transport; an unavailable native capability or
-unverified conversation leaves the original pane open. Intentional interactive
-review and update-advisor panes retain their separate delivery paths.
+**Transcript** uses the native app-server transport. RAC inspects the selected
+launch context and verifies the initialized process, without a separate question
+validation or test answer. A failed Transcript launch never falls back to
+Terminal. Choose **Terminal** to launch the CLI in a tmux pane with RAC's
+terminal prompt, question, and conversation controls. This does not unlock
+managed input for legacy panes: those still accept direct terminal Input mode.
+Restart an idle agent to resume its exact conversation in the configured
+interface. If the destination cannot open that conversation, the original agent
+stays open. Review and update-advisor panes retain their separate delivery paths.
 After an OMX plugin update, Codex may mark its hooks as modified. Review and
 trust the updated hooks in Codex's `/hooks` menu before retrying the launch or
 restart. RAC never bypasses that trust review.
@@ -411,7 +417,7 @@ must still explicitly acknowledge the guidance. Advisor panes created by older
 versions with abbreviated revision labels aren't reused for new reviews.
 
 If the installed Codex supports `--no-daemon`, add it to `adapters.codex.args`
-to keep normal Codex launches and the advisor off the shared background server.
+to keep Terminal Codex launches and the advisor off the shared background server.
 This is useful after switching accounts when that server still holds the
 previous login. Existing agents are not restarted by this setting.
 
@@ -426,7 +432,7 @@ ad-hoc folders still offer their last-used agent first.
 { "adapters": { "claude": { "program": "/usr/local/bin/claude" } } }
 ```
 
-With `adapters.claude` configured, launching Claude Code from the console gives
+With Claude Code configured for Terminal, launching it from the console gives
 accurate Attention state, Enter-submitted prompts, safe interrupts, and named
 Conversations. The console never touches anything under `~/.claude`: on every launch
 and resume it passes `--settings` pointing at a console-owned file it renders at
@@ -442,17 +448,17 @@ boot warning.
 **Terminal or Transcript.** `adapters.claude.transport` (Settings → Agents → Claude → Interface) chooses how new Claude launches are driven:
 
 ```json
-{ "adapters": { "claude": { "program": "/usr/local/bin/claude", "transport": "structured" } } }
+{ "adapters": { "claude": { "program": "/usr/local/bin/claude", "transport": "tmux" } } }
 ```
 
-- `tmux` (the default, shown as *Terminal*): Claude Code's own screen in a tmux pane, as described above.
-- `structured` (*Transcript*): the console runs Claude in print mode in a holder window of the Workspace session, as it runs Pi, and shows a transcript Panel:
+- `tmux` (*Terminal*): Claude Code's own screen in a tmux pane, as described above.
+- `structured` (*Transcript*, the default): the console runs Claude in print mode in a holder window of the Workspace session, as it runs Pi, and shows a transcript Panel:
 
   ```
   claude -p --input-format stream-json --output-format stream-json --verbose --replay-user-messages --permission-prompts host --permission-prompt-tool stdio --mcp-config '{"mcpServers":{"rac":{"type":"sdk","name":"rac"}}}' --settings '<inline JSON: console SessionStart handlers for the launch nonce and optional workspace URL context>' [--resume <id>] [--model <m> [--effort <e>]] [--permission-mode <mode>] <adapters.claude.args>
   ```
 
-  You get steer, Inline questions (the model asks through the console's `ask_user` tool, which needs no permission; Claude's own `AskUserQuestion` is denied, since over the structured Transport it arrives as a permission request that answers none of its questions), tool permission requests that only you can grant from the console (one too long to show in full can only be denied), the model picker, and the Agent panel's Conversation selector. You lose `!` shell commands and the TUI's `/model` and `/resume` pickers, which the model picker and Conversation selector replace.
+  You get steer, Inline questions (the model asks through the console's `ask_user` tool, which needs no permission; Claude's own `AskUserQuestion` is denied, since over the structured Transport it arrives as a permission request that answers none of its questions), tool permission requests that only you can grant from the console (one too long to show in full can only be denied), the model picker, and the Agent panel's Conversation selector. Terminal's `!` shell commands aren't available in Transcript.
 
   - **Steer.** A steer is sent as a user message while the Turn runs. The CLI folds it into the Turn at the next tool call, or runs it as a Turn of its own once the Turn ends; the console reads which from the CLI's echo of the message and its `command_lifecycle` lines. A steer left over when its Turn ends stays pending until the CLI runs it (it may run several, one Turn each); one the CLI drops, or one still waiting after a quiet minute with nothing running, is shown as unread. Cancelling a Turn does not withdraw a steer already sent: the CLI runs it after the interrupt (what the interrupt reports as still queued is not yet verified against a live CLI).
   - **Models.** With `allowedModels` (Claude aliases such as `opus` or `sonnet`) the picker offers those; without them, any model Claude lists. A model's Effort is a launch argument: choosing another the model supports restarts the Agent, on its Conversation once that has been saved, and is refused while a steer waits. Claude does not restore a Conversation's model on resume, so the console names the Agent's model whenever it starts its process again (resume, Restart, a Conversation switch); a Conversation resumed from the list by a new launch starts on the Launch menu's model, or Claude's default.
@@ -460,7 +466,7 @@ boot warning.
   - **Folder trust.** Print mode skips Claude's folder trust dialog and would load a folder's project settings, hooks and `.mcp.json` servers unasked. So before every structured launch the console reads Claude's own trust record for the launch's account (`.claude.json` in the `CLAUDE_CONFIG_DIR` of `adapters.claude.env`, else in the launch's home) by Claude's own key: inside git, the main worktree's top level, so a linked worktree of a trusted repository is trusted as in the TUI; elsewhere the real folder. Only that exact key counts, never a trusted folder above it. In a folder Claude does not trust yet it drops your `--mcp-config` and `--setting-sources` arguments, adds `--setting-sources user --strict-mcp-config`, and says so in the transcript: the folder's project and local settings and hooks are ignored, and only the console's own MCP server runs (none of yours, user-level or `--mcp-config`). Your user-level settings and hooks still apply, run with the folder as their working directory. Open Claude in Terminal mode there once and accept the trust prompt to lift this. The console never writes the trust record.
   - **Arguments.** Each structured launch drops from `adapters.claude.args` what it composes itself or what would break its protocol client: those listed above for a pane plus `--input-format`, `--output-format`, `--verbose`, `--replay-user-messages`, `--permission-prompts`, `--permission-prompt-tool`, `--tools`, `--include-partial-messages`, `--bg`/`--background`, `--no-session-persistence`, `--fork-session`, `-w`/`--worktree`, `--json-schema`, `--forward-subagent-text`, `--cloud`, `--teleport` and `--from-pr` (a boot warning names them). Short flags combined into one (`-pc`) are not taken apart, so write them separately. In a trusted folder your own `--mcp-config` servers still load beside the console's.
   - **Conversations.** A Conversation started over the structured Transport is listed under its first prompt until it is renamed (print mode writes no generated title); headless Review runs stay hidden. Continuing the latest Conversation resumes the newest one listed for the folder, or starts a new one.
-  - Not supported under the [host bridge](docker.md): there `structured` falls back to `tmux` with a boot warning, and a structured Claude Agent from before stays Exited (launch Claude again to run it in a pane).
+  - **Host bridge.** Ordinary Claude agents can use either interface under the [host bridge](docker.md). A Transcript launch requires the host holder runtime and the same workspace path on both sides of the bridge. The separate Claude Conductor is not supported there.
 
 The setting applies to new launches after a restart of the console; running Agents keep their Transport. Both read and write the same session files, so a Conversation moves to the configured one when a new launch resumes it, for example from the Conversation list or a Restart. Anthropic may bill print-mode (`-p`) use differently from interactive use, which is why both stay available (ADR 0021).
 

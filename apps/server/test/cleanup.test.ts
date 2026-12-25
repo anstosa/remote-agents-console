@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { CleanupService } from '../src/cleanup/service.js';
 import type { HostProcess } from '../src/discovery/processes.js';
-import type { Pane, SocketRef } from '../src/domain/models.js';
+import type { Agent, Pane, SocketRef } from '../src/domain/models.js';
+import { terminalAgentId } from '../src/launch/terminal-policy.js';
 
 const socket: SocketRef = { fingerprint: 'socket-a', path: '/tmp/tmux-a', device: 1, inode: 2 };
 const pane = (paneId: string, sessionId: string, pid: number, overrides: Partial<Pane> = {}): Pane => ({
@@ -21,12 +22,19 @@ const host = (pid: number, parentPid: number, cmdline: string, startTime = Strin
 
 const dayMs = 24 * 60 * 60 * 1_000;
 
+// project discovery output with an agent id independent of its physical pane
+const visiblePane = (pane: Pane, kind: Agent['kind'] = 'codex', generation?: string): Agent => ({
+  id: terminalAgentId(pane.socket.fingerprint, pane.paneId, generation),
+  transport: 'tmux', panel: 'terminal', home: pane.path, title: pane.title, kind, attention: 'finished',
+  pane: { paneId: pane.paneId, socketFingerprint: pane.socket.fingerprint, sessionId: `${pane.socket.fingerprint}:${pane.sessionId}` }
+});
+
 // allow runtime fixtures to age a complete visibility snapshot
-function idleClock(visible: string[] = []) {
+function idleClock(visible: Pane[] = []) {
   let now = 0;
   const discovery = {
     // publish the test's visible agents on a known socket
-    refresh: async () => visible.map(id => ({ id }) as never),
+    refresh: async () => visible.map(pane => visiblePane(pane)),
     tmuxDiscoverySockets: new Set([socket.fingerprint])
   };
   return {
@@ -48,7 +56,7 @@ function idleWorkerFixture(overrides: Partial<Pane> = {}) {
   let worker = pane('%3', '$team', 300, { path: '/repo/.omx/team/demo/worktrees/worker-2', ...overrides });
   const state = {
     visible: false, complete: true, leader: false, linked: false, hud: false, leaderHud: false, recognized: true,
-    kind: 'codex' as 'codex' | 'omx' | 'claude', childOffset: 0, startTime: '300', capture: 'Finished.\n›',
+    kind: 'codex' as 'codex' | 'omx' | 'claude', childOffset: 0, startTime: '300', capture: 'Finished.\n›', generation: undefined as string | undefined,
     // leave the process alone unless a test changes it
     onCapture: () => {}
   };
@@ -57,7 +65,7 @@ function idleWorkerFixture(overrides: Partial<Pane> = {}) {
   const service = new CleanupService(
     {
       // expose visibility changes and degraded dashboard inventories
-      refresh: async () => state.visible ? [{ id: 'socket-a:%3' } as never] : [],
+      refresh: async () => state.visible ? [visiblePane(worker, state.kind, state.generation)] : [],
       get tmuxDiscoverySockets() { return state.complete ? new Set([socket.fingerprint]) : undefined; }
     },
     { find: async () => [socket] },
@@ -149,6 +157,22 @@ describe('idle-agent cleanup suggestions', () => {
     else state[change] = true;
     await service.cleanup([target!.id]);
     expect(closeIdlePane).not.toHaveBeenCalled();
+    await expect(service.scan()).resolves.toEqual([]);
+  });
+
+  // terminal generations do not turn a visible pane into cleanup debris
+  it('protects a live pane with a generation-suffixed agent id from stale cleanup', async () => {
+    const { service, state, advance, closeIdlePane, close } = idleWorkerFixture({ path: '/worktrees/terminal' });
+    await service.scan();
+    advance(dayMs + 1);
+    const [target] = await service.scan();
+    expect(target).toMatchObject({ kind: 'stale-agent' });
+    state.generation = 'a'.repeat(24);
+    state.visible = true;
+
+    await service.cleanup([target!.id]);
+    expect(closeIdlePane).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
     await expect(service.scan()).resolves.toEqual([]);
   });
 
@@ -262,7 +286,7 @@ describe('runtime cleanup', () => {
       host(600, 1, 'node\0/home/ubuntu/bin/omx\0hud\0--watch\0', 'start-600')
     ];
     const codex = new Set([100, 200, 300, 500]);
-    const clock = idleClock(['socket-a:%1']);
+    const clock = idleClock([panes[0]!]);
     const service = new CleanupService(
       clock.discovery,
       { find: async () => [socket] },
@@ -311,7 +335,7 @@ describe('runtime cleanup', () => {
     ];
     // the leader and the stale pane are OMX; the team workers run plain Codex
     const kinds: Record<number, 'codex' | 'omx'> = { 100: 'omx', 200: 'codex', 300: 'codex', 600: 'omx' };
-    const clock = idleClock(['socket-a:%1']);
+    const clock = idleClock([panes[0]!]);
     const service = new CleanupService(
       clock.discovery,
       { find: async () => [socket] },

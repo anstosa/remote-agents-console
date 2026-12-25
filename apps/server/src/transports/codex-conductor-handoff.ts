@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { agentIdPattern as worker } from '../domain/agent-id.js';
 import { codexCapabilityNeutralCatalog, codexCapabilityNeutralConfig, type CodexNeutralSelection } from './codex-capability-neutral.js';
 
 export const codexHistoricalCheckpointBytes = 16 * 1024;
 const text = z.string().min(1).max(512).regex(/^[^\x00\p{Cs}]+$/u);
 const field = z.array(text).max(16);
 const watch = /^watch-[0-9a-f]{12}$/u;
-const worker = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{22}:%[0-9]{1,16})$/u;
 export const codexHistoricalCheckpointSchema = z.object({ version: z.literal(1), standingDecisions: field, openQuestions: field,
   currentWork: field, nextSteps: field, promises: field, watchIds: z.array(z.string().regex(watch)).max(24), workerIds: z.array(z.string().regex(worker)).max(24) }).strict();
 export type CodexHistoricalCheckpoint = Readonly<z.infer<typeof codexHistoricalCheckpointSchema>>;

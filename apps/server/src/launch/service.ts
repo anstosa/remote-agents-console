@@ -12,6 +12,8 @@ import { hostCommand, hostInteractiveShellPath, interactiveShellBootstrap, inter
 import { availableSessionName, worktreeSessionName } from '../tmux/session-name.js';
 import { recolorConsolePanes, terminalColorFallbackArgv, type PaneTheme } from '../tmux/terminal-colors.js';
 import { holderAgentOption, holderPaneRole, processPaneRole } from '../tmux/stack-sessions.js';
+import { ProcInspector } from '../discovery/processes.js';
+import { terminalAgentId, terminalGenerationOption, terminalLaunchVariable, terminalProcessBirth, terminalProcessWasLaunched, type TerminalInputReceipt } from './terminal-policy.js';
 import { ProcSocketFinder, workspaceRoot, type SocketFinder } from '../discovery/service.js';
 import { projectIdOf, worktreeHostRoot, worktreeMatchesWorkspace } from '../workspaces/resolver.js';
 import { adapterCapabilities, adapterFor, launchTransport, structuredAdapterFor } from '../adapters/registry.js';
@@ -251,7 +253,13 @@ export type NewTaskWindowLookup = { status: 'found'; window: NewTaskWindow } | {
 // the HOME its shell exports (`$HOME` leaves a local shell's own)
 type LaunchSite = { cwd: string; home: string };
 // what a pane launch records on its pane: a Sandboxed launch, and the Conductor that spawned a worker
-type PaneMarks = { sandboxed: boolean; spawnedBy?: string };
+type TerminalLaunch = Pick<TerminalInputReceipt, 'kind' | 'generation'>;
+type PaneMarks = { sandboxed: boolean; spawnedBy?: string; terminal?: TerminalLaunch };
+
+// only deliberate codex-family pane launches carry a binding nonce
+function terminalLaunch(kind: AgentKind, generation: string): TerminalLaunch | undefined {
+  return kind === 'codex' || kind === 'omx' ? { kind, generation } : undefined;
+}
 
 export function expandHomeCommand(command: string, home: string): string {
   return expandCommand(command, { identity: home });
@@ -568,7 +576,7 @@ export class LaunchService implements HolderWindows {
   // …operator args] from the kind's configured entry, then a review run's own arguments
   // with the operator flags they replace dropped; persistent codex context is added only
   // after model and security compilation; a kind with no entry cannot launch
-  private composeKindLaunch(kind: AgentKind, input: ChosenLaunchInput, review?: ReviewRunLaunch): string | undefined {
+  private composeKindLaunch(kind: AgentKind, input: ChosenLaunchInput, review?: ReviewRunLaunch, terminal?: TerminalLaunch): string | undefined {
     const adapter = adapterFor(kind);
     const configured = this.config.adapters[kind];
     if (adapter === undefined || configured === undefined) return undefined;
@@ -593,21 +601,23 @@ export class LaunchService implements HolderWindows {
     const selection = input.model === undefined && input.prepared === undefined ? undefined : { ...(input.model === undefined ? {} : { model: input.model }), ...(input.prepared === undefined ? {} : { security: input.prepared.security }) };
     const compiled = compileNativeLaunch(kind, input, configured.args, selection, spec);
     const contextual = withCodexResponseUrlContext(kind, input.responseOrigin, compiled);
-    return composeLaunch(configured.program, contextual.args, [], contextual.env, configured.env, configured.setup);
+    // scope the reserved generation to the native command, not its setup or shell
+    const env = terminal === undefined ? configured.env : { ...configured.env, [terminalLaunchVariable]: terminal.generation };
+    return composeLaunch(configured.program, contextual.args, [], contextual.env, env, configured.setup);
   }
 
   // the inner command for a worktree launch with its current tunneled origin
-  private async worktreeCommand(worktree: Worktree, kind: AgentKind, input: LaunchRequest): Promise<string | undefined> {
+  private async worktreeCommand(worktree: Worktree, kind: AgentKind, input: LaunchRequest, terminal?: TerminalLaunch): Promise<string | undefined> {
     const files = await this.adapterFiles(kind);
     const responseOrigin = worktreePlace(worktree).responseOrigin;
-    return this.composeKindLaunch(kind, { mode: input.mode, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }), cwd: worktree.identity, sandboxed: input.sandboxed, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(input.model === undefined ? {} : { model: input.model }), ...(input.prepared === undefined ? {} : { prepared: input.prepared }), ...(files === undefined ? {} : { files }) });
+    return this.composeKindLaunch(kind, { mode: input.mode, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }), cwd: worktree.identity, sandboxed: input.sandboxed, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(input.model === undefined ? {} : { model: input.model }), ...(input.prepared === undefined ? {} : { prepared: input.prepared }), ...(files === undefined ? {} : { files }) }, undefined, terminal);
   }
 
   // the inner command for a directory or scratch launch with its Place origin
-  private async scratchCommand(kind: AgentKind, cwd: string, responseOrigin?: string, model?: ModelSetting, prepared?: PreparedLaunchChoice, conversationId?: string): Promise<string | undefined> {
+  private async scratchCommand(kind: AgentKind, cwd: string, responseOrigin?: string, model?: ModelSetting, prepared?: PreparedLaunchChoice, conversationId?: string, terminal?: TerminalLaunch): Promise<string | undefined> {
     const files = await this.adapterFiles(kind);
     const mode = conversationId === undefined ? { mode: 'fresh' as const } : { mode: 'resume' as const, conversationId };
-    return this.composeKindLaunch(kind, { ...mode, cwd, sandboxed: false, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(model === undefined ? {} : { model }), ...(prepared === undefined ? {} : { prepared }), ...(files === undefined ? {} : { files }) });
+    return this.composeKindLaunch(kind, { ...mode, cwd, sandboxed: false, ...(responseOrigin === undefined ? {} : { responseOrigin }), ...(model === undefined ? {} : { model }), ...(prepared === undefined ? {} : { prepared }), ...(files === undefined ? {} : { files }) }, undefined, terminal);
   }
 
   // resolve the authenticated account home independently from the launch directory
@@ -881,7 +891,7 @@ export class LaunchService implements HolderWindows {
     const launched = await this.launchInPlace(place, kind, prepared.model, undefined, prepared, spawnedBy, { conversationId, closeSource: async () => {
       sourceClosed = await closeSource();
       return sourceClosed;
-    }, identify: async (pane, socket) => {
+    }, identify: async (pane, socket, generation) => {
       // use the bridge's visible path or ask the local default server for its socket
       const knownPath = socket?.path ?? this.hostSocket;
       const socketPath = knownPath === undefined ? await run(this.tmux, ['display-message', '-p', '-t', pane, '#{socket_path}']) : undefined;
@@ -892,21 +902,21 @@ export class LaunchService implements HolderWindows {
       const found = (await this.finder.find()).find(candidate => candidate.path === canonical);
       // a replaced server cannot prove that the joined session still belongs to this place
       if (found === undefined || socket !== undefined && found.fingerprint !== socket.fingerprint) return false;
-      agentId = `${found.fingerprint}:${pane}`;
+      agentId = terminalAgentId(found.fingerprint, pane, generation);
       return true;
     } });
     return launched && agentId !== undefined ? { agentId } : { sourceClosed };
   }
 
   // launch into a directory-Project or Scratch Place without modifying an idle shell's input
-  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
+  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef, generation?: string) => Promise<boolean> }): Promise<boolean> {
     // the structured owner retains its own admission across holder creation
     if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume);
     return await this.withMaintenanceAdmission(kind, false, async () => await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume));
   }
 
   // perform one launch only while its owning admission remains live
-  private async launchInPlaceAdmitted(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
+  private async launchInPlaceAdmitted(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef, generation?: string) => Promise<boolean> }): Promise<boolean> {
     if (this.pending.has(place.id)) { console.warn(`[launch] ${place.home}: a launch is already in progress`); return false; }
     this.pending.add(place.id);
     try {
@@ -918,25 +928,26 @@ export class LaunchService implements HolderWindows {
       // under the Docker bridge the host-visible path is what the host tmux can cd into; HOME is
       // the default account home for every directory-Project and Scratch launch
       const site: LaunchSite = { cwd: placeHostRoot(place), home: this.agentHome() };
-      const command = await this.scratchCommand(kind, site.cwd, place.responseOrigin, model, prepared, resume?.conversationId);
+      const id = randomBytes(18).toString('base64url');
+      const terminal = terminalLaunch(kind, id);
+      const command = await this.scratchCommand(kind, site.cwd, place.responseOrigin, model, prepared, resume?.conversationId, terminal);
       if (command === undefined) { console.warn(`[launch] ${place.home}: agent kind ${kind} produced no launch command`); return false; }
       // an exact resume must not spawn a second writer if closure is refused
       if (resume !== undefined && !await resume.closeSource()) return false;
-      const id = randomBytes(18).toString('base64url');
-      const marks: PaneMarks = { sandboxed: false, ...(spawnedBy === undefined ? {} : { spawnedBy }) };
+      const marks: PaneMarks = { sandboxed: false, ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(terminal === undefined ? {} : { terminal }) };
       const joined = await this.placeSession(place);
       if (joined !== undefined) {
         const pane = await this.launchInSessionWindow(site, command, id, marks, joined, place.home);
         // the window failed or already rolled back
         if (pane === undefined) return false;
         // protect the pane until its label and restart identity are complete
-        return await this.finishCreatedPane(joined.socket.path, pane, place.home, async () => await this.labelPane(joined.socket.path, pane, place.label) && (resume === undefined || await resume.identify(pane, joined.socket)));
+        return await this.finishTerminalPane(joined.socket.path, pane, place.home, marks, async () => await this.labelPane(joined.socket.path, pane, place.label) && (resume === undefined || await resume.identify(pane, joined.socket, terminal?.generation)));
       }
       const session = await this.availableSessionName(placeSessionName(place));
       const pane = await this.openLaunchPane(site, command, id, session, place.home);
       if (pane === undefined) return false;
       // protect the pane until all place metadata and restart identity are complete
-      return await this.finishCreatedPane(this.hostSocket, pane, place.home, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && (resume === undefined || await resume.identify(pane)));
+      return await this.finishTerminalPane(this.hostSocket, pane, place.home, marks, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && (resume === undefined || await resume.identify(pane, undefined, terminal?.generation)));
     } finally {
       this.pending.delete(place.id);
     }
@@ -1092,15 +1103,17 @@ export class LaunchService implements HolderWindows {
       // a restart keeping its model names it to a kind whose resume does not restore it
       const model = input.prepared === undefined ? validatedModel : input.model === undefined ? keepRestored && structured && structuredAdapterFor(kind)?.launchSetsModel === true ? input.kept : undefined : { ...input.model };
       let launched: boolean;
+      // preserve the chosen structured provider rather than falling back to a pane
       if (structured) {
         launched = await this.launchStructured(worktreePlace(worktree), kind, { ...(input.conversationId === undefined ? {} : { resume: input.conversationId }), ...(input.mode === 'continue' ? { continue: true as const } : {}), ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, input.prepared?.security.sandbox === 'off' ? false : input.prepared?.security.sandbox === 'on' ? true : input.sandboxed), ...(input.prepared === undefined ? {} : { security: input.prepared.security, nativeDefaultValidated: true as const }) });
       } else {
         const id = randomBytes(18).toString('base64url');
+        const terminal = terminalLaunch(kind, id);
         // a tmux launch is never Sandboxed by the console here
-        const command = await this.worktreeCommand(worktree, kind, { mode: input.mode, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }), sandboxed: false, ...(model === undefined ? {} : { model }), ...(input.prepared === undefined ? {} : { prepared: input.prepared }) });
+        const command = await this.worktreeCommand(worktree, kind, { mode: input.mode, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }), sandboxed: false, ...(model === undefined ? {} : { model }), ...(input.prepared === undefined ? {} : { prepared: input.prepared }) }, terminal);
         // a worktree with no launch command (and no override) cannot start
         if (command === undefined) { console.warn(`[launch] ${worktree.identity}: agent kind ${kind} produced no launch command`); return false; }
-        launched = await this.dispatchWorktreeLaunch(worktree, command, id, { sandboxed: false, ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }) });
+        launched = await this.dispatchWorktreeLaunch(worktree, command, id, { sandboxed: false, ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }), ...(terminal === undefined ? {} : { terminal }) });
       }
       // record the kind so it resolves first next time — for this Worktree and for its
       // Project (which seeds a fresh Worktree), but not the kind the Conductor chose for a
@@ -1120,7 +1133,13 @@ export class LaunchService implements HolderWindows {
     const site = this.worktreeSite(worktree);
     // join the marked Place session without modifying any existing pane
     const joined = await this.placeSession(worktree);
-    if (joined !== undefined) return await this.launchInSessionWindow(site, command, id, marks, joined, worktree.identity) !== undefined;
+    // a joined launch binds only its successfully published pane
+    if (joined !== undefined) {
+      const pane = await this.launchInSessionWindow(site, command, id, marks, joined, worktree.identity);
+      // avoid binding an incomplete launch
+      if (pane !== undefined) this.admitTerminalPane(joined.socket.path, pane, marks.terminal);
+      return pane !== undefined;
+    }
     const session = worktreeSessionName(worktreeHostRoot(worktree));
     // suffix past an unmarked name collision instead of displacing an unproven session
     const name = await this.availableSessionName(session);
@@ -1128,7 +1147,7 @@ export class LaunchService implements HolderWindows {
     // nothing was created to roll back
     if (pane === undefined) return false;
     // protect the pane until all worktree metadata is complete
-    return await this.finishCreatedPane(this.hostSocket, pane, worktree.identity, async () => await this.markSessionPlace(this.hostSocket, pane, worktree.id) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks));
+    return await this.finishTerminalPane(this.hostSocket, pane, worktree.identity, marks, async () => await this.markSessionPlace(this.hostSocket, pane, worktree.id) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks));
   }
 
   // launch the agent in a new detached window of an existing session (the session holding the
@@ -1267,6 +1286,64 @@ export class LaunchService implements HolderWindows {
     return (await run(this.tmux, [...socket, 'set-option', '-t', target, '@rac_place', tmuxLiteralArg(placeId)])).code === 0;
   }
 
+  // leave managed input disabled until all pane metadata has committed
+  private async finishTerminalPane(socketPath: string | undefined, pane: string, logName: string, marks: PaneMarks, configure: () => Promise<boolean>): Promise<boolean> {
+    const started = await this.finishCreatedPane(socketPath, pane, logName, configure);
+    // incomplete starts roll back without authorizing input
+    if (started) this.admitTerminalPane(socketPath, pane, marks.terminal);
+    return started;
+  }
+
+  // do not delay display or ready detection while the native child starts
+  private admitTerminalPane(socketPath: string | undefined, pane: string, terminal?: TerminalLaunch): void {
+    // other adapters and special launches retain their existing policy
+    if (terminal === undefined) return;
+    void this.bindTerminalPane(socketPath, pane, terminal).catch(() => {
+      // an unproven launch remains available for manual terminal input
+    });
+  }
+
+  // capture the exact foreground lifetime only in this admitted launch's startup
+  private async bindTerminalPane(socketPath: string | undefined, pane: string, terminal: TerminalLaunch): Promise<void> {
+    const discovered = socketPath === undefined ? await run(this.tmux, ['display-message', '-p', '-t', pane, '#{socket_path}']) : undefined;
+    const path = socketPath ?? (discovered?.code === 0 ? discovered.stdout.trim() : '');
+    // the known bridge path or the local server must identify one discovered socket
+    if (path === '') return;
+    const canonical = await realpath(path).catch(() => path);
+    const socket = (await this.finder.find()).find(candidate => candidate.path === canonical);
+    // a vanished socket cannot be replaced while waiting for the native child
+    if (socket === undefined) return;
+    const paneRoute = await this.panes.terminalPane(socket, pane);
+    const server = paneRoute === undefined ? undefined : await terminalProcessBirth(paneRoute.serverPid);
+    // only the initial launcher with its own nonce can establish the receipt
+    if (paneRoute?.generation !== terminal.generation || paneRoute.receipt !== undefined || server === undefined) return;
+    const processes = new ProcInspector();
+    const deadline = Date.now() + 30_000;
+    // bound startup attempts without creating a restart-time adoption path
+    while (Date.now() < deadline) {
+      const leader = await processes.recognizeAgent(paneRoute.panePid);
+      // a competing recognized kind cannot be our launched agent
+      if (leader !== undefined && leader.kind !== terminal.kind) return;
+      // the wrapper and the recipient must descend from this one admitted launch
+      if (leader?.startTime !== undefined) {
+        const leaderBirth = { pid: leader.pid, startTime: leader.startTime };
+        // do not wait for a successor after observing a different launch
+        if (!await terminalProcessWasLaunched(leaderBirth, terminal.generation)) return;
+        const native = await processes.recognizeAgent(paneRoute.panePid, { foregroundNative: 'codex', inputAncestor: leader.pid });
+        // the native child can appear after the launcher
+        if (native?.kind === 'codex' && native.startTime !== undefined) {
+          const recipient = { pid: native.pid, startTime: native.startTime };
+          const serverNow = await terminalProcessBirth(server.pid);
+          // reject changed server birth or a child with no admitted generation
+          if (serverNow?.startTime !== server.startTime || !await terminalProcessWasLaunched(recipient, terminal.generation)) return;
+          await this.panes.markTerminalInput(socket, { ...terminal, socket: socket.fingerprint, pane, panePid: paneRoute.panePid, server, leader: leaderBirth, recipient });
+          return;
+        }
+      }
+      await delay(100, undefined, { ref: false });
+    }
+  }
+
   // mark panes the console deliberately owns, so retained OMX workers remain launchable
   private async markConsoleManaged(socketPath: string | undefined, target: string): Promise<boolean> {
     const socket = socketPath === undefined ? [] : ['-S', socketPath];
@@ -1275,9 +1352,11 @@ export class LaunchService implements HolderWindows {
 
   // record a Sandboxed launch on the pane so `Agent.sandboxed` reflects it (a dead pane's option
   // is cleared by discovery), and a Conductor's worker as `@rac_spawned_by`, its `Agent.spawnedBy`
-  private async markLaunch(socketPath: string | undefined, target: string, { sandboxed, spawnedBy }: PaneMarks): Promise<boolean> {
+  private async markLaunch(socketPath: string | undefined, target: string, { sandboxed, spawnedBy, terminal }: PaneMarks): Promise<boolean> {
     const socket = socketPath === undefined ? [] : ['-S', socketPath];
     if (sandboxed && (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_sandboxed', '1'])).code !== 0) return false;
+    // publish a unique queue identity before launch completion, never input authority
+    if (terminal !== undefined && (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, terminalGenerationOption, terminal.generation])).code !== 0) return false;
     return spawnedBy === undefined || (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_spawned_by', tmuxLiteralArg(spawnedBy)])).code === 0;
   }
 

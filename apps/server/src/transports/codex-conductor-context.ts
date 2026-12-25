@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { HandoffState } from '../conductor/service.js';
 import type { CodexRpcId, CodexRpcNotification, CodexServerRequest } from './codex.js';
 import { isObject } from './structured.js';
+import { agentIdPattern as agentId } from '../domain/agent-id.js';
 
 export const codexConductorContextSource = 'rac.console';
 export const codexConductorRefreshRequest = 'thread/contextRefresh/request';
@@ -12,7 +13,6 @@ const maxRows = 20;
 const maxSnapshotBytes = 8 * 1024;
 const maxRefreshesPerTurn = 64;
 const maxCapturesInFlight = 2;
-const agentId = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[A-Za-z0-9_-]{22}:%[0-9]{1,16})$/u;
 const promptId = /^(?:[A-Za-z0-9_-]{24}|davo-[0-9a-f]{40})$/u;
 const watchId = /^watch-[0-9a-f]{12}$/u;
 const agentStates = new Set(['working', 'finished', 'question', 'live', 'starting', 'exited', 'failed']);

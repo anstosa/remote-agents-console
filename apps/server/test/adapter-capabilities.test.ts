@@ -40,8 +40,9 @@ describe('adapterCapabilities', () => {
     expect(adapterCapabilities({}).codex?.program).toBeUndefined();
   });
 
-  it('derives Claude capabilities: reported state, naming, listing, commands and inline questions, no turns', () => {
-    const claude = adapterCapabilities({ claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true } }).claude;
+  // keep the terminal capabilities independently available
+  it('derives Terminal Claude capabilities: reported state, naming, listing, commands and inline questions, no turns', () => {
+    const claude = adapterCapabilities({ claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true, transport: 'tmux' } }).claude;
     expect(claude).toMatchObject({ launchable: true, program: '/usr/local/bin/claude', stateSource: 'reported', naming: true, conversations: true, commands: true, turnCapture: false, inlineQuestions: true, sandbox: false });
   });
 
@@ -56,26 +57,31 @@ describe('adapterCapabilities', () => {
       const { transport, transports, ...flat } = capability!;
       expect(flat, kind).toEqual(transports[transport]);
     }
-    expect(published.claude).toMatchObject({ transport: 'tmux', transports: { tmux: { inlineQuestions: true, steer: false }, structured: { stateSource: 'reported', inlineQuestions: true, steer: true, sandbox: false } } });
+    expect(published.claude).toMatchObject({ transport: 'structured', transports: { tmux: { inlineQuestions: true, steer: false }, structured: { stateSource: 'reported', inlineQuestions: true, steer: true, sandbox: false } } });
     expect(published.pi).toMatchObject({ transport: 'structured', transports: { structured: { stateSource: 'reported', turnCapture: true, sandbox: true } } });
     expect(published.pi?.transports.tmux).toBeUndefined();
   });
 });
 
 describe('launchTransport', () => {
+  // leave single transports and unregistered kinds alone
   it('launches a single-Transport kind over its only Transport, and an unregistered kind over none', () => {
-    expect(launchTransport('codex', {})).toBe('structured');
-    expect(launchTransport('omx', {})).toBe('structured');
-    expect(launchTransport('claude', {})).toBe('tmux');
     expect(launchTransport('pi', {})).toBe('structured');
     expect(launchTransport('opencode', {})).toBeUndefined();
   });
 
-  it('launches Claude, which has both, over the Transport its config names, tmux by default', () => {
-    const claude = { program: process.execPath, args: [], env: {}, launchable: true };
-    expect(launchTransport('claude', { claude })).toBe('tmux');
-    expect(launchTransport('claude', { claude: { ...claude, transport: 'structured' } })).toBe('structured');
-    expect(launchTransport('claude', { claude: { ...claude, transport: 'tmux' } })).toBe('tmux');
+  // select transcript by default without dropping terminal capabilities
+  it.each(['claude', 'codex', 'omx'] as const)('defaults %s to Transcript and honors either explicit Interface', kind => {
+    const config = { program: process.execPath, args: [], env: {}, launchable: true };
+    expect(launchTransport(kind, {})).toBe('structured');
+    expect(launchTransport(kind, { [kind]: config })).toBe('structured');
+    expect(launchTransport(kind, { [kind]: { ...config, transport: 'structured' } })).toBe('structured');
+    const terminal = { [kind]: { ...config, transport: 'tmux' as const } };
+    expect(launchTransport(kind, terminal)).toBe('tmux');
+    const { transport, transports, ...flat } = adapterCapabilities(terminal)[kind]!;
+    expect(transport).toBe('tmux');
+    expect(flat).toEqual(transports.tmux);
+    expect(transports.structured?.turnCapture).toBe(true);
   });
 
   it('publishes Claude flat over its configured Transport, keeping both entries for its Agents', () => {

@@ -1571,7 +1571,7 @@ describe('DiscoveryService dashboard', () => {
       const questions = join(workspace, '.omx', 'state', 'sessions', 'session', 'questions');
       await mkdir(questions, { recursive: true });
       await writeFile(join(questions, 'question-test.json'), JSON.stringify({ kind: 'omx.question/v1', question_id: 'question-test', status: 'prompting', question: 'Choose one?', options: [{ label: 'Yes' }, { label: 'No' }], renderer: { target: '%22', return_target: '%1' } }));
-      await expect(pendingOmxQuestion(workspace, '%1')).resolves.toEqual({ id: inlineQuestionId('Choose one?', ['Yes', 'No']), text: 'Choose one?', choices: ['Yes', 'No'], source: 'structured', pane: { targetPaneId: '%22' } });
+      await expect(pendingOmxQuestion(workspace, '%1')).resolves.toEqual({ id: inlineQuestionId('Choose one?', ['Yes', 'No'], 'omx:question-test'), text: 'Choose one?', choices: ['Yes', 'No'], source: 'structured', pane: { targetPaneId: '%22' } });
     } finally { await rm(workspace, { recursive: true, force: true }); }
   });
 
@@ -1594,7 +1594,7 @@ describe('DiscoveryService dashboard', () => {
       const dashboard = await service.dashboard();
 
       // the title infers 'finished', but the pending question outranks it
-      expect(dashboard.agents[0]).toMatchObject({ kind: 'omx', attention: 'question', question: { id: inlineQuestionId('Deploy?', ['Yes', 'No']), text: 'Deploy?', choices: ['Yes', 'No'], field: { kind: 'choice', choices: ['Yes', 'No'] }, source: 'structured', pane: { targetPaneId: '%9' } } });
+      expect(dashboard.agents[0]).toMatchObject({ kind: 'omx', attention: 'question', question: { id: inlineQuestionId('Deploy?', ['Yes', 'No'], 'omx:question-q1'), text: 'Deploy?', choices: ['Yes', 'No'], field: { kind: 'choice', choices: ['Yes', 'No'] }, source: 'structured', pane: { targetPaneId: '%9' } } });
     } finally { await rm(workspace, { recursive: true, force: true }); }
   });
 
