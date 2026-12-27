@@ -50,16 +50,24 @@ export async function reserveManagedAgentUpdate(
     && (agent.structured?.lifecycle !== 'exited' || agent.structured.nativeHolderReconnect === true);
   // resolve only physical births that still match their inventory snapshots
   const identityFor = async (agent: Agent, target = group.kind): Promise<UpdateIdentity | undefined> => {
-    const identity = agent.transport === 'structured' ? await structured.automationIdentity(agent.id, target) : undefined;
+    // fresh refusal must revoke cached exclusions before any later producer enters
+    gate.unbind(agent);
+    const footprint = affectedRoots === undefined || group.packageRoots === undefined ? undefined
+      : { roots: affectedRoots, packageRoots: group.packageRoots };
+    const identity = agent.transport === 'structured' ? await structured.automationIdentity(agent.id, target, footprint).catch(() => undefined) : undefined;
     // an old or missing birth cannot authorize disjoint activity or physical installation
     if (identity?.recoveryProcessKey === undefined || identity.recoveryProcessKey !== agent.recoveryProcessKey) return undefined;
     // cache a disjoint scope only for the currently observed physical process
     if (identity.installationRoots !== undefined) gate.bind(agent, identity.installationRoots);
+    // protected scope exclusions never claim membership in a private npm installation
+    if (identity.disjointFrom !== undefined) gate.exclude(agent, identity.disjointFrom);
     return identity;
   };
   // classify both observations against the same proved installation scope
   const observeMember = async (agent: Agent, target?: AutomationGroup['kind']): Promise<AutomationMember | undefined> => {
     const identity = await identityFor(agent, target);
+    // exact protected evidence excludes only the proved updater footprint
+    if (affectedRoots !== undefined && affectedRoots.length > 0 && affectedRoots.every(root => identity?.disjointFrom?.includes(root))) return undefined;
     // proved disjoint holders cannot block or become activation targets for this updater
     if (identity?.installationRoots !== undefined && affectedRoots !== undefined
         && !identity.installationRoots.some(root => affectedRoots.includes(root))) return undefined;

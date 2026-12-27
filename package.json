@@ -11,6 +11,7 @@
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm --filter @rac/server test",
+    "agent-update:prepare-omx": "pnpm --filter @rac/server exec tsx src/commands/prepare-managed-omx.ts",
     "test:agent-upgrade": "pnpm --filter @rac/server exec vitest run test/adapters test/adapter-capabilities.test.ts test/transport-contract.test.ts test/launch.test.ts test/conversations-switch-api.test.ts test/prompt-submit-recovery.test.ts test/prompt-clear-queue.test.ts test/queued- test/question-text test/claude-client.test.ts test/pi-client.test.ts test/reply-suggestion",
     "parity:interim": "apps/server/node_modules/.bin/tsx apps/server/src/commands/native-parity-ledger.ts",
     "parity:final": "apps/server/node_modules/.bin/tsx apps/server/src/commands/native-parity-ledger.ts --final",
@@ -19,6 +20,7 @@
     "test:stock-omx:node": "node --test --test-concurrency=1 scripts/stock-omx-*.test.mjs",
     "test:stock-omx:python": "python3 -B -m unittest discover -s scripts -p 'test_*stock_omx*.py'",
     "test:stock-omx": "pnpm test:stock-omx:node && pnpm test:stock-omx:python",
+    "test:managed-omx": "python3 -B scripts/run-managed-omx-tests.py",
     "test:coverage": "pnpm --filter @rac/server test:coverage",
     "preview:share": "node scripts/share-preview.mjs",
     "start": "pnpm --filter @rac/server start"

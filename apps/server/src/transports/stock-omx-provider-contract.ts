@@ -1,5 +1,6 @@
 import { isAbsolute, join, normalize } from 'node:path';
 import type { NativeQuestionLaunchContext, NativeQuestionProcessCompatibility, NativeQuestionReadiness } from '../agent-compatibility/contracts.js';
+import type { ManagedOmxQualification } from '../agent-updates/managed-omx-runtime.js';
 import type { NativeLaunchSecurity } from '../launch/options-types.js';
 import type { Place } from '../places/places.js';
 import type { ModelSetting, StockOmxForkBoundary, StructuredEvent } from './structured.js';
@@ -59,6 +60,14 @@ export type StockOmxStartupIntent = Readonly<{
 export interface StockOmxRuntimeProvider {
   launchContext(cwd: string, choice: StockOmxLaunchChoice): NativeQuestionLaunchContext;
   readiness(context: NativeQuestionLaunchContext): Promise<NativeQuestionReadiness>;
+  /** observe candidate plugin, executable and native inventory without admitting a worker */
+  qualifyManagedUpdate?(cwd: string, choice: StockOmxLaunchChoice, minimumVersion: string): Promise<ManagedOmxQualification | undefined>;
+  /** authorize exact maintained plugin native trust through incumbent direct codex */
+  trustManagedUpdate?(cwd: string, choice: StockOmxLaunchChoice, expectedReleaseProgram: string, authorize: () => boolean,
+    arm: (selection: Readonly<Record<string, string>>) => Promise<boolean>): Promise<boolean>;
+  /** re-admit only the exact qualified candidate without writing hook trust */
+  admitManagedUpdate?(place: Place, model: ModelSetting | undefined, security: NativeLaunchSecurity | undefined,
+    expected: ManagedOmxQualification): Promise<NativeQuestionProcessCompatibility | undefined>;
   admit(place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined>;
   /** Refuse an unowned resume target without retiring or preparing an owner. */
   preflightResume(conversation: string, source?: HolderRef): Promise<void>;

@@ -12,6 +12,20 @@ import type { HolderWindows } from '../src/transports/structured-agents.js';
 // substitute only the host transport and disposable app-server effects
 const doubles = vi.hoisted(() => ({ workspaceEligible: vi.fn(), collectStock: vi.fn(), stockHookTrustSnapshot: vi.fn(), trustReviewedStockHooks: vi.fn() }));
 
+// pause one inventory walk without replacing the real temporary filesystem
+const filesystem = vi.hoisted(() => ({ readdir: vi.fn(), lstat: vi.fn() }));
+
+vi.mock('node:fs/promises', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>();
+  return {
+    ...actual,
+    // unrelated operations keep their actual filesystem behavior
+    readdir: (...args: unknown[]) => filesystem.readdir(...args) ?? Reflect.apply(actual.readdir, undefined, args),
+    // observe exact cleanup entry while an inventory snapshot is held
+    lstat: (...args: unknown[]) => filesystem.lstat(...args) ?? Reflect.apply(actual.lstat, undefined, args)
+  };
+});
+
 vi.mock('../src/adapters/native-codex-host-evidence.js', () => ({
   NativeCodexHostEvidence: class {
     readonly bridgeIdentity = 'stock-runtime-test-bridge';
@@ -63,6 +77,8 @@ async function environment(): Promise<{ root: string }> {
 
 // isolate metadata and host-check doubles between cases
 beforeEach(() => {
+  filesystem.readdir.mockReset();
+  filesystem.lstat.mockReset();
   doubles.workspaceEligible.mockReset();
   doubles.workspaceEligible.mockResolvedValue(true);
   doubles.collectStock.mockReset();
@@ -84,6 +100,70 @@ afterEach(async () => {
 });
 
 describe('stock OMX runtime factory', () => {
+  // cleanup must wait for a concurrent allocation to finish walking its retained directories
+  it('keeps completed probe roots in place until an overlapping inventory walk finishes', async () => {
+    const fixture = await environment();
+    const runtime = await buildStockOmxRuntime(windows, configs);
+    const selected = nativeStockOmxProcessSpec(configs, {
+      omxRoot: join(fixture.root, '.data', 'structured', 'caller-coordinate'),
+      hostCheckout: fixture.root
+    });
+    const context = nativeStockOmxLaunchContext('/work/project', selected);
+    const metadata = join(fixture.root, '.data', 'structured', 'stock-omx-metadata');
+    const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+    let finishFirst!: () => void;
+    let firstStarted!: () => void;
+    let inventoryStarted!: () => void;
+    let releaseInventory!: () => void;
+    const firstStart = new Promise<void>(resolve => { firstStarted = resolve; });
+    const firstFinish = new Promise<void>(resolve => { finishFirst = resolve; });
+    const inventoryStart = new Promise<void>(resolve => { inventoryStarted = resolve; });
+    const inventoryRelease = new Promise<void>(resolve => { releaseInventory = resolve; });
+    let firstRoot: string;
+    let inventoryHeld = false;
+    let cleanupRaced = false;
+    doubles.collectStock.mockImplementationOnce(async (_context, spec) => {
+      firstRoot = spec.stockOmx.omxRoot;
+      firstStarted();
+      await firstFinish;
+      return { observation: true };
+    });
+    const first = runtime!.metadata.collect('omx', context);
+    await firstStart;
+    let inventoryReads = 0;
+    filesystem.readdir.mockImplementation((path, options) => {
+      // hold the accounting walk after allocation's separate directory-count check
+      if (path !== metadata || options?.withFileTypes !== true || ++inventoryReads !== 2) return undefined;
+      return actual.readdir(metadata, { withFileTypes: true }).then(async entries => {
+        inventoryHeld = true;
+        inventoryStarted();
+        await inventoryRelease;
+        inventoryHeld = false;
+        return entries;
+      });
+    });
+    filesystem.lstat.mockImplementation(path => {
+      // cleanup cannot inspect its root until the queued inventory walk completes
+      if (path === firstRoot && inventoryHeld) cleanupRaced = true;
+      return undefined;
+    });
+    const second = runtime!.metadata.collect('omx', context);
+    try {
+      await inventoryStart;
+      finishFirst();
+      // drain the completed probe's continuations while filesystem accounting stays paused
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(cleanupRaced).toBe(false);
+    } finally {
+      finishFirst();
+      releaseInventory();
+      await Promise.allSettled([first, second]);
+    }
+    await expect(first).resolves.toEqual({ observation: true });
+    await expect(second).resolves.toEqual({ observation: true });
+    expect(await readdir(metadata)).toEqual([]);
+  });
+
   it('composes a dormant provider and delegates each metadata proof to a unique normalized root', async () => {
     const fixture = await environment();
     const runtime = await buildStockOmxRuntime(windows, configs);

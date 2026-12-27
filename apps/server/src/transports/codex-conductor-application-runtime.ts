@@ -59,6 +59,12 @@ export function deferCodexConductorApplicationRuntime() {
     async recover(scope) { return await active?.recover(scope) ?? unknownRecovery; },
     // retain independently required physical status
     async status(holder, scope) { return await active?.status(holder, scope) ?? 'unknown'; },
+    // absent protected custody cannot prove an install is disjoint
+    async inspectUpdateScope(holder, scope, packageRoots) { return await active?.inspectUpdateScope?.(holder, scope, packageRoots) ?? 'unknown'; },
+    // managed profile proof must reach the installed protected provider
+    async inspectManagedOmxUpdateScope(holder, scope, footprint) { return await active?.inspectManagedOmxUpdateScope?.(holder, scope, footprint) ?? 'unknown'; },
+    // attached replacement qualification never falls back to detached recovery
+    async prepareLiveRestart(holder, scope) { return await active?.prepareLiveRestart?.(holder, scope) ?? false; },
     // withholding an unproved reconnect replacement never authorizes a fresh writer
     async prepareReconnectRestart(holder, scope) { return await active?.prepareReconnectRestart?.(holder, scope) ?? false; },
     // return only independently qualified exact custody for an explicit mode transition

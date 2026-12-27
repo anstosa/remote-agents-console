@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 import { dirname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { valid } from 'semver';
+import { readBounded } from '../settings/files.js';
+import { stockOmxInitializerCommand } from '../agent-updates/managed-omx-runtime.js';
 import { NativeQuestionDiscoveryProblem, nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions, type NativeQuestionContextDimension, type NativeQuestionDependencyDimension, type NativeQuestionKind, type NativeQuestionLaunchContext, type NativeQuestionOmxDimension } from '../agent-compatibility/contracts.js';
 import { NativeHookTrustError, type NativeHookTrustCandidate, type NativeHookTrustEvidence, type NativeHookTrustSnapshot } from '../agent-compatibility/hook-trust.js';
 import type { AdapterConfigs } from './types.js';
@@ -16,8 +18,8 @@ import { run, tmuxFormatLiteral } from '../tmux/command.js';
 import { CodexLineClient } from '../transports/codex.js';
 import { connectHolder, isObject, type HolderHello, type LineChannel, type NativeAgentCapabilities } from '../transports/structured.js';
 import type { HolderRef, HolderWindows } from '../transports/structured-agents.js';
-import type { StockOmxForkCreatorIdentity } from '../transports/stock-omx-activation.js';
-import { decodeStockOmxHolderEndpoint, materializeStockOmxEnvironment, retireStockOmxForkCreator, stockOmxExecutionEnvironment, type StockOmxHolderEndpoint } from '../transports/stock-omx-holder-control.js';
+import { stockOmxTrustedInventory, type StockOmxForkCreatorIdentity } from '../transports/stock-omx-activation.js';
+import { decodeStockOmxHolderEndpoint, managedStockOmxCommand, materializeStockOmxEnvironment, pinManagedStockOmx, retireStockOmxForkCreator, stockOmxExecutionEnvironment, type ManagedStockPin, type StockOmxHolderEndpoint } from '../transports/stock-omx-holder-control.js';
 import { StockOmxHostCapture, type StockOmxHostCaptureScope } from '../transports/stock-omx-host-capture.js';
 import type { StockOmxOwnerHostBaseline, StockOmxProcessEvidence } from '../transports/stock-omx-owner.js';
 import type { NativeCodexHostEvidenceCollector, NativeCodexHostFileEvidence, NativeCodexHostObservation, NativeManifestEvidencePart } from './native-codex-manifest.js';
@@ -42,7 +44,7 @@ export type NativeCodexProcessInspection = Readonly<{
 
 export type NativeCodexProcessExpectation = Readonly<
   | { kind: 'codex' }
-  | { kind: 'omx'; codexProgram: string; omxRoot: string }
+  | { kind: 'omx'; codexProgram: string; omxRoot: string; managedRoot?: Readonly<{ root: string; node: string }>; managed?: ManagedStockPin; scopedMetadata?: true }
 >;
 
 export type NativeCodexArtifactEvidence = Readonly<{
@@ -59,6 +61,8 @@ export interface NativeCodexHostInspector {
   inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string, expectation?: NativeCodexProcessExpectation): Promise<NativeCodexProcessInspection>;
   // hash exact host paths and bounded selected distribution trees
   inspectArtifacts(required: readonly string[], optional: readonly string[], trees: readonly string[]): Promise<NativeCodexArtifactInspection>;
+  // pin the immutable package and cache together from the actual host selector
+  pinManagedStock?(identity: NativeStockOmxProcessIdentity): Promise<ManagedStockPin>;
   // bind the profile cache to independently resolved installed tooling
   omxToolingHooks?(program: string, root: string, cwd: string, marketplace: string): Promise<OmxToolingHookInstall | undefined>;
 }
@@ -78,6 +82,7 @@ export type NativeCodexHostEvidenceOptions = Readonly<{
   timeoutMs?: number;
   stockCapture?: Pick<StockOmxHostCapture, 'baseline'>;
   stockContainedEnvironment?: boolean;
+  stockMetadataCheckout?: string;
   retireStockCreator?: typeof retireStockOmxForkCreator;
 }>;
 
@@ -180,6 +185,17 @@ export class TmuxNativeCodexHostInspector implements NativeCodexHostInspector {
     this.socket = join(directory, 'default');
   }
 
+  // resolve a managed selector using the same host-side pin used by contained workers
+  async pinManagedStock(identity: NativeStockOmxProcessIdentity): Promise<ManagedStockPin> {
+    const managed = identity.managed;
+    if (managed === undefined) throw new NativeCodexHostInspectionError('managed_pin');
+    const script = `const fs=require('node:fs'), pin=${pinManagedStockOmx.toString()};process.stdout.write(JSON.stringify(pin(${JSON.stringify(managed.root)},${JSON.stringify(managed.node)},${JSON.stringify(identity.wrapperProgram)},${JSON.stringify(join(managed.root, 'current/cache'))},{uid:process.getuid(), realpath:fs.realpathSync, readlink:fs.readlinkSync,lstat:fs.lstatSync})));`;
+    const value = await this.hostNode(script);
+    // retain only the exact three reviewed path fields from the verified host helper
+    if (!isObject(value) || typeof value.program !== 'string' || value.node !== managed.node || typeof value.cache !== 'string') throw new NativeCodexHostInspectionError('managed_pin');
+    return { program: value.program, node: managed.node, cache: value.cache };
+  }
+
   // inspect the unique deepest app-server process below one exact holder child
   async inspectProcess(child: Pick<HolderHello, 'pid' | 'startTime'>, configuredProgram: string, expectation: NativeCodexProcessExpectation = { kind: 'codex' }): Promise<NativeCodexProcessInspection> {
     // require a stable holder lifetime and configured absolute executable
@@ -187,14 +203,17 @@ export class TmuxNativeCodexHostInspector implements NativeCodexHostInspector {
     // stock OMX additionally requires one absolute configured Codex program and root
     if (expectation.kind === 'omx' && (!expectation.codexProgram.startsWith('/') || !expectation.omxRoot.startsWith('/'))) throw new Error('native Codex host process unavailable');
     // stock direct OMX emits a child-only HUD marker; without tmux or a leader pane it is not authority
-    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},mode=${JSON.stringify(expectation.kind)},codexProgram=${JSON.stringify(expectation.kind === 'omx' ? expectation.codexProgram : '')},expectedOmxRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.omxRoot : '')},detached=${JSON.stringify(nativeCodexDetachedVariables)};
+    const script = `const fs=require('node:fs'),crypto=require('node:crypto'),path=require('node:path'),root=${child.pid},expected=${JSON.stringify(child.startTime)},program=${JSON.stringify(configuredProgram)},mode=${JSON.stringify(expectation.kind)},codexProgram=${JSON.stringify(expectation.kind === 'omx' ? expectation.codexProgram : '')},expectedOmxRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.omxRoot : '')},detached=${JSON.stringify(nativeCodexDetachedVariables)},managed=${JSON.stringify(expectation.kind === 'omx' ? expectation.managed ?? null : null)},managedRoot=${JSON.stringify(expectation.kind === 'omx' ? expectation.managedRoot ?? null : null)},scoped=${expectation.kind === 'omx' && expectation.scopedMetadata === true};
 ${omxPackageReader}
 const stat=p=>{const s=fs.readFileSync('/proc/'+p+'/stat','utf8'),f=s.slice(s.lastIndexOf(')')+2).trim().split(/\\s+/);return{ppid:Number(f[1]),startTime:f[19]}};if(stat(root).startTime!==expected)process.exit(2);
 const rows=[];for(const name of fs.readdirSync('/proc').filter(x=>/^\\d+$/.test(x))){try{const pid=Number(name),s=stat(pid),argv=fs.readFileSync('/proc/'+pid+'/cmdline').toString().split('\\0').filter(Boolean);rows.push({pid,...s,argv})}catch{}}
 const by=new Map(rows.map(x=>[x.pid,x])),depth=p=>{let d=0,n=by.get(p),seen=new Set;while(n&&n.pid!==root&&!seen.has(n.pid)){seen.add(n.pid);n=by.get(n.ppid);d++}return n?.pid===root?d:-1};
-const configuredEntry=fs.realpathSync(program),wrapper=by.get(root);if(!wrapper)process.exit(2);let entry=configuredEntry;if(mode==='omx'){const sequence=['--direct','app-server','--listen','stdio://'],at=wrapper.argv.findIndex((value,index)=>sequence.every((part,offset)=>wrapper.argv[index+offset]===part));if(at<1)process.exit(10);entry=fs.realpathSync(wrapper.argv[at-1])}
+const configuredEntry=fs.realpathSync(program),wrapper=by.get(root);if(!wrapper)process.exit(2);let entry=configuredEntry,wrapperEntry;if(mode==='omx'){const sequence=['--direct','app-server','--listen','stdio://'],at=wrapper.argv.findIndex((value,index)=>sequence.every((part,offset)=>wrapper.argv[index+offset]===part));if(at<1)process.exit(10);wrapperEntry=wrapper.argv[at-1];entry=fs.realpathSync(wrapperEntry)}
 const minimumDepth=mode==='omx'?1:0,found=rows.filter(x=>depth(x.pid)>=minimumDepth&&x.argv.includes('app-server')&&x.argv.includes('--listen')).sort((a,b)=>depth(b.pid)-depth(a.pid));if(!found.length||found[1]&&depth(found[1].pid)===depth(found[0].pid))process.exit(3);const native=found[0];
 const readEnv=pid=>Object.fromEntries(fs.readFileSync('/proc/'+pid+'/environ').toString().split('\\0').filter(Boolean).map(x=>{const i=x.indexOf('=');return[x.slice(0,i),x.slice(i+1)]}));const env=readEnv(native.pid),names=Object.keys(env),allowedOmx=new Set(['OMX_CODEX_LAUNCH_ID','OMX_ENTRY_PATH','OMX_SESSION_ID']);if(mode==='omx'){const original=readEnv(root);if(env.OMX_TMUX_HUD_OWNER==='1'&&!Object.hasOwn(original,'OMX_TMUX_HUD_OWNER')&&!['TMUX','TMUX_PANE','OMX_TMUX_HUD_LEADER_PANE'].some(x=>names.includes(x)))allowedOmx.add('OMX_TMUX_HUD_OWNER')}const invalidDetached=detached.filter(x=>names.includes(x)&&!(mode==='omx'&&allowedOmx.has(x)));if(invalidDetached.length){process.stdout.write(JSON.stringify({refusal:'detached',names:invalidDetached}));process.exit(0)};if(mode==='omx'&&(env.OMX_ROOT!==expectedOmxRoot||env.OMX_STATE_ROOT!==expectedOmxRoot))process.exit(11);
+if(managedRoot){const rel=path.relative(managedRoot.root,entry),generation=rel.split('/')[1];if(wrapperEntry!==entry||fs.realpathSync(managedRoot.root)!==managedRoot.root||!generation||!/^[a-f0-9]{24}$/.test(generation)||rel!=='releases/'+generation+'/lib/node_modules/oh-my-codex/dist/cli/omx.js')process.exit(14);const cache=path.join(managedRoot.root,'releases',generation,'cache'),info=fs.lstatSync(cache);if(!info.isDirectory()||info.uid!==process.getuid()||(info.mode&0o7022)!==0||fs.realpathSync(cache)!==cache||fs.realpathSync('/proc/'+root+'/exe')!==managedRoot.node||readEnv(root).XDG_CACHE_HOME!==cache||env.XDG_CACHE_HOME!==cache)process.exit(14)}
+if(managed&&(entry!==configuredEntry||entry!==managed.program||fs.realpathSync('/proc/'+root+'/exe')!==managed.node||readEnv(root).XDG_CACHE_HOME!==managed.cache||env.XDG_CACHE_HOME!==managed.cache))process.exit(14);
+if(scoped){const status=pid=>Object.fromEntries(fs.readFileSync('/proc/'+pid+'/status','utf8').split('\\n').filter(row=>row.includes(':')).map(row=>{const at=row.indexOf(':');return [row.slice(0,at),row.slice(at+1).trim()]})),outer=status(wrapper.ppid),inner=status(root),descendant=status(native.pid),count=Number(inner.Seccomp_filters);if(inner.NoNewPrivs!=='1'||inner.Seccomp!=='2'||descendant.NoNewPrivs!=='1'||descendant.Seccomp!=='2'||!Number.isSafeInteger(count)||!(count>Number(outer.Seccomp_filters))||!(Number(descendant.Seccomp_filters)>=count))process.exit(15)}
 const hashFile=p=>{const fd=fs.openSync(p,'r'),h=crypto.createHash('sha256'),b=Buffer.alloc(65536);let total=0,n;try{while((n=fs.readSync(fd,b,0,b.length,null))>0){h.update(b.subarray(0,n));total+=n}}finally{fs.closeSync(fd)}return{total,digest:h.digest('hex')}};
 const file=(p,shown=p)=>{const s=fs.statSync(p,{bigint:true}),h=hashFile(p);if(!s.isFile())process.exit(5);return{path:shown,device:String(s.dev),inode:String(s.ino),mode:Number(s.mode),size:Number(s.size),modifiedNs:String(s.mtimeNs),contentSha256:h.digest}};
 const nativePath=fs.realpathSync('/proc/'+native.pid+'/exe'),wrapperExecutable=fs.statSync('/proc/'+root+'/exe',{bigint:true}),nativeExecutable=fs.statSync('/proc/'+native.pid+'/exe',{bigint:true});
@@ -203,8 +222,8 @@ if(mode==='omx'&&wrapperExecutable.dev===nativeExecutable.dev&&wrapperExecutable
 // canonicalize existing profiles for shared write ownership without requiring profiles to exist at discovery
 const codexHome=env.CODEX_HOME||env.HOME+'/.codex';let canonicalCodexHome;try{canonicalCodexHome=fs.realpathSync(codexHome)}catch{}
 // unavailable package identity does not change ordinary stock launch admission
-let toolingVersion;if(mode==='omx'&&configuredEntry===entry){try{toolingVersion=omxPackage(entry).version}catch{}}
-const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapperStartTime:wrapper.startTime,codexConfiguredProgram:file(codexProgram,codexProgram),toolingVersion}:undefined;process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(program,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome,canonicalCodexHome,outsideTmux:true,...(stockOmx?{stockOmx}:{})}));`;
+let toolingVersion;if(mode==='omx'&&(configuredEntry===entry||managedRoot!==null)){try{toolingVersion=omxPackage(entry).version}catch{}}
+const stockOmx=mode==='omx'?{root:expectedOmxRoot,wrapperPid:wrapper.pid,wrapperStartTime:wrapper.startTime,codexConfiguredProgram:file(codexProgram,codexProgram),toolingVersion}:undefined;process.stdout.write(JSON.stringify({runtime:{probe:'metadata-only-app-server',discovery:'proc-tree',pid:native.pid,startTime:native.startTime,configuredProgramPath:program,entrypointPath:entry,nativeExecutablePath:nativePath},configuredProgram:file(managedRoot===null?program:entry,program),entrypoint:file(entry),nativeExecutable:file(nativePath),home:env.HOME,codexHome,canonicalCodexHome,outsideTmux:true,...(stockOmx?{stockOmx}:{})}));`;
     const value = await this.hostNode(script);
     const record = isObject(value) ? value : undefined;
     // disclose only fixed forbidden variable names, never environment values
@@ -548,6 +567,32 @@ function hookTrustCandidate(value: unknown): NativeHookTrustCandidate | undefine
   });
 }
 
+// require one enabled user-layer version and its exact non-effective config
+function managedTrustLayer(value: unknown, path: string): Readonly<{ config: Record<string, unknown>; version: string }> | undefined {
+  const rows: unknown[] = isObject(value) && Array.isArray(value.layers) ? value.layers : [];
+  const users = rows.filter(row => isObject(row) && isObject(row.name) && row.name.type === 'user' && row.name.file === path);
+  const layer = users.length === 1 && isObject(users[0]) ? users[0] : undefined;
+  return layer !== undefined && layer.disabledReason == null && isObject(layer.config) && typeof layer.version === 'string'
+    && layer.version.length > 0 && layer.version.length <= 1024 ? { config: layer.config, version: layer.version } : undefined;
+}
+
+// project only exact trust edits and preclude native normalization of unrelated rows
+function managedTrustProjection(config: Record<string, unknown>, selected: Readonly<Record<string, string>>): unknown {
+  const hooks = config.hooks ?? {};
+  if (!isObject(hooks)) return undefined;
+  const state = hooks.state ?? {};
+  if (!isObject(state)) return undefined;
+  const updated = { ...state };
+  for (const [key, row] of Object.entries(state)) {
+    if (!isObject(row) || typeof row.trusted_hash === 'string' && row.trusted_hash.includes('/') && !Object.hasOwn(selected, key)) return undefined;
+  }
+  for (const [key, hash] of Object.entries(selected)) {
+    const [trusted_hash, trusted_content_hash] = hash.split('/');
+    updated[key] = { ...(isObject(state[key]) ? state[key] : {}), trusted_hash, trusted_content_hash };
+  }
+  return { ...config, hooks: { ...hooks, state: updated } };
+}
+
 // bind a reviewed inventory to one actual profile and executable file identity
 function hookTrustSnapshot(value: unknown, cwd: string, process: NativeCodexProcessInspection): NativeHookTrustSnapshot {
   const response = isObject(value) ? value : undefined;
@@ -855,6 +900,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   private readonly timeoutMs: number;
   private readonly stockCapture: Pick<StockOmxHostCapture, 'baseline'> | undefined;
   private readonly stockContainedEnvironment: boolean;
+  private readonly stockMetadataCheckout: string | undefined;
   private readonly retireStockCreator: typeof retireStockOmxForkCreator;
   private stockInitializeBaseline: InitializeProtocolFields | undefined;
   private readonly stockConfigDiagnosticBaselines = new Map<string, StockConfigDiagnostics>();
@@ -887,6 +933,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     this.timeoutMs = options.timeoutMs ?? 15_000;
     this.stockCapture = options.stockCapture;
     this.stockContainedEnvironment = options.stockContainedEnvironment === true;
+    this.stockMetadataCheckout = options.stockMetadataCheckout;
     this.retireStockCreator = options.retireStockCreator ?? retireStockOmxForkCreator;
     // diagnostic deadlines remain bounded and positive
     if (!Number.isSafeInteger(this.timeoutMs) || this.timeoutMs < 1 || this.timeoutMs > 60_000) throw new RangeError('invalid native Codex host evidence timeout');
@@ -900,7 +947,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   }
 
   // inspect the opt-in wrapper root plus its unique Codex app-server descendant
-  async inspectStockOmxChild(child: Pick<HolderHello, 'pid' | 'startTime'>, identity: NativeStockOmxProcessIdentity): Promise<NativeCodexProcessInspection> {
+  async inspectStockOmxChild(child: Pick<HolderHello, 'pid' | 'startTime'>, identity: NativeStockOmxProcessIdentity, scopedMetadata = false): Promise<NativeCodexProcessInspection> {
     const wrapper = this.configs.omx?.program;
     const codex = this.configs.codex?.program;
     // the retained launch identity cannot select different configured executables
@@ -909,7 +956,12 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     // the holder hello can precede the stock wrapper's native child exec
     for (;;) {
       try {
-        return await this.inspector.inspectProcess(child, wrapper, { kind: 'omx', codexProgram: codex, omxRoot: identity.omxRoot });
+        // metadata must follow current; a retained incumbent is still bound to its own release
+        const managed = scopedMetadata ? await this.inspector.pinManagedStock?.(identity) : undefined;
+        if (scopedMetadata && managed === undefined) throw new NativeCodexHostInspectionError('managed_pin');
+        return await this.inspector.inspectProcess(child, wrapper, { kind: 'omx', codexProgram: codex, omxRoot: identity.omxRoot,
+          ...(identity.managed === undefined ? {} : { managedRoot: identity.managed }),
+          ...(managed === undefined ? {} : { managed }), ...(scopedMetadata ? { scopedMetadata: true as const } : {}) });
       } catch (error) {
         // retry only the exact startup topology or same-executable launcher gaps, with the same immutable wrapper birth
         if (!(error instanceof NativeCodexHostInspectionError) || !['helper_exit_3', 'helper_exit_10', 'helper_exit_12'].includes(error.reason) || Date.now() >= deadline) throw error;
@@ -1112,6 +1164,46 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     }
   }
 
+  // observe the enrolled stable profile and candidate runtime without starting a thread
+  async collectManagedStock(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec): Promise<Readonly<{ observation: NativeCodexHostObservation; version: string }>> {
+    // exact managed qualification never accepts a diagnostic legacy wrapper
+    if (spec.stockOmx.managed === undefined) throw new NativeStockMetadataError('managed_enrollment');
+    return await this.withStockMetadataClient(context, spec, 'stock-managed-update', async ({ selected, process, hello, initialized, request }) => {
+      const program = selected.stockOmx.wrapperProgram;
+      const profile = selected.env.CODEX_HOME;
+      const version = process.stockOmx?.toolingVersion;
+      // the native child must use the configured canonical ordinary profile and actual package version
+      if (profile === undefined || process.codexHome !== profile || process.canonicalCodexHome !== profile
+          || version === undefined || valid(version) !== version) throw new NativeStockMetadataError('managed_profile');
+      let hooks: unknown;
+      let config: unknown;
+      const observation = await this.collectLiveStock(context, selected, hello, initialized, async (method, params) => {
+        const response = await request(method, params);
+        // consume the precise inventory and effective config included in the manifest observation
+        if (method === 'hooks/list') hooks = response;
+        if (method === 'config/read') config = response;
+        return response;
+      }, true);
+      const marketplace = omxMarketplaceSource(config, profile);
+      const initializer = stockOmxInitializerCommand(hooks, context.cwd);
+      const stopper = selected.stockOmx.bootstrapStopper.command;
+      // only user or system enrollment can point the stable marketplace at the managed package
+      if (marketplace !== dirname(dirname(dirname(program))) || initializer === undefined
+          || observation.diagnostics?.omxVersion !== version
+          || stockOmxTrustedInventory(hooks, context.cwd, { initializer, stopper }) === undefined) throw new NativeStockMetadataError('managed_inventory');
+      const snapshot = hookTrustSnapshot(hooks, context.cwd, process);
+      const hook = snapshot.hooks.find(row => row.enabled && row.event === 'sessionStart' && row.command === initializer);
+      const root = hook === undefined ? undefined : omxCacheRoot(hook, profile);
+      // compare the selected cache and generated launcher against the actual installed package
+      if (hook === undefined || root === undefined || root !== join(profile, 'plugins/cache/oh-my-codex-local/oh-my-codex', version)
+          || !snapshot.hooks.some(row => row.enabled && racGeneratedHook(row, context.responseOrigin !== undefined, stopper))) throw new NativeStockMetadataError('managed_hook_binding');
+      const installation = await this.inspector.omxToolingHooks?.(program, root, context.cwd, marketplace);
+      // an executable or cache that cannot be physically tied to enrollment never qualifies
+      if (installation === undefined || !omxInstalledHook(hook, installation)) throw new NativeStockMetadataError('managed_package_binding');
+      return Object.freeze({ observation, version });
+    });
+  }
+
   // own one metadata-only stock wrapper until exact graceful retirement is proved
   private async withStockMetadataClient<T>(
     context: NativeQuestionLaunchContext,
@@ -1137,11 +1229,26 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       const environment = this.stockContainedEnvironment
         ? stockOmxExecutionEnvironment(materializeStockOmxEnvironment(selected.env, selected.env.HOME || await resolveLaunchUserHome(), globalThis.process.env.RAC_HOST_PATH))
         : undefined;
+      const managed = selected.stockOmx.managed;
+      let command = [selected.program, ...selected.args];
+      // the trusted fixed exec shim owns every metadata launch of the managed selector
+      if (managed !== undefined) {
+        stage = 'managed_metadata_scope';
+        if (this.stockMetadataCheckout === undefined || environment === undefined || this.inspector.pinManagedStock === undefined) throw new NativeStockMetadataError(stage);
+        const shim = await readBounded(join(this.stockMetadataCheckout, 'scripts/rac-managed-omx-metadata.py'), false, false, 16_384);
+        const resources = await readBounded(join(this.stockMetadataCheckout, 'scripts/rac-managed-omx-resources.py'), false, false, 16_384);
+        const pin = await this.inspector.pinManagedStock(selected.stockOmx);
+        // both fixed sources must be present before candidate execution can inherit the resource policy
+        if (shim === undefined || shim.length === 0 || resources === undefined || resources.length === 0
+            || environment.XDG_CACHE_HOME !== join(managed.root, 'current/cache')) throw new NativeStockMetadataError(stage);
+        environment.XDG_CACHE_HOME = pin.cache;
+        command = ['/usr/bin/python3', '-I', '-S', '-B', '-c', `${resources}\n${shim}`, selected.stockOmx.omxRoot, ...managedStockOmxCommand(selected, pin)];
+      }
       stage = 'holder_launch';
       holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `${label}-${randomUUID()}`, {
         kind: 'omx', program: selected.program,
         // the outer env process discards ambient variables before the exact reviewed stock argv executes
-        args: environment === undefined ? selected.args : ['-i', ...Object.entries(environment).sort(([left], [right]) => left.localeCompare(right)).map(([name, value]) => `${name}=${value}`), selected.program, ...selected.args],
+        args: environment === undefined ? selected.args : ['-i', ...Object.entries(environment).sort(([left], [right]) => left.localeCompare(right)).map(([name, value]) => `${name}=${value}`), ...command],
         env: environment ?? selected.env,
         diagnostic: true, stockOmxHolder: { stateRoot: selected.stockOmx.stateRoot },
       });
@@ -1156,7 +1263,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       stage = 'holder_child_birth';
       if (connected.hello.startTime === undefined) throw new Error('native stock OMX holder identity unavailable');
       stage = 'process_identity';
-      const process = await this.inspectStockOmxChild(connected.hello, selected.stockOmx);
+      const process = await this.inspectStockOmxChild(connected.hello, selected.stockOmx, managed !== undefined);
       stage = 'prelaunch_baseline';
       const baseline = await this.captureStockBaseline(context, selected, connected.hello, process);
       retirementIdentity = stockRetirementIdentity(baseline);
@@ -1270,6 +1377,64 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
       await this.applyToolingHooks(context, process, request, enabled, spec.stockOmx.bootstrapStopper.command));
   }
 
+  // use incumbent direct codex for a bounded native trust cas, never the candidate wrapper
+  async trustManagedStockTools(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, expectedProgram: string,
+    authorize: () => boolean, arm: (selected: Readonly<Record<string, string>>) => Promise<boolean>): Promise<boolean> {
+    const { managed, codexProgram, wrapperProgram } = spec.stockOmx;
+    const profile = spec.env.CODEX_HOME;
+    // require an independently configured executable and the same explicit profile
+    if (managed === undefined || profile === undefined || codexProgram.startsWith(managed.root + '/')
+        || !this.stockContainedEnvironment || this.inspector.pinManagedStock === undefined || !authorize()) return false;
+    const pin = await this.inspector.pinManagedStock(spec.stockOmx);
+    const index = spec.args.indexOf(wrapperProgram);
+    if (pin.program !== expectedProgram || index < 0 || spec.args[index + 1] !== '--direct') return false;
+    const env = stockOmxExecutionEnvironment(materializeStockOmxEnvironment(spec.env, spec.env.HOME || await resolveLaunchUserHome(), globalThis.process.env.RAC_HOST_PATH));
+    env.XDG_CACHE_HOME = pin.cache;
+    const args = [...spec.args.slice(0, index), codexProgram, ...spec.args.slice(index + 2)];
+    const direct: NativeCodexProcessSpec = { program: '/usr/bin/env',
+      args: ['-i', ...Object.entries(env).map(([name, value]) => name + '=' + value), '/usr/bin/env', ...args], env };
+    return await this.withHookTrustClient('codex', context, async (process, request) => {
+      // the direct process must actually open the enrolled profile
+      if (process.canonicalCodexHome !== profile || process.configuredProgram.path !== codexProgram
+          || process.entrypoint.path.startsWith(managed.root + '/') || process.nativeExecutable.path.startsWith(managed.root + '/')) return false;
+      const readConfig = async (): Promise<unknown> => await diagnostic(request('config/read', { cwd: context.cwd, includeLayers: true }), this.timeoutMs);
+      const path = join(profile, 'config.toml');
+      const marketplace = dirname(dirname(dirname(wrapperProgram)));
+      // serialize against the existing exact-profile manual trust writer
+      return await withProfileTrustCommit(profile, async () => {
+        const initial = await readConfig();
+        const layer = managedTrustLayer(initial, path);
+        if (layer === undefined || omxMarketplaceSource(initial, profile) !== marketplace) return false;
+        const reviewed = await this.readHookTrust(context, process, request);
+        const verified = await this.toolingSelections(context, reviewed, request);
+        // permit maintained plugin rows only, never workspace rules or generated flags
+        const candidates = reviewed.hooks.filter(row => omxCacheRoot(row, profile) !== undefined && verified.has(row.key)
+          && /^sha256:[a-f0-9]{64}\/sha256:[a-f0-9]{64}$/u.test(row.currentHash));
+        if (candidates.length === 0) return true;
+        const selected = Object.freeze(Object.fromEntries(candidates.map(row => [row.key, row.currentHash])));
+        const projected = managedTrustProjection(layer.config, selected);
+        if (projected === undefined) return false;
+        const revalidate = async (current: NativeHookTrustSnapshot): Promise<boolean> => {
+          const next = await readConfig();
+          const currentPin = await this.inspector.pinManagedStock!(spec.stockOmx);
+          if (managedTrustLayer(next, path)?.version !== layer.version || omxMarketplaceSource(next, profile) !== marketplace
+              || canonical(currentPin) !== canonical(pin)) return false;
+          const proven = await this.toolingSelections(context, current, request);
+          // journal only exact hashes after re-proving their declarations
+          return Object.keys(selected).every(key => proven.get(key) === verified.get(key)) && authorize() && await arm(selected);
+        };
+        let writtenVersion: string | undefined;
+        await this.writeReviewedHooks(context, process, request, reviewed, Object.keys(selected), authorize, revalidate,
+          { expectedVersion: layer.version, acknowledge: version => { writtenVersion = version; } });
+        const after = await readConfig();
+        const committed = managedTrustLayer(after, path);
+        // compare the full user layer after the acknowledged transaction
+        return writtenVersion !== undefined && committed?.version === writtenVersion
+          && canonical(committed.config) === canonical(projected) && omxMarketplaceSource(after, profile) === marketplace;
+      });
+    }, direct);
+  }
+
   // identify an exact tooling set again immediately before the existing native write
   private async applyToolingHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, enabled: () => boolean, stockStopper?: string): Promise<number> {
     return await withProfileTrustCommit(process.canonicalCodexHome ?? normalize(process.codexHome), async () => {
@@ -1327,7 +1492,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   }
 
   // preserve exact reread, controller fencing, write acknowledgement and readback semantics
-  private async writeReviewedHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean, revalidate?: (current: NativeHookTrustSnapshot) => Promise<boolean>): Promise<NativeHookTrustSnapshot> {
+  private async writeReviewedHooks(context: NativeQuestionLaunchContext, process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>, reviewed: NativeHookTrustSnapshot, selectedKeys: readonly string[], authorize: () => boolean, revalidate?: (current: NativeHookTrustSnapshot) => Promise<boolean>, cas?: { expectedVersion: string; acknowledge(version: string): void }): Promise<NativeHookTrustSnapshot> {
     const current = await this.readHookTrust(context, process, request);
     // any executable, profile, hash, handler or unselected-row drift invalidates the review
     if (!sameHookTrustSnapshot(current, reviewed)) {
@@ -1340,11 +1505,20 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     // recheck installed tooling identity after reviewing fresh exact native state
     if (revalidate !== undefined && !await revalidate(current)) throw new NativeHookTrustError('hook_trust_stale_review', 409);
     const value = Object.fromEntries(current.hooks.filter(hook => selected.has(hook.key)).map(hook => [hook.key, { trusted_hash: hook.currentHash }]));
+    // exact leaf edits preserve per-hook enablement and unrelated settings during a native cas
+    const edits = cas === undefined ? [{ keyPath: 'hooks.state', value, mergeStrategy: 'upsert' }] : Object.entries(value).flatMap(([key, row]) => {
+      const [declaration, content] = row.trusted_hash.split('/');
+      if (declaration === undefined || content === undefined) throw new NativeHookTrustError('hook_trust_invalid_selection', 400);
+      const base = 'hooks.state.' + JSON.stringify(key);
+      return [{ keyPath: base + '.trusted_hash', value: declaration, mergeStrategy: 'replace' },
+        { keyPath: base + '.trusted_content_hash', value: content, mergeStrategy: 'replace' }];
+    });
     // fence browser takeover/logout synchronously immediately before the exact RPC dispatch
     if (!authorize()) throw new NativeHookTrustError('hook_trust_authorization_lost', 409);
     let written: unknown;
     try {
-      written = await diagnostic(request('config/batchWrite', { edits: [{ keyPath: 'hooks.state', value, mergeStrategy: 'upsert' }], reloadUserConfig: true }), this.timeoutMs);
+      written = await diagnostic(request('config/batchWrite', { edits, reloadUserConfig: true,
+        ...(cas === undefined ? {} : { filePath: join(process.codexHome, 'config.toml'), expectedVersion: cas.expectedVersion }) }), this.timeoutMs);
     } catch {
       // an attempted write with no authoritative response is ambiguous and must never be retried
       throw new NativeHookTrustError('hook_trust_write_unverified', 503);
@@ -1361,15 +1535,16 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
     const expected = Object.freeze({ ...current, hooks: current.hooks.map(hook => selected.has(hook.key) ? Object.freeze({ ...hook, trustStatus: 'trusted' }) : hook) });
     // readback must prove exactly the selected hashes became trusted and nothing else changed
     if (!sameHookTrustSnapshot(after, expected)) throw new NativeHookTrustError('hook_trust_write_unverified', 503);
+    cas?.acknowledge(written.version);
     return after;
   }
 
   // own the entire disposable holder lifetime for one review or commit operation
-  private async withHookTrustClient<T>(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, operation: (process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<T>): Promise<T> {
+  private async withHookTrustClient<T>(kind: NativeQuestionKind, context: NativeQuestionLaunchContext, operation: (process: NativeCodexProcessInspection, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<T>, trustedDirect?: NativeCodexProcessSpec): Promise<T> {
     let holder: HolderRef | undefined;
     let client: NativeCodexMetadataClient | undefined;
     try {
-      const spec = this.specFor(kind, context);
+      const spec = trustedDirect ?? this.specFor(kind, context);
       holder = await this.windows.openHolderWindow(adhocScratchPlace(context.cwd), `hook-review-${randomUUID()}`, { kind, program: spec.program, args: spec.args, env: spec.env, diagnostic: true });
       // only a live disposable holder may expose the selected profile
       if (holder === undefined || !await this.windows.holderRunning(holder)) throw new NativeHookTrustError('hook_trust_unavailable', 503);
@@ -1405,7 +1580,7 @@ export class NativeCodexHostEvidence implements NativeCodexHostEvidenceCollector
   async collectLiveStock(context: NativeQuestionLaunchContext, spec: NativeStockOmxProcessSpec, hello: HolderHello, initialized: unknown, request: (method: string, params?: unknown) => Promise<unknown>, metadataBaseline = false): Promise<NativeCodexHostObservation> {
     return await this.collectLiveResolved('omx', context, async () => {
       const selected = this.stockSpecFor(context, spec);
-      return { spec: selected, manifestSpec: nativeStockOmxCompatibilitySpec(selected), process: await this.inspectStockOmxChild(hello, selected.stockOmx) };
+      return { spec: selected, manifestSpec: nativeStockOmxCompatibilitySpec(selected), process: await this.inspectStockOmxChild(hello, selected.stockOmx, metadataBaseline && selected.stockOmx.managed !== undefined) };
     }, initialized, request, metadataBaseline);
   }
 

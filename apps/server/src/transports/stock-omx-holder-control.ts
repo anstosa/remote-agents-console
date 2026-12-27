@@ -181,6 +181,44 @@ export function stockOmxExecutionEnvironment(env: Record<string, string>): Recor
   return { PATH: '/usr/bin:/bin', LANG: 'C.UTF-8', ...normalizeStockOmxContainedEnvironment(env) };
 }
 
+type ManagedStockFile = { uid: number; mode: number; nlink: number; isFile(): boolean; isDirectory(): boolean };
+type ManagedStockReader = { uid: number; realpath(path: string): string; readlink(path: string): string; lstat(path: string): ManagedStockFile };
+export type ManagedStockPin = Readonly<{ program: string; node: string; cache: string }>;
+
+// resolve exact physical generation on the host without following any cache or node alias
+export function pinManagedStockOmx(root: string, node: string, program: string, cache: string, fs: ManagedStockReader): ManagedStockPin {
+  const entry = 'lib/node_modules/oh-my-codex/dist/cli/omx.js';
+  const current = root + '/current';
+  const selected = fs.readlink(current);
+  // accept only the enrollable shape and one immutable release within the same canonical root
+  if (root === '/' || !root.startsWith('/') || fs.realpath(root) !== root || !/^releases\/[a-f0-9]{24}$/u.test(selected)
+      || program !== current + '/' + entry || cache !== current + '/cache' || fs.realpath(node) !== node) throw new Error('stock OMX managed selector is unavailable');
+  const pinned = root + '/' + selected;
+  const physicalProgram = pinned + '/' + entry;
+  const physicalCache = pinned + '/cache';
+  // reject foreign/writable aliases before consuming the released program and cache
+  for (const path of [root, pinned, physicalCache]) {
+    const info = fs.lstat(path);
+    if (fs.realpath(path) !== path || !info.isDirectory() || info.uid !== fs.uid || (info.mode & 0o7022) !== 0) throw new Error('stock OMX managed directory is unavailable');
+  }
+  for (const path of [node, physicalProgram]) {
+    const info = fs.lstat(path);
+    if (!info.isFile() || info.nlink !== 1 || (info.uid !== fs.uid && info.uid !== 0) || (info.mode & 0o7022) !== 0
+        || fs.realpath(path) !== path) throw new Error('stock OMX managed executable is unavailable');
+  }
+  // verify both logical paths still name the exact pinned release before returning
+  if (fs.realpath(program) !== physicalProgram || fs.realpath(cache) !== physicalCache || fs.readlink(current) !== selected) throw new Error('stock OMX managed selector changed');
+  return { program: physicalProgram, node, cache: physicalCache };
+}
+
+// replace precisely one verified wrapper argument with the enrolled node and immutable release
+export function managedStockOmxCommand(spec: NativeStockOmxProcessSpec, pin: ManagedStockPin): string[] {
+  const index = spec.args.indexOf(spec.stockOmx.wrapperProgram);
+  // never reinterpret arbitrary authored flags as an executable
+  if (index < 0 || spec.args[index + 1] !== '--direct' || spec.args.filter(value => value === spec.stockOmx.wrapperProgram).length !== 1) throw new Error('stock OMX managed command is unavailable');
+  return [spec.program, ...spec.args.slice(0, index), pin.node, pin.program, ...spec.args.slice(index + 1)];
+}
+
 // decode the complete typed stock process spec without adding ambient defaults
 function decodeContainedSpec(value: unknown): NativeStockOmxProcessSpec {
   const candidate = value as Record<string, unknown> | null;
@@ -194,7 +232,9 @@ function decodeContainedSpec(value: unknown): NativeStockOmxProcessSpec {
   if (!Array.isArray(rawArgs) || rawArgs.length > 2_048) throw new Error('stock OMX contained holder arguments are invalid');
   const args = rawArgs.map(argument => boundedString(argument, 'argument'));
   const env = normalizeStockOmxContainedEnvironment(row.env);
-  const stock = exactObject(row.stockOmx, ['omxRoot', 'stateRoot', 'wrapperProgram', 'codexProgram', 'bootstrapStopper'], 'stock identity');
+  const managedIdentity = (row.stockOmx as { managed?: unknown } | null)?.managed;
+  const stock = exactObject(row.stockOmx, ['omxRoot', 'stateRoot', 'wrapperProgram', 'codexProgram', 'bootstrapStopper', ...(managedIdentity === undefined ? [] : ['managed'])], 'stock identity');
+  const managed = managedIdentity === undefined ? undefined : exactObject(managedIdentity, ['root', 'node'], 'managed stock identity');
   const stopper = exactObject(stock.bootstrapStopper, [
     'eventName', 'source', 'sessionFlagGroupOrder', 'matcher', 'command', 'async', 'onFailure', 'timeoutSec',
   ], 'bootstrap stopper');
@@ -231,6 +271,7 @@ function decodeContainedSpec(value: unknown): NativeStockOmxProcessSpec {
     } }),
     stockOmx: {
       omxRoot, stateRoot, wrapperProgram, codexProgram,
+      ...(managed === undefined ? {} : { managed: { root: exactPath(managed.root, 'managed root'), node: exactPath(managed.node, 'managed node') } }),
       bootstrapStopper: {
         eventName: 'sessionStart', source: 'sessionFlags', sessionFlagGroupOrder: stopper.sessionFlagGroupOrder as number,
         matcher: 'startup|resume|clear', command: boundedString(stopper.command, 'bootstrap command', 131_072),

@@ -13,6 +13,7 @@ import type { ConductorCutoverPredecessor, HandoffState } from '../conductor/ser
 import { CodexConductorIntentIndex } from '../integrations/mcp/codex-conductor-intents.js';
 import { IntegrationGateway } from '../integrations/mcp/gateway.js';
 import { placeHostRoot, type Place } from '../places/places.js';
+import { run } from '../tmux/command.js';
 import { CodexConductorAcceptedAnswers } from './codex-conductor-accepted-answers.js';
 import { codexConductorActivationSlot, codexConductorPristineResumeHead, openCodexConductorAdmissionHost, openCodexConductorAdmissionRac,
   requestCodexConductorAdmissionRetirement, requestCodexConductorUnselectedRetirement, type CodexConductorAdmissionHostOptions,
@@ -35,7 +36,7 @@ import { codexConductorPrivatePoolPartitions, openCodexConductorPrivatePool, typ
   type CodexConductorPrivatePool, type CodexConductorPrivatePoolOptions, type CodexConductorPrivateUnboundAllocation } from './codex-conductor-private-pool.js';
 import { codexConductorHolderRef, codexConductorRetirement, codexConductorStartupIntent, matchesCodexConductorIntent, sameCodexConductorHolder,
   validCodexConductorThread, type CodexConductorHolderRef, type CodexConductorProviderRecovery, type CodexConductorProviderScope, type CodexConductorProviderStart, type CodexConductorRoleProvider,
-  type CodexConductorRetirement, type CodexConductorSandboxTransition, type CodexConductorStartupIntent } from './codex-conductor-provider-contract.js';
+  type CodexConductorManagedOmxFootprint, type CodexConductorRetirement, type CodexConductorSandboxTransition, type CodexConductorStartupIntent, type CodexConductorUpdateScope } from './codex-conductor-provider-contract.js';
 import { verifyCodexConductorCachedReadback, type CodexConductorCachedPolicyReadback,
   isCodexConductorCachedPolicyReadback, type CodexConductorReadbackSelection } from './codex-conductor-readback.js';
 import { connectCodexConductorRoleSession, type CodexConductorRoleSessionOptions, type CodexConductorSessionAuthority,
@@ -60,6 +61,8 @@ import { codexConductorFoundationMatchesLaunch, isCodexConductorTargetFoundation
 import { openCodexConductorPromptProvenance, readCodexConductorOperatorAuthored,
   type CodexConductorBrowserPromptFields } from './codex-conductor-prompt-provenance.js';
 import { codexConductorSandboxTransition } from './codex-conductor-sandbox-transition.js';
+import { compareCodexConductorMountScope, inspectCodexConductorHostSources, inspectCodexConductorManagedOmxHostSources, inspectCodexConductorNativeMounts,
+  supportedCodexConductorUpdatePackages, validCodexConductorManagedOmxFootprint } from './codex-conductor-update-scope.js';
 
 const unavailable = 'Conductor role provider unavailable';
 // keep the existing adapters' role and data-trust instructions on the native console namespace
@@ -548,6 +551,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   const abandonedReservations = new WeakMap<object, Readonly<{ allocation: CodexConductorPrivateUnboundAllocation; current(): boolean }>>();
   const trialStaged = new Map<string, Staged>();
   const trialBoots = new Map<string, Readonly<{ placeId: string; cwd: string; intent: CodexConductorStartupIntent }>>();
+  let updateSources: Readonly<{ descriptor: string; files: readonly BigIntStats[] }> | undefined;
 
   // every pool operation is tied to this actual parent kernel birth and name
   function parent(): KernelRoot {
@@ -912,6 +916,84 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           || scope.current() !== true) throw new Error(unavailable);
       return ownership;
     } catch (error) { selected.key.fill(0); throw error; }
+  }
+
+  // compare the installer namespace from its real tmux server rather than the container
+  async function updateHost(): Promise<string | undefined> {
+    const bridge = process.env.RAC_HOST_TMUX_DIR;
+    // an in-process installer runs in the same namespace as the console
+    if (bridge === undefined) return '/proc/self';
+    const tmux = process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux';
+    const result = await run(tmux, ['-S', join(bridge, 'default'), 'display-message', '-p', '#{pid}'], undefined, 1000);
+    const pid = result.stdout.trim();
+    // failed observation or configuration drift cannot prove the installer's host view
+    return result.code === 0 && /^[1-9]\d{0,9}$/u.test(pid) && process.env.RAC_HOST_TMUX_DIR === bridge
+      && (process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux') === tmux ? join(hostProc, pid) : undefined;
+  }
+
+  // authenticate immutable executable sources once per exact descriptor, then check their stamps
+  function updateImagesCurrent(binding: CodexConductorHostBootstrapBinding): boolean {
+    const { program, helper } = binding.descriptor.containment;
+    // only the configured protected program and its separate Code Mode helper are supported
+    if (installation === undefined || helper === undefined || program.path !== installation.program || helper.path !== installation.helper
+        || installation.programSha256 !== program.sha256 || installation.helperSha256 !== helper.sha256) return false;
+    const images = [program, helper];
+    const files = images.map(image => lstatSync(image.path, { bigint: true }));
+    // a changed exact generation must not keep its earlier image proof
+    if (updateSources?.descriptor === binding.descriptorSha256) return files.every((file, index) => same(file, updateSources!.files[index]!));
+    const measured = images.map((image, index) => measureCodexConductorInstallationSource(image.path, (index === 0 ? 512 : 128) * 1024 ** 2));
+    // the current named files must still match both the sealed identities and measured bytes
+    if (!isDeepStrictEqual(images, measured) || !images.every((image, index) => same(files[index]!, lstatSync(image.path, { bigint: true })))) return false;
+    updateSources = { descriptor: binding.descriptorSha256, files };
+    return true;
+  }
+
+  // read only verified custody and backing locations, never an observer or mutation port
+  async function inspectMutationScope(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope,
+    target: { packages: readonly string[] } | { managed: CodexConductorManagedOmxFootprint }): Promise<CodexConductorUpdateScope> {
+    let observed: Owned | undefined;
+    try {
+      // raw npm setup effects are outside the supported package-only footprint
+      if ('packages' in target && !supportedCodexConductorUpdatePackages(target.packages)) return 'unknown';
+      // incomplete startup, trial and disconnected authority must not grant an exception
+      if (installation === undefined || services?.production?.placeId !== scope.placeId || scope.holder === undefined || scope.conversation === undefined
+          || scope.current() !== true || trial !== undefined || retireTrialAgainst !== undefined) return 'unknown';
+      const deadline = performance.now() + 2500;
+      const installer = await updateHost();
+      // require an authenticated comparison against the selected installer's host view
+      if (installer === undefined || performance.now() >= deadline || !scope.current()) return 'unknown';
+      observed = owned(scope, holder);
+      const { binding } = descriptorOf(observed.allocation, instanceId);
+      const { containment, roleLaunch } = binding.descriptor;
+      const host = join(hostProc, String(holder.host.pid));
+      // verify the currently selected live role and the exact installer's mount namespace
+      const installerCurrent = () => readlinkSync(join(installer, 'ns/mnt')) === observed!.physical.child.hostLaunch.namespaces.mnt
+        && isDeepStrictEqual(coordinates(statSync(join(installer, 'root'), { bigint: true })), observed!.physical.child.hostRoot);
+      // compare the exact protected policy and its independently selected source images
+      if (observed.head.phase !== 'effects-released' || roleLaunch === undefined
+          || (roleLaunch.policy.scope.sandboxed !== false) !== (scope.sandboxed !== false)
+          || !live(observed.physical, observed.head) || !installerCurrent() || !updateImagesCurrent(binding)) return 'unknown';
+      // managed updates can touch a profile, so positive protected credential evidence is mandatory
+      if ('managed' in target && containment.credentialDirectory?.path !== installation.credentialDirectory) return 'unknown';
+      const files = [containment.program, containment.helper, containment.config, containment.requirements, containment.egress,
+        containment.certificateAuthority, containment.modelCatalog, containment.sandboxTransition].flatMap(source => source === undefined ? [] : [{ ...source, directory: false }]);
+      const directories = [observed.allocation.directory, containment.cwd, containment.homeSource, containment.tempSource,
+        containment.credentialDirectory, ...('managed' in target ? [binding.descriptor.holderDirectory, binding.descriptor.permitDirectory] : [])]
+        .flatMap(source => source === undefined ? [] : [{ ...source, directory: true }]);
+      const interpreter = { path: installation.image.canonicalPath, device: installation.image.device, inode: installation.image.inode, directory: false };
+      const sources = [...files, ...directories, interpreter];
+      const named = 'managed' in target ? inspectCodexConductorManagedOmxHostSources(host, target.managed, sources)
+        : inspectCodexConductorHostSources(host, target.packages, sources);
+      const native = inspectCodexConductorNativeMounts(join(hostProc, String(holder.native.pid)), observed.head.holder!.mountsSha256);
+      const current = inspect(observed.headOptions);
+      // require current ready custody after reads without freezing native turns or questions
+      if (named === undefined || native === undefined || performance.now() >= deadline || !scope.current()
+          || current.phase !== 'effects-released' || current.selected?.threadId !== scope.conversation
+          || !isDeepStrictEqual(current.holder, observed.head.holder) || !installerCurrent()
+          || !live(observed.physical, current) || !updateImagesCurrent(binding)) return 'unknown';
+      return compareCodexConductorMountScope(named.affected, [...named.protectedSources, ...native]);
+    } catch { return 'unknown'; }
+    finally { observed?.headOptions.key.fill(0); }
   }
 
   // keep a signed distinction between pristine and previously controlled terminal origins
@@ -1843,7 +1925,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // qualify the exact cold predecessor while retaining the original retirement and journal fences
-  async function prepareRestart(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope, target?: boolean) {
+  async function prepareRestart(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope, target?: boolean, attached = false) {
     let observed: Owned | undefined;
     let stage: 'scope' | 'physical' | 'cold-journals' | 'current-metadata' | 'continuity' = 'scope';
     let ready = false;
@@ -1852,6 +1934,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       const threadId = scope.conversation;
       const production = services?.production;
       const pendingMode = changing ? undefined : scope.sandboxTransition;
+      // a live restart cannot adopt a pending mode transition or a disconnected selector
+      if (attached && (changing || holder === undefined || scope.sandboxTransition !== undefined)) return undefined;
       // a retirement-only or wrongly configured runtime cannot preflight a successor
       if (trial !== undefined || production === undefined || !validCodexConductorThread(threadId)
           || authority(scope) === undefined || changing && (target !== (production.sandboxed?.() !== false)
@@ -1890,14 +1974,16 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       const source = observed = owned(scope, holder, true);
       const { allocation, head } = source;
       const { binding } = descriptorOf(allocation, instanceId);
+      // only the exact currently active writer may preflight an attached replacement
+      if (attached && (head.phase !== 'effects-released' || head.controller !== 'active' || !live(source.physical, head))) return undefined;
       // a retry attests the original requested retirement, never an unrelated native exit
       const requested = head.phase === 'retiring' && selectCodexConductorRuntimeRetirement({
         directory: source.owner, key: source.headOptions.key, scope: head.scope, head })?.nonce === nonce(source);
       // a pending different terminal request cannot be adopted as this restart
       if (head.phase === 'retiring' && !requested) return undefined;
-      // only an explicit mode change with current writer authority may preflight an attached holder
+      // only explicit live restart or mode change authority may preflight an attached holder
       const quiescent = (selected: Owned): boolean => requested && ended(selected.physical, selected.head)
-        || (requested || changing || selected.head.controller === 'detached' || selected.physical.row.phase === 'held') && terminalCurrent(selected);
+        || (requested || changing || attached || selected.head.controller === 'detached' || selected.physical.row.phase === 'held') && terminalCurrent(selected);
       // recheck the exact kernel proof rather than retaining a stale pristine boot observation
       const observedOwner = (): Owned => {
         const next = physical(allocation, binding);
@@ -2096,6 +2182,20 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         return live(observed.physical, observed.head) && scope.current() === true ? 'active' : 'unknown';
       } catch { return 'unknown'; }
       finally { observed?.headOptions.key.fill(0); }
+    },
+    // require the unchanged raw npm package-only footprint
+    async inspectUpdateScope(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope, packageRoots: readonly string[]): Promise<CodexConductorUpdateScope> {
+      return await inspectMutationScope(holder, scope, { packages: packageRoots });
+    },
+    // only the distinct managed publisher supplies its full mutation footprint
+    async inspectManagedOmxUpdateScope(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope,
+      footprint: CodexConductorManagedOmxFootprint): Promise<CodexConductorUpdateScope> {
+      return validCodexConductorManagedOmxFootprint(footprint)
+        ? await inspectMutationScope(holder, scope, { managed: { root: footprint.root, profile: footprint.profile } }) : 'unknown';
+    },
+    // explicit live replacement qualifies its successor while the original remains active
+    async prepareLiveRestart(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope) {
+      return await prepareRestart(holder, scope, undefined, true) !== undefined;
     },
     // ordinary reconnect still requires the exact same policy and a detached controller
     async prepareReconnectRestart(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope) {

@@ -12,9 +12,23 @@ export type AutomationGroup = Readonly<{
   installationRoots?: readonly string[];
   // the codex updater does not mutate the wrapper executable it serves
   affectedRoots?: readonly string[];
+  // canonical mutation paths are ephemeral and never enter the durable journal
+  packageRoots?: readonly string[];
   // an installer with this proof may leave a waiting old holder running
   preservesRunning: boolean;
 }>;
+
+export type AutomationFootprint = Readonly<{ roots: readonly string[]; packageRoots: readonly string[] }>;
+
+// require an exact hash binding before private scope can exclude a mutation footprint
+export function validAutomationFootprint(footprint: AutomationFootprint): boolean {
+  const packages = footprint.packageRoots;
+  // only the supported bounded npm package scope can be supplied to protected inspection
+  if (packages.length === 0 || packages.length > 2 || footprint.roots.length !== packages.length
+      || new Set(packages).size !== packages.length
+      || packages.some(path => !pathToken.test(path) || !/\/lib\/node_modules\/(?:@openai\/codex|oh-my-codex)$/u.test(path))) return false;
+  return sameInstallationRoots(packages.map(packageKey).sort(), [...footprint.roots].sort());
+}
 
 const entrypoints: Partial<Record<AgentKind, string>> = {
   codex: '/lib/node_modules/@openai/codex/bin/codex.js',
@@ -115,7 +129,8 @@ export async function resolveAutomationGroups(adapters: AdapterConfigs, resolve 
       return root === undefined ? [] : [packageKey(root)];
     }))].sort();
     const affectedRoots = kind === 'codex' ? [packageKey(entry)] : installationRoots;
-    result.set(kind, { key, kind, kinds, installationRoots, affectedRoots, preservesRunning: false });
+    const packageRoots = kind === 'codex' ? [entry] : [...new Set(entries.values())].sort();
+    result.set(kind, { key, kind, kinds, installationRoots, affectedRoots, packageRoots, preservesRunning: false });
   }
   return result;
 }

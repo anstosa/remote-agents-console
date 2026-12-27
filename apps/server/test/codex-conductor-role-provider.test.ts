@@ -669,6 +669,13 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   const scope = { ...f.scope, holder, conversation: 'exact-thread', intent: { ...f.scope.intent,
     binding: startupBinding } };
   expect(await f.provider.status(holder, scope)).toBe('active');
+  // a real signed holder is not sufficient without the installed private runtime
+  const headFile = join(paths.admission!.path, 'admission-head.json');
+  const before = await readFile(headFile);
+  expect(await f.provider.inspectUpdateScope?.(holder, scope, [join(f.root, 'lib/node_modules/@openai/codex')])).toBe('unknown');
+  // managed profile exclusion also requires the production installation
+  expect(await f.provider.inspectManagedOmxUpdateScope?.(holder, scope, { root: join(f.root, 'managed'), profile: join(f.root, 'profile') })).toBe('unknown');
+  expect(await readFile(headFile)).toEqual(before);
   expect(await f.provider.recover(scope)).toEqual({ state: 'same-live', holder, conversation: 'exact-thread' });
   expect(await f.provider.locateConversation(scope, 'wrong-thread')).toBe(false);
   expect(await f.provider.locateConversation(scope, 'exact-thread')).toBe(true);

@@ -27,6 +27,7 @@ export type NativeStockOmxProcessIdentity = Readonly<{
   stateRoot: string;
   wrapperProgram: string;
   codexProgram: string;
+  managed?: Readonly<{ root: string; node: string }>;
   bootstrapStopper: Readonly<{
     eventName: 'sessionStart';
     source: 'sessionFlags';
@@ -203,13 +204,15 @@ export function nativeStockOmxProcessSpec(
     ...base,
     // keep the stopper's native trust slot stable across workspaces with different url preferences
     args: withStockOmxBootstrapStopper(contextual.args, stopper.declaration, options.responseOrigin !== undefined),
-    env: contextual.env ?? {},
+    // the managed publisher is the only updater and disposable metadata needs no watcher
+    env: { ...contextual.env, ...(wrapper.updates?.managedOmx === undefined ? {} : { OMX_AUTO_UPDATE: '0', OMX_NOTIFY_FALLBACK: '0' }) },
     ...(options.responseOrigin === undefined ? {} : { responseOrigin: options.responseOrigin }),
     stockOmx: {
       omxRoot: root,
       stateRoot,
       wrapperProgram: wrapper.program,
       codexProgram: codex.program,
+      ...(wrapper.updates?.managedOmx === undefined ? {} : { managed: { root: wrapper.updates.managedOmx.root, node: wrapper.updates.managedOmx.node } }),
       bootstrapStopper: {
         eventName: 'sessionStart',
         source: 'sessionFlags',

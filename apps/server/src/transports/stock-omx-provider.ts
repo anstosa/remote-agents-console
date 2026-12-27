@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { observedInstallationRoots } from '../agent-updates/automation-scope.js';
+import { qualifyManagedOmxLaunch, stockOmxInitializerCommand, type ManagedOmxNativeEvidence, type ManagedOmxQualification } from '../agent-updates/managed-omx-runtime.js';
 import { structuredAdapterFor } from '../adapters/registry.js';
 import type { AdapterConfigs } from '../adapters/types.js';
 import type { Place } from '../places/places.js';
@@ -17,7 +18,7 @@ import { bindNativeAnswerJournal } from './native-answer-binding.js';
 import type { NativeAnswerJournal } from './native-answer-journal.js';
 import { createCodexAgentClient } from './codex-agent.js';
 import { clientOver, type HolderRef, type StructuredLaunch, type StructuredProcess } from './structured-agents.js';
-import { isObject, type HolderHello, type LineChannel, type ModelSetting, type StockOmxForkBoundary, type StructuredEvent } from './structured.js';
+import { type HolderHello, type LineChannel, type ModelSetting, type StockOmxForkBoundary, type StructuredEvent } from './structured.js';
 import { bindStockOmxOwnerActivation, stockOmxTrustedInventory, type StockOmxActivation, type StockOmxForkReceipt } from './stock-omx-activation.js';
 import type { StockOmxDeviceLoginDriver } from './stock-omx-device-login.js';
 import type { StockOmxSandboxProbeDriver } from './stock-omx-sandbox-probe.js';
@@ -85,6 +86,9 @@ export type StockOmxProviderDependencies = Readonly<{
   lifecycle: StockOmxOwnerLifecycle;
   hookTrust?: NativeHookTrustService;
   containedLaunches?: boolean;
+  collectManagedUpdate?: (context: NativeQuestionLaunchContext) => Promise<ManagedOmxNativeEvidence | undefined>;
+  trustManagedUpdate?: (context: NativeQuestionLaunchContext, expectedReleaseProgram: string, authorize: () => boolean,
+    arm: (selection: Readonly<Record<string, string>>) => Promise<boolean>) => Promise<boolean>;
   qualifyDeviceLogin?: (context: StockOmxDeviceLoginQualification) => Promise<void>;
   qualifySandboxProbe?: (context: StockOmxSandboxProbeQualification) => Promise<void>;
   qualifyWorkflowCancel?: (context: StockOmxWorkflowCancelQualification) => Promise<void>;
@@ -135,16 +139,6 @@ function settledStagedPreparation(holder: HolderRef, records: readonly StockOmxC
     && record.claimedBy === undefined && record.launchAttempt === undefined && record.generation === provisional.generation + 1
     && attempt.endpoint.stateRoot === join(record.rootPath, '.omx', 'state')
     && isDeepStrictEqual(record.retiredPreparations?.at(-1)?.attempt, attempt)).length === 1;
-}
-
-// resolve the one maintained plugin initializer from manifest-verified native discovery
-function initializerCommand(value: unknown, cwd: string): string | undefined {
-  const entries = isObject(value) && Array.isArray(value.data) ? value.data : [];
-  const entry = entries.length === 1 && isObject(entries[0]) ? entries[0] : undefined;
-  if (entry?.cwd !== cwd || !Array.isArray(entry.hooks)) return undefined;
-  const rows = entry.hooks.filter(row => isObject(row) && row.eventName === 'sessionStart' && row.enabled === true
-    && row.source === 'plugin' && typeof row.pluginId === 'string' && row.pluginId.split('@')[0] === 'oh-my-codex');
-  return rows.length === 1 && isObject(rows[0]) && typeof rows[0].command === 'string' ? rows[0].command : undefined;
 }
 
 // project stock compatibility refusals into the same fixed launch-stage contract as direct native starts
@@ -203,6 +197,68 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   // keep readiness and admission on the same stock metadata service
   readiness(context: NativeQuestionLaunchContext): Promise<NativeQuestionReadiness> { return this.deps.compatibility.readiness('omx', context); }
 
+  // admit managed inspection only for the exact enrolled stable runtime shape
+  private managedUpdateCollector(): StockOmxProviderDependencies['collectManagedUpdate'] {
+    const configured = this.deps.configs.omx;
+    const enrollment = configured?.updates?.managedOmx;
+    return enrollment !== undefined && this.deps.containedLaunches === true && configured?.setup === undefined
+      && configured?.env.CODEX_HOME !== undefined && isAbsolute(configured.env.CODEX_HOME)
+      && configured.program === join(enrollment.root, 'current/lib/node_modules/oh-my-codex/dist/cli/omx.js')
+      && configured.env.XDG_CACHE_HOME === join(enrollment.root, 'current/cache')
+      ? this.deps.collectManagedUpdate : undefined;
+  }
+
+  // qualify the same enrolled runtime selection used by ordinary worker launch
+  async qualifyManagedUpdate(cwd: string, choice: StockOmxLaunchChoice, minimumVersion: string): Promise<ManagedOmxQualification | undefined> {
+    const collect = this.managedUpdateCollector();
+    // default or legacy stock paths cannot borrow managed activation capability
+    if (collect === undefined) return undefined;
+    try {
+      const context = this.launchContext(cwd, choice);
+      const qualified = await qualifyManagedOmxLaunch(context, minimumVersion, this.deps.compatibility, collect);
+      // a changed launch choice cannot carry an earlier metadata generation into replacement
+      return qualified !== undefined && isDeepStrictEqual(this.launchContext(cwd, choice), context) ? qualified : undefined;
+    } catch { return undefined; }
+  }
+
+  // route only enrolled, presently authorized auto-trust through the incumbent broker
+  async trustManagedUpdate(cwd: string, choice: StockOmxLaunchChoice, expectedReleaseProgram: string, authorize: () => boolean,
+    arm: (selection: Readonly<Record<string, string>>) => Promise<boolean>): Promise<boolean> {
+    if (this.managedUpdateCollector() === undefined || !authorize()) return false;
+    const trust = this.deps.trustManagedUpdate;
+    // when auto-trust is disabled, use only immutable read-only qualification
+    if (trust === undefined) return true;
+    try {
+      const context = this.launchContext(cwd, choice);
+      return await trust(context, expectedReleaseProgram, () => authorize() && isDeepStrictEqual(this.launchContext(cwd, choice), context), arm);
+    } catch { return false; }
+  }
+
+  // consume a fresh lease only for the managed generation selected before retirement
+  async admitManagedUpdate(place: Place, model: ModelSetting | undefined, security: NativeLaunchSecurity | undefined,
+    expected: ManagedOmxQualification): Promise<NativeQuestionProcessCompatibility | undefined> {
+    // a dormant or differently configured provider must leave the source holder alone
+    if (this.managedUpdateCollector() === undefined) return undefined;
+    let proof: NativeQuestionProcessCompatibility | undefined;
+    let accepted = false;
+    try {
+      const choice = { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }),
+        ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }) };
+      const context = this.launchContext(place.home, choice);
+      const prepared = await this.deps.compatibility.prepareLaunch('omx', context);
+      // never promote new or changed hooks on the update coordinator's behalf
+      if (prepared.state !== 'admitted') return undefined;
+      proof = await this.deps.compatibility.consumeLaunchAdmission(prepared.admission);
+      accepted = proof.kind === 'omx' && proof.processLaunchGeneration === expected.generation && proof.contextClass === expected.contextClass
+        && isDeepStrictEqual(this.launchContext(place.home, choice), context);
+      return accepted ? proof : undefined;
+    } catch { return undefined; }
+    finally {
+      // a refused proof must not retain a pin or authorize a worker launch
+      if (proof !== undefined && !accepted) this.release(proof);
+    }
+  }
+
   // the compatibility service uses independent stock metadata discovery, not plain Codex admission
   async admit(place: Place, model?: ModelSetting, security?: NativeLaunchSecurity): Promise<NativeQuestionProcessCompatibility | undefined> {
     try {
@@ -214,7 +270,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       }
       const context = this.launchContext(place.home, { ...(model === undefined ? {} : { model }), ...(security === undefined ? {} : { security }), ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }) });
       // settle metadata-only tooling trust before issuing fresh compatibility evidence
-      await this.deps.hookTrust?.autoTrust('omx', context);
+      if (configured?.updates?.managedOmx === undefined) await this.deps.hookTrust?.autoTrust('omx', context);
       const prepared = await this.deps.compatibility.prepareLaunch('omx', context);
       if (prepared.state !== 'admitted') throw new NativeQuestionAdmissionError(prepared.readiness.state === 'unavailable' ? prepared.readiness.reason : 'invalid_admission', prepared.mismatch);
       return await this.deps.compatibility.consumeLaunchAdmission(prepared.admission);
@@ -376,7 +432,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
             runtimeStage = 'inventory';
             const inventory = await request('hooks/list', { cwds: [context.cwd] });
             runtimeStage = 'initializer';
-            const initializer = initializerCommand(inventory, context.cwd);
+            const initializer = stockOmxInitializerCommand(inventory, context.cwd);
             if (initializer === undefined) {
               console.warn('[native stock OMX runtime] initializer');
               return false;

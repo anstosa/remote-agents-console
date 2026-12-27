@@ -33,6 +33,21 @@ describe('managed agent update gate', () => {
     reservation.release();
   });
 
+  // scope exclusions never grant restart or survive failed fresh evidence
+  it('revokes a same-birth disjoint proof without releasing its reservation', () => {
+    const gate = new AgentUpdateManagedGate();
+    const agent = { id: 'protected', kind: 'codex' as const, recoveryProcessKey: 'same-birth' };
+    gate.exclude(agent, ['host-package']);
+    const lease = gate.reserve(['codex', 'omx'], ['host-package'])!;
+    const release = gate.enter(agent.id);
+    expect(release).toBeDefined();
+    release?.();
+    expect(gate.enter('codex')).toBeUndefined();
+    gate.unbind(agent);
+    expect(gate.enter(agent.id)).toBeUndefined();
+    lease.release();
+  });
+
   // reserve only after preexisting asynchronous producers finish
   it('cannot reserve an active producer or reuse a released bypass', async () => {
     const gate = new AgentUpdateManagedGate();

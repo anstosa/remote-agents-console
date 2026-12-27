@@ -6,6 +6,7 @@ import { agentKinds, type AdapterConfigs, type AgentKind } from '../adapters/typ
 import { writePrivate } from '../settings/files.js';
 import { overlappingInstallations, resolveAutomationGroups, sameInstallationRoots, validInstallationRoots, type AutomationGroup } from './automation-scope.js';
 import type { AgentUpdateServiceLike } from './service.js';
+import type { ManagedOmxActivationController } from './managed-omx-controller.js';
 import { agentUpdateDirectory, readPrivateAgentArtifact } from './storage.js';
 
 export type { AutomationGroup } from './automation-scope.js';
@@ -42,6 +43,7 @@ export type AgentUpdateAutomationOptions = Readonly<{
   checkout: string;
   updates: Pick<AgentUpdateServiceLike, 'scopedStatus' | 'startAutomaticUpdate' | 'cancelAutomaticPreparation' | 'updateStatus' | 'automaticInstallerOutcome'>;
   reserve(group: AutomationGroup, phase: 'install' | 'recovery' | 'activation'): Promise<AutomationReservationResult | undefined>;
+  managedOmx?: Pick<ManagedOmxActivationController, 'initialize' | 'tick' | 'statuses' | 'close'>;
   resolve?: () => Promise<ReadonlyMap<AgentKind, AutomationGroup>>;
 }>;
 
@@ -129,21 +131,29 @@ export class AgentUpdateAutomation {
 
   // only configured non-pinned agents can become automatic update candidates
   constructor(private readonly options: AgentUpdateAutomationOptions) {
-    this.candidateKinds = agentKinds.filter(kind => kind !== 'pi' && options.adapters[kind]?.updates !== undefined);
+    this.candidateKinds = agentKinds.filter(kind => kind !== 'pi' && options.adapters[kind]?.updates !== undefined && options.adapters[kind]?.updates?.managedOmx === undefined);
     this.resolve = options.resolve ?? (() => resolveAutomationGroups(options.adapters));
   }
 
   // expose bounded status without identities, commands or paths
   statuses(): AutomationStatus[] {
-    return this.candidateKinds.flatMap(kind => {
+    const statuses = new Map(this.candidateKinds.flatMap(kind => {
       const status = this.states.get(kind);
-      return status === undefined ? [] : [status];
-    });
+      return status === undefined ? [] : [[kind, status] as const];
+    }));
+    // managed recovery status takes precedence over a removed enrollment's raw updater row
+    for (const status of this.options.managedOmx?.statuses() ?? []) statuses.set(status.kind, status);
+    // legacy raw omx effects cannot disappear behind a new managed enrollment status
+    if (this.options.adapters.omx?.updates?.managedOmx !== undefined && [...this.intents.values()].some(intent => intent.group.kind === 'omx' && (intent.state === 'activation_pending' || intent.state === 'uncertain'))) statuses.set('omx', { kind: 'omx', state: 'uncertain', reason: 'scope_changed' });
+    return [...statuses.values()];
   }
 
   // load and reconstruct any in-flight fence before starting normal scheduling
   async initialize(): Promise<void> {
-    await (this.initializing ??= this.load());
+    await (this.initializing ??= (async () => {
+      await this.load();
+      await this.options.managedOmx?.initialize();
+    })());
   }
 
   // start bounded background scheduling without a browser subscription
@@ -159,7 +169,9 @@ export class AgentUpdateAutomation {
   async close(): Promise<void> {
     this.closed = true;
     clearInterval(this.timer);
+    const managedClose = this.options.managedOmx?.close();
     await this.running;
+    await managedClose;
     // discard only this controller's in-memory reservations
     for (const key of this.reservations.keys()) this.release(key);
   }
@@ -215,6 +227,18 @@ export class AgentUpdateAutomation {
     this.states.set(kind, { kind, state, ...(reason === undefined ? {} : { reason }) });
   }
 
+  // recover ephemeral package paths only from a freshly matching installation scope
+  private async reserve(group: AutomationGroup, phase: 'install' | 'recovery' | 'activation'): Promise<AutomationReservationResult | undefined> {
+    // recovery must fence durable effects even when fresh host resolution is unavailable
+    if (phase === 'recovery') return await this.options.reserve(group, phase);
+    // ordinary scheduling already carries freshly resolved canonical paths
+    if (group.packageRoots !== undefined) return await this.options.reserve(group, phase);
+    const current = (await this.resolve()).get(group.kind);
+    const matches = current?.key === group.key && sameInstallationRoots(current.installationRoots, group.installationRoots)
+      && sameInstallationRoots(current.affectedRoots, group.affectedRoots);
+    return await this.options.reserve(matches ? { ...group, packageRoots: current.packageRoots } : group, phase);
+  }
+
   // release the exact reservation held by this coordinator
   private release(key: string): void {
     const reservation = this.reservations.get(key);
@@ -229,7 +253,7 @@ export class AgentUpdateAutomation {
       // activation-only records do not hold the installer reservation
       if (intent.state !== 'installing' && intent.state !== 'preparing') continue;
       const { group } = intent;
-      const reservation = this.reservations.get(group.key) ?? await this.options.reserve(group, 'recovery').catch(() => undefined);
+      const reservation = this.reservations.get(group.key) ?? await this.reserve(group, 'recovery').catch(() => undefined);
       // keep retrying the fence and observation without admitting new installers
       if (reservation !== undefined && !('blocked' in reservation)) this.reservations.set(group.key, reservation);
       // an unpermitted preparation cannot dispatch and can be cancelled under the service lock
@@ -281,7 +305,7 @@ export class AgentUpdateAutomation {
     // malformed or pre-version activation intents cannot retire a live holder
     if (minimumVersion === undefined) throw new Error('Agent activation version unavailable');
     const installed = { kind: group.kind, minimumVersion };
-    const reservation = await this.options.reserve(group, 'activation').catch(() => undefined);
+    const reservation = await this.reserve(group, 'activation').catch(() => undefined);
     // never act while another RAC mutation still holds the group
     if (reservation === undefined || 'blocked' in reservation) {
       this.publish(group.kind, 'activation_pending', 'reservation_busy');
@@ -347,7 +371,7 @@ export class AgentUpdateAutomation {
 
   // hold the selected managed scope from the last idle observation through settlement
   private async install(group: AutomationGroup, previous: string): Promise<void> {
-    const reservation = await this.options.reserve(group, 'install').catch(() => undefined);
+    const reservation = await this.reserve(group, 'install').catch(() => undefined);
     // do not attempt an installation without exclusive RAC admission
     if (reservation === undefined) {
       this.publish(group.kind, 'waiting', 'reservation_busy');
@@ -368,7 +392,9 @@ export class AgentUpdateAutomation {
         return;
       }
       const intent: Intent = {
-        group: { ...group, kinds: [...group.kinds], installationRoots: group.installationRoots?.slice(), affectedRoots: group.affectedRoots?.slice() },
+        // retain scope hashes without persisting private canonical package paths
+        group: { key: group.key, kind: group.kind, kinds: [...group.kinds], preservesRunning: group.preservesRunning,
+          installationRoots: group.installationRoots?.slice(), affectedRoots: group.affectedRoots?.slice() },
         members: inventory.map(sourceMember),
         job: randomBytes(12).toString('hex'), previous, state: 'preparing'
       };
@@ -419,6 +445,9 @@ export class AgentUpdateAutomation {
     // reject malformed journal or closed scheduler without adding any effect
     if (this.storageUnavailable || this.closed) return;
     await this.recoverInstallers();
+    // recover shared writers before admitting a separately managed publication
+    if (![...this.intents.values()].some(intent => intent.state === 'installing' || intent.state === 'preparing'
+        || intent.group.kind === 'omx' && (intent.state === 'activation_pending' || intent.state === 'uncertain'))) await this.options.managedOmx?.tick();
     // disabled automation observes in-flight jobs but does not schedule probes or activation
     if (!this.options.enabled() || this.options.updates.scopedStatus === undefined || this.options.updates.startAutomaticUpdate === undefined
         || this.options.updates.cancelAutomaticPreparation === undefined) return;
@@ -433,6 +462,11 @@ export class AgentUpdateAutomation {
     for (const intent of [...this.intents.values()]) {
       // installers and failed attempts have separate disposition
       if (intent.state !== 'activation_pending') continue;
+      // managed enrollment cannot inherit an older unrestricted omx activation
+      if (intent.group.kind === 'omx' && this.options.adapters.omx?.updates?.managedOmx !== undefined) {
+        this.publish('omx', 'uncertain', 'scope_changed');
+        continue;
+      }
       // a changed installation binding never grants takeover authority
       const current = groups.get(intent.group.kind);
       if (current?.key !== intent.group.key || !sameInstallationRoots(current.installationRoots, intent.group.installationRoots)

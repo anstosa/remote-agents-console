@@ -1,7 +1,7 @@
 import { access, realpath, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { z } from 'zod';
 import type { Project, StackCommands, WorktreeOverride } from '../domain/models.js';
 import { declaredProcesses, dependencyCycle } from '../domain/stack-processes.js';
@@ -110,7 +110,9 @@ const adapterEnvName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/u, 'invalid en
 // reject whitespace-only update commands without normalizing meaningful bytes
 const adapterUpdateCommand = command.refine(value => value.trim().length > 0, 'update command cannot be blank');
 // version inspection and update commands are one all-or-nothing trusted shell contract
-const adapterUpdates = z.object({ current: adapterUpdateCommand, latest: adapterUpdateCommand, run: adapterUpdateCommand }).strict();
+const managedOmxPath = z.string().min(2).max(4096).refine(path => isAbsolute(path) && resolve(path) === path && path !== '/' && !/[\x00-\x1f\x7f]/u.test(path), 'managed paths must be canonical absolute paths');
+const managedOmxUpdates = z.object({ preparedRoot: managedOmxPath, root: managedOmxPath, node: managedOmxPath }).strict();
+const adapterUpdates = z.object({ current: adapterUpdateCommand, latest: adapterUpdateCommand, run: adapterUpdateCommand, managedOmx: managedOmxUpdates.optional() }).strict();
 // `setup`/`teardown` are operator-trust lifecycle commands (shell-interpreted, like a
 // Project's stack commands): `setup` runs in the launched pane before the program and
 // aborts the launch on failure; `teardown` runs best-effort after the console stops an
@@ -458,6 +460,15 @@ async function resolveAdapters(parsed: ParsedAdapters, checkExecutables: boolean
     const entry = kind === 'pi' ? undefined : parsed[kind] as z.output<typeof claudeEntry> | undefined;
     if (entry === undefined) continue;
     const config: AdapterLaunchConfig = { program: entry.program, args: entry.args ?? [], env: inheritedHomeEnvironment(entry.env), launchable: true, ...(entry.setup === undefined ? {} : { setup: entry.setup }), ...(entry.teardown === undefined ? {} : { teardown: entry.teardown }), ...(entry.updates === undefined ? {} : { updates: entry.updates }), ...(entry.allowedModels === undefined ? {} : { allowedModels: entry.allowedModels }), ...(entry.transport === undefined ? {} : { transport: entry.transport }), ...(kind === 'claude' ? { sandbox: sandboxSettings(sandbox, entry.sandbox) } : {}) };
+    const managed = config.updates?.managedOmx;
+    // enrollment never guesses a live profile or silently replaces a global installation
+    if (managed !== undefined && (kind !== 'omx' || entry.setup !== undefined
+        || entry.program !== join(managed.root, 'current/lib/node_modules/oh-my-codex/dist/cli/omx.js')
+        || entry.env?.CODEX_HOME === undefined || !managedOmxPath.safeParse(entry.env.CODEX_HOME).success
+        || entry.env.XDG_CACHE_HOME !== join(managed.root, 'current/cache') || entry.env.OMX_NATIVE_CACHE_DIR !== undefined
+        || managed.root === managed.preparedRoot || managed.root.startsWith(managed.preparedRoot + '/') || managed.preparedRoot.startsWith(managed.root + '/'))) {
+      throw new Error('managed OMX updates require an enrolled selector, stable CODEX_HOME/cache and no shell setup');
+    }
     // a missing program, a directory, or a non-executable file never refuses boot;
     // it disables that kind with a reason (a directory is +x, so require a real file)
     if (checkExecutables) {

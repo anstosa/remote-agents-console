@@ -42,6 +42,20 @@ describe('agent updates', () => {
     await rm(testCheckout, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   });
 
+  // managed candidate bytes must never escape containment through legacy status or update commands
+  it('does not invoke shell version probes or raw updates for managed omx enrollment', async () => {
+    const config = configured();
+    config.adapters = { omx: { program: '/managed/current/lib/node_modules/oh-my-codex/dist/cli/omx.js', args: [], env: {}, launchable: true,
+      updates: { current: 'must-not-run-current', latest: 'must-not-run-latest', run: 'must-not-run-update',
+        managedOmx: { preparedRoot: '/prepared', root: '/managed', node: '/usr/bin/node' } } } };
+    const runner = vi.fn<AgentUpdateRunner>();
+    const service = new AgentUpdateService(config, '/home/test', runner, testCheckout);
+    expect(await service.statuses()).toEqual([{ kind: 'omx', updateAvailable: false, error: 'Managed activation uses native version qualification' }]);
+    expect(await service.scopedStatus('omx')).toBeUndefined();
+    expect(await service.startUpdate('omx')).toEqual({ outcome: 'unavailable' });
+    expect(runner).not.toHaveBeenCalled();
+  });
+
   // cover compose host paths and the legacy workspace override
   it.each([
     { repository: '/host/console', workspace: undefined, expected: '/host/console' },
