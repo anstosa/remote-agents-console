@@ -395,14 +395,22 @@ test.describe('note list touch', () => {
     await page.clock.install();
 
     await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [first] });
-    // move the actual scrolling list while the pointer stays stationary
-    await list.evaluate(element => element.scrollBy(0, 72));
+    // acknowledge native scrolling before advancing the pending hold timer
+    await list.evaluate(element => new Promise<void>(resolve => {
+      // document capture cancels the hold before this target acknowledgement
+      element.addEventListener('scroll', () => resolve(), { once: true });
+      element.scrollBy(0, 72);
+    }));
     expect(await list.evaluate(element => element.scrollTop)).toBeGreaterThan(0);
     await page.clock.runFor(1_000);
     await expect(menu).toHaveCount(0);
     await touch.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] });
-    await list.evaluate(element => element.scrollTo(0, 0));
-    await page.clock.runFor(32);
+    // finish resetting the list before testing a second contact
+    await list.evaluate(element => new Promise<void>(resolve => {
+      // avoid a delayed reset scroll canceling the next independent hold
+      element.addEventListener('scroll', () => resolve(), { once: true });
+      element.scrollTo(0, 0);
+    }));
 
     const second = { id: 2, x: 4, y: 4 };
     expect(await row.evaluate((element, { x, y }) => !element.contains(document.elementFromPoint(x, y)), second)).toBe(true);
