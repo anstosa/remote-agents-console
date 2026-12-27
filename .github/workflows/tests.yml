@@ -148,6 +148,14 @@ jobs:
         run: |
           mkdir -p test-results
           pnpm test:stock-omx 2>&1 | tee test-results/stock-omx.log
+      # managed image proofs require a private single-link executable rather than shared tool-cache metadata
+      - name: Prepare the managed Node image fixture
+        run: |
+          managed_node_directory="$RUNNER_TEMP/rac-managed-node"
+          stat -Lc 'source node: owner=%u mode=%a links=%h' "$(command -v node)"
+          install -D -m 0700 "$(command -v node)" "$managed_node_directory/node"
+          printf '%s\n' "$managed_node_directory" >> "$GITHUB_PATH"
+          "$managed_node_directory/node" --version
       # missing mandatory security cases fail instead of disappearing from green CI
       - name: Run managed OMX security contracts
         run: |
