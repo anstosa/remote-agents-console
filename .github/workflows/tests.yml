@@ -155,12 +155,12 @@ jobs:
             --unit="rac-managed-omx-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
             --uid="$(id -u)" --gid="$(id -g)" \
             --property='Delegate=cpu memory pids' --property='KillMode=control-group' \
-            --working-directory="$PWD" --setenv="PATH=$PATH" /bin/bash -ceu '
+            --working-directory="$PWD" --setenv="PATH=$PATH" --setenv=CI=true /bin/bash -ceu '
               unit=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
               mkdir -m 0700 "$unit/test-driver"
               printf %s 0 > "$unit/test-driver/cgroup.procs"
               printf %s "+cpu +memory +pids" > "$unit/cgroup.subtree_control"
-              exec pnpm test:managed-omx
+              exec /usr/bin/python3 -B scripts/run-managed-omx-tests.py
             ' 2>&1 | tee test-results/managed-omx.log
       # verify the production native and opt-in bridge routes rather than only fixture placement
       - name: Smoke managed OMX production resource routing
@@ -173,8 +173,8 @@ jobs:
           trap 'systemctl --user stop remote-agent-tmux.timer; tmux -S "$HOST_TMUX_DIR/default" kill-server 2>/dev/null || true' EXIT
           HOST_TMUX_MANAGED_OMX=1 TMUX_BIN=/usr/bin/tmux /bin/bash scripts/install-host-tmux.sh
           systemd-run --user --quiet --pipe --wait --collect --working-directory="$PWD" \
-            --setenv="PATH=$PATH" --setenv="RAC_MANAGED_SMOKE_TMUX_DIR=$HOST_TMUX_DIR" \
-            "$(command -v pnpm)" --filter @rac/server exec tsx ../../scripts/managed-omx-launch-smoke.mjs \
+            --setenv="PATH=$PATH" --setenv=CI=true --setenv="RAC_MANAGED_SMOKE_TMUX_DIR=$HOST_TMUX_DIR" \
+            "$PWD/apps/server/node_modules/.bin/tsx" "$PWD/scripts/managed-omx-launch-smoke.mjs" \
             2>&1 | tee test-results/managed-omx-launch.log
       # retain both suite counts and diagnostics even when a contract fails
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
