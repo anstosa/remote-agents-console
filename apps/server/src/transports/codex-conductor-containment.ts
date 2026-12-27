@@ -24,6 +24,10 @@ const maximumTransition = 128 * 1024;
 const transitionName = 'rac-codex-sandbox-transition';
 const namespaces = ['mnt', 'pid', 'user', 'ipc', 'uts', 'net'] as const;
 const fixedRoots = ['/usr', '/etc', '/proc', '/dev', '/sys', '/run', '/mnt', '/role', '/runtime', '/bin', '/sbin', '/lib', '/lib64'];
+const directSystemFilesystems = new Set(['ext4', 'xfs', 'tmpfs']);
+const systemRuntimeSupport = ['/usr/sbin', '/usr/lib64', '/usr/libexec', '/usr/lib/locale', '/usr/lib/ssl',
+  '/usr/lib/git-core', '/usr/share/git-core', '/usr/share/locale', '/usr/share/zoneinfo',
+  '/usr/share/ca-certificates', '/usr/local/share/ca-certificates'];
 // close ambient inherited descriptors before announcing readiness
 const closeStagingDescriptors = [
   'keep={0,1,2,*map(int,sys.argv.pop(1).split(","))}',
@@ -147,6 +151,7 @@ type Mount = Readonly<{
   readOnly: boolean;
   copy?: Fingerprint;
   executable?: Fingerprint;
+  system?: true;
 }>;
 type StagedExecutable = { name: string; identity: Identity; handle?: FileHandle; seal?: BigIntStats };
 type ExecutableStage = { path: string; directory: FileHandle; identity: Identity; files: StagedExecutable[] };
@@ -169,6 +174,24 @@ function beneath(path: string, root: string): boolean {
 // classify absence without conflating permissions or invalid proc evidence
 function absent(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === 'ENOENT';
+}
+
+// select the installed python abi and supporting system paths without loading site code
+function systemRuntimeSources(): ReadonlyArray<{ path: string; directory: boolean; optional?: true }> {
+  const result = spawnSync(interpreter, ['-I', '-S', '-B', '-c',
+    'import sys;print(sys.implementation._multiarch);print(sys.platlibdir);print(sys.version_info.major,sys.version_info.minor,sep=".")'],
+    { cwd: '/', env: { LANG: 'C.UTF-8' }, encoding: 'utf8', maxBuffer: 1024, timeout: 2000 });
+  const [abi, libdir, version, ...extra] = result.stdout?.trimEnd().split('\n') ?? [];
+  // an opaque host layout never falls back to mounting the entire system tree
+  if (result.status !== 0 || extra.length > 0 || abi === undefined || !/^[a-z0-9_-]{1,60}-linux-gnu[a-z0-9]*$/u.test(abi)
+      || (libdir !== 'lib' && libdir !== 'lib64') || version === undefined || !/^3\.\d{1,3}$/u.test(version)) throw new Error('Conductor system runtime layout unavailable');
+  return [
+    { path: '/usr/bin', directory: true },
+    { path: `/usr/lib/${abi}`, directory: true },
+    { path: `/usr/${libdir}/python${version}`, directory: true },
+    { path: `/usr/${libdir}/python${version.replace('.', '')}.zip`, directory: false, optional: true },
+    ...systemRuntimeSupport.map(path => ({ path, directory: true, optional: true as const }))
+  ];
 }
 
 // reject malformed selectors before checking the host filesystem
@@ -724,17 +747,22 @@ async function verifyMountedFile(pid: number, mount: Mount): Promise<void> {
 async function verifyMounts(pid: number, mounts: readonly Mount[], masks: readonly Mask[], arg0: Arg0Backing, temp: Mount & { backingPath: string }): Promise<Identity> {
   const rows = mountRows(pid);
   const root = `/proc/${pid}/root`;
-  const expected = new Set(['/', '/proc', '/dev', privateArg0, roleTemp, ...mounts.map(mount => mount.target), ...masks.map(mask => mask.target)]);
-  // trusted system dependencies may contain only readonly submounts
+  const expected = new Set(['/', '/proc', '/dev', '/usr', privateArg0, roleTemp, ...mounts.map(mount => mount.target), ...masks.map(mask => mask.target)]);
+  // system dependencies contribute only their exact declared mounts without recursive children
+  const systemRoot = rows.filter(row => row.target === '/usr');
   if (rows.find(row => row.target === '/')?.type !== 'tmpfs' || rows.find(row => row.target === '/proc')?.type !== 'proc'
-      || rows.find(row => row.target === '/dev')?.type !== 'tmpfs' || rows.some(row => !(expected.has(row.target) || beneath(row.target, '/dev')
-        || row.readOnly && (beneath(row.target, '/usr') || beneath(row.target, '/etc/ssl/certs'))))) throw new Error('Conductor namespace mount layout changed');
+      || rows.find(row => row.target === '/dev')?.type !== 'tmpfs'
+      || systemRoot.length !== 1 || systemRoot[0]!.type !== 'tmpfs' || !systemRoot[0]!.readOnly
+      || rows.some(row => !expected.has(row.target) && !beneath(row.target, '/dev'))) throw new Error('Conductor namespace mount layout changed');
   verifyPrivateArg0(pid, arg0, rows);
   verifyPrivateTemp(pid, temp, rows);
   // every admitted source must resolve to the exact staged object and mode
   for (const mount of mounts) {
     // the actual enforcement is the kernel mount flag not the filename or mode bits
-    if (!rows.some(row => row.target === mount.target && row.readOnly === mount.readOnly)) throw new Error('Conductor namespace mount mode changed');
+    const observed = rows.filter(row => row.target === mount.target);
+    // multiple mounts at a system destination cannot prove which backing was admitted
+    if (mount.system ? observed.length !== 1 || !observed[0]!.readOnly || !directSystemFilesystems.has(observed[0]!.type)
+      : !observed.some(row => row.readOnly === mount.readOnly)) throw new Error('Conductor namespace mount mode changed');
     await verifyMountedFile(pid, mount);
   }
   // masking replaces an existing sensitive inode with an empty readonly mount
@@ -887,16 +915,24 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
       return source;
     };
     // bind an exact opened source or freeze a fingerprinted data copy
-    const mount = async (path: string, target: string, directory: boolean, readOnly: boolean, copy?: Mount['copy']): Promise<void> => {
+    const mount = async (path: string, target: string, directory: boolean, readOnly: boolean, copy?: Mount['copy'], system?: true): Promise<void> => {
       const source = await acquire(path, directory);
       // only the exact expected source bytes can enter an immutable projection
       if (copy !== undefined && await fileDigest(source, copy.maximum) !== copy.sha256) throw new Error('Conductor containment fingerprint changed');
-      mounts.push({ target, source, identity: await source.stat({ bigint: true }), readOnly, copy });
+      mounts.push({ target, source, identity: await source.stat({ bigint: true }), readOnly, copy, system });
     };
-    // create one minimal role root rather than binding the host root
-    await mount('/usr', '/usr', true, true);
+    // project only the runtime paths instead of inheriting opaque children of the host usr tree
+    for (const { path, directory, optional } of systemRuntimeSources()) {
+      const exists = await lstat(path).catch(error => {
+        // an absent optional support path is allowed but unreadable paths are not
+        if (optional === true && absent(error)) return undefined;
+        throw error;
+      });
+      // pin rejects aliases including a substituted parent at a known system destination
+      if (exists !== undefined) await mount(path, path, directory, true, undefined, true);
+    }
     // certificate trust is public data; never mount the neighboring private-key directory
-    await mount(await realpath('/etc/ssl/certs'), '/etc/ssl/certs', true, true);
+    await mount(await realpath('/etc/ssl/certs'), '/etc/ssl/certs', true, true, undefined, true);
     await mount(spec.cwd, spec.cwd, true, false);
     await mount(spec.homeSource, roleHome, true, false);
     // pin an empty backing stub without exposing it to model-created scratch entries
@@ -923,7 +959,7 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
     if (spec.modelCatalog !== undefined) await mount(spec.modelCatalog.path, '/runtime/model-catalog.json', false, true,
       { sha256: spec.modelCatalog.sha256, maximum: maximumControlFile });
     // only these resolver inputs are shared with the host
-    for (const path of ['/etc/resolv.conf', '/etc/hosts']) await mount(await realpath(path), path, false, true);
+    for (const path of ['/etc/resolv.conf', '/etc/hosts']) await mount(await realpath(path), path, false, true, undefined, true);
 
     // record the shallowest existing masks so children need no separate mountpoints
     for (const path of [...new Set(spec.hiddenPaths)].sort()) {
@@ -974,7 +1010,7 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
     // check before constructing or inheriting the native fd mapping
     if (!credentialCurrent()) throw new Error('Conductor credential source changed');
     const stdio: Array<'pipe' | number> = ['pipe', 'pipe', 'pipe', 'pipe', 'pipe', 'pipe'];
-    const args = ['--unshare-all', '--as-pid-1', ...(spec.network === 'host-managed-provider' ? ['--share-net'] : []), '--die-with-parent', '--new-session', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--dir', '/tmp', '--dir', '/runtime/app-bin'];
+    const args = ['--unshare-all', '--as-pid-1', ...(spec.network === 'host-managed-provider' ? ['--share-net'] : []), '--die-with-parent', '--new-session', '--clearenv', '--proc', '/proc', '--dev', '/dev', '--dir', '/tmp', '--dir', '/runtime/app-bin', '--tmpfs', '/usr'];
     // all mount sources are inherited from the exact pinned descriptors
     for (const item of mounts) {
       const fd = stdio.push(item.source.fd) - 1;
@@ -982,6 +1018,8 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
       if (item.copy !== undefined) args.push('--perms', '0444', '--ro-bind-data', String(fd), item.target);
       else args.push(item.readOnly ? '--ro-bind-fd' : '--bind-fd', String(fd), item.target);
     }
+    // prevent writing new loader paths into the synthetic system parent directories
+    args.push('--remount-ro', '/usr');
     // temporary user tools may create aliases without corrupting retained ownership metadata
     args.push('--size', String(roleTempBytes), '--perms', '0700', '--tmpfs', roleTemp);
     // helper aliases stay under denied home but never enter pooled persistent storage
@@ -1068,6 +1106,8 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
         return sameNamespace !== (name === 'net' && spec.network === 'host-managed-provider');
       }) || same(parentRoot, statSync(`/proc/${init.pid}/root`, { bigint: true }))) throw new Error('Conductor namespace topology unavailable');
     const programIdentity = await verifyMounts(init.pid, mounts, masks, arg0, temp);
+    // never sign a mount snapshot different from the one checked during staging
+    if (observe(init).mountsSha256 !== observation.mountsSha256) throw new Error('Conductor system projection changed');
     verifyStageBoundary(init.pid, stage);
     const prepared: CodexConductorPrepared = Object.freeze({
       schema: 'rac-codex-conductor-prepared/v1', monitor, init: observation, network: spec.network, invocationSha256: digest(JSON.stringify(args)),
@@ -1120,6 +1160,8 @@ export async function prepareCodexConductorContainment(input: CodexConductorCont
               // the stateful one-use admission runs once at the final byte, never as a speculative precheck
               if (!within || used || retirement !== undefined || !live(monitorBirth) || !credentialCurrent()
                   || admit !== undefined && admit() !== true || !credentialCurrent()) throw new Error('Conductor release enqueue refused');
+              // even the durable callback cannot authorize release after a mount replacement
+              if (observe(init).mountsSha256 !== prepared.init.mountsSha256) throw new Error('Conductor system projection changed');
               used = true;
               // a possibly submitted gate byte cannot yield a positive no-effect receipt
               gateEnqueued = true;

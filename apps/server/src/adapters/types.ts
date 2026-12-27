@@ -579,7 +579,8 @@ export type AllowedModel = { model: string; effort?: string };
  * launch); `teardown` runs best-effort in the agent's home after a stop.
  */
 /** Trusted shell commands used to inspect and update one configured agent CLI. */
-export type AdapterUpdateCommands = { current: string; latest: string; run: string };
+export type ManagedOmxUpdateConfig = Readonly<{ preparedRoot: string; root: string; node: string }>;
+export type AdapterUpdateCommands = { current: string; latest: string; run: string; managedOmx?: ManagedOmxUpdateConfig };
 // `transport` is the one a kind registered for both launches over (default tmux, ADR 0021)
 export type AdapterLaunchConfig = { program: string; args: string[]; env: Record<string, string>; launchable: boolean; unavailableReason?: string; setup?: string; teardown?: string; updates?: AdapterUpdateCommands; allowedModels?: AllowedModel[]; sandbox?: SandboxSettings; transport?: Transport };
 /** The configured adapters, keyed by kind; empty for an observe-only console. */

@@ -7,11 +7,13 @@ export type ManagedUpdateReservation = {
 };
 
 type ObservedAgent = { id: string; kind: AgentKind; recoveryProcessKey?: string };
-type Producer = { kind?: AgentKind; roots?: readonly string[] };
+type Producer = { kind?: AgentKind; roots?: readonly string[]; disjointFrom?: readonly string[] };
 type ReservationScope = { kinds: readonly AgentKind[]; roots?: readonly string[] };
 
 // proved disjoint roots can stay live even when their kind matches the updater
 function overlaps(producer: Producer, scope: ReservationScope): boolean {
+  // an exclusion applies only to the exact proved mutation footprint
+  if (scope.roots !== undefined && scope.roots.length > 0 && scope.roots.every(root => producer.disjointFrom?.includes(root))) return false;
   return producer.roots !== undefined && scope.roots !== undefined
     ? producer.roots.some(root => scope.roots!.includes(root))
     : producer.kind === undefined || scope.kinds.includes(producer.kind);
@@ -19,7 +21,7 @@ function overlaps(producer: Producer, scope: ReservationScope): boolean {
 
 // coordinate only this rac instance's producers for an affected installation
 export class AgentUpdateManagedGate {
-  private readonly members = new Map<string, ObservedAgent & { roots?: readonly string[] }>();
+  private readonly members = new Map<string, ObservedAgent & { roots?: readonly string[]; disjointFrom?: readonly string[] }>();
   private readonly active = new Map<symbol, Producer>();
   private readonly reserved = new Map<symbol, ReservationScope>();
   private readonly owner = new AsyncLocalStorage<{ token: symbol; active: boolean }>();
@@ -40,6 +42,18 @@ export class AgentUpdateManagedGate {
     // ignore an unbound display projection
     if (agent.recoveryProcessKey === undefined) return;
     this.members.set(agent.id, { ...agent, roots: [...roots] });
+  }
+
+  // revoke scope when fresh evidence fails even for the same physical birth
+  unbind(agent: ObservedAgent): void {
+    this.members.set(agent.id, { id: agent.id, kind: agent.kind, recoveryProcessKey: agent.recoveryProcessKey });
+  }
+
+  // keep private scopes separate from npm package membership and restart permission
+  exclude(agent: ObservedAgent, roots: readonly string[]): void {
+    // unknown births cannot receive an installation exclusion
+    if (agent.recoveryProcessKey === undefined || roots.length === 0) return;
+    this.members.set(agent.id, { ...agent, disjointFrom: [...roots] });
   }
 
   // retain one synchronous producer lease throughout its asynchronous mutation

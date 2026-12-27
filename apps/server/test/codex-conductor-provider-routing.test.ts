@@ -1,3 +1,5 @@
+import { AgentUpdateManagedGate } from '../src/agent-updates/managed-gate.js';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -130,7 +132,11 @@ async function fixture() {
       connections.push(client);
       return { connection: client, holder: attachMismatch ? { ...ref, native: { ...ref.native, startTime: '4000' } } : ref };
     }),
+    // scope inspection has no lifecycle authority and defaults to unknown
+    inspectUpdateScope: vi.fn<NonNullable<CodexConductorRoleProvider['inspectUpdateScope']>>(async () => 'unknown'),
     status: vi.fn<CodexConductorRoleProvider['status']>(async () => recoveryMode === 'same-live' ? 'active' : recoveryMode),
+    // explicit live restart qualification is distinct from detached reconnect
+    prepareLiveRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareLiveRestart']>>(async () => true),
     prepareReconnectRestart: vi.fn(async () => false),
     // keep mode preflight independent of exact physical retirement
     prepareSandboxChange: vi.fn<NonNullable<CodexConductorRoleProvider['prepareSandboxChange']>>(async (ref, scope) => {
@@ -193,6 +199,174 @@ function noLegacy(processes: StructuredProcesses): void {
 }
 
 describe('protected codex conductor provider routing', () => {
+  // only current provider evidence can exclude a protected private holder
+  it.each([true, false])('observes disjoint update scope without role lifecycle effects (sandbox=%s)', async sandboxed => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', { ...protectedLaunch, sandboxed }))!;
+    const packageRoots = ['/tools/lib/node_modules/@openai/codex'];
+    const roots = packageRoots.map(path => createHash('sha256').update(path).digest('hex'));
+    const footprint = { roots, packageRoots };
+    const before = { start: f.provider.start.mock.calls.length, recover: f.provider.recover.mock.calls.length };
+    f.provider.inspectUpdateScope.mockResolvedValue('disjoint');
+    expect(await agents.automationIdentity(id, 'codex', footprint)).toMatchObject({
+      versionKind: 'codex', connected: true, disjointFrom: roots, recoveryProcessKey: (await agents.agent(id))?.recoveryProcessKey
+    });
+    expect(f.provider.inspectUpdateScope).toHaveBeenCalledWith(expect.objectContaining({ agentId: id }), expect.objectContaining({
+      current: expect.any(Function), sandboxed
+    }), packageRoots);
+    expect(f.provider.start).toHaveBeenCalledTimes(before.start);
+    expect(f.provider.recover).toHaveBeenCalledTimes(before.recover);
+    expect(f.provider.attach).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    expect(f.provider.prepareRetirement).not.toHaveBeenCalled();
+    f.provider.inspectUpdateScope.mockResolvedValue('overlapping');
+    expect(await agents.automationIdentity(id, 'codex', footprint)).toBeUndefined();
+    f.provider.inspectUpdateScope.mockResolvedValue('unknown');
+    expect(await agents.automationIdentity(id, 'codex', footprint)).toBeUndefined();
+    f.provider.inspectUpdateScope.mockRejectedValue(new Error('unavailable'));
+    expect(await agents.automationIdentity(id, 'codex', footprint)).toBeUndefined();
+    f.provider.inspectUpdateScope.mockClear();
+    expect(await agents.automationIdentity(id, 'codex', { ...footprint, roots: ['unbound'] })).toBeUndefined();
+    expect(f.provider.inspectUpdateScope).not.toHaveBeenCalled();
+    noLegacy(f.processes);
+  });
+
+  // the old private scope cannot authorize a prospective replacement
+  it('fences sandbox cutover and restart before protected retirement during a host update', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const gate = new AgentUpdateManagedGate();
+    const current = (await agents.agent(id))!;
+    gate.exclude(current, ['host-codex']);
+    agents.useUpdateGate(gate);
+    const reservation = gate.reserve(['codex', 'omx'], ['host-codex'])!;
+    expect(await agents.setConductorSandbox(id, false)).toBe(false);
+    expect(await agents.restart(id, { requireConversation: true })).toBe(false);
+    const recoveries = f.provider.recover.mock.calls.length;
+    expect(await agents.reconnectHolder(id, current.recoveryProcessKey!)).toBe(false);
+    expect(f.provider.recover).toHaveBeenCalledTimes(recoveries);
+    expect(f.provider.prepareSandboxChange).not.toHaveBeenCalled();
+    expect(f.provider.prepareRetirement).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    expect((await agents.agent(id))?.structured?.lifecycle).toBe('live');
+    reservation.release();
+  });
+
+  // inspection deadlines and late replies cannot grant an exclusion
+  it('bounds unavailable inspection and rejects evidence after holder exit', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const packageRoots = ['/tools/lib/node_modules/@openai/codex'];
+    const footprint = { packageRoots, roots: packageRoots.map(path => createHash('sha256').update(path).digest('hex')) };
+    let finish!: (value: 'disjoint') => void;
+    f.provider.inspectUpdateScope.mockImplementation(async () => await new Promise(resolve => { finish = resolve; }));
+    vi.useFakeTimers();
+    try {
+      const pending = agents.automationIdentity(id, 'codex', footprint);
+      await vi.advanceTimersByTimeAsync(3_001);
+      expect(await pending).toBeUndefined();
+      finish('disjoint');
+    } finally { vi.useRealTimers(); }
+    const changed = agents.automationIdentity(id, 'codex', footprint);
+    await vi.waitFor(() => expect(f.provider.inspectUpdateScope).toHaveBeenCalledTimes(2));
+    f.signal({ type: 'exited' });
+    finish('disjoint');
+    expect(await changed).toBeUndefined();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+  });
+
+  // a replay checkpoint changes only the cursor and cannot revoke physical scope
+  it('keeps exact holder evidence current across an idle cursor checkpoint', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const packageRoots = ['/tools/lib/node_modules/@openai/codex'];
+    const footprint = { packageRoots, roots: packageRoots.map(path => createHash('sha256').update(path).digest('hex')) };
+    f.provider.inspectUpdateScope.mockImplementation(async (_holder, scope) => {
+      f.cursors.set('generation-1', 19);
+      f.signal({ type: 'turn', turn: { type: 'started' } });
+      f.signal({ type: 'turn', turn: { type: 'settled', message: 'done' } });
+      await agents.saved();
+      expect(scope.current()).toBe(true);
+      return 'disjoint';
+    });
+    expect(await agents.automationIdentity(id, 'codex', footprint)).toMatchObject({ disjointFrom: footprint.roots });
+    expect((await f.saved())[0]?.holder?.read).toBe(19);
+  });
+
+  // a disconnected owner cannot reuse a prior update exclusion
+  it('requires fresh provider proof after console reattachment', async () => {
+    const f = await fixture();
+    const first = f.console();
+    const id = (await first.launch(f.place, 'codex', protectedLaunch))!;
+    const packageRoots = ['/tools/lib/node_modules/@openai/codex'];
+    const footprint = { packageRoots, roots: packageRoots.map(path => createHash('sha256').update(path).digest('hex')) };
+    f.provider.inspectUpdateScope.mockResolvedValue('disjoint');
+    expect(await first.automationIdentity(id, 'codex', footprint)).toMatchObject({ disjointFrom: footprint.roots });
+    const restored = f.console();
+    f.provider.inspectUpdateScope.mockClear();
+    expect(await restored.automationIdentity(id, 'codex', footprint)).toBeUndefined();
+    expect(f.provider.inspectUpdateScope).not.toHaveBeenCalled();
+    await restored.reattach();
+    expect(await restored.automationIdentity(id, 'codex', footprint)).toMatchObject({ disjointFrom: footprint.roots });
+    expect(f.provider.inspectUpdateScope).toHaveBeenCalledOnce();
+    expect((await restored.agent(id))?.question?.id).toBe('native-question');
+  });
+
+  // failed candidate qualification must leave the attached predecessor unchanged
+  it('preflights a live replacement before taking away the original writer', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.provider.prepareLiveRestart.mockResolvedValue(false);
+    expect(await agents.restart(id, { requireConversation: true })).toBe(false);
+    expect(f.provider.prepareLiveRestart).toHaveBeenCalledWith(expect.objectContaining({ agentId: id }), expect.objectContaining({ conversation: 'thread-1' }));
+    expect(f.provider.prepareRetirement).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    expect(f.provider.start).toHaveBeenCalledOnce();
+    expect(f.connections[0]?.close).not.toHaveBeenCalled();
+    expect((await agents.agent(id))?.structured?.lifecycle).toBe('live');
+    // even a settled intervening turn invalidates the earlier quiet source cut
+    f.provider.prepareLiveRestart.mockImplementation(async (_holder, scope) => {
+      f.signal({ type: 'turn', turn: { type: 'started' } });
+      f.signal({ type: 'turn', turn: { type: 'settled', message: 'new completed turn' } });
+      expect(scope.current()).toBe(false);
+      return true;
+    });
+    expect(await agents.restart(id, { requireConversation: true })).toBe(false);
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    f.provider.prepareLiveRestart.mockImplementation(async (_holder, scope) => {
+      f.signal({ type: 'question', question: { id: 'during-preflight', text: 'choose', field: { kind: 'text', multiline: false } } });
+      expect(scope.current()).toBe(false);
+      return true;
+    });
+    expect(await agents.restart(id, { requireConversation: true })).toBe(false);
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    expect((await agents.agent(id))?.question?.id).toBe('during-preflight');
+    noLegacy(f.processes);
+  });
+
+  // retirement qualification has its own asynchronous question race after preflight
+  it('keeps a question that arrives while preparing exact live retirement', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const prepare = f.provider.prepareRetirement.getMockImplementation()!;
+    f.provider.prepareRetirement.mockImplementation(async (...args) => {
+      const proof = await prepare(...args);
+      f.signal({ type: 'question', question: { id: 'during-retirement', text: 'choose', field: { kind: 'text', multiline: false } } });
+      return proof;
+    });
+    expect(await agents.restart(id, { requireConversation: true })).toBe(false);
+    expect(f.provider.prepareLiveRestart).toHaveBeenCalledOnce();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    expect((await agents.agent(id))?.question?.id).toBe('during-retirement');
+    expect((await f.saved())[0]?.conductorRetirement).toBeUndefined();
+  });
+
   // the saved mode operation resumes on its original source after a positively unadmitted candidate retires
   it('retries an unadmitted mode boot across a console restart without changing its original handoff', async () => {
     const f = await fixture();
@@ -247,12 +421,14 @@ describe('protected codex conductor provider routing', () => {
     const f = await fixture();
     const agents = f.console();
     const id = (await agents.launch(f.place, 'codex', { ...protectedLaunch, sandboxed: from }))!;
+    // settle the replay cursor before taking the unchanged-holder assertion baseline
+    await agents.saved();
     const [initial] = await f.saved();
     f.allowSandboxChange(false);
     expect(await agents.setConductorSandbox(id, !from)).toBe(false);
     expect(f.provider.retire).not.toHaveBeenCalled();
     expect(f.connections[0]?.close).not.toHaveBeenCalled();
-    expect((await f.saved())[0]).toMatchObject({ id, sandboxed: from, holder: initial?.holder, conversationId: 'thread-1' });
+    expect((await f.saved())[0]).toMatchObject({ id, sandboxed: from, holder: initial?.holder === undefined ? undefined : { ...initial.holder, read: expect.any(Number) }, conversationId: 'thread-1' });
 
     // exact terminal proof must precede a second startup and cannot be inferred from its pending marker
     f.allowSandboxChange(true);
@@ -545,6 +721,9 @@ describe('protected codex conductor provider routing', () => {
     const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
     const receipt = vi.fn();
     expect(await agents.newConversation(id, undefined, receipt)).toBe('ok');
+    // explicit new-thread intent still qualifies the source before retiring its writer
+    expect(f.provider.prepareLiveRestart).toHaveBeenCalledWith(expect.objectContaining({ generation: 'generation-1' }), expect.objectContaining({ conversation: 'thread-1' }));
+    expect(f.provider.start.mock.calls[1]?.[0].scope.intent.selection).toEqual({ kind: 'new' });
     expect(f.steps).toEqual(['recover:unbound', 'start:generation-1', 'retire:generation-1', 'recover:unbound', 'start:generation-2']);
     expect(f.thread.get('generation-1')).toBe('thread-1');
     expect(receipt).toHaveBeenCalledWith(expect.objectContaining({ agentId: id, mode: 'codex-conductor-owner-replacement',

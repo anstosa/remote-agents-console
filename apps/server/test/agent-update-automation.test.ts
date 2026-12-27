@@ -78,6 +78,48 @@ async function fixture(groups: readonly AutomationGroup[], initiallyEnabled = tr
 }
 
 describe('managed automatic agent updates', () => {
+  // recovery restores private paths from current resolution rather than the journal
+  it('keeps canonical package paths ephemeral across installer recovery', async () => {
+    const packageRoots = ['/private-host/lib/node_modules/@openai/codex'];
+    const f = await fixture([{ ...codex, packageRoots }]);
+    const first = f.create();
+    await first.tick();
+    const [kind, id] = f.startAutomaticUpdate.mock.calls[0]!;
+    const journal = await readFile(join(f.checkout, '.data/agent-updates/automatic.json'), 'utf8');
+    expect(journal).not.toContain('packageRoots');
+    expect(journal).not.toContain('/private-host');
+    await first.close();
+    f.reserve.mockClear();
+    const restored = f.create();
+    await restored.initialize();
+    expect(f.reserve).toHaveBeenCalledWith(expect.objectContaining({ kind }), 'recovery');
+    expect(f.reserve.mock.calls[0]?.[0].packageRoots).toBeUndefined();
+    f.complete(kind, id);
+    await restored.tick();
+    expect(f.startAutomaticUpdate).toHaveBeenCalledOnce();
+    expect(f.reserve).toHaveBeenCalledWith(expect.objectContaining({ kind, packageRoots }), 'activation');
+  });
+
+  // durable effects retain their fence even if current scope resolution is unavailable
+  it('reacquires the recovery fence before a failing resolver can block scheduling', async () => {
+    const f = await fixture([codex]);
+    const first = f.create();
+    await first.tick();
+    await first.close();
+    f.reserve.mockClear();
+    const resolve = vi.fn(async (): Promise<ReadonlyMap<AgentKind, AutomationGroup>> => { throw new Error('host unavailable'); });
+    const restored = new AgentUpdateAutomation({ checkout: f.checkout, enabled: () => true,
+      adapters: { codex: adapter('/bin/codex', 'update') }, resolve, reserve: f.reserve,
+      updates: { scopedStatus: f.scopedStatus, startAutomaticUpdate: f.startAutomaticUpdate, updateStatus: f.updateStatus,
+        cancelAutomaticPreparation: f.cancelAutomaticPreparation }
+    });
+    coordinators.push(restored);
+    await restored.initialize();
+    expect(f.reserve).toHaveBeenCalledWith(expect.objectContaining({ kind: 'codex' }), 'recovery');
+    expect(resolve).not.toHaveBeenCalled();
+    expect(f.startAutomaticUpdate).toHaveBeenCalledOnce();
+  });
+
   // confirm the current host package grammar groups wrapper consumers and fails opaque updaters closed
   it('recognizes npm package entrypoints without accepting arbitrary updater commands', async () => {
     const programs = new Map([
@@ -450,4 +492,28 @@ describe('managed automatic agent updates', () => {
     expect(runner.mock.calls.map(([command]) => command)).toEqual(['current', 'latest']);
     expect(await updates.automaticInstallerOutcome(id)).toBe('settled');
   });
+});
+
+
+// exercise production scheduling ownership without starting a host updater
+it('initializes and ticks managed enrollment while excluding its raw omx updater', async () => {
+  const checkout = await fixtureDirectory();
+  const omx = adapter('/managed/current/lib/node_modules/oh-my-codex/dist/cli/omx.js', 'must-not-run');
+  omx.updates = { ...omx.updates!, managedOmx: { preparedRoot: '/prepared', root: '/managed', node: '/usr/bin/node' } };
+  const managedOmx = { initialize: vi.fn(async () => undefined), tick: vi.fn(async () => undefined),
+    statuses: () => [{ kind: 'omx' as const, state: 'activation_pending' as const }], close: vi.fn(async () => undefined) };
+  const scopedStatus = vi.fn();
+  const automation = new AgentUpdateAutomation({ checkout, adapters: { omx }, enabled: () => true, managedOmx,
+    updates: { scopedStatus, updateStatus: async () => undefined }, reserve: async () => undefined });
+  coordinators.push(automation);
+  await automation.initialize();
+  expect(managedOmx.initialize).toHaveBeenCalledOnce();
+  expect(managedOmx.tick).not.toHaveBeenCalled();
+  await automation.tick();
+  await automation.tick();
+  expect(managedOmx.tick).toHaveBeenCalledTimes(2);
+  expect(scopedStatus).not.toHaveBeenCalled();
+  expect(automation.statuses()).toEqual([{ kind: 'omx', state: 'activation_pending' }]);
+  await automation.close();
+  expect(managedOmx.close).toHaveBeenCalledOnce();
 });

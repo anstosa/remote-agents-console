@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { prepareCodexConductorContainment, type CodexConductorContainment, type CodexConductorContainmentSpec, type CodexConductorPrepared } from '../src/transports/codex-conductor-containment.js';
 import { openCodexConductorPrivatePool } from '../src/transports/codex-conductor-private-pool.js';
+import { compareCodexConductorMountScope, inspectCodexConductorHostSources, inspectCodexConductorNativeMounts } from '../src/transports/codex-conductor-update-scope.js';
 
 const bwrap = '/usr/bin/bwrap';
 const python = '/usr/bin/python3';
@@ -119,6 +120,52 @@ afterEach(async () => {
 });
 
 describe.runIf(canIsolate)('real Codex Conductor containment', () => {
+  // the actual native graph excludes opaque host system submounts and retains declared tools
+  it('projects a readonly directly backed system runtime without wsl mounts', async () => {
+    const f = await fixture();
+    const npm = join(f.path, 'tools/lib/node_modules/@openai/codex');
+    await mkdir(npm, { recursive: true });
+    const program = [
+      'import json,socket,ssl,subprocess,time',
+      'from pathlib import Path',
+      'tools=["/runtime/app-bin/"+name for name in ("bwrap","setsid","python3","bash","sh")]',
+      'calls=([tools[0],"--version"],[tools[1],"--version"],[tools[2],"--version"],[tools[3],"-c","printf bash"],[tools[4],"-c","printf sh"])',
+      'outputs=[subprocess.check_output(argv,text=True).strip() for argv in calls]',
+      'result=dict(outputs=outputs,localhost=bool(socket.getaddrinfo("localhost",443)),trusted=ssl.create_default_context().cert_store_stats()["x509_ca"])',
+      'Path("booted.json").write_text(json.dumps(result))',
+      'time.sleep(60)'
+    ].join(';');
+    const attempt = await f.prepare(async prepared => {
+      const data = readFileSync(`/proc/${prepared.init.birth.pid}/mountinfo`, 'utf8');
+      const rows = data.trim().split('\n').map(line => {
+        const [left, right] = line.split(' - ');
+        const fields = left!.split(' ');
+        return { target: fields[4], ro: fields[5]?.split(',').includes('ro'), type: right?.split(' ')[0] };
+      });
+      expect(rows.find(row => row.target === '/usr')).toMatchObject({ ro: true, type: 'tmpfs' });
+      expect(rows.find(row => row.target === '/usr/bin')).toMatchObject({ ro: true });
+      expect(rows.some(row => row.target?.startsWith('/usr/lib/wsl/'))).toBe(false);
+      expect(rows.some(row => row.target?.startsWith('/usr/lib/modules/'))).toBe(false);
+      expect(rows.filter(row => row.target?.startsWith('/usr/')).every(row => row.ro
+        && ['ext4', 'xfs', 'tmpfs'].includes(row.type ?? ''))).toBe(true);
+    }, { args: ['-I', '-S', '-B', '-c', program], helper: f.spec.program });
+    const active = await attempt.release();
+    expect(active.mountsSha256).toBe(attempt.prepared.init.mountsSha256);
+    const native = inspectCodexConductorNativeMounts(`/proc/${active.birth.pid}`, active.mountsSha256);
+    expect(native).toEqual(expect.arrayContaining([expect.objectContaining({ path: '/usr/bin' })]));
+    const source = await lstat(f.spec.program.path, { bigint: true });
+    const host = inspectCodexConductorHostSources('/proc/self', [npm], [{
+      path: f.spec.program.path, device: String(source.dev), inode: String(source.ino), directory: false
+    }]);
+    expect(host).toBeDefined();
+    expect(compareCodexConductorMountScope(host!.affected, [...host!.protectedSources, ...native!])).toBe('disjoint');
+    const result = await booted(f.marker);
+    expect(result).toMatchObject({ localhost: true, outputs: [
+      expect.stringContaining('bubblewrap'), expect.stringContaining('setsid'), expect.stringContaining('Python'), 'bash', 'sh'
+    ] });
+    expect(result.trusted).toBeGreaterThan(0);
+  }, 10_000);
+
   // inherit a harmless extra descriptor without changing the production launcher
   it.each(['ordinary', 'transition'] as const)('closes ambient descriptors before %s staging and release', async kind => {
     const f = await fixture();

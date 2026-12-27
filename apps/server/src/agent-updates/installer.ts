@@ -1,9 +1,11 @@
 import { constants, type BigIntStats } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { lstat, open, unlink } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join, normalize } from 'node:path';
+import { valid } from 'semver';
 import type { AgentUpdateFailureReason } from './diagnostics.js';
 import { maxAgentUpdateOutputBytes } from './diagnostics.js';
+import { runConfiguredAgentProbe } from './probes.js';
 import { agentUpdateDirectory, InvalidAgentUpdateArtifact, readPrivateAgentArtifact, validInstallerLockIdentity } from './storage.js';
 import { run, tmuxFormatLiteral } from '../tmux/command.js';
 
@@ -18,7 +20,48 @@ export type InstallerLocation = {
   path?: string;
 };
 
+export type ManagedOmxPreparationRequest = Readonly<{
+  root: string;
+  candidateDirectory: string;
+  node: string;
+  minimumVersion: string;
+}>;
+
+export type ManagedOmxPreparationReceipt = Readonly<{
+  schema: 'rac-managed-omx-prepared/v1';
+  state: 'activation_pending';
+  job: string;
+  version: string;
+  manifestSha256: string;
+}>;
+
+export type ManagedOmxActivationRequest = Readonly<{ preparedRoot: string; root: string; profile: string; node: string }>;
+export type ManagedOmxActivationScope = Readonly<{
+  schema: 'rac-managed-omx-activation-scope/v1';
+  job: string;
+  version: string;
+  manifestSha256: string;
+  currentVersion: string;
+  currentGeneration: string;
+  program: string;
+  profile: string;
+  cache: string;
+  scopeSha256: string;
+}>;
+export type ManagedOmxActivationReceipt = Readonly<{
+  schema: 'rac-managed-omx-activation/v1';
+  state: 'activation_pending';
+  job: string;
+  version: string;
+  manifestSha256: string;
+  scopeSha256: string;
+}>;
+export type ManagedOmxSelection = Pick<ManagedOmxActivationScope, 'job' | 'version' | 'manifestSha256' | 'scopeSha256'>;
+export type ManagedOmxDispatchRefusal = Readonly<{ notDispatched: true; failure: AgentUpdateFailureReason }>;
+
 const jobIdPattern = /^[a-f0-9]{24}$/u;
+const managedDigest = /^[a-f0-9]{64}$/u;
+const managedHookHash = /^sha256:[a-f0-9]{64}\/sha256:[a-f0-9]{64}$/u;
 const receiptLimit = 1024;
 const maximumTimeoutMs = 15 * 60_000;
 const captureGraceMs = 5_000;
@@ -42,6 +85,85 @@ const knownFailures = new Set<AgentUpdateFailureReason>([
 
 // quote one fixed shell value
 const quote = (value: string): string => `'${value.replaceAll("'", "'\\''")}'`;
+
+// accept stable semver without imposing an application-specific numeric ceiling
+export function validManagedOmxVersion(value: string): boolean {
+  return valid(value) === value && !/[+-]/u.test(value);
+}
+
+// restrict paths to exact host coordinates before passing fixed argv
+function validManagedPath(path: string): boolean {
+  return isAbsolute(path) && path !== '/' && normalize(path) === path && Buffer.byteLength(path) <= 4096 && !/[\x00-\x1f\x7f]/u.test(path);
+}
+
+// validate the selected receipt fields before they can cross the host bridge
+function validManagedOmxSelection(selection: ManagedOmxSelection): boolean {
+  return typeof selection.job === 'string' && jobIdPattern.test(selection.job)
+    && typeof selection.version === 'string' && validManagedOmxVersion(selection.version)
+    && typeof selection.manifestSha256 === 'string' && managedDigest.test(selection.manifestSha256)
+    && typeof selection.scopeSha256 === 'string' && managedDigest.test(selection.scopeSha256);
+}
+
+// bind a read-only host proof to the exact configured profile and release paths
+export function managedOmxActivationScope(request: ManagedOmxActivationRequest, result: InstallerResult): ManagedOmxActivationScope | undefined {
+  // a host probe failure or oversized response cannot nominate an installation
+  if (result.code !== 0 || result.failure !== undefined || Buffer.byteLength(result.output) > 16_384) return undefined;
+  try {
+    const value = JSON.parse(result.output) as ManagedOmxActivationScope | null;
+    if (value === null || Object.keys(value).sort().join(',') !== 'cache,currentGeneration,currentVersion,job,manifestSha256,profile,program,schema,scopeSha256,version'
+        || value.schema !== 'rac-managed-omx-activation-scope/v1' || !validManagedOmxSelection(value)
+        || typeof value.currentGeneration !== 'string' || !jobIdPattern.test(value.currentGeneration)
+        || typeof value.currentVersion !== 'string' || !validManagedOmxVersion(value.currentVersion)
+        || value.currentGeneration === value.job || value.profile !== request.profile) return undefined;
+    const release = join(request.root, 'releases', value.job);
+    // private helper output cannot redirect the runtime to an arbitrary executable or cache
+    if (value.program !== join(release, 'lib/node_modules/oh-my-codex/dist/cli/omx.js') || value.cache !== join(release, 'cache')) return undefined;
+    return value;
+  } catch { return undefined; }
+}
+
+// parse host publication evidence without mistaking it for verified worker activation
+export function managedOmxActivationReceipt(selection: ManagedOmxSelection, result: InstallerResult | undefined): ManagedOmxActivationReceipt | undefined {
+  // ambiguous host outcomes never authorize proceeding from a bare version
+  if (result?.confirmed !== true || result.code !== 0 || result.failure !== undefined || Buffer.byteLength(result.output) > 4096) return undefined;
+  try {
+    const value = JSON.parse(result.output) as ManagedOmxActivationReceipt | null;
+    if (value === null || Object.keys(value).sort().join(',') !== 'job,manifestSha256,schema,scopeSha256,state,version'
+        || value.schema !== 'rac-managed-omx-activation/v1' || value.state !== 'activation_pending'
+        || !validManagedOmxSelection(value) || value.job !== selection.job || value.version !== selection.version
+        || value.manifestSha256 !== selection.manifestSha256 || value.scopeSha256 !== selection.scopeSha256) return undefined;
+    return value;
+  } catch { return undefined; }
+}
+
+// accept a no-effect helper receipt only from its exact stopped supervisor job
+export function managedOmxActivationNotDispatched(selection: ManagedOmxSelection, result: InstallerResult | undefined): boolean {
+  // a late failure or arbitrary output cannot release an outstanding publication fence
+  if (result?.confirmed !== true || result.code !== 75 || result.failure !== undefined || Buffer.byteLength(result.output) > 4096) return false;
+  try {
+    const value = JSON.parse(result.output);
+    return value !== null && Object.keys(value).sort().join(',') === 'job,manifestSha256,schema,scopeSha256,state,version'
+      && value.schema === 'rac-managed-omx-activation/v1' && value.state === 'not_dispatched'
+      && validManagedOmxSelection(value) && value.job === selection.job && value.version === selection.version
+      && value.manifestSha256 === selection.manifestSha256 && value.scopeSha256 === selection.scopeSha256;
+  } catch { return false; }
+}
+
+// a successful staging receipt never asserts live native activation
+export function managedOmxPreparationReceipt(id: string, result: InstallerResult | undefined): ManagedOmxPreparationReceipt | undefined {
+  // require an exact finished supervisor job rather than a version string alone
+  if (!jobIdPattern.test(id) || result?.confirmed !== true || result.code !== 0 || result.failure !== undefined
+      || Buffer.byteLength(result.output) > 4096) return undefined;
+  try {
+    const value = JSON.parse(result.output) as Partial<ManagedOmxPreparationReceipt> | null;
+    // reject unknown fields and never recognize a complete state here
+    if (value === null || Object.keys(value).sort().join(',') !== 'job,manifestSha256,schema,state,version'
+        || value.schema !== 'rac-managed-omx-prepared/v1' || value.state !== 'activation_pending' || value.job !== id
+        || typeof value.version !== 'string' || !validManagedOmxVersion(value.version)
+        || typeof value.manifestSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(value.manifestSha256)) return undefined;
+    return value as ManagedOmxPreparationReceipt;
+  } catch { return undefined; }
+}
 
 // detect a console owned by one systemd service cgroup
 function managedBySystemd(environment: NodeJS.ProcessEnv): boolean {
@@ -288,8 +410,108 @@ export class AgentUpdateInstaller {
     }
   }
 
+  // invoke only the reviewed managed preparation helper under the existing host supervisor
+  async prepareManagedOmx(id: string, request: ManagedOmxPreparationRequest, timeoutMs: number,
+    executionDeadlineMs: number = Date.now() + timeoutMs + 10_000, expectedLock?: string): Promise<InstallerResult | undefined> {
+    requireJobId(id);
+    // no manual updater or unchecked path can replace this fixed transaction
+    if (![request.root, request.candidateDirectory, request.node].every(validManagedPath) || !validManagedOmxVersion(request.minimumVersion)) {
+      throw new Error('invalid managed OMX preparation request');
+    }
+    const identity = expectedLock ?? await this.prepareLock();
+    const checkout = this.location.socket === undefined ? this.location.checkout : this.location.hostCheckout;
+    // never fall back to the container checkout on a bridged host
+    if (checkout === undefined || !validManagedPath(checkout)) {
+      return { code: -1, output: 'Shared host checkout unavailable.', failure: 'bridge_unavailable', confirmed: true };
+    }
+    const command = ['/usr/bin/python3', '-I', '-S', '-B', join(checkout, 'scripts/rac-managed-omx-update.py'),
+      request.root, request.candidateDirectory, request.node, id, request.minimumVersion, String(executionDeadlineMs),
+      join(checkout, '.data/agent-updates/installer.lock'), identity].map(quote).join(' ');
+    return await this.launch(id, command, timeoutMs, executionDeadlineMs, identity, 'managed-omx');
+  }
+
+  // route the managed activation helper to the exact fixed host checkout
+  private managedOmxCommand(action: 'discover' | 'inspect' | 'activate' | 'observe' | 'arm-trust', request: ManagedOmxActivationRequest, suffix: readonly string[] = []): string | undefined {
+    const checkout = this.location.socket === undefined ? this.location.checkout : this.location.hostCheckout;
+    const roots = [request.preparedRoot, request.root, request.profile, request.node];
+    // refuse to infer a host checkout or accept relative paths from deployment settings
+    if (checkout === undefined || ![checkout, ...roots].every(validManagedPath)) return undefined;
+    return ['/usr/bin/python3', '-I', '-S', '-B', join(checkout, 'scripts/rac-managed-omx-activate.py'),
+      action, ...roots, ...suffix].map(quote).join(' ');
+  }
+
+  // discover only the host-selected prepared candidate without modifying the live installation
+  async discoverManagedOmx(request: ManagedOmxActivationRequest): Promise<ManagedOmxActivationScope | undefined> {
+    const command = this.managedOmxCommand('discover', request);
+    if (command === undefined) return undefined;
+    return managedOmxActivationScope(request, await runConfiguredAgentProbe(this.location, command, 30_000));
+  }
+
+  // recheck the exact staged target bound by its journal before publication
+  async inspectManagedOmxActivation(request: ManagedOmxActivationRequest, selection: Omit<ManagedOmxSelection, 'scopeSha256'>): Promise<ManagedOmxActivationScope | undefined> {
+    // rediscovery cannot switch an already selected job to a newer prepared pointer
+    if (!jobIdPattern.test(selection.job) || !validManagedOmxVersion(selection.version) || !managedDigest.test(selection.manifestSha256)) return undefined;
+    const command = this.managedOmxCommand('inspect', request, [selection.job, selection.manifestSha256, selection.version]);
+    if (command === undefined) return undefined;
+    const observed = managedOmxActivationScope(request, await runConfiguredAgentProbe(this.location, command, 30_000));
+    return observed?.job === selection.job && observed.version === selection.version && observed.manifestSha256 === selection.manifestSha256 ? observed : undefined;
+  }
+
+  // dispatch bounded publication under the same durable installer supervisor and lock
+  async launchManagedOmxActivation(id: string, request: ManagedOmxActivationRequest, selection: ManagedOmxSelection, timeoutMs: number,
+    executionDeadlineMs: number = Date.now() + timeoutMs + 10_000, expectedLock?: string): Promise<ManagedOmxDispatchRefusal | undefined> {
+    requireJobId(id);
+    if (!validManagedOmxSelection(selection)) throw new Error('invalid managed OMX activation selection');
+    const checkout = this.location.socket === undefined ? this.location.checkout : this.location.hostCheckout;
+    if (checkout === undefined) return { notDispatched: true, failure: 'bridge_unavailable' };
+    const identity = expectedLock ?? await this.prepareLock();
+    const command = this.managedOmxCommand('activate', request, [selection.job, selection.manifestSha256, selection.version, selection.scopeSha256,
+      String(executionDeadlineMs), join(checkout, '.data/agent-updates/installer.lock'), identity]);
+    if (command === undefined) return { notDispatched: true, failure: 'bridge_unavailable' };
+    const result = await this.launch(id, command, timeoutMs, executionDeadlineMs, identity, 'managed-omx');
+    // only synchronous returns from launch prove refusal before supervisor handoff
+    return result?.confirmed === true ? { notDispatched: true, failure: result.failure ?? 'launch_failed' } : undefined;
+  }
+
+  // reconcile an exact prior host selection without ever redispatching preparation or publication
+  async observeManagedOmxActivation(request: ManagedOmxActivationRequest, selection: ManagedOmxSelection): Promise<ManagedOmxActivationReceipt | undefined> {
+    if (!validManagedOmxSelection(selection)) return undefined;
+    const command = this.managedOmxCommand('observe', request, [selection.job, selection.manifestSha256, selection.version, selection.scopeSha256]);
+    if (command === undefined) return undefined;
+    const observed = await runConfiguredAgentProbe(this.location, command, 30_000);
+    return managedOmxActivationReceipt(selection, { ...observed, confirmed: true });
+  }
+
+  // arm exactly one bounded trust postimage under the named host installer lock
+  async armManagedOmxTrust(request: ManagedOmxActivationRequest, selection: ManagedOmxSelection, hooks: Readonly<Record<string, string>>): Promise<boolean> {
+    if (!validManagedOmxSelection(selection)) return false;
+    const entries = Object.entries(hooks);
+    // independently reject unsupported native trust selectors before crossing the host boundary
+    if (entries.length === 0 || entries.length > 64 || entries.some(([key, hash]) => key.length === 0 || Buffer.byteLength(key) > 2048
+        || /[\x00-\x1f\x7f]/u.test(key) || typeof hash !== 'string' || !managedHookHash.test(hash))) return false;
+    const encoded = JSON.stringify(Object.fromEntries(entries));
+    if (Buffer.byteLength(encoded) > 24 * 1024) return false;
+    const checkout = this.location.socket === undefined ? this.location.checkout : this.location.hostCheckout;
+    if (checkout === undefined) return false;
+    const identity = await this.prepareLock();
+    const command = this.managedOmxCommand('arm-trust', request, [selection.job, selection.manifestSha256, selection.version, selection.scopeSha256,
+      encoded, join(checkout, '.data/agent-updates/installer.lock'), identity]);
+    if (command === undefined) return false;
+    const observed = await runConfiguredAgentProbe(this.location, command, 30_000);
+    // an ambiguous marker must never authorize a second native write
+    if (observed.code !== 0 || observed.failure !== undefined || Buffer.byteLength(observed.output) > 4096) return false;
+    try {
+      const armed = JSON.parse(observed.output);
+      return armed !== null && Object.keys(armed).sort().join(',') === 'activation,postimageSha256,profileSha256,schema,state'
+        && armed.schema === 'rac-managed-omx-trust/v1' && armed.state === 'trust_armed'
+        && typeof armed.profileSha256 === 'string' && managedDigest.test(armed.profileSha256)
+        && typeof armed.postimageSha256 === 'string' && managedDigest.test(armed.postimageSha256)
+        && managedOmxActivationReceipt(selection, { code: 0, confirmed: true, output: JSON.stringify(armed.activation) }) !== undefined;
+    } catch { return false; }
+  }
+
   // hand one bounded command to the host; isolated callers receive startup grace
-  async launch(id: string, command: string, timeoutMs: number, executionDeadlineMs: number = Date.now() + timeoutMs + 10_000, expectedLock?: string): Promise<InstallerResult | undefined> {
+  async launch(id: string, command: string, timeoutMs: number, executionDeadlineMs: number = Date.now() + timeoutMs + 10_000, expectedLock?: string, resourceScope?: 'managed-omx'): Promise<InstallerResult | undefined> {
     requireJobId(id);
     // reject unbounded or nonsensical host deadlines
     if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > maximumTimeoutMs) throw new Error('invalid agent update installer timeout');
@@ -349,6 +571,8 @@ export class AgentUpdateInstaller {
           '--no-block',
           '--collect',
           '--quiet',
+          // managed helpers retain the exact ancestry required by the verified resource gate
+          ...(resourceScope === 'managed-omx' ? ['--slice=rac-managed-omx.slice', '--property=Delegate=cpu memory pids'] : []),
           `--unit=${unit}`,
           `--property=RuntimeMaxSec=${runtimeSeconds}s`,
           '--property=TimeoutStopSec=2s',

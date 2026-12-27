@@ -3,6 +3,8 @@ import { AnalyticsService } from './analytics/service.js';
 import { GitAnalyticsObserver } from './analytics/git-observer.js';
 import { registerAnalyticsRoutes } from './analytics/routes.js';
 import type { AnalyticsSourceObserver } from './analytics/sources.js';
+import { AgentUpdateInstaller } from './agent-updates/installer.js';
+import { ManagedOmxActivationController, ManagedOmxRecoveryGuard } from './agent-updates/managed-omx-controller.js';
 import { AgentUpdateAutomation } from './agent-updates/automation.js';
 import { AgentUpdateManagedGate } from './agent-updates/managed-gate.js';
 import { reserveManagedAgentUpdate } from './agent-updates/managed-runtime.js';
@@ -57,7 +59,7 @@ import { redactIntegrationText } from './integrations/text.js';
 import { promptAttachmentBytes, promptAttachmentData, promptAttachmentName, validPrompt, validPromptAttachments } from './prompts/validation.js';
 import { QueuedPromptService, type QueuedPrompt, type QueuedPromptOrigin } from './prompts/queue.js';
 import { LaunchService, type TmuxSession } from './launch/service.js';
-import { LaunchOptionsService, LaunchOptionsError, resolveReviewLaunchModel, type LaunchOptionsContext } from './launch/options.js';
+import { LaunchOptionsService, LaunchOptionsError, resolveAllowedLaunchModel, resolveReviewLaunchModel, type LaunchOptionsContext } from './launch/options.js';
 import type { LaunchSelectionTarget, PreparedLaunchChoice } from './launch/options-types.js';
 import { launchFresh, managedRunProgress, type FreshLaunchFailure, type FreshLaunchRecovery, type ReadinessOutcome } from './launch/managed-run.js';
 import { atPlace, createAgentWaiter, inWorktree, reviewRunAgent, launchPollAttempts, launchPollDelay as defaultLaunchPollDelay, launchPollIntervalMs, launchReadyTimeoutSeconds } from './launch/wait.js';
@@ -485,11 +487,66 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   launch.useUpdateGate?.(updateGate);
   structuredAgents.useUpdateGate?.(updateGate);
   prompts.useUpdateGate?.(updateGate);
+  // activate only explicit enrollment and never migrate a global installation or credential profile
+  const managedOmxConfig = config.adapters.omx?.updates?.managedOmx;
+  const managedOmxProfile = config.adapters.omx?.env.CODEX_HOME;
+  const managedOmx = managedOmxConfig === undefined || managedOmxProfile === undefined
+    ? new ManagedOmxRecoveryGuard(serverCheckout(), updateGate) : (() => {
+    const checkout = serverCheckout();
+    const socket = process.env.RAC_HOST_TMUX_DIR === undefined ? undefined : join(process.env.RAC_HOST_TMUX_DIR, 'default');
+    const host = new AgentUpdateInstaller({ checkout,
+      hostCheckout: serverCheckoutOnHost(config.projects, process.env.RAC_HOST_REPOSITORY?.trim() || process.env.RAC_HOST_WORKSPACE, checkout),
+      home: launchHome ?? '', socket, tmuxBinary: process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux',
+      path: process.env.RAC_HOST_PATH?.trim() || (socket === undefined ? process.env.PATH : undefined) });
+    const request = { ...managedOmxConfig, profile: managedOmxProfile };
+    // use the actual worker selection or a same-path configured non-conductor project
+    const context = async (agent: Agent | undefined) => {
+      if (agent !== undefined) return await structuredAgents.managedOmxLaunchContext(agent.id);
+      const current = await discovery.dashboard(false, true);
+      if (current.tmuxOutage !== undefined || (config.adapters.omx?.allowedModels?.length ?? 0) === 0) return undefined;
+      const known = (id: string): boolean => config.projects.some(project => project.id === id && project.implicit !== true && id !== config.conductor?.projectId);
+      const place = configuredPlaces(discovery.worktreesNow().filter(worktree => worktree.available && known(worktree.projectId)),
+        discovery.projectsNow().filter(project => project.available && known(project.id)), undefined).find(candidate => placeHostRoot(candidate) === candidate.home);
+      const model = resolveAllowedLaunchModel('omx', config.adapters.omx);
+      return place === undefined || model === undefined ? undefined : { cwd: place.home, model,
+        ...(place.responseOrigin === undefined ? {} : { responseOrigin: place.responseOrigin }) };
+    };
+    // include the entire stable profile, not just auth.json, in protected-holder overlap proof
+    const protectedScope = async (): Promise<boolean> => {
+      const current = await discovery.dashboard(false, true);
+      if (current.tmuxOutage !== undefined) return false;
+      // a missing or transitional protected holder never receives a lexical path exception
+      for (const agent of current.agents) {
+        if (agent.kind === 'codex' && agent.structured?.role === 'conductor'
+            && (agent.structured.lifecycle !== 'exited' || agent.structured.nativeHolderReconnect === true)
+            && !await structuredAgents.managedOmxProtectedScope(agent.id, request)) return false;
+      }
+      return true;
+    };
+    return new ManagedOmxActivationController({ checkout, request, host, gate: updateGate,
+      enabled: () => config.agentsAutoUpdate === true && launchHome !== undefined && launchTransport('omx', config.adapters) === 'structured',
+      structured: structuredAgents, prompts,
+      inventory: async () => { const current = await discovery.dashboard(false, true); return current.tmuxOutage === undefined ? current.agents : undefined; },
+      protectedScope,
+      qualify: async (agent, minimumVersion) => {
+        const selected = await context(agent);
+        return selected === undefined ? undefined : await nativeCodexRuntime?.stockOmx?.qualifyManagedUpdate?.(selected.cwd, selected, minimumVersion);
+      },
+      trust: async (agent, selection, authorize) => {
+        const selected = await context(agent);
+        return selected !== undefined && await nativeCodexRuntime?.stockOmx?.trustManagedUpdate?.(selected.cwd, selected,
+          join(request.root, 'releases', selection.job, 'lib/node_modules/oh-my-codex/dist/cli/omx.js'), authorize,
+          async hooks => await protectedScope() && authorize() && await host.armManagedOmxTrust(request, selection, hooks)) === true;
+      },
+      onRecoverySettled: () => { void structuredAgents.reattach().catch(() => undefined); }
+    });
+  })();
   const agentAutomation = new AgentUpdateAutomation({
     enabled: () => config.agentsAutoUpdate === true,
     adapters: config.adapters,
     checkout: serverCheckout(),
     updates: agentUpdates,
+    managedOmx,
     // discovery shares the same structured owner but an unavailable pane socket remains unknown
     reserve: async (group, phase) => {
       const reservation = await reserveManagedAgentUpdate(updateGate, group, async () => {

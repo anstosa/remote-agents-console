@@ -1,10 +1,11 @@
-import { readFileSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { lstatSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { NativeStockOmxProcessSpec } from '../src/adapters/native-codex-launch.js';
 import { prepareStockOmxContainment } from '../src/transports/stock-omx-containment.js';
+import { pinManagedStockOmx } from '../src/transports/stock-omx-holder-control.js';
 import { persistStockOmxContainedHolderRoute, reserveStockOmxLaunchAttempt, type StockOmxLaunchAttempt } from '../src/transports/stock-omx-launch-attempt.js';
 
 const roots: string[] = [];
@@ -13,6 +14,36 @@ const roots: string[] = [];
 afterEach(async () => {
   // each recorded root is an exact disposable test allocation
   for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true });
+});
+
+// a retained launch keeps its exact program and native cache across a selector change
+it('pins an enrolled stock launch to one physical release and refuses aliased cache or executable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'rac-pinned-omx-'));
+  roots.push(root);
+  const node = join(root, 'node');
+  const entry = 'lib/node_modules/oh-my-codex/dist/cli/omx.js';
+  const generations = ['a'.repeat(24), 'b'.repeat(24)];
+  await writeFile(node, 'node fixture', { mode: 0o700 });
+  for (const generation of generations) {
+    const release = join(root, 'releases', generation);
+    await mkdir(join(release, 'lib/node_modules/oh-my-codex/dist/cli'), { recursive: true, mode: 0o700 });
+    await mkdir(join(release, 'cache'), { mode: 0o700 });
+    await writeFile(join(release, entry), 'cli fixture', { mode: 0o700 });
+  }
+  const current = join(root, 'current');
+  const pin = () => pinManagedStockOmx(root, node, join(current, entry), join(current, 'cache'), {
+    uid: process.getuid!(), realpath: path => realpathSync(path), readlink: path => readlinkSync(path), lstat: path => lstatSync(path)
+  });
+  await symlink('releases/' + generations[0], current);
+  const earlier = pin();
+  await unlink(current);
+  await symlink('releases/' + generations[1], current);
+  const later = pin();
+  expect(earlier).toEqual({ node, program: join(root, 'releases', generations[0]!, entry), cache: join(root, 'releases', generations[0]!, 'cache') });
+  expect(later).toEqual({ node, program: join(root, 'releases', generations[1]!, entry), cache: join(root, 'releases', generations[1]!, 'cache') });
+  await rm(later.cache, { recursive: true });
+  await symlink(earlier.cache, later.cache);
+  expect(pin).toThrow('managed directory');
 });
 
 // create one fully explicit stock-shaped spec without any credential environment

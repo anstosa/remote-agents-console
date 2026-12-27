@@ -589,6 +589,20 @@ describe('adapter configuration', () => {
     await expect(validateConfig({ ...scratch, adapters: { codex: { program: process.execPath, updates: { ...updates, extra: 'no' } } } })).rejects.toThrow(/[Uu]nrecognized/);
   });
 
+  // managed publication must be an explicit stable-profile enrollment
+  it('requires one exact managed omx selector and stable cache without shell setup', async () => {
+    const managedOmx = { preparedRoot: '/prepared', root: '/managed', node: '/runtime/node' };
+    const updates = { current: 'current', latest: 'latest', run: 'unused', managedOmx };
+    const omx = { program: '/managed/current/lib/node_modules/oh-my-codex/dist/cli/omx.js', updates,
+      env: { CODEX_HOME: '/stable-profile', XDG_CACHE_HOME: '/managed/current/cache' } };
+    const config = await validateConfig({ ...scratch, adapters: { omx } }, { checkExecutables: false });
+    expect(config.adapters.omx?.updates?.managedOmx).toEqual(managedOmx);
+    await expect(validateConfig({ ...scratch, adapters: { codex: omx } }, { checkExecutables: false })).rejects.toThrow(/managed/u);
+    await expect(validateConfig({ ...scratch, adapters: { omx: { ...omx, setup: 'setup' } } }, { checkExecutables: false })).rejects.toThrow(/managed/u);
+    await expect(validateConfig({ ...scratch, adapters: { omx: { ...omx, program: '/other' } } }, { checkExecutables: false })).rejects.toThrow(/managed/u);
+    await expect(validateConfig({ ...scratch, adapters: { omx: { ...omx, env: { CODEX_HOME: '/stable-profile' } } } }, { checkExecutables: false })).rejects.toThrow(/managed/u);
+  });
+
   // reject each incomplete or blank update command position
   it.each([
     ['missing current', { latest: 'npm view @openai/codex version', run: 'codex update' }],

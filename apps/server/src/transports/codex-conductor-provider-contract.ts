@@ -54,6 +54,8 @@ export type CodexConductorProviderRecovery = Readonly<{ state: 'same-live'; hold
   | Readonly<{ state: 'retired'; holder: CodexConductorHolderRef; conversation?: string }>
   | Readonly<{ state: 'no-effect'; attemptId: string }>
   | Readonly<{ state: 'unknown' }>;
+export type CodexConductorUpdateScope = 'disjoint' | 'overlapping' | 'unknown';
+export type CodexConductorManagedOmxFootprint = Readonly<{ root: string; profile: string }>;
 export interface CodexConductorRoleProvider {
   start(input: CodexConductorProviderStart, emit: (event: StructuredEvent) => void): Promise<StructuredProcess<CodexConductorHolderRef> | undefined>;
   /** attach to a previously verified same-physical holder without minting a new native writer */
@@ -62,6 +64,13 @@ export interface CodexConductorRoleProvider {
   recover(scope: CodexConductorProviderScope): Promise<CodexConductorProviderRecovery>;
   /** only a positively observed terminal physical holder can return retired */
   status(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<'active' | 'retired' | 'unknown'>;
+  /** read-only installation scope never grants control, retirement or restart authority */
+  inspectUpdateScope?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope, packageRoots: readonly string[]): Promise<CodexConductorUpdateScope>;
+  /** compare the exact managed release root and whole ordinary profile without authorizing npm setup */
+  inspectManagedOmxUpdateScope?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope,
+    footprint: CodexConductorManagedOmxFootprint): Promise<CodexConductorUpdateScope>;
+  /** qualify an explicit live same-profile replacement before taking away its writer */
+  prepareLiveRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<boolean>;
   /** prove that a detached or held original can be retired for this exact cold resume */
   prepareReconnectRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<boolean>;
   /** qualify the explicit new mode while the exact old holder still owns custody */

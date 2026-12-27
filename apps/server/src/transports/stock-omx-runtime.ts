@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { ManagedOmxNativeEvidence } from '../agent-updates/managed-omx-runtime.js';
 import { lstat, mkdir, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
@@ -155,7 +156,7 @@ async function retainedMetadataBytes(root: string): Promise<number> {
 
 // retain failed roots for diagnosis while bounding count and total storage growth
 class StockMetadataRootPool {
-  private allocation = Promise.resolve();
+  private mutation = Promise.resolve();
 
   // bind every lease to one private server-owned namespace
   private constructor(private readonly base: MetadataRootIdentity) {}
@@ -179,13 +180,22 @@ class StockMetadataRootPool {
     return result;
   }
 
-  // serialize only allocation so concurrent requests cannot cross the retention ceiling
-  private async allocate(): Promise<MetadataRootIdentity> {
+  // keep inventory walks and cleanup on one queue while probes run concurrently
+  private async serialize<T>(operation: () => Promise<T>): Promise<T> {
     let release!: () => void;
-    const previous = this.allocation;
-    this.allocation = new Promise<void>(resolve => { release = resolve; });
+    const previous = this.mutation;
+    this.mutation = new Promise<void>(resolve => { release = resolve; });
     await previous;
     try {
+      return await operation();
+    } finally {
+      release();
+    }
+  }
+
+  // serialize allocation with cleanup so retained directories cannot disappear during accounting
+  private async allocate(): Promise<MetadataRootIdentity> {
+    return await this.serialize(async () => {
       const entries = await readdir(this.base.path, { withFileTypes: true });
       // every retained entry must be one pool-generated active, failed or retiring root
       if (entries.some(entry => !entry.isDirectory() || !metadataRootPattern.test(entry.name)) || entries.length >= metadataRootLimit
@@ -195,21 +205,22 @@ class StockMetadataRootPool {
       const path = join(this.base.path, `${metadataRootPrefix}${randomUUID()}`);
       await mkdir(path, { mode: 0o700 });
       return await StockMetadataRootPool.identity(path);
-    } finally {
-      release();
-    }
+    });
   }
 
   // rename and re-prove the exact generated inode before recursive removal
   private async remove(root: MetadataRootIdentity): Promise<void> {
-    const current = await StockMetadataRootPool.identity(root.path);
-    if (!StockMetadataRootPool.same(current, root)) throw new Error('Stock OMX metadata root identity changed');
-    const retiring = join(this.base.path, `${metadataRootPrefix}retiring-${randomUUID()}`);
-    await rename(root.path, retiring);
-    const moved = await StockMetadataRootPool.identity(retiring);
-    // a swapped path is quarantined under its generated retiring name, never deleted
-    if (!StockMetadataRootPool.same(moved, root)) throw new Error('Stock OMX metadata root identity changed');
-    await rm(retiring, { recursive: true });
+    await this.serialize(async () => {
+      const current = await StockMetadataRootPool.identity(root.path);
+      // only the exact allocated inode can enter cleanup
+      if (!StockMetadataRootPool.same(current, root)) throw new Error('Stock OMX metadata root identity changed');
+      const retiring = join(this.base.path, `${metadataRootPrefix}retiring-${randomUUID()}`);
+      await rename(root.path, retiring);
+      const moved = await StockMetadataRootPool.identity(retiring);
+      // a swapped path is quarantined under its generated retiring name, never deleted
+      if (!StockMetadataRootPool.same(moved, root)) throw new Error('Stock OMX metadata root identity changed');
+      await rm(retiring, { recursive: true });
+    });
   }
 
   // observe one exact private generated directory
@@ -249,6 +260,20 @@ class StockMetadataCoordinator implements NativeCodexHostEvidenceCollector, Nati
     // preserve the actionable discovery reason after the verified root is removed
     if (result instanceof NativeQuestionDiscoveryProblem) throw result;
     return result;
+  }
+
+  // use the same generated metadata root lease for immutable managed qualification
+  async collectManaged(context: NativeQuestionLaunchContext, manifest: NativeCodexManifestDiscovery): Promise<ManagedOmxNativeEvidence> {
+    return await this.withSpec(context, async (selected, spec) => {
+      const { observation, version } = await this.evidence.collectManagedStock(selected, spec);
+      return { manifest: manifest.fromObservation('omx', selected, observation), version };
+    });
+  }
+
+  // build the same normalized launch selection for the incumbent direct codex broker
+  async trustManaged(context: NativeQuestionLaunchContext, expectedReleaseProgram: string, authorize: () => boolean,
+    arm: (selection: Readonly<Record<string, string>>) => Promise<boolean>): Promise<boolean> {
+    return await this.withSpec(context, async (selected, spec) => await this.evidence.trustManagedStockTools(selected, spec, expectedReleaseProgram, authorize, arm));
   }
 
   // read hooks through a fresh stock wrapper and exact graceful retirement
@@ -338,7 +363,7 @@ export async function buildStockOmxRuntime(
   const store = await conversationStore(hostCheckout);
   const roots = await StockMetadataRootPool.open(hostCheckout);
   const capture = new StockOmxHostCapture();
-  const evidence = new NativeCodexHostEvidence(windows, configs, { stockCapture: capture, stockContainedEnvironment: options.containedLaunches === true });
+  const evidence = new NativeCodexHostEvidence(windows, configs, { stockCapture: capture, stockContainedEnvironment: options.containedLaunches === true, stockMetadataCheckout: checkout });
   const metadata = new StockMetadataCoordinator(evidence, configs, hostCheckout, roots, capture);
   const manifest = new NativeCodexManifestDiscovery({ evidence: metadata, identityKey, hostBridgeIdentity: evidence.bridgeIdentity });
   const discovery: NativeQuestionDiscoverySource = manifest;
@@ -361,7 +386,9 @@ export async function buildStockOmxRuntime(
     }),
   });
   const provider = new StockOmxProvider({ configs, hostCheckout, store, compatibility, manifest, evidence, capture, journal, lifecycle,
-    ...(options.autoTrustHooks === true ? { hookTrust } : {}),
+    // managed checks share the exact provider selection, not a second ambient runtime
+    collectManagedUpdate: context => metadata.collectManaged(context, manifest),
+    ...(options.autoTrustHooks === true ? { hookTrust, trustManagedUpdate: (context, release, authorize, arm) => metadata.trustManaged(context, release, authorize, arm) } : {}),
     containedLaunches: options.containedLaunches === true,
     ...(options.qualifyDeviceLogin === undefined ? {} : { qualifyDeviceLogin: options.qualifyDeviceLogin }),
     ...(options.qualifySandboxProbe === undefined ? {} : { qualifySandboxProbe: options.qualifySandboxProbe }),

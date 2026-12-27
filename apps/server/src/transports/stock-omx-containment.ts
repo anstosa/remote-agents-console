@@ -1,12 +1,12 @@
 import { createHash } from 'node:crypto';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import type { NativeStockOmxProcessSpec } from '../adapters/native-codex-launch.js';
-import { stockOmxExecutionEnvironment } from './stock-omx-holder-control.js';
+import { managedStockOmxCommand, pinManagedStockOmx, stockOmxExecutionEnvironment } from './stock-omx-holder-control.js';
 import {
   persistStockOmxActiveContainment,
   persistStockOmxPreparedContainment,
@@ -325,8 +325,19 @@ export async function prepareStockOmxContainment(
   const timeoutMs = options.timeoutMs ?? defaultTimeoutMs;
   // finite startup and retirement bounds are mandatory
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 100 || timeoutMs > 60_000) throw new Error('stock OMX containment timeout is invalid');
-  const command = stockCommand(spec, options.testCommand);
+  let command = stockCommand(spec, options.testCommand);
   const environment = fixedEnvironment(spec);
+  const managed = spec.stockOmx.managed;
+  // live workers must never lazily resolve native code through the moving current cache
+  if (managed !== undefined) {
+    const uid = globalThis.process.getuid?.();
+    if (uid === undefined || environment.XDG_CACHE_HOME === undefined || options.testCommand !== undefined) throw new Error('stock OMX managed launch is unavailable');
+    const pin = pinManagedStockOmx(managed.root, managed.node, spec.stockOmx.wrapperProgram, environment.XDG_CACHE_HOME, {
+      uid, realpath: path => realpathSync(path), readlink: path => readlinkSync(path), lstat: path => lstatSync(path)
+    });
+    command = managedStockOmxCommand(spec, pin);
+    environment.XDG_CACHE_HOME = pin.cache;
+  }
   await writableDirectory(spec.stockOmx.omxRoot);
   await writableDirectory(options.workingDirectory);
   await writableDirectory(options.attempt.attemptDirectory);

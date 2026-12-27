@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AgentUpdateJob } from '../src/agent-updates/service.js';
 import type { Agent } from '../src/domain/models.js';
 import { AgentUpdateAutomation, type AutomationReservation, type AutomationReservationResult } from '../src/agent-updates/automation.js';
 import { observedInstallationRoots, overlappingInstallations, resolveAutomationGroups } from '../src/agent-updates/automation-scope.js';
@@ -154,6 +155,88 @@ describe('managed update runtime', () => {
     await expect(lease.activate(selected![0]!, { kind: 'codex', minimumVersion: '0.180.0' })).resolves.toBe(true);
     expect(f.structured.restart).toHaveBeenCalledExactlyOnceWith(f.get().id, { requireConversation: true });
     lease.release();
+  });
+
+  // a private protected holder can be disjoint without becoming restartable
+  it.each((['codex', 'omx'] as const).flatMap(kind => (['finished', 'working', 'question'] as const).map(attention => ({ kind, attention }))))('excludes only a proved private Conductor for $kind/$attention', async ({ kind, attention }) => {
+    const f = fixture();
+    const conductor = { ...f.get(), id: 'protected', recoveryProcessKey: 'protected-birth', attention,
+      question: attention === 'question' ? { id: 'preserved-question' } as Agent['question'] : undefined, structured: { lifecycle: 'live' as const, role: 'conductor' as const } };
+    f.structured.automationIdentity.mockImplementation(async id => id === conductor.id
+      ? { generation: 'protected-generation', recoveryProcessKey: conductor.recoveryProcessKey, versionKind: 'codex', connected: true, disjointFrom: ['root-a'] }
+      : { generation: f.get().recoveryProcessKey!, recoveryProcessKey: f.get().recoveryProcessKey, versionKind: 'codex', connected: true,
+          version: f.get().recoveryProcessKey === 'new' ? '0.180.0' : '0.179.0', installationRoots: ['root-a'] });
+    const group = { ...f.group, kind, packageRoots: ['/tools/lib/node_modules/@openai/codex'] };
+    const inventory = async () => [f.get(), conductor];
+    const lease = requireReservation(await reserveManagedAgentUpdate(f.gate, group, inventory, f.prompts, f.structured));
+    const selected = await lease.inspect();
+    expect(selected).toMatchObject([{ id: f.get().id, state: 'idle' }]);
+    const release = f.gate.enter(conductor.id);
+    expect(release).toBeDefined();
+    release?.();
+    expect(f.gate.enter('codex')).toBeUndefined();
+    expect(f.prompts.acquireRestartLock).not.toHaveBeenCalledWith(conductor.id);
+    expect(f.structured.restart).not.toHaveBeenCalled();
+    expect(conductor.question?.id).toBe(attention === 'question' ? 'preserved-question' : undefined);
+    f.structured.automationIdentity.mockResolvedValue(undefined);
+    expect(await lease.inspect()).toMatchObject([{ state: 'unsupported' }, { id: conductor.id, state: 'unsupported' }]);
+    expect(f.gate.enter(conductor.id)).toBeUndefined();
+    lease.release();
+  });
+
+  // failed revalidation revokes same-birth cached installation evidence too
+  it('clears stale roots when a fresh physical identity cannot be proved', async () => {
+    const f = fixture();
+    f.gate.bind(f.get(), ['other-root']);
+    const lease = f.gate.reserve(['codex'], ['root-a'])!;
+    f.structured.automationIdentity.mockResolvedValue(undefined);
+    expect(await reserveManagedAgentUpdate(f.gate, f.group, f.inventory, f.prompts, f.structured)).toEqual({ blocked: 'unsupported_agent' });
+    expect(f.gate.enter(f.get().id)).toBeUndefined();
+    lease.release();
+  });
+
+  // the real coordinator excludes protected scope through install and worker activation
+  it('updates once without touching a disjoint questioning Conductor', async () => {
+    const f = fixture();
+    const groups = await resolveAutomationGroups({ codex: codexAdapter }, async () => codexEntry);
+    const group = groups.get('codex')!;
+    const conductor = { ...f.get(), id: 'protected', recoveryProcessKey: 'private-birth', attention: 'question' as const,
+      question: { id: 'unchanged-question' } as Agent['question'], structured: { lifecycle: 'live' as const, role: 'conductor' as const } };
+    f.structured.automationIdentity.mockImplementation(async id => id === conductor.id
+      ? { generation: 'private', recoveryProcessKey: conductor.recoveryProcessKey, connected: true, versionKind: 'codex', disjointFrom: group.affectedRoots }
+      : { generation: f.get().recoveryProcessKey!, recoveryProcessKey: f.get().recoveryProcessKey, connected: true, versionKind: 'codex',
+          version: f.get().recoveryProcessKey === 'new' ? '0.180.0' : '0.179.0', installationRoots: group.installationRoots });
+    const checkout = await mkdtemp(join(tmpdir(), 'rac-disjoint-conductor-'));
+    let job: AgentUpdateJob | undefined;
+    let installed = false;
+    const startAutomaticUpdate = vi.fn(async (kind: 'codex' | 'omx' | 'claude' | 'pi', id: string, check: () => Promise<boolean>, admit: () => Promise<boolean>) => {
+      // both real admission callbacks must accept the fresh inventory before installation
+      expect(await check()).toBe(true);
+      expect(await admit()).toBe(true);
+      job = { id, kind, state: 'running' };
+      return { outcome: 'started' as const, job };
+    });
+    const automation = new AgentUpdateAutomation({ checkout, enabled: () => true, adapters: { codex: codexAdapter }, resolve: async () => groups,
+      reserve: async (scope, phase) => await reserveManagedAgentUpdate(f.gate, scope, async () => [f.get(), conductor], f.prompts, f.structured, phase),
+      updates: { scopedStatus: async kind => ({ kind, currentVersion: installed ? '0.180.0' : '0.179.0', latestVersion: '0.180.0', updateAvailable: !installed }),
+        startAutomaticUpdate, updateStatus: () => job, cancelAutomaticPreparation: async () => false }
+    });
+    try {
+      await automation.tick();
+      expect(startAutomaticUpdate).toHaveBeenCalledOnce();
+      expect(await readFile(join(checkout, '.data/agent-updates/automatic.json'), 'utf8')).not.toContain('packageRoots');
+      installed = true;
+      job = { id: job!.id, kind: 'codex', state: 'complete', agent: { kind: 'codex', currentVersion: '0.180.0', latestVersion: '0.180.0', updateAvailable: false } };
+      await automation.tick();
+      expect(startAutomaticUpdate).toHaveBeenCalledOnce();
+      expect(f.structured.restart).toHaveBeenCalledExactlyOnceWith(f.get().id, { requireConversation: true });
+      expect(f.prompts.acquireRestartLock).not.toHaveBeenCalledWith(conductor.id);
+      expect(conductor.question?.id).toBe('unchanged-question');
+      expect(automation.statuses()).toContainEqual({ kind: 'codex', state: 'complete' });
+    } finally {
+      await automation.close();
+      await rm(checkout, { recursive: true, force: true });
+    }
   });
 
   // prove the active scheduler reaches no installer boundary for missing or unsettled evidence

@@ -5,8 +5,9 @@ import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { nativeQuestionContextDimensions, nativeQuestionDependencyDimensions, nativeQuestionOmxDimensions } from '../src/agent-compatibility/contracts.js';
-import { createNativeQuestionInstalledContext } from '../src/agent-compatibility/manifest.js';
+import { compatibilityDigest, createNativeQuestionInstalledContext } from '../src/agent-compatibility/manifest.js';
 import { NativeQuestionCompatibilityService } from '../src/agent-compatibility/service.js';
 import * as hostRuntime from '../src/adapters/host-runtime.js';
 import { NativeCodexManifestDiscovery } from '../src/adapters/native-codex-manifest.js';
@@ -29,6 +30,19 @@ const configs: AdapterConfigs = {
 
 const runtime = { node: '/host/bin/node', holder: '/host/rac/transports/holder.js', modules: '/host/rac', fingerprint: 'bridge-fingerprint' };
 const bootId = '11111111-2222-3333-4444-555555555555';
+const managedRoot = '/host/managed';
+const selectedProgram = managedRoot + '/current/lib/node_modules/oh-my-codex/dist/cli/omx.js';
+const immutableProgram = selectedProgram.replace('/current/', '/releases/' + 'a'.repeat(24) + '/');
+const immutableCache = managedRoot + '/releases/' + 'a'.repeat(24) + '/cache';
+const managedCheckout = fileURLToPath(new URL('../../..', import.meta.url));
+
+// reproduce one explicit enrolled managed host selection
+function managedConfigs(): AdapterConfigs {
+  return { ...configs, omx: { ...configs.omx!, program: selectedProgram,
+    env: { ...configs.omx!.env, CODEX_HOME: '/home/ansel/.codex', PATH: '/host/bin:/usr/bin', XDG_CACHE_HOME: managedRoot + '/current/cache' },
+    updates: { current: 'current', latest: 'latest', run: 'run', managedOmx: { root: managedRoot, node: runtime.node, preparedRoot: '/host/prepared' } }
+  } };
+}
 
 // build one exact executable artifact
 function executable(path: string, content: string) {
@@ -107,10 +121,13 @@ function stockRetirement(identity: StockOmxForkCreatorIdentity): StockOmxForkCre
 function metadataClient(kind: 'codex' | 'omx', methods: string[], hookTrust = 'trusted', overrides: Record<string, unknown> = {}): NativeCodexMetadataClient {
   const root = '/home/ansel/.codex/plugins/cache/openai/oh-my-codex/9.9.9';
   return {
-    request: async method => {
+    request: async (method, params) => {
       methods.push(method);
       // override only the selected metadata response
-      if (Object.hasOwn(overrides, method)) return overrides[method];
+      if (Object.hasOwn(overrides, method)) {
+        const override = overrides[method];
+        return typeof override === 'function' ? override(params) : override;
+      }
       if (method === 'initialize') return { serverInfo: { name: 'codex', version: '999.0.0' } };
       if (method === 'experimentalFeature/list') return { data: [{ name: 'default_mode_request_user_input', enabled: true }] };
       if (method === 'hooks/list') return kind === 'omx'
@@ -129,12 +146,13 @@ function metadataClient(kind: 'codex' | 'omx', methods: string[], hookTrust = 't
 }
 
 // build one source with all process and RPC seams injected
-function source(kind: 'codex' | 'omx', methods: string[], holder = windows(), hookTrust = 'trusted', overrides: Record<string, unknown> = {}, stockContainedEnvironment = false) {
+function source(kind: 'codex' | 'omx', methods: string[], holder = windows(), hookTrust = 'trusted', overrides: Record<string, unknown> = {}, stockContainedEnvironment = false, configured = configs) {
   const hostInspector = inspector();
+  hostInspector.pinManagedStock = vi.fn(async () => ({ program: immutableProgram, node: runtime.node, cache: immutableCache }));
   const readModule = vi.fn(async (path: string) => Buffer.from(`module:${path}`));
   const stockCapture = { baseline: vi.fn(async (scope: StockOmxHostCaptureScope) => stockBaseline(scope)) };
   const retireStockCreator = vi.fn(async (_endpoint: StockOmxHolderEndpoint, identity: StockOmxForkCreatorIdentity): Promise<StockOmxForkCreatorRetirement | undefined> => stockRetirement(identity));
-  const evidence = new NativeCodexHostEvidence(holder.value, configs, {
+  const evidence = new NativeCodexHostEvidence(holder.value, configured, {
     runtime,
     inspector: hostInspector,
     connect: vi.fn(async () => ({ channel: {} as LineChannel, hello: { holder: 1, pid: 4000, startTime: '555', from: 0, dropped: 0 } })),
@@ -142,6 +160,7 @@ function source(kind: 'codex' | 'omx', methods: string[], holder = windows(), ho
     readModule,
     stockCapture,
     stockContainedEnvironment,
+    stockMetadataCheckout: managedCheckout,
     retireStockCreator,
   });
   return { evidence, holder, hostInspector, readModule, stockCapture, retireStockCreator };
@@ -293,6 +312,152 @@ describe('native Codex host evidence', () => {
     expect(fixture.evidence.stockInitializeProtocolMismatch({ serverInfo: { name: 'codex', version: '999.0.0' } })).toBeUndefined();
     expect(fixture.evidence.stockInitializeProtocolMismatch({ serverInfo: { name: 'codex', version: '999.0.0' }, userAgent: 'changed' })).toBe('user_agent');
     expect(fixture.evidence.stockInitializeProtocolMismatch({ serverInfo: { name: 'codex', version: '999.0.0' }, futureField: true })).toBe('other_fields');
+  });
+
+  // a missing resource policy must fail before untrusted metadata can run
+  it('refuses managed metadata before launch when its fixed resource policy source is missing', async () => {
+    const checkout = await mkdtemp(join(tmpdir(), 'rac-metadata-policy-'));
+    const holder = windows();
+    const hostInspector = inspector();
+    hostInspector.pinManagedStock = vi.fn(async () => ({ program: immutableProgram, node: runtime.node, cache: immutableCache }));
+    const configured = managedConfigs();
+    const spec = nativeStockOmxProcessSpec(configured, { omxRoot: '/host/rac/state/omx/probe-1', hostCheckout: '/host/rac' });
+    try {
+      await mkdir(join(checkout, 'scripts'));
+      await writeFile(join(checkout, 'scripts/rac-managed-omx-metadata.py'), '# fixed metadata fixture\n');
+      const evidence = new NativeCodexHostEvidence(holder.value, configured, { runtime, inspector: hostInspector,
+        stockContainedEnvironment: true, stockMetadataCheckout: checkout });
+      await expect(evidence.collectManagedStock(nativeStockOmxLaunchContext('/host/workspace', spec), spec)).rejects.toThrow('native stock OMX metadata unavailable');
+      expect(holder.value.openHolderWindow).not.toHaveBeenCalled();
+    } finally { await rm(checkout, { recursive: true, force: true }); }
+  });
+
+  // compare the real metadata projection against each independent managed enrollment check
+  it.each(['ready', 'profile alias', 'stale cache', 'project marketplace', 'missing stopper', 'wrong wrapper version'])('checks managed OMX metadata with %s', async scenario => {
+    const cwd = '/host/workspace';
+    const profile = '/home/ansel/.codex';
+    const marketplace = '/host/managed/current/lib/node_modules/oh-my-codex';
+    const version = '9.9.9';
+    const cache = join(profile, 'plugins/cache/oh-my-codex-local/oh-my-codex', version);
+    const program = join(marketplace, 'dist/cli/omx.js');
+    const configured = managedConfigs();
+    const selected = nativeStockOmxProcessSpec(configured,
+      { omxRoot: '/host/rac/state/omx/probe-1', hostCheckout: '/host/rac' });
+    const context = nativeStockOmxLaunchContext(cwd, selected);
+    const plugin = 'oh-my-codex@oh-my-codex-local';
+    const command = 'initialize stock';
+    const stopper = selected.stockOmx.bootstrapStopper.command;
+    const flags = '/<session-flags>/config.toml';
+    const declaration = { async: false, command, timeout: 600, type: 'command' };
+    const hook = { enabled: true, trustStatus: 'trusted', handlerType: 'command', isManaged: false, async: false };
+    const hooks = [
+      { ...hook, key: `${plugin}:hooks/hooks.json:session_start:0:0`, eventName: 'sessionStart', source: 'plugin', pluginId: plugin, sourcePath: join(cache, 'hooks/hooks.json'),
+        currentHash: `sha256:${compatibilityDigest({ event_name: 'session_start', hooks: [declaration] })}/sha256:${'a'.repeat(64)}`, command, timeoutSec: 600, displayOrder: 1 },
+      { ...hook, key: `${plugin}:hooks/hooks.json:user_prompt_submit:0:0`, eventName: 'userPromptSubmit', source: 'plugin', pluginId: plugin, sourcePath: join(cache, 'hooks/hooks.json'),
+        currentHash: `sha256:${'b'.repeat(64)}`, command: 'stock prompt hook', timeoutSec: 600, displayOrder: 2 }
+    ];
+    const stopRow = { ...hook, key: `${flags}:session_start:0:0`, eventName: 'sessionStart', source: 'sessionFlags', sourcePath: flags, displayOrder: 0, command: stopper,
+      timeoutSec: 10, matcher: 'startup|resume|clear', currentHash: `sha256:${compatibilityDigest({ event_name: 'session_start', matcher: 'startup|resume|clear',
+        hooks: [{ async: false, command: stopper, onFailure: 'block', timeout: 10, type: 'command' }] })}` };
+    const layer = { name: scenario === 'project marketplace' ? { type: 'project', file: join(cwd, '.codex/config.toml') } : { type: 'user', file: join(profile, 'config.toml') }, version: 'fixture' };
+    const methods: string[] = [];
+    const fixture = source('omx', methods, undefined, 'trusted', {
+      'hooks/list': { data: [{ cwd, errors: [], warnings: [], hooks: scenario === 'missing stopper' ? hooks : [stopRow, ...hooks] }] },
+      'skills/list': { data: [{ skills: [{ name: 'oh-my-codex:deep-interview', enabled: true, path: join(cache, 'skills/deep-interview/SKILL.md') }] }] },
+      'config/read': { config: { marketplaces: { 'oh-my-codex-local': { source: marketplace, source_type: 'local' } }, plugins: { [plugin]: { enabled: true } } },
+        layers: [layer], origins: { 'marketplaces.oh-my-codex-local.source': layer, 'marketplaces.oh-my-codex-local.source_type': layer, [`plugins.${plugin}.enabled`]: layer } }
+    }, true, configured);
+    const inspect = vi.mocked(fixture.hostInspector.inspectProcess).getMockImplementation()!;
+    fixture.hostInspector.omxToolingHooks = vi.fn(async () => scenario === 'stale cache' ? undefined : { root: cache, identity: 'd'.repeat(64),
+      manifest: { hooks: { SessionStart: [{ hooks: [{ type: 'command', command }] }] } } });
+    vi.mocked(fixture.hostInspector.inspectProcess).mockImplementation(async (...args) => {
+      const process = await inspect(...args);
+      return { ...process, canonicalCodexHome: scenario === 'profile alias' ? '/aliased/profile' : profile,
+        stockOmx: { ...process.stockOmx!, toolingVersion: scenario === 'wrong wrapper version' ? '9.9.8' : version } };
+    });
+    // every branch must retire the disposable observer without native thread or config writes
+    if (scenario === 'ready') {
+      await expect(fixture.evidence.collectManagedStock(context, selected)).resolves.toMatchObject({ version, observation: { diagnostics: { omxVersion: version } } });
+      expect(fixture.hostInspector.omxToolingHooks).toHaveBeenCalledWith(program, cache, cwd, marketplace);
+      expect(fixture.holder.value.openHolderWindow).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+        args: expect.arrayContaining(['/usr/bin/python3', expect.stringContaining('landlock'), runtime.node, immutableProgram, 'XDG_CACHE_HOME=' + immutableCache])
+      }));
+      expect(fixture.hostInspector.inspectProcess).toHaveBeenCalledWith(expect.anything(), program, expect.objectContaining({
+        managed: { program: immutableProgram, node: runtime.node, cache: immutableCache }, scopedMetadata: true
+      }));
+    } else await expect(fixture.evidence.collectManagedStock(context, selected)).rejects.toThrow('native stock OMX metadata unavailable');
+    expect(methods).not.toContain('thread/start');
+    expect(methods).not.toContain('config/batchWrite');
+    expect(fixture.retireStockCreator).toHaveBeenCalledOnce();
+    expect(fixture.holder.closeHolder).toHaveBeenCalledOnce();
+  });
+
+  // prove the incumbent broker sends only authorized leaf edits and checks exact readback
+  it.each(['ready', 'fence lost', 'native cas stale', 'unrelated readback', 'wrong release'])('brokers managed plugin trust with %s', async scenario => {
+    const cwd = '/host/workspace';
+    const profile = '/home/ansel/.codex';
+    const plugin = 'oh-my-codex@oh-my-codex-local';
+    const marketplace = managedRoot + '/current/lib/node_modules/oh-my-codex';
+    const root = join(profile, 'plugins/cache/oh-my-codex-local/oh-my-codex/9.9.9');
+    const key = plugin + ':hooks/hooks.json:session_start:0:0';
+    const sourcePath = join(root, 'hooks/hooks.json');
+    const declaration = { async: false, command: 'initialize stock', timeout: 600, type: 'command' };
+    const declarationHash = 'sha256:' + compatibilityDigest({ event_name: 'session_start', hooks: [declaration] });
+    const contentHash = 'sha256:' + 'a'.repeat(64);
+    const currentHash = declarationHash + '/' + contentHash;
+    let version = 'reviewed';
+    let authorized = true;
+    let written = false;
+    const row = { enabled: true, handlerType: 'command', isManaged: false, async: false, key, eventName: 'sessionStart',
+      source: 'plugin', pluginId: plugin, sourcePath, currentHash, command: declaration.command, timeoutSec: 600, displayOrder: 1 };
+    const config = { marketplaces: { 'oh-my-codex-local': { source: marketplace, source_type: 'local' } }, plugins: { [plugin]: { enabled: true } } };
+    const methods: string[] = [];
+    const commit = vi.fn(async (params: unknown) => {
+      expect(params).toEqual({ filePath: join(profile, 'config.toml'), expectedVersion: 'reviewed', reloadUserConfig: true,
+        edits: [{ keyPath: 'hooks.state.' + JSON.stringify(key) + '.trusted_hash', value: declarationHash, mergeStrategy: 'replace' },
+          { keyPath: 'hooks.state.' + JSON.stringify(key) + '.trusted_content_hash', value: contentHash, mergeStrategy: 'replace' }] });
+      if (version !== 'reviewed') throw Error('simulated native cas conflict');
+      version = 'committed';
+      written = true;
+      return { status: 'ok', version, filePath: join(profile, 'config.toml') };
+    });
+    const configured = managedConfigs();
+    const fixture = source('codex', methods, undefined, 'trusted', {
+      'hooks/list': () => ({ data: [{ cwd, errors: [], warnings: [], hooks: [{ ...row, trustStatus: written ? 'trusted' : 'modified' }] }] }),
+      'config/read': () => {
+        const user = { ...config, hooks: { state: { [key]: { enabled: true,
+          ...(written ? { trusted_hash: declarationHash, trusted_content_hash: contentHash } : {}) } } },
+          ...(written && scenario === 'unrelated readback' ? { unrelated: true } : {}) };
+        const layer = { name: { type: 'user', file: join(profile, 'config.toml') }, version, config: user };
+        return { config, layers: [layer], origins: {
+          'marketplaces.oh-my-codex-local.source': layer, 'marketplaces.oh-my-codex-local.source_type': layer, [`plugins.${plugin}.enabled`]: layer
+        } };
+      },
+      'config/batchWrite': commit
+    }, true, configured);
+    const inspect = vi.mocked(fixture.hostInspector.inspectProcess).getMockImplementation()!;
+    vi.mocked(fixture.hostInspector.inspectProcess).mockImplementation(async (...args) => ({ ...await inspect(...args), canonicalCodexHome: profile }));
+    fixture.hostInspector.omxToolingHooks = vi.fn(async () => ({ root, identity: 'd'.repeat(64),
+      manifest: { hooks: { SessionStart: [{ hooks: [declaration] }] } } }));
+    const arm = vi.fn(async (selection: Readonly<Record<string, string>>) => {
+      expect(selection).toEqual({ [key]: currentHash });
+      expect(commit).not.toHaveBeenCalled();
+      if (scenario === 'fence lost') authorized = false;
+      if (scenario === 'native cas stale') version = 'external writer';
+      return true;
+    });
+    const spec = nativeStockOmxProcessSpec(configured, { omxRoot: '/host/rac/state/omx/trust', hostCheckout: '/host/rac' });
+    const operation = fixture.evidence.trustManagedStockTools(nativeStockOmxLaunchContext(cwd, spec), spec,
+      scenario === 'wrong release' ? selectedProgram : immutableProgram, () => authorized, arm);
+    // native cas failures and lost authorization cannot be promoted to qualification
+    if (scenario === 'fence lost' || scenario === 'native cas stale') await expect(operation).rejects.toThrow();
+    else await expect(operation).resolves.toBe(scenario === 'ready');
+    expect(commit).toHaveBeenCalledTimes(['ready', 'native cas stale', 'unrelated readback'].includes(scenario) ? 1 : 0);
+    expect(methods.every(method => ['initialize', 'hooks/list', 'config/read', 'config/batchWrite'].includes(method))).toBe(true);
+    if (scenario === 'wrong release') expect(fixture.holder.value.openHolderWindow).not.toHaveBeenCalled();
+    else expect(fixture.holder.value.openHolderWindow).toHaveBeenCalledWith(expect.anything(), expect.anything(), expect.objectContaining({
+      kind: 'codex', args: expect.arrayContaining(['/host/bin/codex', 'app-server'])
+    }));
   });
 
   it('normalizes only the source-proved terminal presentation token in initialize User-Agent evidence', async () => {
@@ -750,6 +915,54 @@ describe('native Codex host evidence', () => {
           child.stdin.end();
           await exited;
         }
+      }
+    } finally {
+      await run(tmux, ['-S', socket, 'kill-server']).catch(() => undefined);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // the old executable remains provable while metadata insists on the selected generation
+  it('retains exact old launch evidence after the managed selector changes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-native-managed-retained-'));
+    const socket = join(root, 'default');
+    const tmux = process.env.RAC_TMUX_BIN ?? '/usr/bin/tmux';
+    const entry = 'lib/node_modules/oh-my-codex/dist/cli/omx.js';
+    const generations = ['a'.repeat(24), 'b'.repeat(24)];
+    const current = join(root, 'current');
+    const release = join(root, 'releases', generations[0]!);
+    const original = join(release, entry);
+    const configured = join(current, entry);
+    try {
+      for (const generation of generations) {
+        const directory = join(root, 'releases', generation);
+        await mkdir(join(directory, 'lib/node_modules/oh-my-codex/dist/cli'), { recursive: true });
+        await mkdir(join(directory, 'cache'));
+        await writeFile(join(directory, 'lib/node_modules/oh-my-codex/package.json'), JSON.stringify({ name: 'oh-my-codex', version: '9.9.9', bin: { omx: 'dist/cli/omx.js' } }));
+        await writeFile(join(directory, entry), `const {spawn}=require('node:child_process');const child=spawn('/usr/bin/python3',['-c','import time; time.sleep(60)','app-server','--listen','stdio://'],{stdio:'ignore'});child.once('spawn',()=>process.stdout.write('ready\\n'));process.stdin.on('end',()=>child.kill('SIGTERM'));process.stdin.resume();child.once('exit',()=>process.exit(0));`);
+      }
+      await symlink('releases/' + generations[0], current);
+      expect((await run(tmux, ['-f', '/dev/null', '-S', socket, 'new-session', '-d', '-s', 'native-retained', 'sleep 60'])).code).toBe(0);
+      const host = new TmuxNativeCodexHostInspector({ ...runtime, node: process.execPath }, { RAC_HOST_TMUX_DIR: root, RAC_TMUX_BIN: tmux });
+      const env = { HOME: root, CODEX_HOME: root, OMX_ROOT: root, OMX_STATE_ROOT: root, XDG_CACHE_HOME: join(release, 'cache') };
+      const child = spawn(process.execPath, [original, '--direct', 'app-server', '--listen', 'stdio://'], { env, stdio: ['pipe', 'pipe', 'pipe'] });
+      const exited = once(child, 'exit');
+      try {
+        await once(child.stdout, 'data');
+        const stat = await readFile('/proc/' + child.pid + '/stat', 'utf8');
+        const hello = { pid: child.pid!, startTime: stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/u)[19] };
+        const managedRoot = { root, node: process.execPath };
+        const target = { kind: 'omx' as const, codexProgram: process.execPath, omxRoot: root, managedRoot };
+        const baseline = await host.inspectProcess(hello, configured, target);
+        await unlink(current);
+        await symlink('releases/' + generations[1], current);
+        await expect(host.inspectProcess(hello, configured, target)).resolves.toEqual(baseline);
+        await expect(host.inspectProcess(hello, configured, { ...target,
+          managed: { node: process.execPath, program: join(root, 'releases', generations[1]!, entry), cache: join(root, 'releases', generations[1]!, 'cache') }
+        })).rejects.toThrow('native Codex host inspection unavailable');
+      } finally {
+        child.stdin.end();
+        await exited;
       }
     } finally {
       await run(tmux, ['-S', socket, 'kill-server']).catch(() => undefined);

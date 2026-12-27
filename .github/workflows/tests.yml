@@ -135,18 +135,64 @@ jobs:
           node-version: '22'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
+      # exercise mandatory managed containment on a host with usable user namespaces
+      - name: Verify managed OMX containment prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends python3 bubblewrap libseccomp2 tmux
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --ro-bind / / --dev /dev --unshare-all true
       # imports need workspace packages but these offline cases never launch browsers or agents
       - run: pnpm install --frozen-lockfile
       - name: Run offline stock runtime contracts
         run: |
           mkdir -p test-results
           pnpm test:stock-omx 2>&1 | tee test-results/stock-omx.log
+      # managed image proofs require a private single-link executable rather than shared tool-cache metadata
+      - name: Prepare the managed Node image fixture
+        run: |
+          managed_node_directory="$RUNNER_TEMP/rac-managed-node"
+          stat -Lc 'source node: owner=%u mode=%a links=%h' "$(command -v node)"
+          install -D -m 0700 "$(command -v node)" "$managed_node_directory/node"
+          printf '%s\n' "$managed_node_directory" >> "$GITHUB_PATH"
+          "$managed_node_directory/node" --version
+      # missing mandatory security cases fail instead of disappearing from green CI
+      - name: Run managed OMX security contracts
+        run: |
+          sudo systemd-run --quiet --pipe --wait --collect \
+            --unit="rac-managed-omx-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" \
+            --uid="$(id -u)" --gid="$(id -g)" \
+            --property='Delegate=cpu memory pids' --property='KillMode=control-group' \
+            --working-directory="$PWD" --setenv="PATH=$PATH" --setenv=CI=true /bin/bash -ceu '
+              unit=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+              mkdir -m 0700 "$unit/test-driver"
+              printf %s 0 > "$unit/test-driver/cgroup.procs"
+              printf %s "+cpu +memory +pids" > "$unit/cgroup.subtree_control"
+              exec /usr/bin/python3 -B scripts/run-managed-omx-tests.py
+            ' 2>&1 | tee test-results/managed-omx.log
+      # verify the production native and opt-in bridge routes rather than only fixture placement
+      - name: Smoke managed OMX production resource routing
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          export HOST_TMUX_DIR="$RUNNER_TEMP/rac-managed-omx-smoke"
+          trap 'systemctl --user stop remote-agent-tmux.timer; tmux -S "$HOST_TMUX_DIR/default" kill-server 2>/dev/null || true' EXIT
+          HOST_TMUX_MANAGED_OMX=1 TMUX_BIN=/usr/bin/tmux /bin/bash scripts/install-host-tmux.sh
+          systemd-run --user --quiet --pipe --wait --collect --working-directory="$PWD" \
+            --setenv="PATH=$PATH" --setenv=CI=true --setenv="RAC_MANAGED_SMOKE_TMUX_DIR=$HOST_TMUX_DIR" \
+            "$PWD/apps/server/node_modules/.bin/tsx" "$PWD/scripts/managed-omx-launch-smoke.mjs" \
+            2>&1 | tee test-results/managed-omx-launch.log
       # retain both suite counts and diagnostics even when a contract fails
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
           name: stock-omx-script-results
-          path: test-results/stock-omx.log
+          path: |
+            test-results/stock-omx.log
+            test-results/managed-omx.log
+            test-results/managed-omx-launch.log
           retention-days: 7
 
   browser:

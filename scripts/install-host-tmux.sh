@@ -6,6 +6,13 @@ unit_directory="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 tmux_binary="${TMUX_BIN:-$(command -v tmux || true)}"
 systemd_run_binary="$(command -v systemd-run || true)"
 socket_directory="${HOST_TMUX_DIR:-$HOME/.local/state/tmux/tmux-$(id -u)}"
+managed_omx="${HOST_TMUX_MANAGED_OMX-0}"
+
+# require explicit opt-in before changing bridge placement
+if [[ "$managed_omx" != 0 && "$managed_omx" != 1 ]]; then
+  printf 'HOST_TMUX_MANAGED_OMX must be 0 or 1\n' >&2
+  exit 1
+fi
 
 # require a real host executable, not the container's compatibility wrapper
 if [[ "$tmux_binary" != /* || ! -x "$tmux_binary" ]]; then
@@ -21,6 +28,11 @@ fi
 if [[ "$socket_directory" != /* ]]; then
   printf 'HOST_TMUX_DIR must be an absolute host directory\n' >&2
   exit 1
+fi
+
+# refuse an incompatible live server before replacing recovery files
+if [[ "$managed_omx" == 1 ]]; then
+  /bin/bash "$repository/scripts/ensure-host-tmux.sh" "$tmux_binary" "$socket_directory" check-managed
 fi
 
 # quote literal arguments for systemd, not a shell
@@ -49,6 +61,13 @@ scope_environment_option=""
 if "$systemd_run_binary" --help | grep -q -- '--expand-environment'; then
   scope_environment_option="--expand-environment=no"
 fi
+scope_placement_options=""
+helper_placement_argument=""
+# ask the user manager to place managed bridges in the provisioned slice
+if [[ "$managed_omx" == 1 ]]; then
+  scope_placement_options='--slice=rac-managed-omx.slice "--property=Delegate=cpu memory pids" '
+  helper_placement_argument=' managed'
+fi
 mkdir -p -- "$unit_directory"
 umask 077
 cat > "$unit_directory/remote-agent-tmux.service" <<EOF
@@ -57,7 +76,7 @@ Description=Keep the Remote Agent Console host tmux bridge available
 
 [Service]
 Type=oneshot
-ExecStart=$systemd_run_argument --user --scope --collect --quiet $scope_environment_option /bin/bash $helper_argument $binary_argument $socket_argument
+ExecStart=$systemd_run_argument --user --scope --collect --quiet $scope_environment_option ${scope_placement_options}/bin/bash $helper_argument $binary_argument $socket_argument$helper_placement_argument
 TimeoutStartSec=15s
 # preserve sessions inherited from earlier unscoped installations
 KillMode=process

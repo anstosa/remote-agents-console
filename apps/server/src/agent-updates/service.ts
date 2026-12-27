@@ -283,7 +283,7 @@ export class AgentUpdateService {
   private updateAuthority(kind: AgentKind): string | undefined {
     const commands = this.config.adapters?.[kind]?.updates;
     // never update a pinned adapter or guess a launch account
-    if (commands === undefined || this.home === undefined || structuredAdapterFor(kind)?.pinned() !== undefined) return undefined;
+    if (commands === undefined || commands.managedOmx !== undefined || this.home === undefined || structuredAdapterFor(kind)?.pinned() !== undefined) return undefined;
     return createHash('sha256').update(JSON.stringify([this.home, this.hostCheckout, this.socket, this.commandPath, commands.current, commands.latest, commands.run])).digest('hex');
   }
 
@@ -587,6 +587,8 @@ ${verificationOutput}`
     const commands = this.config.adapters?.[kind]?.updates;
     // retain a safe fallback for a configuration change during runtime
     if (commands === undefined || this.home === undefined) return { kind, updateAvailable: false, error: 'Version check unavailable' };
+    // managed candidate versions must come from contained native qualification, never a shell probe
+    if (commands.managedOmx !== undefined) return { kind, updateAvailable: false, error: 'Managed activation uses native version qualification' };
     const [current, latest] = await Promise.all([
       this.probe(commands.current),
       this.probe(commands.latest)

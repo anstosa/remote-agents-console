@@ -256,6 +256,13 @@ function describeApplicationCommands(schema: SettingsSchema): void {
     Object.assign(updates.current!, { label: 'Get current version command', editor: 'shell' as const });
     Object.assign(updates.latest!, { label: 'Get latest version command', editor: 'shell' as const });
     Object.assign(updates.run!, { label: 'Update command', editor: 'shell' as const });
+    // managed enrollment bypasses shell execution and requires an existing qualified layout
+    if (updates.managedOmx !== undefined) {
+      Object.assign(updates.managedOmx, { label: 'Managed OMX enrollment', description: 'OMX only: activate prepared releases without live setup or credential migration.' });
+      Object.assign(updates.managedOmx.properties!.preparedRoot!, { label: 'Prepared root' });
+      Object.assign(updates.managedOmx.properties!.root!, { label: 'Live managed root' });
+      Object.assign(updates.managedOmx.properties!.node!, { label: 'Canonical Node executable' });
+    }
   }
 }
 
