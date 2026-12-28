@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import unittest
@@ -13,6 +14,100 @@ from stock_omx_test_support import load_script
 
 SCRIPT = Path(__file__).with_name("verify-stock-omx-wrapper.py")
 MODULE = load_script("verify_stock_omx_wrapper", "verify-stock-omx-wrapper.py", register=True)
+
+
+class FinalizationQualificationTests(unittest.TestCase):
+    """bind finalization rows to independently observed native owners."""
+
+    def setUp(self):
+        """create only private disposable lifecycle evidence."""
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        self.paths = SimpleNamespace(omx_state=root, workspace=root / "workspace", socket_path=None)
+        logs = root / ".omx" / "logs"
+        logs.mkdir(parents=True, mode=0o700)
+        self.history = logs / "session-history.jsonl"
+        self.owner = {"sessionId": "owner", "state": {"started_at": "2026-12-08T21:00:00.000Z"}}
+        self.native = {"nativeSessionId": "native", "nativePid": 42}
+        self.row = {
+            "session_id": "owner", "native_session_id": "native", "pid": 42,
+            "cwd": str(self.paths.workspace), "started_at": self.owner["state"]["started_at"],
+            "ended_at": "2026-12-08T21:05:00.000Z"
+        }
+        self.end = {
+            "event": "session_end", "session_id": "owner", "native_session_id": "native",
+            "timestamp": self.row["ended_at"]
+        }
+        self.daily = logs / "omx-2026-12-08.jsonl"
+        self.daily.write_text(json.dumps(self.end) + "\n")
+        self.daily.chmod(0o600)
+        self.write_history([self.row])
+
+    def write_history(self, rows):
+        """write bounded rows with the producer's private file mode."""
+        self.history.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        self.history.chmod(0o600)
+
+    def qualify(self):
+        """exercise cleanup qualification without launching any process."""
+        return MODULE.prove_post_launch_cleanup(
+            self.paths, self.owner, {}, None, native_owner=self.native
+        )
+
+    def test_accepts_exact_finalization_among_other_owners(self):
+        """accept one matching row while retaining unrelated owner history."""
+        self.write_history([{**self.row, "session_id": "other"}, self.row])
+        self.assertTrue(self.qualify()["sessionEnd"])
+
+    def test_refuses_missing_malformed_or_duplicate_history(self):
+        """refuse incomplete or ambiguous producer output."""
+        # each invalid payload must fail without accepting partial history
+        for payload in (None, "{broken}\n", "[]\n", "", json.dumps(self.row) + "\n" + json.dumps(self.row) + "\n"):
+            with self.subTest(payload=payload):
+                # absence must remain distinct from an empty existing file
+                if payload is None:
+                    self.history.unlink()
+                else:
+                    self.history.write_text(payload)
+                with self.assertRaises(MODULE.ProbeFailure) as raised:
+                    self.qualify()
+                self.assertEqual(raised.exception.gate, "session-finalization")
+
+    def test_refuses_each_mismatched_finalization_coordinate(self):
+        """bind every finalization coordinate to captured lifecycle evidence."""
+        # every coordinate protects a distinct producer contract
+        for field in self.row:
+            with self.subTest(field=field):
+                self.write_history([{**self.row, field: 99 if field == "pid" else "foreign"}])
+                with self.assertRaises(MODULE.ProbeFailure) as raised:
+                    self.qualify()
+                self.assertEqual(raised.exception.gate, "session-finalization")
+
+    def test_refuses_writable_symlink_or_oversized_history(self):
+        """require private regular producer evidence within its byte ceiling."""
+        self.history.chmod(0o622)
+        with self.assertRaises(MODULE.ProbeFailure):
+            self.qualify()
+        self.history.chmod(0o600)
+        other = self.history.with_name("other.jsonl")
+        self.history.rename(other)
+        self.history.symlink_to(other)
+        with self.assertRaises(MODULE.ProbeFailure):
+            self.qualify()
+        self.history.unlink()
+        self.history.write_bytes(b"x" * (MODULE.MAX_DIAGNOSTIC_BYTES + 1))
+        with self.assertRaises(MODULE.ProbeFailure):
+            self.qualify()
+
+    def test_refuses_duplicate_or_foreign_daily_end(self):
+        """require one matching terminal event before correlating history."""
+        # ambiguous and foreign terminal events cannot qualify the producer
+        for rows in ([self.end, self.end], [{**self.end, "native_session_id": "foreign"}]):
+            with self.subTest(rows=rows):
+                self.daily.write_text("".join(json.dumps(row) + "\n" for row in rows))
+                with self.assertRaises(MODULE.ProbeFailure):
+                    self.qualify()
 
 
 class StrictJsonlClientTests(unittest.TestCase):
