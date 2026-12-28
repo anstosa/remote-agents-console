@@ -684,7 +684,8 @@ test('restart discovery blocks tab shutdown and hands the current split to the e
   await page.getByRole('button', { name: 'Agent power options' }).click();
   await page.getByRole('menu', { name: 'Agent power options' }).getByRole('menuitem', { name: 'Restart', exact: true }).click();
   await expect.poll(() => harness.operationAttempts.get('restart')).toBe(1);
-  await expect(page.locator('.agent-panel-title')).toHaveText('Conversation cora-sibling');
+  // keep the selected restart source while a sibling survives the discovery gap
+  await expect(page.locator('.agent-panel-title')).toHaveText('Conversation cora-1');
 
   const tab = page.getByRole('tab', { name: /^Cora —/u });
   await tab.click({ button: 'middle', force: true });

@@ -202,3 +202,114 @@ for (const width of [1280, 390]) {
     await expect.poll(() => posts).toEqual([{ path: 'question', body: { questionId: 'native-approval', answers: { decision: 'Decline' } } }]);
   });
 }
+
+// follow-ups wait for the clear receipt before entering the new conversation
+for (const clearSucceeds of [true, false]) {
+  test(`queues follow-ups during clear with success=${clearSucceeds}`, async ({ page }) => {
+    const posts = await mockPi(page, { attention: 'finished' });
+    let finishClear!: () => void;
+    const clearing = new Promise<void>(resolve => { /* hold the lifecycle receipt */ finishClear = resolve; });
+    await page.route('**/api/agents/agent-1/conversations/new', async route => {
+      await clearing;
+      return route.fulfill({ status: clearSucceeds ? 204 : 409, ...(clearSucceeds ? {} : { json: { error: 'Clear failed' } }) });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Agent power options' }).click();
+    await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Clearing Cora' })).toBeVisible();
+    // keep separate submissions in fifo order while the old conversation is reserved
+    for (const text of ['First follow-up', 'Second follow-up']) {
+      await prompt(page).fill(text);
+      await composer(page).getByRole('button', { name: 'Queue', exact: true }).click();
+      await expect(prompt(page)).toHaveValue('');
+    }
+    await expect(composer(page).getByRole('button', { name: 'Queued prompts (2)' })).toBeVisible();
+    expect(posts).toEqual([]);
+    finishClear();
+    // failed clears preserve the batch until the operator deliberately retries
+    if (!clearSucceeds) {
+      await expect(page.getByRole('alert').filter({ hasText: 'could not clear' })).toBeVisible();
+      await composer(page).getByRole('button', { name: 'Queued prompts (2)' }).click();
+      await expect(page.getByRole('status').filter({ hasText: 'Delivery paused' })).toBeVisible();
+      expect(posts).toEqual([]);
+      await page.getByRole('button', { name: 'Retry queued prompts' }).click();
+    }
+    await expect.poll(() => posts).toEqual([
+      { path: 'prompt', body: { prompt: 'First follow-up', attachments: [] } },
+      { path: 'prompt', body: { prompt: 'Second follow-up', attachments: [] } }
+    ]);
+  });
+}
+
+// exercise held-row controls with and without already accepted server work
+for (const serverCount of [0, 2]) {
+  test(`edits and cancels held prompts with ${serverCount} accepted rows`, async ({ page }) => {
+    const posts = await mockPi(page, { attention: 'finished' });
+    const accepted = Array.from({ length: serverCount }, (_, index) => ({ id: `accepted-${index}`, text: `Accepted ${index + 1}`, createdAt: '2026-12-27T00:00:00.000Z' }));
+    let finishClear!: () => void;
+    const clearing = new Promise<void>(resolve => { /* hold clear until follow-ups are queued */ finishClear = resolve; });
+    await page.route('**/api/agents/agent-1/conversations/new', async route => {
+      await clearing;
+      return route.fulfill({ status: 409, json: { error: 'Clear failed' } });
+    });
+    await page.route('**/api/agents/agent-1/queued-prompts', route => route.fulfill({ json: { prompts: accepted } }));
+    await page.route('**/api/agents/agent-1/queued-prompts/**', route => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const id = path.split('/')[5];
+      const index = accepted.findIndex(row => row.id === id);
+      // preserve real server-queue order changes alongside local mutations
+      if (request.method() === 'POST' && path.endsWith('/move')) {
+        const direction = request.postDataJSON().direction;
+        const target = index + (direction === 'earlier' ? -1 : 1);
+        // reject an impossible server move rather than mutating the held queue
+        if (index < 0 || target < 0 || target >= accepted.length) return route.fulfill({ status: 409 });
+        [accepted[index], accepted[target]] = [accepted[target]!, accepted[index]!];
+        return route.fulfill({ json: { prompts: accepted } });
+      }
+      return route.fulfill({ status: 404 });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Agent power options' }).click();
+    await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Clearing Cora' })).toBeVisible();
+    // retain separate local rows while clear reserves the conversation
+    for (const text of ['Held first', 'Held second']) {
+      await prompt(page).fill(text);
+      await composer(page).getByRole('button', { name: 'Queue', exact: true }).click();
+    }
+    finishClear();
+    await expect(page.getByRole('alert').filter({ hasText: 'could not clear' })).toBeVisible();
+    await page.getByRole('button', { name: `Queued prompts (${serverCount + 2})` }).click();
+    const menu = page.getByLabel('Queued prompts', { exact: true });
+    const rows = menu.locator('.queued-prompt-copy');
+    // accepted and held work have a fixed boundary but each queue can reorder internally
+    if (serverCount > 0) {
+      await expect(menu.getByRole('button', { name: 'Move queued prompt later: Accepted 2' })).toBeDisabled();
+      await expect(menu.getByRole('button', { name: 'Move queued prompt earlier: Held first' })).toBeDisabled();
+      await menu.getByRole('button', { name: 'Move queued prompt earlier: Accepted 2' }).click();
+      await expect(rows.first()).toHaveText('Accepted 2');
+    }
+    await menu.getByRole('button', { name: 'Move queued prompt earlier: Held second' }).click();
+    await expect(rows.nth(serverCount)).toHaveText('Held second');
+    await menu.getByRole('button', { name: 'Held first', exact: true }).click();
+    await menu.getByRole('textbox', { name: 'Edit queued prompt: Held first' }).fill('Edited held prompt');
+    await menu.getByRole('button', { name: 'Save queued prompt changes: Held first' }).click();
+    await expect(rows.last()).toHaveText('Edited held prompt');
+    await menu.getByRole('button', { name: 'Cancel queued prompt: Held second' }).click();
+    await expect(menu).toBeVisible();
+    await expect(rows).toHaveCount(serverCount + 1);
+    await menu.getByRole('button', { name: 'Cancel queued prompt: Edited held prompt' }).click();
+    expect(posts).toEqual([]);
+    // only the final row closes the flyout and disables its empty toggle
+    if (serverCount === 0) {
+      await expect(menu).toHaveCount(0);
+      await expect(page.getByRole('button', { name: 'Queued prompts (0)' })).toBeDisabled();
+      await expect(prompt(page)).toHaveValue('');
+    } else {
+      await expect(menu).toBeVisible();
+      await expect(rows).toHaveText(['Accepted 2', 'Accepted 1']);
+      await expect(menu.getByRole('button', { name: 'Move queued prompt later: Accepted 1' })).toBeDisabled();
+    }
+  });
+}
