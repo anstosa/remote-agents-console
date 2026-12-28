@@ -1458,6 +1458,10 @@ html.software-keyboard-open :is(.log, .log-split) > :is(.log-output, .terminal-p
 .pane-mode-notice strong { color: var(--yellow); }
 .pane-mode-notice button { flex: none; min-width: 5.5rem; padding: .35rem .7rem; border: 1px solid color-mix(in srgb, var(--yellow) 55%, var(--surface-1)); border-radius: .4rem; color: var(--yellow); background: var(--surface-0); font: inherit; font-weight: 600; cursor: pointer; }
 .pane-mode-notice button:disabled { cursor: progress; opacity: .7; }
+/* keep every recovery destination reachable on narrow screens */
+.prompt-recovery-notice { flex-wrap: wrap; }
+.prompt-recovery-notice p { flex-basis: 100%; }
+.prompt-recovery-notice button { max-width: 100%; overflow-wrap: anywhere; }
 /* keep prompt, toolbar, and phone key colors on one shared palette */
 :is(.agent-composer-column, .reply-suggestion-actions, .workspace-toolbar-actions, .empty-workspace-actions, .mobile-terminal-keys) { --prompt-control-border: var(--surface-1); --prompt-control-background: color-mix(in srgb, var(--mantle) 88%, transparent); --prompt-control-foreground: var(--subtext-0); --prompt-control-hover-border: var(--lavender); --prompt-control-hover-background: color-mix(in srgb, var(--lavender) 13%, var(--mantle)); --prompt-control-hover-foreground: var(--text); }
 .agent-composer-column { display: grid; gap: .375rem; }

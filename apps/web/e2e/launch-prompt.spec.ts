@@ -194,7 +194,7 @@ const mountPendingSession = async (page: Page, scope: 'scratch' | 'directory', o
   };
 };
 
-// verify one scratch-like handoff
+// verify ordered delivery after one scratch-like handoff
 const verifyPendingSessionHandoff = async (page: Page, scope: 'scratch' | 'directory') => {
   const harness = await mountPendingSession(page, scope);
   await openAgentLauncher(page);
@@ -203,6 +203,7 @@ const verifyPendingSessionHandoff = async (page: Page, scope: 'scratch' | 'direc
 
   const composer = page.getByRole('region', { name: 'Prompt composer' });
   const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  const queue = composer.getByRole('button', { name: 'Queue', exact: true });
   const attachmentName = `${scope}-context.txt`;
   const attachmentBody = `${scope} context`;
   const promptText = `${harness.label} prepared prompt`;
@@ -213,23 +214,32 @@ const verifyPendingSessionHandoff = async (page: Page, scope: 'scratch' | 'direc
   await prompt.fill(promptText);
   await attach(page, attachmentName, attachmentBody);
   await expect(page.getByLabel('Selected attachments')).toContainText(attachmentName);
-  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
+  await prompt.press('Enter');
+  await expect(prompt).toHaveValue('');
+  await expect(page.getByLabel('Selected attachments')).toHaveCount(0);
+  await expect(composer.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
+  expect(harness.agentWrites()).toEqual([]);
 
   harness.finishRequest();
   await expect(page.getByRole('status').filter({ hasText: `${harness.label} is starting` })).toBeVisible();
   await expect.poll(harness.dashboardRequests).toBeGreaterThanOrEqual(2);
-  await expect(prompt).toHaveValue(promptText);
-  await expect(page.getByLabel('Selected attachments')).toContainText(attachmentName);
+  // a launch receipt alone must leave both submissions waiting for the dashboard
+  const followUp = `${harness.label} follow-up prompt`;
+  await prompt.fill(followUp);
+  await queue.click();
+  await expect(prompt).toHaveValue('');
+  await expect(composer.getByRole('button', { name: 'Queued prompts (2)' })).toBeVisible();
+  expect(harness.agentWrites()).toEqual([]);
 
   harness.revealAgent();
   await harness.refreshDashboard();
   await expect(page.getByRole('tab', { name: `${harness.label} — Prompt done` })).toBeVisible();
-  await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue(promptText);
-  await expect(page.getByLabel('Selected attachments')).toContainText(attachmentName);
-  await page.getByRole('button', { name: 'Queue', exact: true }).click();
   await expect.poll(harness.agentWrites).toEqual([{
     path: `/api/agents/${harness.agentId}/prompt`,
     body: { prompt: promptText, attachments: [{ name: attachmentName, data: Buffer.from(attachmentBody).toString('base64') }] }
+  }, {
+    path: `/api/agents/${harness.agentId}/prompt`,
+    body: { prompt: followUp, attachments: [] }
   }]);
 };
 
@@ -246,25 +256,27 @@ test('keeps the complete launch composer editable through tab changes and delaye
   await expect(composer.getByRole('button', { name: 'Attach files' })).toBeEnabled();
   // the Workspace's More menu lives in the row beneath the tabs, not the composer
   await expect(composer.getByRole('button', { name: 'More options' })).toHaveCount(0);
+  await prompt.fill('Queued during worktree startup');
+  await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+  await expect(composer.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
   await prompt.fill('before  after');
   await attach(page, 'launch-context.txt', 'launch context');
   await expect(page.getByLabel('Selected attachments')).toContainText('launch-context.txt');
-  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
-  await prompt.press('Enter');
+  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
   expect(harness.agentWrites()).toEqual([]);
-  await expect(prompt).toHaveValue('before  after');
 
   await page.getByRole('tab', { name: 'Delta — Agent closed' }).click();
   await expect(page.getByRole('region', { name: 'Prompt composer' })).toHaveCount(0);
   await page.getByRole('tab', { name: 'Cora — Starting agent' }).click();
   await expect(prompt).toHaveValue('before  after');
   await expect(page.getByLabel('Selected attachments')).toContainText('launch-context.txt');
+  await expect(composer.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
 
   harness.finishRequest();
   await expect(page.getByRole('status').filter({ hasText: 'Cora is starting' })).toBeVisible();
   await expect.poll(harness.dashboardRequests).toBeGreaterThanOrEqual(2);
   await expect(prompt).toHaveValue('before  after');
-  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
+  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
 
   await prompt.focus();
   await prompt.evaluate(element => (element as HTMLTextAreaElement).setSelectionRange(7, 7));
@@ -280,9 +292,10 @@ test('keeps the complete launch composer editable through tab changes and delaye
   await page.keyboard.type('handoff');
   await expect(readyPrompt).toHaveValue('before midhandoff after');
   await expect(page.getByLabel('Selected attachments')).toContainText('launch-context.txt');
-  await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
+  const startupWrite = { path: '/api/agents/agent-ready/prompt', body: { prompt: 'Queued during worktree startup', attachments: [] } };
+  await expect.poll(harness.agentWrites).toEqual([startupWrite]);
   await page.getByRole('button', { name: 'Queue', exact: true }).click();
-  await expect.poll(harness.agentWrites).toEqual([{
+  await expect.poll(harness.agentWrites).toEqual([startupWrite, {
     path: '/api/agents/agent-ready/prompt',
     body: {
       prompt: 'before midhandoff after',
@@ -307,7 +320,6 @@ test('preserves the prepared draft and files after launch failure and retry', as
   await expect(page.locator('.tabs > .tab-row-lead .server-selector')).toBeVisible();
   await expect(prompt).toHaveValue('Retry this prepared prompt');
   await expect(page.getByLabel('Selected attachments')).toContainText('retry-context.txt');
-  await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
 
   await page.getByRole('button', { name: 'Launch Codex' }).click();
   await expect.poll(harness.attempts).toBe(2);
@@ -339,7 +351,7 @@ test('shows the editable launch composer without overflowing a mobile viewport',
   await prompt.fill('Mobile launch draft');
   await attach(page, 'mobile-context.txt', 'mobile context');
   await expect(page.getByLabel('Selected attachments')).toContainText('mobile-context.txt');
-  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
+  await expect(composer.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
 
   const layout = await page.evaluate(() => {
     const rect = document.querySelector<HTMLElement>('[aria-label="Prompt composer"]')!.getBoundingClientRect();
@@ -553,7 +565,7 @@ test('keeps the scratch composer selected when its agent appears before the laun
   await expect(prompt).toHaveJSProperty('selectionStart', 6);
   await expect(prompt).toHaveValue('Early dashboard draft');
   await expect(page.getByLabel('Selected attachments')).toContainText('early-context.txt');
-  await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeDisabled();
+  await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
 
   harness.finishRequest();
   await expect(pendingTab).toHaveCount(0);

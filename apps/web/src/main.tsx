@@ -1,3 +1,4 @@
+import { preparingPrompts } from './preparing-prompts.js';
 import { HookTrustDialog } from './hook-trust-dialog.js';
 import { HookTrustActionProvider, useHookTrustRequest } from './hook-trust-actions.js';
 import { NativeQuestionForm, type NativeQuestionField } from './native-question.js';
@@ -580,7 +581,7 @@ const appliedDraftOffers = new Map<string, number>();
 const promptAttachments = new Map<string, File[]>();
 const emptyPromptAttachments: File[] = [];
 // include drafts retained for minimized or inactive workspaces
-const syncPromptReloadBlocker = () => setUiReloadBlocker(promptReloadOwner, unsavedPromptDrafts.size > 0 || promptAttachments.size > 0);
+const syncPromptReloadBlocker = () => setUiReloadBlocker(promptReloadOwner, unsavedPromptDrafts.size > 0 || promptAttachments.size > 0 || preparingPrompts.hasAny());
 // recheck storage before navigation in case another tab changed a retained draft
 const reconcilePromptReloadBlocker = () => {
   for (const [id, value] of promptDrafts) {
@@ -609,8 +610,15 @@ const usePromptAttachments = (id: string): [File[], Dispatch<SetStateAction<File
   useSyncExternalStore(listener => subscribeToPromptDraft(id, listener), () => promptAttachments.get(id) ?? emptyPromptAttachments),
   next => setPromptAttachments(id, next)
 ];
+// retain every unsent input owned by a workspace recovery composer
+const hasPreparedPrompt = (id: string): boolean => Boolean(getPromptDraft(id) || promptAttachments.has(id) || preparingPrompts.list(id).length > 0);
+// commands require the current live catalog and its explicit trust path
+const needsLivePromptOwner = (text: string): boolean => /^\/[a-z][a-z0-9-]*(?:\s+[\s\S]*)?$/iu.test(text.trim()) || text.trimStart().startsWith('!');
 // hand a prepared draft to the dashboard-confirmed agent without sending it
-const handoffPromptDraft = (from: string, to: string) => {
+const handoffPromptDraft = (from: string, to: string, transferQueue = false) => {
+  // queued submissions require an exact receipt and dashboard confirmation
+  if (transferQueue) preparingPrompts.handoff(from, to);
+  syncPromptReloadBlocker();
   const value = getPromptDraft(from);
   const files = promptAttachments.get(from);
   const input = document.activeElement;
@@ -761,8 +769,10 @@ const pendingNewTaskSources = new Map<string, string>();
 // retain launch handoffs by place
 // `excludedAgentIds` are the Agents already at the Worktree when the launch began (a restart's
 // siblings), none of which can be the launch's replacement
-type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true; feedbackOwner?: OperationFeedbackOwner };
+type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; sourceAgent?: Agent; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true; feedbackOwner?: OperationFeedbackOwner };
 const pendingWorktreeLaunches = new Map<string, PendingWorktreeLaunch>();
+// retain failed restart input until its source or place can show it
+const failedRestartPrompts = new Map<string, string>();
 const worktreeLaunchConfirmationMs = 30_000;
 const pullRequestSwitchCache = new Map<string, PullRequestSwitchAvailability>();
 const newTaskOperationKey = (worktreeId: string) => `new-task:${worktreeId}`;
@@ -1197,6 +1207,26 @@ const encodeAttachment = async (file: File): Promise<{ name: string; data: strin
   };
   reader.readAsDataURL(file);
 });
+// send held submissions in order while reserving the destination workspace
+const flushPreparingPrompts = async (agent: Pick<Agent, 'id' | 'placeId' | 'worktreeId'>): Promise<void> => {
+  // avoid empty reservations and leave failed deliveries for explicit retry
+  if (preparingPrompts.list(agent.id).length === 0 || preparingPrompts.paused(agent.id)) return;
+  const key = `prompt:${agent.id}`;
+  // keep restart and shutdown out of the accepted batch
+  if (!beginPendingOperation(key, agentItemKey(agent))) return;
+  try {
+    await preparingPrompts.flush(agent.id, async prompt => {
+      // restored or edited command text must never bypass live command admission
+      if (needsLivePromptOwner(prompt.text)) return false;
+      const attachments = await Promise.all(prompt.files.map(encodeAttachment));
+      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: prompt.text, attachments }) });
+      return response.ok;
+    });
+  } finally {
+    setPendingOperation(key, false);
+    syncPromptReloadBlocker();
+  }
+};
 const agentNotificationTag = (agent: Pick<Agent, 'id' | 'worktreeId'>) => agent.worktreeId === undefined ? `agent-status-${agent.id}` : `worktree-status-${agent.worktreeId}`;
 const reviewNotificationTag = (worktreeId: string) => `review-ready-${worktreeId}`;
 // One Worktree's guided review: a fresh start (`start` counts it, so each mounts a fresh panel) or a
@@ -3554,7 +3584,7 @@ function SuggestedReplyPill({ label, text, disabled, editDisabled = false, disab
 
 // render the agent panel's composer: prompt history above attach on the left, the prompt, and
 // queued prompts above send on the right; a detected question swaps in the answer layout
-function Prompt({ id, transcript = false, commandRevision, onLocalOperatorCommand, ready = true, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { transcript?: boolean; onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
+function Prompt({ id, transcript = false, commandRevision, onLocalOperatorCommand, ready = true, preparing = false, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false }: { transcript?: boolean; onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; preparing?: boolean; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
   // the notes this composer saves into, and the notes fly-out to refresh: the Place's (a Worktree's
   // Place id is its Worktree id), keyed as the Workspace's notes are
   const notesPlaceId = placeId ?? worktreeId;
@@ -3596,7 +3626,12 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
   const [attachmentError, setAttachmentError] = useState<string>();
   const [draggingAttachments, setDraggingAttachments] = useState(false);
   const attachmentDragDepth = useRef(0);
-  const [queuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
+  const [serverQueuedPrompts, setQueuedPrompts] = useState<QueuedPrompt[]>([]);
+  // retain waiting submissions across placeholder and agent remounts
+  const waitingPrompts = useSyncExternalStore(listener => preparingPrompts.subscribe(id, listener), () => preparingPrompts.list(id));
+  const queuePaused = useSyncExternalStore(listener => preparingPrompts.subscribe(id, listener), () => preparingPrompts.paused(id));
+  const queuedPrompts: QueuedPrompt[] = [...serverQueuedPrompts, ...waitingPrompts.map(prompt => ({ ...prompt, attachments: prompt.files.length === 0 ? undefined : prompt.files.map(file => ({ name: file.name, size: file.size })) }))];
+  const holdingPrompts = !ready || preparing || waitingPrompts.length > 0;
   const queuedPromptReadSequence = useRef(0);
   // acknowledge only queue counts and history rows committed to this composer
   useLayoutEffect(() => { promptSubmissions.observe(id, 'queue', queuedPrompts); }, [id, queuedPrompts]);
@@ -3693,7 +3728,7 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
     // discard reads superseded by another read, note save or agent change
     if (sequence !== queuedPromptReadSequence.current) return;
     setQueuedPrompts(prompts);
-    if (prompts.length === 0) setQueuedPromptsOpen(false);
+    if (prompts.length === 0 && preparingPrompts.list(id).length === 0) setQueuedPromptsOpen(false);
   }, [id, ready]);
   // retry terminal history confirmation after transient post-submit read failures
   useEffect(() => {
@@ -4001,8 +4036,29 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
     const formRow = submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedForm) : undefined;
     const exactCommand = formRow ?? (submittedAttachments.length === 0 && submittedCommandName !== undefined ? promptCommands.find(command => command.value === submittedCommandName) : undefined);
     const localCommand = submittedAttachments.length === 0 && submittedForm !== undefined ? browserPromptCommand(submittedForm, formRow) : undefined;
-    // preserve startup and manual-only drafts on enter
-    if (!ready || submissionDisabled || pending || (!submittedValue && submittedAttachments.length === 0)) return;
+    // keep lifecycle submissions in the visible holding queue
+    if (submissionDisabled || pending || (!submittedValue.trim() && submittedAttachments.length === 0)) return;
+    // queued startup text must never address an unconfirmed or closing agent
+    if (holdingPrompts) {
+      // lifecycle and browser commands need the current live command owner
+      if (needsLivePromptOwner(submittedValue) || localCommand !== undefined || exactCommand?.descriptor !== undefined) {
+        setAttachmentError('Wait for the agent to be ready before running this command.');
+        return;
+      }
+      stopVoice();
+      preparingPrompts.enqueue(id, submittedValue, submittedAttachments);
+      syncPromptReloadBlocker();
+      // leave standalone suggestions independent of the editable draft
+      if (suggestion === undefined) {
+        setValue('');
+        setAttachments([]);
+        setCommandToken(undefined);
+      }
+      setAttachmentError(undefined);
+      // ready agents can accept newly appended work immediately
+      if (ready && !preparing) void flushPreparingPrompts({ id, placeId, worktreeId });
+      return;
+    }
     stopVoice();
     // share the existing submission lock
     if (!beginPendingOperation(pendingKey, agentItemKey({ id, placeId, worktreeId }))) return;
@@ -4080,6 +4136,11 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
     }
   };
   const moveQueuedPrompt = async (queued: QueuedPrompt, direction: 'earlier' | 'later') => {
+    // edit waiting rows locally until their agent is ready
+    if (preparingPrompts.list(id).some(prompt => prompt.id === queued.id)) {
+      preparingPrompts.move(id, queued.id, direction);
+      return;
+    }
     if (queuedPromptAction !== undefined) return;
     setQueuedPromptAction({ id: queued.id, kind: 'move' });
     setQueuedPromptError(undefined);
@@ -4095,6 +4156,15 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
     finally { setQueuedPromptAction(undefined); }
   };
   const cancelQueuedPrompt = async (queued: QueuedPrompt) => {
+    // cancellation also releases retained attachment buffers
+    if (preparingPrompts.list(id).some(prompt => prompt.id === queued.id)) {
+      preparingPrompts.remove(id, queued.id);
+      syncPromptReloadBlocker();
+      // an empty queue must not leave its disabled toggle behind an open flyout
+      if (serverQueuedPrompts.length === 0 && preparingPrompts.list(id).length === 0 && (steering?.pending.length ?? 0) === 0) setQueuedPromptsOpen(false);
+      setQueuedPromptEdit(undefined);
+      return;
+    }
     if (queuedPromptAction !== undefined) return;
     setQueuedPromptAction({ id: queued.id, kind: 'cancel' });
     setQueuedPromptError(undefined);
@@ -4144,6 +4214,17 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
   useKeyAction('save-note', event => { if (event === undefined || keyTarget(event) !== promptInput.current) return false; void saveDraftAsNote(); });
   const saveQueuedPromptEdit = async (queued: QueuedPrompt) => {
     if (queuedPromptAction !== undefined || queuedPromptEdit?.id !== queued.id) return;
+    // waiting rows have no server identity yet
+    if (preparingPrompts.list(id).some(prompt => prompt.id === queued.id)) {
+      // edits retain the same live-owner boundary as newly queued prompts
+      if (needsLivePromptOwner(queuedPromptEdit.text)) {
+        setQueuedPromptError('Wait for the agent to be ready before running this command.');
+        return;
+      }
+      preparingPrompts.update(id, queued.id, queuedPromptEdit.text);
+      setQueuedPromptEdit(undefined);
+      return;
+    }
     setQueuedPromptAction({ id: queued.id, kind: 'edit' });
     setQueuedPromptError(undefined);
     try {
@@ -4449,10 +4530,10 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
   const questionNotesId = `question-notes-${id}`;
   const questionNotes = questionNotesOpen ? <div className="question-notes" id={questionNotesId}><textarea aria-label="Reply" maxLength={32_000} placeholder="Answer in your own words…" value={value} onFocus={() => { /* leave terminal input */ exitTerminalInput.get(id)?.(); }} onChange={event => { /* update note draft */ setValue(event.target.value); }} /><div className="question-notes-actions"><button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !value.trim()} aria-label="Send reply" onClick={() => { /* answer the active question directly */ void answer(value); }}><ProgressRing busy={pending} />{pending ? 'Sending' : 'Send reply'}</button></div></div> : null;
   const queueLabel = pending ? 'Queueing' : 'Queue';
-  const queuePanel = queuedPromptsOpen && <FlyoutPortal onDismiss={() => setQueuedPromptsOpen(false)}><section className="queued-prompts-panel more-menu flyout-menu" ref={queuedPromptFlyoutRef} style={queuedPromptFlyoutStyle} aria-label="Queued prompts"><header><strong>Queued prompts</strong></header>{pendingSteers.length > 0 && <div className="pending-steers" aria-label="Pending steers"><small>Steers pending: held by the agent, not in the queue</small><ul>{pendingSteers.map((steer, index) => <li key={index}>{steer}</li>)}</ul></div>}{queuedPromptError && <p className="queued-prompt-error" role="alert">{queuedPromptError}</p>}<div className="queued-prompts-list">{queuedPrompts.map((queued, index) => { const label = queued.text || queued.attachments?.map(attachment => attachment.name).join(', ') || 'Attachments only'; const editing = queuedPromptEdit?.id === queued.id; const busy = queuedPromptAction !== undefined; return <div className={`queued-prompt-item${editing ? ' editing' : ''}`} key={queued.id}><span className="queued-prompt-order"><strong className="queued-prompt-position" aria-label={`Queue position ${index + 1}`}>{index + 1}</strong><span className="queued-prompt-order-buttons"><button type="button" disabled={busy || index === 0} aria-label={`Move queued prompt earlier: ${label}`} title="Move earlier" onClick={() => void moveQueuedPrompt(queued, 'earlier')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg></button><button type="button" disabled={busy || index === queuedPrompts.length - 1} aria-label={`Move queued prompt later: ${label}`} title="Move later" onClick={() => void moveQueuedPrompt(queued, 'later')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></button></span></span>{editing ? <textarea aria-label={`Edit queued prompt: ${label}`} value={queuedPromptEdit.text} maxLength={32_000} autoFocus onChange={event => setQueuedPromptEdit({ id: queued.id, text: event.target.value })} /> : <span className="prompt-with-sender"><PromptSenderChips sender={queued} /><button className="queued-prompt-copy" type="button" disabled={busy} title={label} onClick={() => setQueuedPromptEdit({ id: queued.id, text: queued.text })}><span>{queued.text || 'Attachments only'}</span>{queued.attachments?.length ? <small>{queued.attachments.map(attachment => attachment.name).join(', ')}</small> : null}</button></span>}<span className="queued-prompt-actions">{editing ? <><button type="button" disabled={busy || !queuedPromptEdit.text.trim() && queued.attachments === undefined} aria-label={`Save queued prompt changes: ${label}`} title="Save changes" onClick={() => void saveQueuedPromptEdit(queued)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button type="button" disabled={busy} aria-label={`Stop editing queued prompt: ${label}`} title="Stop editing" onClick={() => setQueuedPromptEdit(undefined)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></> : <button type="button" className={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' ? 'progress-icon-button progress-border progress-blue' : 'progress-icon-button'} aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' || undefined} disabled={busy} aria-label={`Save queued prompt as note: ${label}`} title="Save as note" onClick={() => void saveQueuedPromptAsNote(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save'} /><svg className="notes-icon" viewBox="0 0 24 24" aria-hidden="true">{workspacePanelGlyphs.notes}</svg></button>}<button className={`queued-prompt-cancel progress-icon-button${progressBorder(queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel', 'red')}`} type="button" aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel' || undefined} disabled={busy} aria-label={`Cancel queued prompt: ${label}`} title="Cancel queued prompt" onClick={() => void cancelQueuedPrompt(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel'} /><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.trash} /></svg></button></span></div>; })}</div></section></FlyoutPortal>;
+  const queuePanel = queuedPromptsOpen && <FlyoutPortal onDismiss={() => setQueuedPromptsOpen(false)}><section className="queued-prompts-panel more-menu flyout-menu" ref={queuedPromptFlyoutRef} style={queuedPromptFlyoutStyle} aria-label="Queued prompts"><header><strong>Queued prompts</strong></header>{waitingPrompts.length > 0 && <p role="status">{queuePaused ? waitingPrompts.some(prompt => needsLivePromptOwner(prompt.text)) ? 'Commands need a live agent. Edit this queued prompt before retrying.' : 'Delivery paused. Check agent history before retrying.' : 'Waiting for the agent to be ready.'}</p>}{queuePaused && <button type="button" onClick={() => { /* retry only on an explicit user action */ preparingPrompts.retry(id); /* lifecycle owners still gate delivery */ if (ready && !preparing) void flushPreparingPrompts({ id, placeId, worktreeId }); }}>Retry queued prompts</button>}{pendingSteers.length > 0 && <div className="pending-steers" aria-label="Pending steers"><small>Steers pending: held by the agent, not in the queue</small><ul>{pendingSteers.map((steer, index) => <li key={index}>{steer}</li>)}</ul></div>}{queuedPromptError && <p className="queued-prompt-error" role="alert">{queuedPromptError}</p>}<div className="queued-prompts-list">{queuedPrompts.map((queued, index) => { const label = queued.text || queued.attachments?.map(attachment => attachment.name).join(', ') || 'Attachments only'; const editing = queuedPromptEdit?.id === queued.id; const busy = queuedPromptAction !== undefined || preparingPrompts.isSending(id, queued.id); const local = index >= serverQueuedPrompts.length; const queueIndex = local ? index - serverQueuedPrompts.length : index; const queueLength = local ? waitingPrompts.length : serverQueuedPrompts.length; return <div className={`queued-prompt-item${editing ? ' editing' : ''}`} key={queued.id}><span className="queued-prompt-order"><strong className="queued-prompt-position" aria-label={`Queue position ${index + 1}`}>{index + 1}</strong><span className="queued-prompt-order-buttons"><button type="button" disabled={busy || queueIndex === 0} aria-label={`Move queued prompt earlier: ${label}`} title="Move earlier" onClick={() => void moveQueuedPrompt(queued, 'earlier')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 15 6-6 6 6" /></svg></button><button type="button" disabled={busy || queueIndex === queueLength - 1} aria-label={`Move queued prompt later: ${label}`} title="Move later" onClick={() => void moveQueuedPrompt(queued, 'later')}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg></button></span></span>{editing ? <textarea aria-label={`Edit queued prompt: ${label}`} value={queuedPromptEdit.text} maxLength={32_000} autoFocus onChange={event => setQueuedPromptEdit({ id: queued.id, text: event.target.value })} /> : <span className="prompt-with-sender"><PromptSenderChips sender={queued} /><button className="queued-prompt-copy" type="button" disabled={busy} title={label} onClick={() => setQueuedPromptEdit({ id: queued.id, text: queued.text })}><span>{queued.text || 'Attachments only'}</span>{queued.attachments?.length ? <small>{queued.attachments.map(attachment => attachment.name).join(', ')}</small> : null}</button></span>}<span className="queued-prompt-actions">{editing ? <><button type="button" disabled={busy || !queuedPromptEdit.text.trim() && queued.attachments === undefined} aria-label={`Save queued prompt changes: ${label}`} title="Save changes" onClick={() => void saveQueuedPromptEdit(queued)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6" /></svg></button><button type="button" disabled={busy} aria-label={`Stop editing queued prompt: ${label}`} title="Stop editing" onClick={() => setQueuedPromptEdit(undefined)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18" /></svg></button></> : <button type="button" className={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' ? 'progress-icon-button progress-border progress-blue' : 'progress-icon-button'} aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save' || undefined} disabled={busy || waitingPrompts.some(prompt => prompt.id === queued.id)} aria-label={`Save queued prompt as note: ${label}`} title="Save as note" onClick={() => void saveQueuedPromptAsNote(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'save'} /><svg className="notes-icon" viewBox="0 0 24 24" aria-hidden="true">{workspacePanelGlyphs.notes}</svg></button>}<button className={`queued-prompt-cancel progress-icon-button${progressBorder(queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel', 'red')}`} type="button" aria-busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel' || undefined} disabled={busy} aria-label={`Cancel queued prompt: ${label}`} title="Cancel queued prompt" onClick={() => void cancelQueuedPrompt(queued)}><ProgressRing busy={queuedPromptAction?.id === queued.id && queuedPromptAction.kind === 'cancel'} /><svg className="action-icon-glyph" viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.trash} /></svg></button></span></div>; })}</div></section></FlyoutPortal>;
   // the queued prompts stay one tap away: counted, and disabled while the queue is empty
   const queuedToggle = <button className={`queued-prompts-toggle icon-button${queuedPromptsOpen ? ' active' : ''}`} type="button" disabled={pending || queuedPrompts.length === 0 && pendingSteers.length === 0} aria-label={`Queued prompts (${queuedPrompts.length})`} data-context-flyout aria-expanded={queuedPromptsOpen} title={queuedPrompts.length === 0 ? 'No queued prompts' : `${queuedPrompts.length} queued prompt${queuedPrompts.length === 1 ? '' : 's'}`} onClick={() => setQueuedPromptsOpen(open => !open)}><span className="flyout-caret" aria-hidden="true" /><svg viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.queue} /></svg>{queuedPrompts.length > 0 && <span className="saved-prompts-count queued-prompts-count" aria-hidden="true">{queuedPrompts.length}</span>}</button>;
-  const sendButton = <button className={`queue icon-button progress-icon-button${progressBorder(pending, 'blue')}`} aria-busy={pending || undefined} disabled={!ready || submissionDisabled || pending || (!value && attachments.length === 0)} aria-label={queueLabel} aria-description={submissionDisabled ? 'Restart the agent to send this draft through structured input.' : undefined} title={submissionDisabled ? 'Restart to enable structured prompt submission' : queueLabel} onClick={() => void submit()}><ProgressRing busy={pending} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.send} /></svg></button>;
+  const sendButton = <button className={`queue icon-button progress-icon-button${progressBorder(pending, 'blue')}`} aria-busy={pending || undefined} disabled={submissionDisabled || pending || (!value && attachments.length === 0)} aria-label={queueLabel} aria-description={submissionDisabled ? 'Restart the agent to send this draft through structured input.' : undefined} title={submissionDisabled ? 'Restart to enable structured prompt submission' : queueLabel} onClick={() => void submit()}><ProgressRing busy={pending} /><svg viewBox="0 0 24 24" aria-hidden="true"><path d={actionIconPaths.send} /></svg></button>;
   // keep every shortcut available before the editable prompt
   const proseReplies = replySuggestions?.filter(suggestion => /* prefer the live command over a duplicate model reply */ !goalResumeAvailable || suggestion.text !== goalResumeCommand);
   // keep status text only for an admitted attempt or its proven timeout
@@ -9546,6 +9627,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     try { localStorage.setItem(browserPetKey, next); } catch { /* current view remains usable */ }
   };
   const startingNewTask = usePendingOperation(newTaskOperationKey(agent.worktreeId ?? agent.id));
+  const clearPending = usePendingOperation(clearOperationKey(agent.id));
   const reportMetadata = useCallback((message: string | undefined, overflows: boolean) => onMetadata(agent.id, message, overflows), [onMetadata, agent.id]);
   useEffect(() => {
     mounted.current = true;
@@ -9610,8 +9692,15 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     const operationKey = restartOperationKey(restartPlaceId);
     // other agents at this place keep running and are never the replacement
     const excludedAgentIds = agents.filter(candidate => candidate.id !== agent.id).map(candidate => candidate.id);
-    pendingWorktreeLaunches.set(restartPlaceId, { operationKey, sourceAgentId: agent.id, excludedAgentIds, ...(scratchPlaceId === undefined ? {} : { scratchRestart: true, kind: agent.kind }) });
+    pendingWorktreeLaunches.set(restartPlaceId, { operationKey, sourceAgentId: agent.id, sourceAgent: agent, excludedAgentIds, ...(scratchPlaceId === undefined ? {} : { scratchRestart: true, kind: agent.kind }) });
     let handedOff = false;
+    // establish recovery before discovery can remove the source workspace
+    const retainFailedRestart = () => {
+      preparingPrompts.pause(agent.id);
+      failedRestartPrompts.set(restartPlaceId, agent.id);
+      pendingWorktreeLaunches.delete(restartPlaceId);
+      setPendingOperation(operationKey, false);
+    };
     setRestarting(true);
     const label = displayLabel;
     const initialFeedbackId = onOperationFeedback({ tone: 'pending', message: `Restarting ${label}…`, detail: scratchPlaceId === undefined ? 'Closing the agent, running the resume alias, and waiting for the conversation to reconnect.' : 'Waiting for the conversation to reconnect.', worktreeId: agent.worktreeId });
@@ -9624,12 +9713,14 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       // an unpinned Worktree's tab closes with its last agent, taking a tab-scoped message with it
       if (!response.ok) {
         const message = await launchError(response);
+        retainFailedRestart();
         await onDeleted();
         return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: message });
       }
       const payload = await response.json() as { agentId?: unknown };
       // require the discovered replacement agent
       if (typeof payload.agentId !== 'string') {
+        retainFailedRestart();
         await onDeleted();
         return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console did not identify the restarted agent.' });
       }
@@ -9652,8 +9743,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
           const pending = pendingWorktreeLaunches.get(restartPlaceId);
           // ignore completed or replaced restarts
           if (pending?.agentId !== replacementId) return;
-          pendingWorktreeLaunches.delete(restartPlaceId);
-          setPendingOperation(operationKey, false);
+          retainFailedRestart();
           onOperationFeedback({ tone: 'error', message: `${label} did not finish restarting`, detail: 'The restarted agent did not appear in the workspace.' });
           void onDeleted();
         }, worktreeLaunchConfirmationMs);
@@ -9663,14 +9753,14 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       await onDeleted();
       onOperationFeedback({ tone: 'success', message: `${label} restarted`, detail: 'The previous Codex conversation resumed and its output is reconnecting.', worktreeId: agent.worktreeId });
     } catch {
+      retainFailedRestart();
       await onDeleted().catch(() => undefined);
       onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console could not confirm the restart. Check the workspace before trying again.' });
     }
     finally {
       // keep successful replacements locked until dashboard confirmation
       if (!handedOff) {
-        pendingWorktreeLaunches.delete(restartPlaceId);
-        setPendingOperation(operationKey, false);
+        retainFailedRestart();
         // a newer global failure survives this exact-id cleanup
         if (scratchPlaceId !== undefined) operationFeedback?.dismiss(initialFeedbackId);
       }
@@ -9687,6 +9777,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     setClearing(true);
     const label = displayLabel;
     const structured = agent.structured !== undefined;
+    let cleared = false;
     const feedbackId = onOperationFeedback({ tone: 'pending', message: `Clearing ${label}…`, detail: structured ? 'Starting a new conversation.' : 'Sending /clear to reset the current Codex conversation.', worktreeId: agent.worktreeId });
     try {
       const response = structured
@@ -9696,15 +9787,20 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       if (response === undefined) return operationFeedback?.dismiss(feedbackId);
       // surface failed clears
       if (!response.ok) return onOperationFeedback({ tone: 'error', message: `${label} could not clear`, detail: await launchError(response), worktreeId: agent.worktreeId });
+      cleared = true;
       await promptHistory.refresh();
       onOperationFeedback({ tone: 'success', message: `${label} cleared`, detail: structured ? 'It is on a new conversation.' : 'The /clear command was sent and the conversation is resetting.', worktreeId: agent.worktreeId });
     } catch {
       onOperationFeedback({ tone: 'error', message: `${label} could not clear`, detail: 'The console could not be reached. The conversation was not cleared.', worktreeId: agent.worktreeId });
     }
     finally {
+      // failed clears retain follow-ups for an explicit retry
+      if (!cleared) preparingPrompts.pause(agent.id);
       setPendingOperation(operationKey, false);
       // avoid updating an unmounted agent panel
       if (mounted.current) setClearing(false);
+      // the clear receipt releases follow-ups without waiting for another dashboard frame
+      if (cleared) void flushPreparingPrompts(agent);
     }
   };
   // compact a structured Agent's conversation between Turns; the Conductor's summary also carries the console's state
@@ -9914,7 +10010,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   } : undefined;
   const commandRevision = JSON.stringify([agent.recoveryProcessKey, agent.conversationId, agent.structured?.nativeActionCatalogRevision, agent.structured?.model, agent.structured?.pendingModel, agent.structured?.serviceTier, agent.structured?.pendingServiceTier, agent.structured?.collaborationMode, agent.structured?.pendingCollaborationMode, agent.structured?.nativeCapabilities]);
   const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
-  const prompt = <Prompt id={agent.id} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  const prompt = <Prompt id={agent.id} preparing={restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
@@ -10898,8 +10994,8 @@ function launchError(response: Response): Promise<string> {
   return response.json().then((body: { error?: unknown }) => typeof body.error === 'string' ? Object.hasOwn(nativeLaunchErrorCopy, body.error) ? nativeLaunchErrorCopy[body.error]! : body.error : `Launch failed (${response.status}).`).catch(() => `Launch failed (${response.status}).`);
 }
 
-// what a starting agent panel says about the draft in its composer: it waits there, to queue once the Agent is ready
-const pendingPromptDetail = 'Creating the agent session. Your prompt waits in the composer until the agent is ready.';
+// explain that startup submissions wait for the confirmed agent
+const pendingPromptDetail = 'Creating the agent session. You can queue prompts now; they will send when the agent is ready.';
 type InactiveWorktreePresentation = { ariaLabel?: string; heading: string; detail: string; status: string; tone: AgentPanelState['tone'] };
 // describe one pending worktree launch
 const worktreeLaunchPendingDetail = (kind: AgentKind | undefined): string => `Launching ${kind === undefined ? 'an agent' : agentKindLabel[kind]} and waiting for the agent session to become ready.`;
@@ -10929,9 +11025,10 @@ function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, t
   const turningOff = usePendingOperation(deactivateOperationKey(worktree.id));
   const startingNewTask = usePendingOperation(newTaskOperationKey(worktree.id));
   const processing = launching || restarting || turningOff || startingNewTask;
-  const draftId = worktreePromptId(worktree.id);
+  const draftId = pendingWorktreeLaunches.get(worktree.id)?.sourceAgentId ?? worktreePromptId(worktree.id);
+  const waitingPrompts = useSyncExternalStore(listener => preparingPrompts.subscribe(draftId, listener), () => preparingPrompts.list(draftId));
   // keep a failed launch editable until retry, including after tab navigation
-  const [promptOpened, setPromptOpened] = useState(() => Boolean(getPromptDraft(draftId) || promptAttachments.has(draftId)));
+  const [promptOpened, setPromptOpened] = useState(() => Boolean(getPromptDraft(draftId) || promptAttachments.has(draftId) || preparingPrompts.list(draftId).length));
   // inactive worktree selections also mount their existing draft composer
   const appendToPrompt = (text: string) => {
     setPromptDraft(draftId, current => appendTextBlock(current, text));
@@ -10948,7 +11045,7 @@ function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, t
   const processingColor: ProgressColor = restarting ? 'yellow' : turningOff ? 'red' : 'blue';
   // recover prelaunch output using the same availability that renders its column
   const starting = launching || restarting || startingNewTask;
-  const agentPanelAvailable = starting || promptOpened;
+  const agentPanelAvailable = starting || promptOpened || waitingPrompts.length > 0;
   // keep place panels available without an agent
   const workspace = useWorkspace({ ...worktree, worktreeId: worktree.id }, { agentPanelAvailable, onAddToPrompt: appendToPrompt, noteOptions: { schedulePrefill, onLaunchAndRun: noteId => launchAndRun(noteId), launchRunLabel: `${launchKind === undefined ? 'an agent' : agentKindLabel[launchKind]} on ${worktree.label}` }, onNavigateWorktree, onOperationFeedback, onCloseReview: () => onCloseReview(worktree.id) });
   const [error, setError] = useState('');
@@ -11054,7 +11151,9 @@ function WorktreeCard({ worktree, tabBar, renderNotifications, cleanupControl, t
   // a draft with no launch under way can be dropped, which closes its panel
   const discardDraft: PanelAction = { key: 'discard', label: 'Discard draft', title: 'Discard this draft and its attachments', className: 'agent-discard', icon: <PanelIcon path={actionIconPaths.trash} />, onSelect: () => {
     // confirm before losing prepared text or files, as a failed launch's discard does
-    if ((getPromptDraft(draftId) || promptAttachments.has(draftId)) && !window.confirm('Discard this draft and its attachments?')) return;
+    if ((getPromptDraft(draftId) || promptAttachments.has(draftId) || waitingPrompts.length > 0) && !window.confirm('Discard queued prompts, this draft and its attachments?')) return;
+    // discard only after the explicit confirmation above
+    for (const prompt of waitingPrompts) preparingPrompts.remove(draftId, prompt.id);
     setPromptAttachments(draftId, []);
     setPromptDraft(draftId, '');
     setPromptOpened(false);
@@ -11170,13 +11269,20 @@ function PlaceCard({ place, tabBar, cleanupControl, transient = false, launchDis
   const launchKind = launch?.resolution?.kind;
   const restarting = usePendingOperation(restartOperationKey(place.id));
   const restartKind = pendingWorktreeLaunches.get(place.id)?.kind;
-  const workspace = useWorkspace({ id: place.id, path: place.home }, { agentPanelAvailable: running || restarting, noteOptions: { schedulePrefill, ...(launch === undefined ? {} : { onLaunchAndRun: launchAndRun, launchRunLabel: `${launchKind === undefined ? 'an agent' : agentKindLabel[launchKind]} on ${place.label}` }) }, onOperationFeedback });
+  const retainedDraftId = worktreePromptId(place.id);
+  const retainedQueue = useSyncExternalStore(listener => preparingPrompts.subscribe(retainedDraftId, listener), () => preparingPrompts.list(retainedDraftId));
+  const [retainedDraft] = usePromptDraft(retainedDraftId);
+  const [retainedAttachments] = usePromptAttachments(retainedDraftId);
+  const hasRetainedPrompt = retainedQueue.length > 0 || retainedDraft.length > 0 || retainedAttachments.length > 0;
+  const workspace = useWorkspace({ id: place.id, path: place.home }, { agentPanelAvailable: running || restarting || hasRetainedPrompt, noteOptions: { schedulePrefill, ...(launch === undefined ? {} : { onLaunchAndRun: launchAndRun, launchRunLabel: `${launchKind === undefined ? 'an agent' : agentKindLabel[launchKind]} on ${place.label}` }) }, onOperationFeedback });
   // an ad-hoc Scratch folder has no launch: only its terminals and notes live here
   const toolbarLaunch: ToolbarLaunch | undefined = launch === undefined ? undefined : { label: place.label, resolution: launch.resolution, target: launch.target, disabled: launchDisabled || running || restarting, pending: running, start: launch.start };
   const empty = <EmptyWorkspace workspace={workspace} label={place.label} detail={`${place.home} · ${place.kind === 'scratch' ? 'Scratch folder' : 'directory Project'}`} launch={toolbarLaunch} onPin={transient ? onTogglePin : undefined} />;
   // keep the panel available while scratch reconnects or a note launches
-  const agentPanel = restarting ? <PendingAgentPanel kind={restartKind} title={place.label} state={{ label: 'Restarting', tone: 'restarting' }} loading={<PanelNotice busy heading="Restarting agent…" detail="Waiting for the conversation to reconnect." />} />
-    : running ? <PendingAgentPanel kind={launchKind} title={place.label} state={{ label: 'Starting', tone: 'starting' }} loading={<PanelNotice busy heading={`Starting ${launchKind === undefined ? 'agent' : agentKindLabel[launchKind]} at ${place.label}…`} detail="Launching an agent to run the note." />} /> : undefined;
+  const restartDraftId = pendingWorktreeLaunches.get(place.id)?.sourceAgentId;
+  const agentPanel = restarting ? <PendingAgentPanel composer={restartDraftId === undefined ? undefined : <PreparingPrompt id={restartDraftId} onOperationFeedback={onOperationFeedback} />} kind={restartKind} title={place.label} state={{ label: 'Restarting', tone: 'restarting' }} loading={<PanelNotice busy heading="Restarting agent…" detail="Waiting for the conversation to reconnect." />} />
+    : running ? <PendingAgentPanel kind={launchKind} title={place.label} state={{ label: 'Starting', tone: 'starting' }} loading={<PanelNotice busy heading={`Starting ${launchKind === undefined ? 'agent' : agentKindLabel[launchKind]} at ${place.label}…`} detail="Launching an agent to run the note." />} />
+      : hasRetainedPrompt ? <PendingAgentPanel title={place.label} state={{ label: 'Off', tone: 'off' }} loading={<PanelNotice heading="Agent is off" detail="Your queued prompts and draft stay here for the next launch." />} composer={<PreparingPrompt id={retainedDraftId} onOperationFeedback={onOperationFeedback} />} /> : undefined;
   return <article className="agent-view"><Workspace workspace={workspace} output={agentPanel} empty={empty} />{tabBar}<WorkspaceToolbar workspace={workspace} launch={toolbarLaunch} cleanupControl={cleanupControl} menu={{ pinned: place.pinned, onTogglePin }} /></article>;
 }
 
@@ -12425,11 +12531,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const retainedWorktrees: Worktree[] = [];
     const retainedPlaces: Place[] = [];
     const priorWorktrees = dashboardSnapshot.current === undefined ? [] : allWorktrees(dashboardSnapshot.current);
-    const pendingWorktreeIds = new Set([...pendingNewTaskSources.keys(), ...pendingWorktreeLaunches.keys()]);
+    const priorPlaces = dashboardSnapshot.current?.places ?? [];
+    const preparedWorkspaceIds = [...priorWorktrees.map(worktree => worktree.id), ...priorPlaces.map(place => place.id)].filter(id => hasPreparedPrompt(worktreePromptId(id)));
+    const pendingWorktreeIds = new Set([...pendingNewTaskSources.keys(), ...pendingWorktreeLaunches.keys(), ...failedRestartPrompts.keys(), ...preparedWorkspaceIds]);
     // preserve every pending handoff workspace
     for (const worktreeId of pendingWorktreeIds) {
       // an unpinned ad-hoc scratch place can disappear until its replacement opens
-      if (pendingWorktreeLaunches.get(worktreeId)?.scratchRestart === true) {
+      if (worktreeId.startsWith('scratch:/') || pendingWorktreeLaunches.get(worktreeId)?.scratchRestart === true) {
         const prior = dashboardSnapshot.current?.places?.find(place => place.id === worktreeId);
         // use the snapshot only when the server has no current place entry
         if (prior !== undefined && payload.places?.some(place => place.id === worktreeId) !== true) retainedPlaces.push(prior);
@@ -12458,6 +12566,19 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // reconcile only after this ordered snapshot is accepted
     void reconcileNotificationSnapshot(nextPayload.agents, notificationSnapshotToken, inventory);
     const activeAgentIds = new Set(nextPayload.agents.map(agent => agent.id));
+    // recover failed restart input without addressing an unrelated replacement
+    for (const [placeId, sourceId] of failedRestartPrompts) {
+      const destination = worktreePromptId(placeId);
+      // release recovery ownership only after its input is transferred or discarded
+      if (!hasPreparedPrompt(sourceId) && !hasPreparedPrompt(destination)) {
+        failedRestartPrompts.delete(placeId);
+        continue;
+      }
+      // a surviving source keeps its own queue and retry control
+      if (activeAgentIds.has(sourceId)) continue;
+      preparingPrompts.handoff(sourceId, destination);
+      handoffPromptDraft(sourceId, destination);
+    }
     // bound viewed completion identities to agents still in the dashboard
     for (const id of viewedCompletions.current.keys()) {
       // forget a removed pane rather than carrying its dismissal to a replacement
@@ -12471,9 +12592,12 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       activeWorktreeIds.add(agent.worktreeId);
       const pendingLaunch = pendingWorktreeLaunches.get(agent.worktreeId);
       // never hand a replacement draft to the old or mismatched session
-      if (pendingLaunch?.sourceAgentId === agent.id || pendingLaunch?.excludedAgentIds?.includes(agent.id) === true || pendingNewTaskSources.get(agent.worktreeId) === agent.id
+      if (pendingLaunch !== undefined && pendingLaunch.agentId === undefined || pendingLaunch?.sourceAgentId === agent.id || pendingLaunch?.excludedAgentIds?.includes(agent.id) === true || pendingNewTaskSources.get(agent.worktreeId) === agent.id
         || pendingLaunch?.agentId !== undefined && pendingLaunch.agentId !== agent.id) continue;
-      handoffPromptDraft(worktreePromptId(agent.worktreeId), agent.id);
+      const preparedId = worktreePromptId(agent.worktreeId);
+      // recovery drafts and queued files need an exact new receipt too
+      if ((failedRestartPrompts.has(agent.worktreeId) || preparingPrompts.list(preparedId).length > 0) && pendingLaunch?.agentId !== agent.id) continue;
+      handoffPromptDraft(preparedId, agent.id, pendingLaunch?.agentId === agent.id);
     }
     const confirmedSessionLaunchIds = new Set<string>();
     // hand scratch and directory drafts only to the exact returned agent
@@ -12481,12 +12605,15 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // wait until both the launch response and dashboard agree on identity
       if (pendingLaunch.agentId === undefined || !activeAgentIds.has(pendingLaunch.agentId)) continue;
       const shouldActivate = selectedItemKey.current === `pending-${pendingLaunch.id}`;
-      handoffPromptDraft(pendingLaunch.draftId, pendingLaunch.agentId);
+      handoffPromptDraft(pendingLaunch.draftId, pendingLaunch.agentId, true);
       // cancel stale-agent recovery after discovery confirms the session
       if (pendingLaunch.confirmationTimer !== undefined) window.clearTimeout(pendingLaunch.confirmationTimer);
       confirmedSessionLaunchIds.add(pendingLaunch.id);
       // preserve navigation away from the pending tab: follow the Agent into its Place's tab
       const discovered = nextPayload.agents.find(agent => agent.id === pendingLaunch.agentId);
+      const confirmedPlaceId = discovered === undefined ? undefined : agentPlaceId(discovered);
+      // a fresh receipt at the same place can claim its waiting recovery input
+      if (confirmedPlaceId !== undefined) handoffPromptDraft(worktreePromptId(confirmedPlaceId), pendingLaunch.agentId, true);
       if (shouldActivate && discovered !== undefined) {
         selectedItemKey.current = agentItemKey(discovered);
         setActivateAgentId(discovered.id);
@@ -12499,7 +12626,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       updatePendingSessionLaunches(current => current.filter(launch => !confirmedSessionLaunchIds.has(launch.id)));
       setActivatePendingSessionId(current => current !== undefined && confirmedSessionLaunchIds.has(current) ? undefined : current);
     }
-    const retainedPromptIds = new Set([...activeAgentIds, ...Array.from(activeWorktreeIds, worktreePromptId), ...pendingSessionLaunchesRef.current.map(launch => launch.draftId)]);
+    const retainedPromptIds = new Set([...activeAgentIds, ...Array.from(activeWorktreeIds, worktreePromptId), ...(nextPayload.places ?? []).map(place => worktreePromptId(place.id)), ...pendingSessionLaunchesRef.current.map(launch => launch.draftId)]);
     // keep memory-only drafts until their stopped receipt becomes a live agent
     for (const id of stoppedScratchDrafts.current) {
       // live agents and successfully persisted drafts need no extra retention
@@ -12509,7 +12636,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // keep the source draft during the gap in discovery
     for (const launch of pendingWorktreeLaunches.values()) {
       // only a scratch restart hands over the previous agent's browser draft
-      if (launch.scratchRestart === true && launch.sourceAgentId !== undefined) retainedPromptIds.add(launch.sourceAgentId);
+      if (launch.sourceAgentId !== undefined) retainedPromptIds.add(launch.sourceAgentId);
     }
     // retire optimistic dismissals for removed agents
     for (const id of dismissedQuestionIds.keys()) if (!activeAgentIds.has(id)) dismissedQuestionIds.delete(id);
@@ -12535,8 +12662,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     // finish launches only after their dashboard agent appears
     for (const [placeId, pendingLaunch] of pendingWorktreeLaunches) {
-      // scratch must wait for the response identity, even if candidates already appeared
-      if (pendingLaunch.scratchRestart === true && pendingLaunch.agentId === undefined) continue;
+      // require the exact receipt before transferring or sending waiting prompts
+      if (pendingLaunch.agentId === undefined) continue;
       const replacement = pendingLaunch.agentId === undefined
         ? nextPayload.agents.find(agent => agentPlaceId(agent) === placeId && agent.id !== pendingLaunch.sourceAgentId && pendingLaunch.excludedAgentIds?.includes(agent.id) !== true && agent.reviewRun === undefined)
         : nextPayload.agents.find(agent => agent.id === pendingLaunch.agentId && agentPlaceId(agent) === placeId);
@@ -12544,7 +12671,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       if (replacement === undefined) continue;
       const shouldActivate = selectedItemKey.current === placeItemKey(placeId) && pendingLaunch.skipScratchFollow !== true;
       // move the draft only when the restarted pane has a different identity
-      if (pendingLaunch.scratchRestart === true && pendingLaunch.sourceAgentId !== undefined && pendingLaunch.sourceAgentId !== replacement.id) handoffPromptDraft(pendingLaunch.sourceAgentId, replacement.id);
+      if (pendingLaunch.sourceAgentId !== undefined && pendingLaunch.sourceAgentId !== replacement.id) handoffPromptDraft(pendingLaunch.sourceAgentId, replacement.id, true);
+      handoffPromptDraft(worktreePromptId(placeId), replacement.id, true);
       // cancel confirmation recovery
       if (pendingLaunch.confirmationTimer !== undefined) window.clearTimeout(pendingLaunch.confirmationTimer);
       pendingWorktreeLaunches.delete(placeId);
@@ -12553,6 +12681,12 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       if (pendingLaunch.scratchRestart === true) showOperationFeedback({ tone: 'success', message: `${agentLabel(replacement)} restarted`, detail: 'The conversation reconnected.', workspaceKey: placeItemKey(placeId) });
       // preserve newer navigation choices
       if (shouldActivate) setActivateAgentId(replacement.id);
+    }
+    // flush waiting work independently of the selected workspace
+    for (const agent of nextPayload.agents) {
+      // lifecycle owners must finish before any prompt reaches the agent
+      if (agent.structured?.lifecycle === 'starting' || agentPendingOperation(agent) !== undefined || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)) continue;
+      void flushPreparingPrompts(agent);
     }
     const content = JSON.stringify([nextPayload.agents, nextPayload.projects, nextPayload.places ?? [], nextPayload.cleanupPending ?? 0, nextPayload.cleanupTargets ?? [], nextPayload.cleanupVersion, nextPayload.reviewTour, nextPayload.codeReview, nextPayload.reviews, nextPayload.notesRevision, nextPayload.githubRevision, nextPayload.githubBadge, nextPayload.serverStartedAt, nextPayload.keys, nextPayload.analytics]);
     if (content !== dashboardContent.current || pendingCompletions.current.size > 0) {
@@ -12874,7 +13008,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       const draftId = worktreePromptId(worktree.id);
       // retain pinned, pending and prepared idle tabs, and any Worktree that still has an
       // open Console shell so stopping the Agent never hides the operator's terminals
-      const kept = worktree.pinned || (worktree.consoleShells ?? 0) > 0 || pendingNewTaskSources.has(worktree.id) || pendingWorktreeLaunches.has(worktree.id) || Boolean(getPromptDraft(draftId)) || promptAttachments.has(draftId);
+      const kept = worktree.pinned || (worktree.consoleShells ?? 0) > 0 || pendingNewTaskSources.has(worktree.id) || pendingWorktreeLaunches.has(worktree.id) || Boolean(getPromptDraft(draftId)) || promptAttachments.has(draftId) || preparingPrompts.list(draftId).length > 0;
       // an open guided review holds its tab too; it needs no Agent
       if (!kept && !openedPlaces.has(worktree.id) && reviewSessions[worktree.id]?.minimized !== false) continue;
       items.push({ key: placeItemKey(worktree.id), label: worktree.label, state: 'closed', order: worktree.order, unread: false, operation: worktreePendingOperation(worktree), agents: [], placeId: worktree.id, worktree, transient: !kept });
@@ -12884,7 +13018,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     for (const place of data.places ?? []) {
       if (agentsByPlace.has(placeItemKey(place.id))) continue;
       const restarting = pendingOperations.has(restartOperationKey(place.id));
-      const kept = place.pinned || (place.consoleShells ?? 0) > 0 || restarting;
+      const kept = place.pinned || (place.consoleShells ?? 0) > 0 || restarting || hasPreparedPrompt(worktreePromptId(place.id));
       if (!kept && !openedPlaces.has(place.id)) continue;
       items.push({ key: placeItemKey(place.id), label: place.label, state: 'closed', order: Number.MAX_SAFE_INTEGER, unread: false, operation: restarting ? 'restarting' : undefined, agents: [], placeId: place.id, place, transient: !kept });
     }
@@ -12897,7 +13031,18 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     items.sort((left, right) => left.order - right.order);
   }
   // the Agent a Place tab's switcher shows
-  const currentAgentOf = (entry: DashboardItem | undefined): Agent | undefined => entry === undefined ? undefined : entry.agents.find(agent => agent.id === agentChoice[entry.key]) ?? entry.agents[0];
+  const currentAgentOf = (entry: DashboardItem | undefined): Agent | undefined => {
+    // preserve the selected restart source through its discovery gap
+    if (entry === undefined) return undefined;
+    const pending = entry.placeId === undefined ? undefined : pendingWorktreeLaunches.get(entry.placeId);
+    const chosen = agentChoice[entry.key];
+    const recoveryId = entry.placeId === undefined ? undefined : worktreePromptId(entry.placeId);
+    // waiting workspace input has its own composer rather than an implicit sibling owner
+    if (recoveryId !== undefined && hasPreparedPrompt(recoveryId) && (chosen === recoveryId || chosen === undefined || !entry.agents.some(agent => agent.id === chosen))) return undefined;
+    // an explicit sibling choice still selects that sibling
+    if (entry.agents.length > 0 && pending?.sourceAgent !== undefined && (chosen === undefined || chosen === pending.sourceAgentId)) return entry.agents.find(agent => agent.id === pending.sourceAgentId) ?? pending.sourceAgent;
+    return entry.agents.find(agent => agent.id === chosen) ?? entry.agents[0];
+  };
   const tabKey = items.map(item => item.key).join('\u0000');
   // workspace scopes follow exact tab membership; the empty dashboard owns its one local scope
   const currentOperationFeedbackWorkspaceKeys = new Set(items.length === 0 ? ['dashboard'] : items.map(item => item.key));
@@ -13172,11 +13317,13 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const launch = pendingSessionLaunchesRef.current.find(candidate => candidate.id === launchId);
     // successful launches remain available for exact-agent handoff
     if (launch?.phase !== 'failed') return;
-    const hasDraft = Boolean(getPromptDraft(launch.draftId)) || promptAttachments.has(launch.draftId);
+    const hasDraft = Boolean(getPromptDraft(launch.draftId)) || promptAttachments.has(launch.draftId) || preparingPrompts.list(launch.draftId).length > 0;
     // confirm before losing prepared text or files
-    if (hasDraft && !window.confirm('Discard this launch and its prepared prompt and attachments?')) return;
+    if (hasDraft && !window.confirm('Discard this launch, its queued prompts, draft and attachments?')) return;
     // release any remaining confirmation timer
     if (launch.confirmationTimer !== undefined) window.clearTimeout(launch.confirmationTimer);
+    // discard queued input only after the explicit confirmation above
+    for (const prompt of preparingPrompts.list(launch.draftId)) preparingPrompts.remove(launch.draftId, prompt.id);
     promptAttachments.delete(launch.draftId);
     promptHandoffFocus.delete(launch.draftId);
     promptDrafts.delete(launch.draftId);
@@ -13244,6 +13391,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       pendingWorktreeLaunches.set(worktree.id, { ...(existing ?? {}), operationKey, agentId, confirmationTimer });
     }
     else {
+      handoffPromptDraft(worktreePromptId(worktree.id), agentId, true);
       pendingWorktreeLaunches.delete(worktree.id);
       setPendingOperation(operationKey, false);
       // preserve newer navigation choices
@@ -13698,6 +13846,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const cleanupDialog = !cleanupOpen ? null : createPortal(<div ref={cleanupDialogRef} tabIndex={-1} className="dialog cleanup-dialog" role="dialog" aria-modal="true" aria-labelledby="cleanup-title" onPointerDownCapture={startCleanupBackdropPress} onPointerCancelCapture={cancelCleanupBackdropPress} onClick={clickCleanupBackdrop}><div><header className="cleanup-header"><div><h2 id="cleanup-title">Cleanup</h2><p>Select items to clean up. Unchecked items stay in this list.</p></div><button className="cleanup-close" type="button" aria-label="Close cleanup" disabled={cleanupLoading} onClick={closeCleanup}><PanelIcon path={panelIcons.close} /></button></header>{cleanupLoading && cleanupKind === 'loading' ? <CleanupSkeletons /> : cleanupTargets.length === 0 ? cleanupError ? null : <p className="cleanup-empty">No cleanup targets remain.</p> : <fieldset className="cleanup-targets" disabled={cleanupLoading}><legend className="sr-only">Cleanup targets</legend>{cleanupTargets.map(target => <label key={target.id} className="cleanup-target"><input type="checkbox" checked={cleanupChecked.has(target.id)} onChange={event => { /* persist only an explicit checkbox choice */ changeCleanupChoice(target.id, event.target.checked); }} /><span><strong><small>{cleanupKindLabel[target.kind]}</small>{target.label}</strong><span>{target.detail}</span></span></label>)}</fieldset>}{cleanupPreferenceWarning && <p className="cleanup-error" role="alert">{cleanupPreferenceWarning}</p>}{cleanupError && <p className="cleanup-error" role="alert">{cleanupError}</p>}<footer className="cleanup-actions"><span>{cleanupLoading && cleanupKind === 'loading' ? <Skeleton style={{ width: '7rem' }} /> : cleanupTargets.length === 0 ? 'Nothing selected' : `${cleanupChecked.size} of ${cleanupTargets.length} selected`}</span><button type="button" className={cleanupLoading && cleanupKind === 'working' ? 'progress-border progress-red' : undefined} aria-busy={cleanupLoading || undefined} disabled={cleanupLoading || cleanupChecked.size === 0 || cleanupError === 'Unable to load cleanup targets.'} onClick={() => void resolveCleanup()}><ProgressRing busy={cleanupLoading && cleanupKind === 'working'} />{cleanupLoading && cleanupKind === 'working' ? 'Working…' : 'Cleanup'}</button></footer></div></div>, document.body);
   // the Agent the active tab's switcher shows
   const agent = currentAgentOf(item);
+  const recoveryPromptId = item?.placeId === undefined ? undefined : worktreePromptId(item.placeId);
+  const recoveryControls = item === undefined || recoveryPromptId === undefined || !hasPreparedPrompt(recoveryPromptId) ? null : <div className="pane-mode-notice prompt-recovery-notice" role="status"><p>Prompts from a previous session are waiting here.</p>{agent === undefined ? item.agents.map(candidate => <button key={candidate.id} type="button" onClick={() => { /* select only this explicitly chosen live sibling */ select(visibleActive, candidate.id); }}>View {agentLabel(candidate)}</button>) : <button type="button" onClick={() => { /* restore the recovery composer without changing its owner */ setWorkspaceIntentionallyEmpty(item.key, false); setAgentSplitHidden(item.key, false); requestWorkspaceJump(item.key, 'agent'); setAgentChoice(current => ({ ...current, [item.key]: recoveryPromptId })); }}>Review waiting prompts</button>}</div>;
   const activeWorktreeId = item?.worktree?.id ?? agent?.worktreeId;
   // the discovered Worktree behind the active tab, for its pin toggle and Place actions
   const activeWorktree = item?.worktree;
@@ -14086,6 +14236,11 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
           // preserve in-memory text if browser storage rejected the handoff
           if (unsavedPromptDrafts.has(pending.agentId)) stoppedScratchDrafts.current.add(pending.agentId);
         }
+        // stopping the wait preserves queued input as paused recovery
+        if (from !== undefined) {
+          preparingPrompts.pause(from);
+          preparingPrompts.handoff(from, worktreePromptId(placeId));
+        }
         pendingWorktreeLaunches.delete(placeId);
         setPendingOperation(pending.operationKey, false);
         // clear only the reconnect feedback captured by this exact restart
@@ -14163,7 +14318,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // keep analytics independent of which workspace card is mounted
   const analyticsDialog = analyticsTarget === undefined || coverActive || screensaver.active ? null : <AnalyticsDialog target={analyticsTarget} request={requestRecovery} onUnauthorized={onUnauthorized} onClose={closeAnalytics} />;
   if (items.length === 0) return withConfiguredButtons(<EditorConfiguredContext.Provider value={data.editor === true}><AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><ProjectsContext.Provider value={data.projects}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey="dashboard"><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<article className="agent-view cleanup-empty-view">{<section className="log-shell"><div className="log inactive-log"><ResizableLogSplit withSettings empty={<div className="empty-workspace"><h2>No sessions</h2></div>} /></div></section>}{tabBar}{<WorkspaceToolbar cleanupControl={cleanupControl} />}{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</article></main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></ProjectsContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider></EditorConfiguredContext.Provider>);
-  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} analyticsActions={[...analyticsAction('worktree', activeWorktree), ...analyticsAction('agent', agent)]} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refresh} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => viewAgent(agent)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} analyticsActions={analyticsAction('worktree', item.worktree)} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
+  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{recoveryControls}{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} analyticsActions={[...analyticsAction('worktree', activeWorktree), ...analyticsAction('agent', agent)]} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refresh} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => viewAgent(agent)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} analyticsActions={analyticsAction('worktree', item.worktree)} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
 }
 
 // coordinate console session and update lifecycle

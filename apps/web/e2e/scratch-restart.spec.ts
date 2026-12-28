@@ -15,6 +15,7 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   const filesResponse = Promise.withResolvers<void>();
   const filesStarted = Promise.withResolvers<void>();
   let stopRequests = 0;
+  const promptWrites: Array<{ path: string; body: unknown }> = [];
   // leave the draft memory-only when testing an abandoned wait
   if (mode === 'stop') await page.addInitScript(() => {
     const store = Storage.prototype.setItem;
@@ -39,6 +40,11 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
       expect(request.postDataJSON()).toEqual({});
       await response.promise;
       return route.fulfill({ status: 201, json: { agentId: replacement.id } });
+    }
+    // record exactly which agent receives held follow-ups
+    if (pathname.endsWith('/prompt') && request.method() === 'POST') {
+      promptWrites.push({ path: pathname, body: request.postDataJSON() });
+      return route.fulfill({ status: 204 });
     }
     // provide valid Files metadata for the scratch workspace
     if (pathname.endsWith('/file-favorites') && request.method() === 'GET') return route.fulfill({ json: { favorites: [] } });
@@ -92,6 +98,18 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   await refresh();
   await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
   await expect(page).not.toHaveURL(/#agent=scratch-unrelated$/u);
+  // preserve source ownership when only its sibling and an unrelated arrival remain
+  if (mode === 'follow') {
+    await expect(prompt).toHaveAttribute('data-prompt-id', source.id);
+    await prompt.fill('First restart follow-up');
+    await page.locator('.agent-composer input[type=file]').setInputFiles({ name: 'context.txt', mimeType: 'text/plain', buffer: Buffer.from('context') });
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await prompt.fill('Second restart follow-up');
+    await page.getByRole('button', { name: 'Queue', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Queued prompts (2)' })).toBeVisible();
+    expect(promptWrites).toEqual([]);
+    await prompt.fill('Keep my unsent draft');
+  }
 
   // acknowledge the restart before the replacement is discoverable
   const receipt = page.waitForResponse('**/api/agents/scratch-old/restart');
@@ -153,6 +171,11 @@ for (const mode of ['follow', 'switch', 'stop'] as const) test(`restarts one scr
   await expect(tab).toHaveAttribute('aria-selected', 'true');
   await expect(prompt).toHaveAttribute('data-prompt-id', replacement.id);
   await expect(prompt).toHaveValue('Keep my unsent draft');
+  // deliver fifo only to the receipt-confirmed replacement
+  if (mode === 'follow') await expect.poll(() => promptWrites).toEqual([
+    { path: `/api/agents/${replacement.id}/prompt`, body: { prompt: 'First restart follow-up', attachments: [{ name: 'context.txt', data: Buffer.from('context').toString('base64') }] } },
+    { path: `/api/agents/${replacement.id}/prompt`, body: { prompt: 'Second restart follow-up', attachments: [] } }
+  ]);
   // let the newer terminal workspace feedback expire after follow and stop
   if (mode !== 'switch') {
     await page.waitForTimeout(5_200);
