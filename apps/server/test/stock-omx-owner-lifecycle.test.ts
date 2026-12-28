@@ -209,7 +209,7 @@ describe('stock OMX owner lifecycle', () => {
     await expect(pending).resolves.toBeUndefined();
     // a late socket is detached without retiring the native holder
     if (phase === 'hello') {
-      expect(fx.connect).toHaveBeenCalledWith(holder.socket, { from: 7, signal: controller.signal });
+      expect(fx.connect).toHaveBeenCalledWith(holder.socket, { from: 7, pauseUntilSubscribed: true, signal: controller.signal });
       expect(fx.line.close).toHaveBeenCalledOnce();
     } else expect(fx.connect).not.toHaveBeenCalled();
     expect(fx.closeHolder).not.toHaveBeenCalled();
@@ -230,7 +230,7 @@ describe('stock OMX owner lifecycle', () => {
 
     const attached = await lifecycle.attach({ ...opened!.holder, read: 7 });
     expect(attached).toBe(fx.connected);
-    expect(fx.connect).toHaveBeenLastCalledWith(fx.baseHolder.socket, { from: 7 });
+    expect(fx.connect).toHaveBeenLastCalledWith(fx.baseHolder.socket, { from: 7, pauseUntilSubscribed: true });
 
     const committed = record({ phase: 'committed', operation: 'new', owner, generation: 2 });
     fx.setStored(committed);

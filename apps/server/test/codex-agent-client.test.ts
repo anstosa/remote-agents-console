@@ -1,5 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { codexHistory, codexQuestionId, codexTranscriptItem, createCodexAgentClient, type CodexAgentClientOptions } from '../src/transports/codex-agent.js';
+import { bindNativeAnswerJournal } from '../src/transports/native-answer-binding.js';
+import { NativeAnswerJournal } from '../src/transports/native-answer-journal.js';
 import type { StockOmxActivationHook } from '../src/transports/stock-omx-activation.js';
 import type { ClientContext, LineChannel, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 
@@ -2503,12 +2508,756 @@ describe('structured Codex agent client', () => {
       expect(f.request('thread/resume').id).not.toBe(stale.id);
       f.respond('thread/resume', threadResult());
       await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
-      expect(f.events.filter(event => event.type === 'history')).toEqual([{ type: 'history', conversationId: 'thread-a', items: [] }]);
+      expect(f.events.filter(event => event.type === 'history')).toEqual([{ type: 'history', conversationId: 'thread-a', items: [], nativeDisplayOnly: true }]);
       // the replay allowance expires once the existing thread is reconciled
       f.incoming(stale);
       expect(f.events).toContainEqual({ type: 'exited' });
     }
     expect(reattach.mock.calls).toEqual([['thread-a'], ['thread-a']]);
+  });
+
+  // stock proof gates subscription without clipping the holder's ordered journal
+  it('reconciles a long retained stock replay and its exact callback after owner proof', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let verify!: (ready: boolean) => void;
+    const reattach = vi.fn(() => new Promise<boolean>(resolve => { verify = resolve; }));
+    const onNativeResolution = vi.fn(async () => {});
+    const onNativeResume = vi.fn(async () => 'unanswered' as const);
+    const old = { id: 67, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'old-turn' } };
+    const current = { id: 68, method: 'item/tool/requestUserInput', params: nativeParams };
+    const delta = { method: 'item/agentMessage/delta', params: { threadId: 'thread-a', turnId: 'turn-a', itemId: 'live-text', delta: 'x' } };
+    const stream = Array.from({ length: 4_700 }, () => delta);
+    const removed = { ...delta, params: { ...delta.params, turnId: 'old-turn', itemId: 'removed-text' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach }, onNativeResolution, onNativeResume }, context, [
+      old, removed, ...stream, { method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: old.id } }, current
+    ]);
+    expect(reattach).toHaveBeenCalledExactlyOnceWith('thread-a');
+    expect(f.sent).toEqual([]);
+    expect(f.events).toEqual([]);
+    expect(onNativeResolution).not.toHaveBeenCalled();
+    verify(true);
+    await settle();
+    expect(f.sent.map(message => message.method)).toEqual(['thread/resume']);
+    const prefix = `omitted by the journal ${'x'.repeat(stream.length)}`;
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] },
+      [{ id: 'turn-a', status: 'inProgress', items: [{ id: 'live-text', type: 'agentMessage', text: prefix }] }]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: old.id, turnId: 'old-turn' }));
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', expect.objectContaining({ requestId: current.id, turnId: 'turn-a' }), []);
+    expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+    expect(f.events.filter(event => event.type === 'transcript')).toEqual([]);
+    expect(f.events.find(event => event.type === 'history')).toMatchObject({ activePrompt: true, items: [{ id: 'live-text', text: prefix }] });
+    expect(f.events.length).toBeLessThan(4_096);
+    f.incoming({ ...delta, params: { ...delta.params, delta: ' suffix' } });
+    expect(f.events.filter(event => event.type === 'transcript')).toEqual([{ type: 'transcript', nativeTurnId: 'turn-a', item: { kind: 'message', role: 'assistant', id: 'live-text', text: `${prefix} suffix` } }]);
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+    expect(f.sent.filter(message => message.method === undefined)).toEqual([]);
+  });
+
+  // an unresolved or rejected proof does not admit the holder replay
+  it.each(['detach', 'proof refusal'] as const)('does not activate stock replay after %s', async scenario => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 0, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let verify!: (ready: boolean) => void;
+    const reattach = vi.fn(() => new Promise<boolean>(resolve => { verify = resolve; }));
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach } }, context);
+    // explicitly detached clients do not publish a subsequent loss event
+    if (scenario === 'detach') f.connection.close();
+    verify(scenario === 'detach');
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(f.sent).toEqual([]);
+    expect(f.events).toEqual(scenario === 'detach' ? [] : [{ type: 'exited' }]);
+  });
+
+  // an active resume snapshot restores occupancy without exposing its historical turn ids
+  it('keeps the retained thread busy until a fresh exact turn start grants controls', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const oldTurns = ['earliest', 'earlier', 'past', 'live-a'].map(id => ({
+      id, status: 'inProgress', items: [{ id: `${id}-text`, type: 'agentMessage', text: `History ${id}` }]
+    }));
+    const f = fixture({
+      stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true },
+      verifyReattachedCapabilities: async () => ({ turnSteer: true }),
+      onNativeResume: async () => 'none'
+    }, context, [{ method: 'turn/started', params: { threadId: 'thread-a', turn: oldTurns[3] } }]);
+    await settle();
+    const prematureCancel = f.connection.cancel();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [
+      { id: 'complete', status: 'completed', items: [] }, ...oldTurns
+    ]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    await expect(prematureCancel).resolves.toBeUndefined();
+    await expect(f.connection.steer?.('queued steer')).resolves.toBe(false);
+    await expect(f.connection.deliver('queued prompt')).resolves.toBe('busy');
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+    expect(f.events.find(event => event.type === 'history')).toMatchObject({ activePrompt: true, items: [
+      { id: 'complete:settled' }, ...oldTurns.map(turn => ({ id: turn.items[0]!.id, text: turn.items[0]!.text }))
+    ] });
+    expect(f.events.filter(event => event.type === 'native-lifecycle-unavailable')).toEqual([]);
+
+    // the stale projected turn can finish without releasing the busy thread
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'live-a', status: 'completed', items: [] } } });
+    expect(f.events.filter(event => event.type === 'turn')).toEqual([]);
+    await expect(f.connection.deliver('still queued')).resolves.toBe('busy');
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'live-b', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'past', status: 'completed', items: [] } } });
+    expect(f.events.filter(event => event.type === 'turn').map(event => event.turn.type)).toEqual(['started']);
+    const steered = f.connection.steer?.('exact successor');
+    await settle();
+    expect(f.request('turn/steer').params).toMatchObject({ threadId: 'thread-a', expectedTurnId: 'live-b' });
+    f.respond('turn/steer', {});
+    await expect(steered).resolves.toBe(true);
+    const cancelled = f.connection.cancel();
+    await settle();
+    expect(f.request('turn/interrupt').params).toEqual({ threadId: 'thread-a', turnId: 'live-b' });
+    f.respond('turn/interrupt', {});
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'live-b', status: 'interrupted', items: [] } } });
+    await expect(cancelled).resolves.toEqual([]);
+    expect(f.events.filter(event => event.type === 'turn').map(event => event.turn.type)).toEqual(['started', 'aborted']);
+  });
+
+  // exact native idle releases occupancy without attributing a terminal outcome
+  it('emits retained status without requiring a terminal turn or accepting a foreign thread', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'none' }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-b', status: { type: 'idle' } } });
+    await expect(f.connection.deliver('hold while active')).resolves.toBe('busy');
+    const status = { method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } };
+    f.incoming(status);
+    f.incoming({ ...status, params: { ...status.params, status: { type: 'active' } } });
+    expect(f.events.filter(event => event.type === 'native-thread-status')).toEqual([true, false, true].map(working => ({ type: 'native-thread-status', conversationId: 'thread-a', working })));
+    expect(f.events.filter(event => event.type === 'turn' || event.type === 'native-lifecycle')).toEqual([]);
+    await expect(f.connection.deliver('hold after new activity')).resolves.toBe('busy');
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+  });
+
+  // managed delivery holds occupancy until a valid lifecycle notice opens controls
+  it('waits for a valid retained turn start before interrupting or steering a managed delivery', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, verifyReattachedCapabilities: async () => ({ turnSteer: true }) }, context);
+    await settle();
+    f.respond('thread/resume', threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    await expect(f.connection.steer?.('an idle steer')).resolves.toBe(false);
+    const delivery = f.connection.deliver('normal delivery');
+    await settle();
+    const turn = { id: 'managed-turn', status: 'inProgress', items: [] };
+    f.respond('turn/start', { turn });
+    await expect(delivery).resolves.toBe('started');
+    await expect(f.connection.deliver('hold another')).resolves.toBe('busy');
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    await expect(f.connection.steer?.('unproved target')).resolves.toBe(false);
+    expect(f.sent.filter(message => message.method?.startsWith('turn/')).map(message => message.method)).toEqual(['turn/start']);
+
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    expect(f.events.filter(event => event.type === 'turn')).toEqual([
+      { type: 'turn', turn: { type: 'started' } }, { type: 'turn', nativeTurnId: turn.id, turn: { type: 'started' } }
+    ]);
+    const steered = f.connection.steer?.('exact steer');
+    await settle();
+    expect(f.request('turn/steer').params).toMatchObject({ expectedTurnId: turn.id });
+    f.respond('turn/steer', {});
+    await expect(steered).resolves.toBe(true);
+
+    const stale = f.connection.steer?.('lost target');
+    const staleInterrupt = f.connection.cancel();
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { ...turn, id: 'replacement-turn' } } });
+    await expect(stale).resolves.toBe(false);
+    await expect(staleInterrupt).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method?.startsWith('turn/')).map(message => message.method)).toEqual(['turn/start', 'turn/steer']);
+    const replacement = f.connection.steer?.('explicit successor');
+    await settle();
+    expect(f.request('turn/steer').params).toMatchObject({ expectedTurnId: 'replacement-turn' });
+    f.respond('turn/steer', {});
+    await expect(replacement).resolves.toBe(true);
+  });
+
+  // an unavailable terminal waits for the same managed start correlation as settlement
+  it.each([false, true])('publishes a correlated managed start before its unavailable terminal (journal held=%s)', async held => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let release!: () => void;
+    const journal = new Promise<void>(resolve => { release = resolve; });
+    const onNativeResolution = vi.fn(() => journal);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true },
+      onNativeResume: async () => 'unknown', onNativeResolution }, context);
+    await settle();
+    f.respond('thread/resume', threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    const delivery = f.connection.deliver('managed prompt', { clientUserMessageId: 'calendar-prompt' });
+    await settle();
+    expect(f.request('turn/start').params).toMatchObject({ clientUserMessageId: 'calendar-prompt' });
+    const turn = { id: 'managed-turn', status: 'inProgress', items: [] };
+    const availability = () => f.events.filter(event => event.type === 'native-lifecycle' || event.type === 'native-lifecycle-unavailable');
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    if (held) {
+      f.incoming({ id: 96, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: turn.id } });
+      f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 96 } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    expect(availability()).toEqual([]);
+    f.respond('turn/start', { turn });
+    await expect(delivery).resolves.toBe('started');
+    if (held) {
+      expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ turnId: turn.id, requestId: 96 }));
+      f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { ...turn, id: 'successor-turn' } } });
+      expect(availability()).toEqual([]);
+      release();
+      await settle();
+      await expect(f.connection.deliver('keep the successor occupied')).resolves.toBe('busy');
+    }
+    expect(availability()).toEqual([
+      { type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: 'thread-a', turnId: turn.id, clientUserMessageId: 'calendar-prompt', at: expect.any(Number) } },
+      ...(held ? ['question-opened', 'question-resolved'].map(type => ({ type: 'native-lifecycle', lifecycle: { type, conversationId: 'thread-a', turnId: turn.id, requestId: 96, itemId: nativeParams.itemId, at: expect.any(Number) } })) : []),
+      { type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: turn.id, reason: 'retained-terminal-without-question-proof' }
+    ]);
+  });
+
+  // a retained callback can follow the resume response after its original frame rotates out
+  it('reconciles the exact post-response pending callback before making the question available', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const onNativeResume = vi.fn(async () => 'unanswered' as const);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await settle();
+    expect(onNativeResume).not.toHaveBeenCalled();
+    expect(f.events.filter(event => event.type === 'history' || event.type === 'question')).toEqual([]);
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 89 } });
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-b', requestId: 88 } });
+    f.incoming({ id: 92, method: 'item/tool/requestUserInput', params: nativeParams });
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', expect.objectContaining({ requestId: 92, turnId: 'turn-a' }), [89]);
+    expect(f.events.find(event => event.type === 'history')).toMatchObject({ nativeDisplayOnly: true, activePrompt: true });
+    expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+  });
+
+  // a checked older resolution cannot hide another request's unknown answer
+  it('keeps the retained unknown warning until the exact callback resolves', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const pending = { id: 92, method: 'item/tool/requestUserInput', params: nativeParams };
+    const onNativeResume = vi.fn<NonNullable<CodexAgentClientOptions['onNativeResume']>>()
+      .mockResolvedValueOnce('unknown').mockResolvedValueOnce('unknown').mockResolvedValueOnce('none');
+    const onNativeResolutionRequest = vi.fn(async () => true);
+    const onNativeResolution = vi.fn(async () => {});
+    const authorizeNativeAnswer = vi.fn(async () => true);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume, onNativeResolutionRequest, onNativeResolution, authorizeNativeAnswer }, context);
+    const resolve = (requestId: number): void => f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId } });
+    const warning = () => f.events.filter(event => event.type === 'status' && event.key === 'native-answer-recovery');
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    resolve(89);
+    f.incoming(pending);
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', expect.objectContaining({ requestId: pending.id }), [89]);
+    expect(onNativeResolutionRequest).not.toHaveBeenCalled();
+    resolve(90);
+    await settle();
+    expect(onNativeResolutionRequest).toHaveBeenCalledExactlyOnceWith('thread-a', 90);
+    expect(warning()).toEqual([expect.objectContaining({ text: expect.stringContaining('outcome unknown') })]);
+    expect(f.events.filter(event => event.type === 'question')).toEqual([]);
+    await expect(f.connection.answerNative?.(codexQuestionId(pending as never)!, { color: 'Green', note: 'no resend' }, true)).resolves.toBe(false);
+    expect(authorizeNativeAnswer).not.toHaveBeenCalled();
+    resolve(pending.id);
+    await settle();
+    expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: pending.id }));
+    expect(warning().at(-1)).toEqual({ type: 'status', key: 'native-answer-recovery' });
+  });
+
+  // a real journal can report another operation unknown while B remains unanswered
+  it.each(['B first', 'A first'] as const)('rechecks a real retained answer journal after resolution (%s)', async order => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-retained-answer-'));
+    try {
+      const journal = new NativeAnswerJournal(root);
+      const proof = { kind: 'omx' as const, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_0123456789abcdef01234567', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() };
+      const binding = bindNativeAnswerJournal(journal, proof, { pid: 123, startTime: '456' });
+      const previousAnswer = { kind: 'omx' as const, questionId: 'previous-question', threadId: 'thread-a', turnId: 'old-turn', itemId: 'old-item', method: 'item/tool/requestUserInput', requestId: 91, questionIds: ['color', 'note'] };
+      const submitted = vi.fn();
+      await expect(binding.authorizeNativeAnswer(previousAnswer, { color: { answers: ['Green'] }, note: { answers: ['fixture'] } }, submitted, true)).resolves.toBe(true);
+      const onNativeResume = vi.fn(binding.onNativeResume);
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+      const pending = { id: 92, method: 'item/tool/requestUserInput', params: nativeParams };
+      const f = fixture({ ...binding, onNativeResume, stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true } }, context);
+      const clear = { type: 'status', key: 'native-answer-recovery' };
+      const resolve = (requestId: number): void => f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId } });
+      await settle();
+      f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+      f.incoming(pending);
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      expect((await journal.list())[0]?.state).toBe('unknown');
+      expect(f.events.filter(event => event.type === 'question')).toEqual([]);
+      expect(f.events).not.toContainEqual(clear);
+      if (order === 'B first') {
+        resolve(pending.id);
+        await vi.waitFor(() => expect(onNativeResume).toHaveBeenCalledTimes(2));
+        await expect(onNativeResume.mock.results[1]?.value).resolves.toBe('unknown');
+        expect((await journal.list())[0]?.state).toBe('unknown');
+        expect(f.events).not.toContainEqual(clear);
+      }
+      resolve(previousAnswer.requestId);
+      await vi.waitFor(() => expect(f.events).toContainEqual(clear));
+      expect((await journal.list())[0]?.state).toBe('resolved');
+      expect(f.events.filter(event => event.type === 'question')).toHaveLength(order === 'A first' ? 1 : 0);
+      expect(submitted).toHaveBeenCalledOnce();
+      expect(f.sent.filter(message => message.method === undefined)).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // a queued historical terminal and a rotated orphan cannot prove calendar completion
+  it('invalidates retained terminal claims lacking exact calendar evidence', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-retained-orphan-terminal-'));
+    try {
+      const journal = new NativeAnswerJournal(root);
+      const proof = { kind: 'omx' as const, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_0123456789abcdef01234567', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() };
+      const binding = bindNativeAnswerJournal(journal, proof, { pid: 123, startTime: '456' });
+      const orphan = { kind: 'omx' as const, questionId: 'missing-callback', threadId: 'thread-a', turnId: 'turn-a', itemId: 'item-a', method: 'item/tool/requestUserInput', requestId: 91, questionIds: ['color', 'note'] };
+      await expect(binding.authorizeNativeAnswer(orphan, { color: { answers: ['Green'] }, note: { answers: ['fixture'] } }, vi.fn(), true)).resolves.toBe(true);
+      let release!: () => void;
+      let releaseHistorical!: () => void;
+      const closure = new Promise<void>(resolve => { release = resolve; });
+      const historicalClosure = new Promise<void>(resolve => { releaseHistorical = resolve; });
+      const onNativeResolutionRequest = vi.fn(async (threadId: string, requestId: string | number) => {
+        await closure;
+        return await binding.onNativeResolutionRequest(threadId, requestId);
+      });
+      const onNativeResolution = vi.fn(async () => { await historicalClosure; });
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+      const terminal = (id: string) => ({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id, status: 'completed', items: [] } } });
+      const resolved = (requestId: number) => ({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId } });
+      const f = fixture({ ...binding, onNativeResolutionRequest, onNativeResolution, stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true } },
+        context, [{ id: 90, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'historical-turn' } }, resolved(90), terminal('historical-turn')]);
+      const start = (id: string): void => f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id, status: 'inProgress', items: [] } } });
+      await settle();
+      f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [{ id: orphan.turnId, status: 'inProgress', items: [] }]));
+      await settle();
+      expect(onNativeResolution).toHaveBeenCalledOnce();
+      expect(f.events.filter(event => event.type === 'native-lifecycle-unavailable')).toEqual([]);
+      releaseHistorical();
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      start(orphan.turnId);
+      f.incoming(terminal(orphan.turnId));
+      f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+      f.incoming(resolved(orphan.requestId));
+      start('turn-b');
+      await expect(f.connection.deliver('keep B occupied')).resolves.toBe('busy');
+      expect(onNativeResolutionRequest).toHaveBeenCalledExactlyOnceWith('thread-a', orphan.requestId);
+      expect((await journal.list())[0]?.state).toBe('unknown');
+      expect(f.events.filter(event => event.type === 'native-lifecycle-unavailable')).toEqual([
+        { type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: 'historical-turn', reason: 'reattach-terminal-without-timestamp' },
+        { type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: orphan.turnId, reason: 'retained-terminal-without-question-proof' }
+      ]);
+      expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'settled')).toEqual([]);
+      release();
+      await vi.waitFor(() => expect(f.events).toContainEqual({ type: 'status', key: 'native-answer-recovery' }));
+      expect((await journal.list())[0]?.state).toBe('resolved');
+      expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'settled')).toEqual([]);
+      f.incoming(terminal('unobserved-turn'));
+      expect(f.events).toContainEqual({ type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: 'unobserved-turn', reason: 'retained-terminal-without-question-proof' });
+      await expect(f.connection.deliver('B remains occupied')).resolves.toBe('busy');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // a second callback cannot settle calendar while a same-turn orphan is unknown
+  it('preserves an unavailable retained terminal across known same-turn callback closure', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-retained-mixed-terminal-'));
+    try {
+      const journal = new NativeAnswerJournal(root);
+      const proof = { kind: 'omx' as const, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_0123456789abcdef01234567', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() };
+      const binding = bindNativeAnswerJournal(journal, proof, { pid: 123, startTime: '456' });
+      const orphan = { kind: 'omx' as const, questionId: 'missing-callback', threadId: 'thread-a', turnId: 'turn-a', itemId: 'old-item', method: 'item/tool/requestUserInput', requestId: 91, questionIds: ['color', 'note'] };
+      await expect(binding.authorizeNativeAnswer(orphan, { color: { answers: ['Green'] }, note: { answers: ['fixture'] } }, vi.fn(), true)).resolves.toBe(true);
+      let release!: () => void;
+      const closure = new Promise<void>(resolve => { release = resolve; });
+      const onNativeResolution = vi.fn<NonNullable<CodexAgentClientOptions['onNativeResolution']>>(async identity => {
+        await closure;
+        await binding.onNativeResolution(identity);
+      });
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+      const current = { id: 92, method: 'item/tool/requestUserInput', params: nativeParams };
+      const f = fixture({ ...binding, onNativeResolution, stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true } }, context, [current]);
+      const start = (id: string): void => f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id, status: 'inProgress', items: [] } } });
+      const resolve = (requestId: number): void => f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId } });
+      const unavailable = { type: 'native-lifecycle-unavailable', conversationId: 'thread-a', turnId: orphan.turnId, reason: 'retained-terminal-without-question-proof' };
+      const cleared = { type: 'status', key: 'native-answer-recovery' };
+      await settle();
+      f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: orphan.turnId, status: 'inProgress', items: [] }]));
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      expect((await journal.list())[0]?.state).toBe('unknown');
+      start(orphan.turnId);
+      f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: orphan.turnId, status: 'completed', items: [] } } });
+      f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+      resolve(current.id);
+      start('turn-b');
+      await expect(f.connection.deliver('hold for B')).resolves.toBe('busy');
+      expect(f.events).not.toContainEqual(unavailable);
+      release();
+      await vi.waitFor(() => expect(f.events).toContainEqual(unavailable));
+      const receipt = f.events.findIndex(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'question-resolved' && event.lifecycle.requestId === current.id);
+      const invalidated = f.events.findIndex(event => event.type === 'native-lifecycle-unavailable' && event.turnId === orphan.turnId);
+      expect(receipt).toBeGreaterThanOrEqual(0);
+      expect(invalidated).toBeGreaterThan(receipt);
+      expect((await journal.list())[0]?.state).toBe('unknown');
+      expect(f.events).not.toContainEqual(cleared);
+      resolve(orphan.requestId);
+      await vi.waitFor(() => expect(f.events).toContainEqual(cleared));
+      expect(f.events.filter(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'settled')).toEqual([]);
+      await expect(f.connection.deliver('B remains occupied')).resolves.toBe('busy');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  // a generic recovery warning clears only when the same thread journal has no uncertainty
+  it('rechecks the retained journal before clearing a warning without a known request', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const onNativeResume = vi.fn<NonNullable<CodexAgentClientOptions['onNativeResume']>>()
+      .mockResolvedValueOnce('unknown').mockResolvedValueOnce('unknown').mockResolvedValueOnce('none');
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume, onNativeResolutionRequest: async () => true }, context);
+    const clear = { type: 'status', key: 'native-answer-recovery' };
+    await settle();
+    f.respond('thread/resume', threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 89 } });
+    await settle();
+    expect(f.events).not.toContainEqual(clear);
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 92 } });
+    await settle();
+    expect(onNativeResume.mock.calls).toEqual(Array.from({ length: 3 }, () => ['thread-a', undefined, []]));
+    expect(f.events).toContainEqual(clear);
+  });
+
+  // a callback after the reply still needs the exact unresolved waiting identity
+  it.each(['different turn', 'different wait kind', 'already resolved'] as const)('refuses a post-response retained callback with %s', async scenario => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const onNativeResume = vi.fn(async () => 'unanswered' as const);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume }, context);
+    await settle();
+    const flag = scenario === 'different wait kind' ? 'waitingOnApproval' : 'waitingOnUserInput';
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [flag] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    if (scenario === 'already resolved') f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 94 } });
+    const turnId = scenario === 'different turn' ? 'turn-other' : 'turn-a';
+    f.incoming({ id: 94, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId } });
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(onNativeResume).not.toHaveBeenCalled();
+    expect(f.events.filter(event => event.type === 'question' || event.type === 'history')).toEqual([]);
+  });
+
+  // retained idle waits for exact journal closure and can be superseded by activity
+  it.each([false, true])('rechecks retained idle after durable callback closure (new activity=%s)', async superseded => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let releaseResolution!: () => void;
+    const resolutionJournal = new Promise<void>(resolve => { releaseResolution = resolve; });
+    const onNativeResolution = vi.fn(() => resolutionJournal);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'unanswered', onNativeResolution },
+      context, [{ id: 93, method: 'item/tool/requestUserInput', params: nativeParams }]);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 93 } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'completed', items: [] } } });
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+    if (superseded) f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'active' } } });
+    await expect(f.connection.deliver('wait for the journal')).resolves.toBe('busy');
+    expect(f.events.filter(event => event.type === 'native-thread-status').map(event => event.working)).toEqual([true]);
+    releaseResolution();
+    await settle();
+    expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: 93 }));
+    expect(f.events.filter(event => event.type === 'native-thread-status').map(event => event.working)).toEqual(superseded ? [true] : [true, false]);
+    expect(f.events.filter(event => event.type === 'turn')).toEqual([]);
+    expect(f.events.filter(event => event.type === 'question-closed')).toHaveLength(1);
+  });
+
+  // a known settlement cannot release public idle ahead of the durable callback
+  it.each([
+    { scenario: 'A settles', terminalFirst: false },
+    { scenario: 'new active status', terminalFirst: false },
+    { scenario: 'B starts', terminalFirst: false },
+    { scenario: 'A settles', terminalFirst: true },
+    { scenario: 'new active status', terminalFirst: true },
+    { scenario: 'B starts', terminalFirst: true }
+  ] as const)('orders retained settlement after journal closure ($scenario, terminal first=$terminalFirst)', async ({ scenario, terminalFirst }) => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let release!: () => void;
+    const resolutionJournal = new Promise<void>(resolve => { release = resolve; });
+    const onNativeResolution = vi.fn(() => resolutionJournal);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'unanswered', onNativeResolution },
+      context, [{ id: 93, method: 'item/tool/requestUserInput', params: nativeParams }]);
+    const start = (id: string): void => f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id, status: 'inProgress', items: [] } } });
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    start('turn-a');
+    const resolution = { method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: 93 } };
+    if (!terminalFirst) f.incoming(resolution);
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'completed', items: [] } } });
+    f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+    if (terminalFirst) {
+      expect(f.events.some(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'settled')).toBe(false);
+      await expect(f.connection.deliver('wait for resolution')).resolves.toBe('busy');
+      f.incoming(resolution);
+    }
+    if (scenario === 'new active status') f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'active' } } });
+    if (scenario === 'B starts') {
+      start('turn-b');
+      f.incoming({ id: 95, method: 'item/tool/requestUserInput', params: { ...nativeParams, turnId: 'turn-b', itemId: 'item-b' } });
+    }
+    await expect(f.connection.deliver('wait for durable closure')).resolves.toBe('busy');
+    expect(f.events.some(event => event.type === 'turn' && event.turn.type === 'settled' || event.type === 'native-thread-status' && !event.working)).toBe(false);
+    expect(f.events.filter(event => event.type === 'question')).toHaveLength(1);
+    release();
+    await settle();
+    const resolved = f.events.findIndex(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'question-resolved');
+    const settled = f.events.findIndex(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'settled');
+    const terminal = f.events.findIndex(event => event.type === 'turn' && event.nativeTurnId === 'turn-a' && event.turn.type === 'settled');
+    expect(resolved).toBeGreaterThan(-1);
+    expect(settled).toBeGreaterThan(resolved);
+    if (scenario === 'A settles') {
+      expect(terminal).toBeGreaterThan(settled);
+      const delivery = f.connection.deliver('next delivery');
+      await settle();
+      f.respond('turn/start', { turn: { id: 'turn-next' } });
+      await expect(delivery).resolves.toBe('started');
+    } else {
+      expect(terminal).toBe(-1);
+      await expect(f.connection.deliver('still occupied')).resolves.toBe('busy');
+    }
+    if (scenario === 'B starts') expect(f.events.findIndex(event => event.type === 'native-lifecycle' && event.lifecycle.type === 'question-opened' && event.lifecycle.turnId === 'turn-b')).toBeGreaterThan(settled);
+  });
+
+  // an exact delta can extend a proven history prefix but cannot rehabilitate mixed text
+  it.each(['missing turn', 'invalid turn', 'full repair'] as const)('uses only a proven assistant prefix for a retained answer (%s)', async scenario => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'none' }, context);
+    const turn = { id: 'turn-b', status: 'inProgress', items: [{ id: 'reply', type: 'agentMessage', text: 'rotated prefix' }] };
+    const delta = (text: string): void => f.incoming({ method: 'item/agentMessage/delta', params: { threadId: 'thread-a', turnId: turn.id, itemId: 'reply', delta: text } });
+    const item = (text: string, turnId?: string): void => f.incoming({ method: 'item/completed', params: { threadId: 'thread-a', turnId, item: { id: 'reply', type: 'agentMessage', text } } });
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [turn]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    delta(' plus exact delta');
+    const transcript = () => f.events.filter(event => event.type === 'transcript' && event.item.id === 'reply');
+    expect(transcript().at(-1)).toMatchObject({ nativeTurnId: turn.id, item: { text: 'rotated prefix plus exact delta' } });
+    item('unproved replacement', scenario === 'invalid turn' ? '\u0000bad' : undefined);
+    delta(' plus exact suffix');
+    expect(transcript().at(-1)).toEqual({ type: 'transcript', item: { id: 'reply', kind: 'message', role: 'assistant', text: 'unproved replacement plus exact suffix' } });
+    if (scenario === 'full repair') {
+      item('proven repair', turn.id);
+      delta(' with suffix');
+      expect(transcript().at(-1)).toMatchObject({ nativeTurnId: turn.id, item: { text: 'proven repair with suffix' } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    expect(f.events.filter(event => event.type === 'turn').at(-1)).toEqual(scenario === 'full repair'
+      ? { type: 'turn', nativeTurnId: turn.id, turn: { type: 'settled', message: 'proven repair with suffix' }, previewAnswer: 'proven repair with suffix' }
+      : { type: 'turn', nativeTurnId: turn.id, turn: { type: 'settled', message: '' } });
+  });
+
+  // only an unchanged completed final assistant item proves a response source
+  it.each([
+    { label: 'commentary', method: 'item/completed', phase: 'commentary', suggest: false },
+    { label: 'unknown phase', method: 'item/completed', suggest: false },
+    { label: 'unfinished final item', method: 'item/started', phase: 'final_answer', suggest: false },
+    { label: 'unfinished delta', suffix: 'streamed text', suggest: false },
+    { label: 'changed final item', method: 'item/completed', phase: 'final_answer', suffix: ' changed', suggest: false },
+    { label: 'replaced final item', method: 'item/completed', phase: 'final_answer', replacement: 'replaced answer', suggest: false },
+    { label: 'empty final replacement', method: 'item/completed', phase: 'final_answer', replacement: '', suggest: false },
+    { label: 'valid final after empty replacement', method: 'item/completed', phase: 'final_answer', replacement: '', restored: 'restored final answer', suggest: true },
+    { label: 'completed final item', method: 'item/completed', phase: 'final_answer', suggest: true },
+    { label: 'completed final with no-op delta', method: 'item/completed', phase: 'final_answer', suffix: '', suggest: true }
+  ])('separates retained preview text from suggestion evidence ($label)', async ({ method, phase, suggest, suffix, replacement, restored }) => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'none' }, context);
+    const turn = { id: 'turn-b', status: 'inProgress', items: [] };
+    const item = { id: 'response-b', type: 'agentMessage', text: 'native answer', phase };
+    const scope = { threadId: 'thread-a', turnId: turn.id };
+    await settle();
+    f.respond('thread/resume', threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    f.incoming({ method: 'item/started', params: { ...scope, item: { id: 'prompt-b', type: 'userMessage', content: [{ type: 'text', text: 'fresh prompt' }] } } });
+    if (method !== undefined) f.incoming({ method, params: { ...scope, item } });
+    if (suffix !== undefined) f.incoming({ method: 'item/agentMessage/delta', params: { ...scope, itemId: item.id, delta: suffix } });
+    if (replacement !== undefined) f.incoming({ method: 'item/started', params: { ...scope, item: { ...item, text: replacement } } });
+    if (restored !== undefined) f.incoming({ method: 'item/completed', params: { ...scope, item: { ...item, text: restored, phase: 'final_answer' } } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...turn, status: 'completed' } } });
+    const answer = restored ?? (replacement || `${method === undefined ? '' : item.text}${suffix ?? ''}`);
+    expect(f.events.filter(event => event.type === 'turn').at(-1)).toEqual({
+      type: 'turn', nativeTurnId: turn.id, turn: { type: 'settled', message: answer }, previewAnswer: answer,
+      ...(suggest ? { previewAnswerItemId: item.id } : {})
+    });
+  });
+
+  // an update after native terminal revokes held or published response identity
+  it.each([
+    { label: 'held empty', held: true, text: '' },
+    { label: 'held malformed', held: true, text: null },
+    { label: 'held same-text commentary', held: true, text: 'final preview', phase: 'commentary' },
+    { label: 'held same-text unfinished item', held: true, text: 'final preview', method: 'item/started', phase: 'final_answer' },
+    { label: 'held changed final', held: true, text: 'changed preview', phase: 'final_answer' },
+    { label: 'held late delta', held: true, suffix: ' changed' },
+    { label: 'published empty', held: false, text: '' },
+    { label: 'published same-text unknown phase', held: false, text: 'final preview' }
+  ])('revokes retained finality after terminal ($label)', async ({ held, text, phase, method, suffix }) => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let release!: () => void;
+    const resolutionJournal = new Promise<void>(resolve => { release = resolve; });
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true },
+      onNativeResume: async () => held ? 'unanswered' : 'none', onNativeResolution: () => resolutionJournal },
+    context, held ? [{ id: 93, method: 'item/tool/requestUserInput', params: nativeParams }] : []);
+    const scope = { threadId: 'thread-a', turnId: 'turn-a' };
+    const final = { id: 'response-a', type: 'agentMessage', phase: 'final_answer', text: 'final preview' };
+    const turn = { id: scope.turnId, status: 'inProgress', items: [] };
+    await settle();
+    f.respond('thread/resume', held ? threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] }, [turn]) : threadResult());
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'turn/started', params: { threadId: scope.threadId, turn } });
+    f.incoming({ method: 'item/completed', params: { ...scope, item: final } });
+    if (held) f.incoming({ method: 'serverRequest/resolved', params: { threadId: scope.threadId, requestId: 93 } });
+    f.incoming({ method: 'turn/completed', params: { threadId: scope.threadId, turn: { ...turn, status: 'completed' } } });
+    const published = () => f.events.filter(event => event.type === 'turn' && event.turn.type === 'settled');
+    if (held) expect(published()).toEqual([]);
+    else expect(published()).toEqual([expect.objectContaining({ previewAnswerItemId: final.id })]);
+    if (suffix === undefined) f.incoming({ method: method ?? 'item/completed', params: { ...scope, item: { ...final, text, phase } } });
+    else f.incoming({ method: 'item/agentMessage/delta', params: { ...scope, itemId: final.id, delta: suffix } });
+    expect(f.events.filter(event => event.type === 'native-response-unavailable')).toEqual([
+      { type: 'native-response-unavailable', conversationId: scope.threadId, turnId: scope.turnId, itemId: final.id }
+    ]);
+    release();
+    await settle();
+    if (held) expect(published()).toEqual([{ type: 'turn', nativeTurnId: scope.turnId, turn: { type: 'settled', message: final.text }, previewAnswer: final.text }]);
+    else expect(published()).toEqual([expect.objectContaining({ previewAnswerItemId: final.id })]);
+  });
+
+  // a retained command delta needs the same proof for its visible output prefix
+  it('keeps an unattributed command prefix out of a retained active preview', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'none' }, context);
+    const command = { id: 'command-b', type: 'commandExecution', command: 'fixture', status: 'inProgress', aggregatedOutput: 'proven command prefix' };
+    const turn = { id: 'turn-b', status: 'inProgress', items: [command] };
+    const delta = (): void => f.incoming({ method: 'item/commandExecution/outputDelta', params: { threadId: 'thread-a', turnId: turn.id, itemId: command.id, delta: ' plus suffix' } });
+    const output = () => f.events.filter(event => event.type === 'transcript' && event.item.id === command.id).at(-1);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [turn]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn } });
+    delta();
+    expect(output()).toMatchObject({ nativeTurnId: turn.id, item: { output: 'proven command prefix plus suffix' } });
+    f.incoming({ method: 'item/started', params: { threadId: 'thread-a', item: { ...command, aggregatedOutput: 'unproved command prefix' } } });
+    delta();
+    expect(output()).toMatchObject({ item: { output: 'unproved command prefix plus suffix' } });
+    expect(output()).not.toHaveProperty('nativeTurnId');
+  });
+
+  // late assistant output updates its transcript but cannot become a successor's answer
+  it('keeps a late retained item and delta out of another turn settlement', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume: async () => 'none' }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] }, [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'completed', items: [] } } });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-b', status: 'inProgress', items: [] } } });
+    f.incoming({ method: 'item/completed', params: { threadId: 'thread-a', turnId: 'turn-a', item: { id: 'late-item', type: 'agentMessage', text: 'old answer' } } });
+    f.incoming({ method: 'item/agentMessage/delta', params: { threadId: 'thread-a', turnId: 'turn-a', itemId: 'late-item', delta: ' only' } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-b', status: 'completed', items: [] } } });
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(f.events.filter(event => event.type === 'transcript' && event.item.id === 'late-item')).toEqual(['old answer', 'old answer only'].map(text => ({ type: 'transcript', nativeTurnId: 'turn-a', item: { id: 'late-item', kind: 'message', role: 'assistant', text } })));
+    expect(f.events.filter(event => event.type === 'turn')).toEqual([{ type: 'turn', nativeTurnId: 'turn-b', turn: { type: 'started' } }, { type: 'turn', nativeTurnId: 'turn-b', turn: { type: 'settled', message: '' } }]);
+  });
+
+  // a successor callback behind the resume reply carries only its own question authority
+  it('reconciles a stale snapshot callback before publishing its post-response successor', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    let release!: () => void;
+    let releaseResolution!: () => void;
+    const resumeJournal = new Promise<void>(resolve => { release = resolve; });
+    const resolutionJournal = new Promise<void>(resolve => { releaseResolution = resolve; });
+    const onNativeResume = vi.fn(async () => { await resumeJournal; return 'unanswered' as const; });
+    const onNativeResolution = vi.fn(() => resolutionJournal);
+    const old = { id: 90, method: 'item/tool/requestUserInput', params: nativeParams };
+    const successor = { id: 91, method: old.method, params: { ...nativeParams, turnId: 'turn-b', itemId: 'item-b' } };
+    const f = fixture({
+      stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true },
+      verifyReattachedCapabilities: async () => ({ turnSteer: true }),
+      onNativeResume, onNativeResolution
+    }, context, [old]);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] },
+      [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await settle();
+    expect(onNativeResume).toHaveBeenCalledExactlyOnceWith('thread-a', expect.objectContaining({ requestId: old.id }), []);
+    f.incoming({ method: 'serverRequest/resolved', params: { threadId: 'thread-a', requestId: old.id } });
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'completed', items: [] } } });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-b', status: 'inProgress', items: [] } } });
+    f.incoming(successor);
+    expect(f.events.filter(event => event.type === 'history' || event.type === 'question')).toEqual([]);
+    release();
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    expect(onNativeResolution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ requestId: old.id, turnId: 'turn-a' }));
+    expect(f.events.filter(event => event.type === 'native-lifecycle' || event.type === 'question')).toEqual([]);
+    releaseResolution();
+    await settle();
+    expect(f.events.filter(event => event.type === 'question')).toEqual([expect.objectContaining({
+      question: expect.objectContaining({ id: codexQuestionId(successor as never) })
+    })]);
+    expect(f.events.filter(event => event.type === 'native-lifecycle').map(event => [event.lifecycle.type, event.lifecycle.turnId])).toEqual([
+      ['question-resolved', 'turn-a'], ['settled', 'turn-a'], ['question-opened', 'turn-b']
+    ]);
+    await expect(f.connection.steer?.('wait for the successor question')).resolves.toBe(false);
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+  });
+
+  // ambiguous unfinished waiting history cannot authorize even an exact replayed callback
+  it('refuses retained waiting history with multiple unfinished turns', async () => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const onNativeResume = vi.fn(async () => 'unanswered' as const);
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true }, onNativeResume },
+      context, [{ id: 90, method: 'item/tool/requestUserInput', params: nativeParams }]);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: ['waitingOnUserInput'] },
+      ['old-turn', 'turn-a'].map(id => ({ id, status: 'inProgress', items: [] }))));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+    expect(onNativeResume).not.toHaveBeenCalled();
+    expect(f.events.filter(event => event.type === 'history' || event.type === 'question')).toEqual([]);
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+  });
+
+  // invalid target-bearing notices cannot open retained interrupt or steer
+  it.each([
+    { threadId: 'thread-a', id: '', status: 'inProgress' },
+    { threadId: 'thread-a', id: 'x'.repeat(513), status: 'inProgress' },
+    { threadId: 'thread-a', id: 'control\u0000id', status: 'inProgress' },
+    { threadId: 'thread-a', id: 'terminal-id', status: 'completed' },
+    { threadId: 'thread-a', id: 'missing-status' },
+    { threadId: 'thread-b', id: 'other-thread', status: 'inProgress' }
+  ])('ignores an invalid retained turn start (case %#)', async ({ threadId, id, status }) => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+    const f = fixture({
+      stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true },
+      verifyReattachedCapabilities: async () => ({ turnSteer: true }),
+      onNativeResume: async () => 'none'
+    }, context);
+    await settle();
+    f.respond('thread/resume', threadResult('thread-a', { type: 'active', activeFlags: [] },
+      [{ id: 'turn-a', status: 'inProgress', items: [] }]));
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+    f.incoming({ method: 'turn/started', params: { threadId, turn: { id, status, items: [] } } });
+    await expect(f.connection.cancel()).resolves.toBeUndefined();
+    await expect(f.connection.steer?.('invalid start')).resolves.toBe(false);
+    expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
   });
 
   // an exact historical resolution removes its callback before the next replay frame

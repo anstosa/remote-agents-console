@@ -333,6 +333,219 @@ describe('a bridged structured holder', () => {
     expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ lifecycle: 'live', holder, conversationId: 'thread', processGeneration: 2, turnNativeId: 'turn', turnNativeRevision: 3, turnConversationId: 'thread' });
   });
 
+  // exact OMX occupancy neither adopts an old terminal row nor fabricates a new one
+  it.each([
+    { history: 'completed and uncertain', settled: true, uncertain: true, previewAnswer: undefined },
+    { history: 'unfinished and uncertain', settled: false, uncertain: true, previewAnswer: undefined },
+    { history: 'unfinished and previously known', settled: false, uncertain: false, previewAnswer: undefined },
+    { history: 'unfinished after a completed answer', settled: false, uncertain: false, previewAnswer: 'Earlier completed answer' }
+  ])('restores active OMX occupancy across $history display history and an exact idle notice', async ({ settled, uncertain, previewAnswer }) => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-omx-reconnect-occupancy-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const frontier = { turnRevision: 3, turnEventRevision: 4, turnState: 'working', turnUncertain: uncertain, turnNativeId: 'old-prompt', turnNativeRevision: 3, turnConversationId: 'thread' };
+    const calendarActivity = previewAnswer === undefined ? undefined : { activityId: 'calendar-b', clientUserMessageId: 'client-b', conversationId: 'thread', processGeneration: 2, turnId: 'B' };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'omx', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', reason: 'disconnected', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, calendarActivity, ...frontier }]), { mode: 0o600 });
+    const priorCompletion = { id: 'earlier-turn:settled', kind: 'settled', outcome: 'done' } as const;
+    const terminalRows = settled ? [{ id: 'old-turn:settled', kind: 'settled', outcome: 'done' } as const] : [];
+    let notify!: (event: StructuredEvent) => void;
+    const deliver = vi.fn(async () => 'started' as const);
+    const cursor = vi.fn(() => 91);
+    const attach = vi.fn(async (_holder: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      notify = emit;
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'native-thread-status', conversationId: 'thread', working: true });
+      emit({ type: 'history', conversationId: 'thread', nativeDisplayOnly: true, activePrompt: true, previewAnswer, items: [
+        ...(previewAnswer === undefined ? [] : [{ id: 'earlier-answer', kind: 'message', role: 'assistant', text: previewAnswer } as const, priorCompletion]),
+        { id: 'old-prompt', kind: 'message', role: 'user', text: 'Earlier prompt' },
+        ...terminalRows,
+        { id: 'live-goal-text', kind: 'message', role: 'assistant', text: 'Goal in progress' }
+      ] });
+      return { holder, cursor, connection: { close: vi.fn(), deliver, reconcileNative: async () => true } as never };
+    });
+    const agents = new StructuredAgents({ start: async () => undefined, stop: async () => {}, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    const receivedCalendar: string[] = [];
+    const calendarResolution = Promise.withResolvers<void>();
+    const invalidateCalendar = vi.fn(async () => {});
+    // hold calendar resolution until the test has observed the delivery fence
+    agents.useCalendarLifecycle(async event => {
+      receivedCalendar.push(event.type);
+      // preserve terminal ordering while question resolution is pending
+      if (event.type === 'question-resolved') await calendarResolution.promise;
+    }, invalidateCalendar);
+    await agents.reattach();
+    const key = (await agents.agent('native'))!.recoveryProcessKey!;
+    await expect(agents.reconnectHolder('native', key)).resolves.toBe(true);
+    expect((await agents.holderProofSnapshot()).holders[0]).toMatchObject({ conversationId: 'thread', lifecycle: 'live', turnState: 'working', turnUncertain: uncertain, observed: { connected: true, working: true } });
+    notify({ type: 'native-thread-status', conversationId: 'other-thread', working: false });
+    expect((await agents.holderProofSnapshot()).holders[0]?.observed).toMatchObject({ working: true });
+    await expect(agents.deliver('native', 'Queue this', { queued: true })).resolves.toBe('busy');
+
+    notify({ type: 'native-thread-status', conversationId: 'thread', working: false });
+    expect((await agents.holderProofSnapshot()).holders[0]).toMatchObject({ turnState: 'working', turnUncertain: uncertain, observed: { working: false, resyncing: uncertain } });
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject(frontier);
+    expect((await agents.transcript('native', 50))?.items.filter(item => item.kind === 'settled')).toEqual(previewAnswer === undefined ? terminalRows : [priorCompletion]);
+    expect(await agents.turns.observe((await agents.agent('native'))!, {})).toBeUndefined();
+    expect(await agents.turns.externalReset('native', () => true)).toBe(!uncertain);
+    // keep uncertain queue recovery pending even after exact idle
+    if (uncertain) expect(await agents.turns.recoverAnswer('native', [], true)).toBe('pending');
+    expect(await agents.turns.latestAnswer?.('native')).toBe(previewAnswer);
+    expect(agents.hasMessageResponse('native', 'thread')).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+
+    // a fresh goal turn cannot settle an uncertain earlier user turn
+    if (uncertain) {
+      const entries = [{ id: 'queue-a', text: 'Earlier prompt', createdAt: '2026-12-08T20:00:00.000Z' }];
+      const terminalA = { type: 'turn', nativeTurnId: 'A', turn: { type: 'settled', message: 'Earlier answer' }, previewAnswer: 'Earlier answer', previewAnswerItemId: 'answer-a' } as const;
+      notify({ type: 'turn', nativeTurnId: 'A', turn: { type: 'started' } });
+      notify({ type: 'transcript', nativeTurnId: 'A', item: { id: 'old-prompt', kind: 'message', role: 'user', text: 'Earlier prompt' } });
+      expect((await agents.holderProofSnapshot()).holders[0]?.turnUncertain).toBe(true);
+      // compare an accepted A terminal with one held until B starts
+      if (settled) notify(terminalA);
+      notify({ type: 'turn', nativeTurnId: 'B', turn: { type: 'started' } });
+      // a late receipt for A cannot settle the current B or release the queue
+      notify({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: 'thread', turnId: 'A', outcome: 'done', at: 1 } });
+      // a displaced public terminal is never treated as B's completion
+      if (!settled) notify(terminalA);
+      notify({ type: 'transcript', nativeTurnId: 'B', item: { id: 'goal-answer', kind: 'message', role: 'assistant', text: 'Goal answer' } });
+      notify({ type: 'turn', nativeTurnId: 'B', turn: { type: 'settled', message: 'Goal answer' }, previewAnswer: 'Goal answer', previewAnswerItemId: 'goal-answer' });
+      await agents.saved();
+      const stored = JSON.parse(await readFile(file, 'utf8'))[0];
+      // preserve either A's exact answer or its unresolved queue entry
+      if (settled) {
+        expect(stored).toMatchObject({ ...frontier, turnState: 'idle', turnUncertain: false, turnEventRevision: frontier.turnEventRevision + 1 });
+        expect(await agents.turns.recoverAnswer('native', entries, true)).toEqual({ entryId: 'queue-a', text: 'Earlier answer', correlation: 'exact' });
+        expect(await agents.turns.observe((await agents.agent('native'))!, {})).toEqual(terminalA.turn);
+        expect(cursor).not.toHaveBeenCalled();
+      } else {
+        expect((await agents.holderProofSnapshot()).holders[0]).toMatchObject({ turnState: 'working', turnUncertain: true, observed: { working: false, resyncing: true } });
+        expect(stored).toMatchObject(frontier);
+        expect(await agents.turns.observe((await agents.agent('native'))!, {})).toBeUndefined();
+        expect(await agents.turns.externalReset('native', () => true)).toBe(false);
+        expect(await agents.turns.recoverAnswer('native', entries, true)).toBe('pending');
+        expect(await agents.turns.latestAnswer?.('native')).toBeUndefined();
+        await expect(agents.deliver('native', 'Queue this', { queued: true })).resolves.toBe('busy');
+        expect(deliver).not.toHaveBeenCalled();
+        expect(cursor).not.toHaveBeenCalled();
+      }
+    }
+
+    // live completion selects only its own output and settles calendar before another delivery
+    if (calendarActivity !== undefined) {
+      notify({ type: 'turn', nativeTurnId: 'B', turn: { type: 'started' } });
+      notify({ type: 'transcript', nativeTurnId: 'B', item: { id: 'prompt-b', kind: 'message', role: 'user', text: 'Fresh prompt' } });
+      notify({ type: 'transcript', nativeTurnId: 'A', item: { id: 'live-goal-text', kind: 'message', role: 'assistant', text: 'Late A snapshot' } });
+      notify({ type: 'transcript', nativeTurnId: 'B', item: { id: 'answer-b', kind: 'message', role: 'assistant', text: 'Fresh answer B' } });
+      notify({ type: 'transcript', nativeTurnId: 'A', item: { id: 'live-goal-text', kind: 'message', role: 'assistant', text: 'Late A snapshot plus delta' } });
+      expect(await agents.turns.previewOutput?.('native', 10)).toMatchObject({ text: 'Fresh answer B' });
+      expect(await agents.transcriptItem('native', 'live-goal-text')).toMatchObject({ text: 'Late A snapshot plus delta' });
+      expect(agents.hasMessageResponse('native', 'thread')).toBe(false);
+      await expect(agents.deliver('native', 'Next prompt')).resolves.toBe('busy');
+      expect(cursor).not.toHaveBeenCalled();
+
+      notify({ type: 'native-lifecycle', lifecycle: { type: 'question-resolved', conversationId: 'thread', turnId: 'B', requestId: 'q-b', itemId: 'question-b', at: 1 } });
+      notify({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: 'thread', turnId: 'B', outcome: 'done', at: 2 } });
+      expect(cursor).not.toHaveBeenCalled();
+      notify({ type: 'turn', nativeTurnId: 'B', turn: { type: 'settled', message: 'Fresh answer B' }, previewAnswer: 'Fresh answer B', previewAnswerItemId: 'answer-b' });
+      expect(cursor).not.toHaveBeenCalled();
+      expect(agents.hasMessageResponse('native', 'thread')).toBe(true);
+      expect(await agents.turns.latestAnswer?.('native')).toBe('Fresh answer B');
+      expect(await agents.turns.previewAnswer?.('native')).toBe('Fresh answer B');
+      // missing or invalid tags cannot inherit the proved answer item's identity
+      for (const nativeTurnId of [undefined, '\n']) {
+        notify({ type: 'transcript', nativeTurnId, item: { id: 'answer-b', kind: 'message', role: 'assistant', text: 'Unattributed replacement' } });
+        expect(agents.hasMessageResponse('native', 'thread')).toBe(false);
+        notify({ type: 'transcript', nativeTurnId: 'B', item: { id: 'answer-b', kind: 'message', role: 'assistant', text: 'Fresh answer B' } });
+        expect(agents.hasMessageResponse('native', 'thread')).toBe(false);
+        expect(await agents.turns.previewAnswer?.('native')).toBe('Fresh answer B');
+      }
+      const next = agents.deliver('native', 'Next prompt');
+      try {
+        await vi.waitFor(() => expect(receivedCalendar).toEqual(['question-resolved']));
+        expect(deliver).not.toHaveBeenCalled();
+        expect(invalidateCalendar).not.toHaveBeenCalled();
+      } finally {
+        calendarResolution.resolve();
+      }
+      await expect(next).resolves.toBe('started');
+      expect(receivedCalendar).toEqual(['question-resolved', 'settled']);
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(invalidateCalendar).not.toHaveBeenCalled();
+    }
+    await agents.saved();
+  });
+
+  // later buffered frames cannot widen an earlier retained terminal's checkpoint
+  it('preserves the replay cursor for a successor read before the prior terminal was applied', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-omx-reconnect-cursor-'));
+    roots.push(root);
+    const file = join(root, 'agents.json');
+    const initialRead = 20;
+    const holder: HolderRef = { agentId: 'native', socket: '/shared/native.sock', pane: '%9', tmuxSocket: '/host-tmux/default', host: true, pid: 4242, startTime: '111', read: initialRead, nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const activity = { activityId: 'calendar-a', clientUserMessageId: 'client-a', conversationId: 'thread', processGeneration: 2, turnId: 'A' };
+    await writeFile(file, JSON.stringify([{ id: 'native', kind: 'omx', placeId: 'proj:/host', home: '/host', sandboxed: false, holder, lifecycle: 'failed', origin: 'operator', launchedAt: 1, conversationId: 'thread', processGeneration: 2, turnRevision: 3, turnEventRevision: 4, turnState: 'working', turnUncertain: true, turnNativeId: 'prompt-a', turnNativeRevision: 3, turnConversationId: 'thread', calendarActivity: activity }]), { mode: 0o600 });
+    const frames: Extract<StructuredEvent, { type: 'turn' | 'transcript' }>[] = [
+      { type: 'turn', nativeTurnId: 'A', turn: { type: 'started' } },
+      { type: 'transcript', nativeTurnId: 'A', item: { id: 'prompt-a', kind: 'message', role: 'user', text: 'Prompt A' } },
+      { type: 'turn', nativeTurnId: 'A', turn: { type: 'settled', message: 'Answer A' }, previewAnswer: 'Answer A' },
+      { type: 'turn', nativeTurnId: 'B', turn: { type: 'started' } }
+    ];
+    const admittedStarts: string[] = [];
+    let notify!: (event: StructuredEvent) => void;
+    let read = initialRead;
+    const cursor = vi.fn(() => read);
+    const attach = vi.fn(async (selected: HolderRef, _kind: string, emit: (event: StructuredEvent) => void) => {
+      notify = emit;
+      read = selected.read ?? 0;
+      const previouslyReconciled = admittedStarts.length > 0;
+      emit({ type: 'conversation', id: 'thread' });
+      emit({ type: 'history', conversationId: 'thread', nativeDisplayOnly: true, items: [] });
+      // the channel can read the successor before the console adopts either terminal
+      for (const [index, event] of frames.entries()) {
+        const position = initialRead + index + 1;
+        // model the holder's replay boundary on each new connection
+        if (position <= read) continue;
+        read = position;
+        // keep a prior already reconciled turn out of the second live projection
+        if (previouslyReconciled && event.nativeTurnId === 'A') continue;
+        emit(event);
+        // capture delivery of the exact successor frame into each connection
+        if (event.nativeTurnId === 'B') admittedStarts.push('B');
+      }
+      return { holder: selected, cursor, connection: { close: vi.fn(), reconcileNative: async () => true } as never };
+    });
+    const agents = new StructuredAgents({ start: async () => undefined, stop: async () => {}, attach, holderRunning: async () => true, stderr: async () => undefined }, { file });
+    const observeCalendar = vi.fn(async () => {});
+    const invalidateCalendar = vi.fn(async () => {});
+    agents.useCalendarLifecycle(observeCalendar, invalidateCalendar);
+    await agents.reattach();
+    await expect(agents.reconnectHolder('native', (await agents.agent('native'))!.recoveryProcessKey!)).resolves.toBe(true);
+    expect(read).toBe(initialRead + frames.length);
+    const entries = [{ id: 'queued-a', text: 'Prompt A', createdAt: '2026-12-08T20:00:00.000Z' }];
+    expect(await agents.turns.recoverAnswer('native', entries, true)).toEqual({ entryId: 'queued-a', text: 'Answer A', correlation: 'exact' });
+    expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ holder: { read: initialRead }, calendarActivity: activity });
+    expect(cursor).not.toHaveBeenCalled();
+    expect((await agents.holderProofSnapshot()).holders[0]?.observed).toMatchObject({ working: true });
+
+    notify({ type: 'native-lifecycle-unavailable', conversationId: 'thread', turnId: 'B', reason: 'retained-terminal-without-question-proof' });
+    await new Promise(resolve => setImmediate(resolve));
+    expect(invalidateCalendar).not.toHaveBeenCalled();
+    notify({ type: 'native-lifecycle-unavailable', conversationId: 'thread', turnId: 'A', reason: 'reattach-terminal-without-timestamp' });
+    await vi.waitFor(async () => expect(JSON.parse(await readFile(file, 'utf8'))[0].calendarActivity).toBeUndefined());
+    expect(invalidateCalendar).toHaveBeenCalledExactlyOnceWith('calendar-a', 'missing_lifecycle_evidence');
+    expect(observeCalendar).not.toHaveBeenCalled();
+    expect((await agents.holderProofSnapshot()).holders[0]?.observed).toMatchObject({ working: true });
+
+    notify({ type: 'exited' });
+    await vi.waitFor(async () => expect((await agents.agent('native'))?.structured).toMatchObject({ lifecycle: 'failed', nativeHolderReconnect: true }));
+    await expect(agents.reconnectHolder('native', (await agents.agent('native'))!.recoveryProcessKey!)).resolves.toBe(true);
+    expect(attach.mock.calls.map(([selected]) => selected.read)).toEqual([initialRead, initialRead]);
+    expect(admittedStarts).toEqual(['B', 'B']);
+    expect((await agents.holderProofSnapshot()).holders[0]?.observed).toMatchObject({ working: true });
+    await agents.saved();
+  });
+
   // polling must not mistake a provisional controller for recovered connectivity
   it.each(['success', 'persistence failure', 'channel loss', 'holder exit'] as const)('retains disconnect during durable reconnect: %s', async outcome => {
     const root = await mkdtemp(join(tmpdir(), 'rac-native-reconnect-durable-'));

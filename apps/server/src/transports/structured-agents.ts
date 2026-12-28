@@ -469,7 +469,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
 type AnalyticsOrdinaryQuestion = { target: AnalyticsTarget; generation: string; answering: number; closed?: true; terminal?: true };
-type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
+type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string; nativeTurnId?: string; itemId?: string }; historyConversationId?: string; historyGeneration?: number; nativeDisplayOnly?: true; nativeItemTurns?: Map<string, string>; activeNativeTurnId?: string; retainedNativePrompt?: { turnId: string; itemId: string; text: string }; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
@@ -590,8 +590,10 @@ const structuredPreview = (live: Live | undefined, rows: number): TerminalPrevie
   const observed = live.transcript.flatMap((item, index) => {
     const text = transcriptPreviewText(item);
     const order = live.previewOrder.get(item.id) ?? index - live.transcript.length;
+    // retained output needs exact active turn attribution
+    if (live.working && live.nativeDisplayOnly === true && (live.activeNativeTurnId === undefined || live.nativeItemTurns?.get(item.id) !== live.activeNativeTurnId)) return [];
     // an ordinary active turn cannot borrow observations from its predecessor
-    return text === undefined || live.working && live.previewFrontier !== undefined && order <= live.previewFrontier ? [] : [{ text, order }];
+    return text === undefined || live.working && live.nativeDisplayOnly !== true && live.previewFrontier !== undefined && order <= live.previewFrontier ? [] : [{ text, order }];
   }).sort((left, right) => left.order - right.order);
   const selected: string[] = [];
   let lines = 0;
@@ -609,6 +611,9 @@ const nonNegativeInt = (value: unknown): boolean => value === undefined || Numbe
 const meetsMinimumVersion = (installed: unknown, minimum: unknown): installed is string => typeof installed === 'string' && typeof minimum === 'string' && valid(installed) !== null && valid(minimum) !== null && gte(installed, minimum);
 // bound one persisted content-free native item id
 const validNativeTurnId = (value: unknown): boolean => value === undefined || typeof value === 'string' && value.length > 0 && value.length <= 4_096 && !value.includes('\0');
+// validate the exact native wire turn carried by a live event
+const nativeWireTurnId = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length > 0 && value.length <= 512 && value.trim() === value && !/[\u0000-\u001f\u007f-\u009f]/u.test(value) ? value : undefined;
 const nativeConversationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 // distinguish structured native marks from pane completion signatures
 export const structuredTurnMarkPrefix = 'rac-structured-turn:';
@@ -2185,6 +2190,10 @@ export class StructuredAgents {
         live.conversationName = undefined;
         live.historyConversationId = undefined;
         live.historyGeneration = undefined;
+        delete live.nativeDisplayOnly;
+        delete live.activeNativeTurnId;
+        delete live.retainedNativePrompt;
+        live.nativeItemTurns?.clear();
         live.previewAnswer = undefined;
         live.replySourceGeneration += 1;
       }
@@ -2862,7 +2871,8 @@ export class StructuredAgents {
 
   // where a restarted console would reconnect from: the lines read through this idle point
   private idlePoint(record: StructuredRecord, live: Live, protectedCursor?: number): void {
-    if (record.holder !== undefined && live.cursor !== undefined) {
+    // retain the prior cursor until replay supplies a safe frame position for this terminal
+    if (live.nativeDisplayOnly !== true && record.holder !== undefined && live.cursor !== undefined) {
       const cursor = protectedCursor ?? live.cursor();
       // a protected cursor cannot regress or turn an invalid reading into a fresh replay boundary
       if (!codexConductorRole(record.kind, record.role) || Number.isSafeInteger(cursor) && cursor >= (record.holder.read ?? 0)) {
@@ -3241,6 +3251,8 @@ export class StructuredAgents {
     },
     observe: async agent => {
       const live = this.live.get(agent.id);
+      // a successor cannot complete work still awaiting recovery
+      if (live?.nativeDisplayOnly === true && live.resyncing === true) return undefined;
       return live?.working === true ? { type: 'started', mark: await this.turnMark(agent.id) } : live?.turn;
     },
     // work the queue adopted while a reattached Agent resynced ended without a Turn: release it
@@ -3258,7 +3270,13 @@ export class StructuredAgents {
     latestAnswer: async id => {
       const live = this.live.get(id);
       // unresolved native replay cannot certify a completed answer
-      return live?.working === true || live?.resyncing === true ? undefined : live?.transcript.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text;
+      if (live === undefined || live.working || live.resyncing === true) return undefined;
+      // retained display history needs protocol-proven final prose
+      if (live.nativeDisplayOnly === true) {
+        const answer = live.previewAnswer;
+        return answer?.generation === live.generation && answer.conversationId === live.historyConversationId ? answer.text : undefined;
+      }
+      return live.transcript.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text;
     },
     recentLines: async (id, rows) => {
       if (!await this.has(id)) return undefined;
@@ -4092,6 +4110,8 @@ export class StructuredAgents {
     const live = this.live.get(id);
     // ignore superseded history and unresolved or active turns
     if (conversationId === undefined || live?.connection === undefined || live.working || live.busy || live.resyncing === true || live.questions.length > 0 || live.historyConversationId !== conversationId || live.historyGeneration !== live.generation) return false;
+    // only a fresh exact completion can make retained response suggestions eligible
+    if (live.nativeDisplayOnly === true) return this.retainedReplyHead(live, conversationId) !== undefined;
     // status and tool items do not change the latest authored role
     for (let index = live.transcript.length - 1; index >= 0; index -= 1) {
       const item = live.transcript[index];
@@ -4099,6 +4119,29 @@ export class StructuredAgents {
       if (item?.kind === 'message') return item.role === 'assistant' && item.text.trim() !== '';
     }
     return false;
+  }
+
+  // require the exact completed message and a live user item from its turn
+  private retainedReplyHead(live: Live, conversationId: string): Extract<TranscriptItem, { kind: 'message' }> | undefined {
+    const completed = live.previewAnswer;
+    // snapshot previews lack a proven live answer item
+    if (completed?.itemId === undefined || completed.nativeTurnId === undefined || completed.conversationId !== conversationId || completed.generation !== live.generation) return undefined;
+    let head: Extract<TranscriptItem, { kind: 'message' }> | undefined;
+    // scan the authored head and look behind it for a live prompt
+    for (let index = live.transcript.length - 1; index >= 0; index -= 1) {
+      const item = live.transcript[index];
+      // tool output and status rows do not certify a response
+      if (item?.kind !== 'message') continue;
+      const sameTurn = live.nativeItemTurns?.get(item.id) === completed.nativeTurnId;
+      // the newest message must still match the actual completed response
+      if (head === undefined) {
+        // a different response or a replacement of its text invalidates eligibility
+        if (item.role !== 'assistant' || !sameTurn || item.id !== completed.itemId || item.text !== completed.text) return undefined;
+        head = item;
+      // only the newest regular input can give the response its context
+      } else if (item.role === 'user' && item.steer !== true) return sameTurn ? head : undefined;
+    }
+    return undefined;
   }
 
   // prove stock resume ownership before an external replacement retires its exact source
@@ -4320,6 +4363,9 @@ export class StructuredAgents {
     const head = this.replySuggestionMessages(live.transcript)?.at(-1);
     // require the same complete displayed source head before reading private route evidence
     if (head?.role !== 'assistant') return undefined;
+    const retainedHead = live.nativeDisplayOnly === true ? this.retainedReplyHead(live, conversationId) : undefined;
+    // retained rollout access needs the same proven authored head as discovery
+    if (live.nativeDisplayOnly === true && retainedHead === undefined) return undefined;
     const stock = holder.stockOmx;
     const stockChild = stock?.owner?.child;
     // a retained stock receipt can select a bounded private read but cannot authorize publication
@@ -4333,6 +4379,8 @@ export class StructuredAgents {
     const latest = snapshot?.messages.at(-1);
     // native settings and authored final prose must agree with the live selection
     if (snapshot?.provider !== 'openai' || latest?.role !== 'assistant' || latest.text !== head.text || observed !== undefined && (observed.model !== snapshot.model || observed.effort !== undefined && observed.effort !== snapshot.effort)) return undefined;
+    // rollout ids prefix a native payload id with its ordinal and may substitute the role
+    if (retainedHead !== undefined && (retainedHead.id === 'assistant' || !/^(?:0|[1-9]\d*):/u.test(latest.id) || latest.id.slice(latest.id.indexOf(':') + 1) !== retainedHead.id)) return undefined;
     const allowed = this.options.allowedModels?.(kind);
     // preserve the operator's model policy without substituting another model
     if (allowed !== undefined && !allowed.some(entry => entry.model === snapshot.model)) return undefined;
@@ -4341,6 +4389,8 @@ export class StructuredAgents {
     const current = (await this.load()).find(candidate => candidate.id === record.id);
     // discard evidence if any asynchronous read raced the selected process or conversation
     if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || legacyHolder(record.holder)?.pid !== holder.pid || legacyHolder(record.holder)?.startTime !== holder.startTime || legacyHolder(record.holder)?.nativeProof?.processProofId !== holder.nativeProof.processProofId || stock !== undefined && (record.stockOmxClear !== undefined || !this.sameNativeHolder(holder, legacyHolder(record.holder)!))) return undefined;
+    // recheck the completed item and its prompt after private reads
+    if (retainedHead !== undefined && this.retainedReplyHead(live, conversationId) !== retainedHead) return undefined;
     const model = { model: snapshot.model, effort: snapshot.effort };
     const runtimeGeneration = scope.fingerprint;
     const identity = createHash('sha256').update(JSON.stringify([record.id, kind, processGeneration, holder.nativeProof.processProofId, runtimeGeneration, conversationId, generation, model, snapshot.transcriptGeneration, latest.id, latest.text])).digest('base64url');
@@ -4573,6 +4623,9 @@ export class StructuredAgents {
         // the console's own notices belong to the Conversation they were made in
         if (record.conversationId !== undefined && record.conversationId !== event.id) {
           live.notices = [];
+          delete live.activeNativeTurnId;
+          delete live.retainedNativePrompt;
+          live.nativeItemTurns?.clear();
           // a pending echo cannot carry the prior conversation's receipt into the next one
           live.promptIdNext = undefined;
           live.queuedNext = undefined;
@@ -4595,7 +4648,7 @@ export class StructuredAgents {
         }
         if (live.launchNotice !== undefined) { this.notice(live, live.launchNotice, 'warning'); delete live.launchNotice; }
         live.conversationName = event.name;
-        live.resyncing = false;
+        live.resyncing = live.nativeDisplayOnly === true && record.turnUncertain === true;
         void this.save();
         void this.restartOffPin(record, live);
         break;
@@ -4690,25 +4743,75 @@ export class StructuredAgents {
         break;
       case 'native-lifecycle-unavailable': {
         const activity = record.calendarActivity;
-        // history without an exact native receipt can retire, but never finish, its activity
-        if (activity !== undefined && activity.conversationId === event.conversationId && (activity.turnId === undefined || activity.turnId === event.turnId) && activity.processGeneration === (record.processGeneration ?? 0)) {
+        const holder = legacyHolder(record.holder);
+        // only an independently proved holder can retire a native reservation
+        if (activity !== undefined && holder?.nativeProof?.kind === record.kind && holder.pid !== undefined && holder.startTime !== undefined) {
           this.calendarMutation = this.calendarMutation.then(async () => {
-            if (this.live.get(record.id) === live && record.calendarActivity === activity) await this.retireCalendarActivity(record);
+            const current = legacyHolder(record.holder);
+            // let a queued exact start bind first and then check the whole scope
+            if (this.live.get(record.id) === live && live.generation === generation && current !== undefined && this.sameNativeHolder(holder, current)
+              && record.calendarActivity === activity && activity.turnId === event.turnId && activity.conversationId === event.conversationId
+              && record.conversationId === event.conversationId && activity.processGeneration === (record.processGeneration ?? 0)) await this.retireCalendarActivity(record);
           }).catch(() => {});
         }
         break;
       }
-      case 'turn':
+      case 'native-response-unavailable': {
+        const completed = live.previewAnswer;
+        // revoke only the exact eligible response and preserve its display text
+        if (live.nativeDisplayOnly === true && record.conversationId === event.conversationId && completed?.conversationId === event.conversationId
+          && completed.generation === generation && completed.nativeTurnId === event.turnId && completed.itemId === event.itemId) {
+          delete completed.itemId;
+          live.replySourceGeneration += 1;
+        }
+        break;
+      }
+      case 'native-thread-status': {
+        // only this live selected OMX thread can change its display occupancy
+        if (record.kind !== 'omx' || record.lifecycle !== 'live' || event.conversationId !== record.conversationId) return;
+        const activeNativeTurnId = event.working ? nativeWireTurnId(event.nativeTurnId) : undefined;
+        // exact identity can change without changing occupancy
+        if (live.working === event.working && live.activeNativeTurnId === activeNativeTurnId) return;
+        live.activeNativeTurnId = activeNativeTurnId;
+        live.working = event.working;
+        live.replySourceGeneration += 1;
+        // keep status separate from turn delivery, completion, and uncertainty
+        if (event.working) live.previewFrontier = live.previewRevision;
+        break;
+      }
+      case 'turn': {
+        const retained = live.nativeDisplayOnly === true;
+        const turnId = nativeWireTurnId(event.nativeTurnId);
+        // retained terminals need exact current turn proof
+        if (retained && event.turn.type !== 'started' && (turnId === undefined || live.activeNativeTurnId !== undefined && live.activeNativeTurnId !== turnId)) return;
+        const recovered = live.retainedNativePrompt;
+        const authored = retained && recovered !== undefined
+          && turnId === recovered.turnId && record.turnNativeId === recovered.itemId && record.turnNativeRevision === (record.turnRevision ?? 0)
+          && record.turnConversationId === record.conversationId && live.nativeItemTurns?.get(recovered.itemId) === turnId;
+        // only the echoed durable prompt's own terminal can settle recovery
+        if (authored && record.turnUncertain === true && event.turn.type !== 'started') {
+          record.turnUncertain = false;
+          live.prompt = recovered.text;
+        }
+        const pending = retained && record.turnUncertain === true;
         // even a cancelled turn retires the earlier idle source
         live.replySourceGeneration += 1;
-        this.observeTurnEvent(record, event.turn);
+        // only authored activity can move the retained durable frontier
+        if (!pending && (!retained || authored)) this.observeTurnEvent(record, event.turn);
         live.working = event.turn.type === 'started';
+        // an accepted start without wire proof cannot replace a known source
+        if (retained && (turnId !== undefined || !live.working)) live.activeNativeTurnId = live.working ? turnId : undefined;
         // keep the last proven answer while live output owns the active display
         if (event.turn.type === 'started') live.previewFrontier = live.previewRevision;
         // bind only a nonblank answer the adapter explicitly proved for this process history
-        if (event.turn.type === 'settled' && event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && live.historyConversationId === record.conversationId && live.historyGeneration === live.generation) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
-        // save the ordinary idle state without waiting for protected provider checkpoint publication
-        if (event.turn.type !== 'started') {
+        if (event.turn.type === 'settled' && event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && live.historyConversationId === record.conversationId && live.historyGeneration === live.generation) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer, nativeTurnId: turnId, itemId: nativeWireTurnId(event.previewAnswerItemId) };
+        // keep an unrelated terminal away from queue and cursor recovery
+        if (pending) {
+          live.resyncing = true;
+          break;
+        }
+        // goal-only completions cannot replace queue results or move their idle cursor
+        if (event.turn.type !== 'started' && (!retained || authored)) {
           live.turn = event.turn;
           live.resyncing = false;
           this.endScripts(live);
@@ -4718,6 +4821,7 @@ export class StructuredAgents {
           void this.restartOffPin(record, live);
         }
         break;
+      }
       case 'steers':
         live.steers = event.pending;
         break;
@@ -4744,18 +4848,45 @@ export class StructuredAgents {
         return;
 
       case 'transcript': {
-        let item = event.item;
+        const incoming = event.item;
+        let item = incoming;
         const index = live.transcript.findIndex(candidate => candidate.id === item.id);
         const previous = index === -1 ? undefined : live.transcript[index];
+        const retainedHistory = live.nativeDisplayOnly === true;
+        const turnId = nativeWireTurnId(event.nativeTurnId);
+        const currentNativeItem = turnId !== undefined && turnId === live.activeNativeTurnId;
+        const userPrompt = incoming.kind === 'message' && incoming.role === 'user' && incoming.steer !== true;
+        // bind live items without reusing prior attribution for untagged replacements
+        if (retainedHistory) {
+          const completed = live.previewAnswer;
+          // a changed response needs a new terminal proof even if its old text returns
+          if (completed?.itemId === incoming.id && completed.generation === generation && completed.conversationId === record.conversationId
+            && (turnId !== completed.nativeTurnId || incoming.kind !== 'message' || incoming.role !== 'assistant' || incoming.text !== completed.text)) {
+            delete completed.itemId;
+            live.replySourceGeneration += 1;
+          }
+          // a user item needs the current wire turn to establish a prompt
+          if (turnId === undefined || userPrompt && !currentNativeItem) live.nativeItemTurns?.delete(item.id);
+          else (live.nativeItemTurns ??= new Map()).set(item.id, turnId);
+        }
+        const exactPendingPrompt = item.id === record.turnNativeId && record.turnNativeRevision === (record.turnRevision ?? 0) && record.turnConversationId === record.conversationId;
+        // an exact echo is provisional while its durable prompt remains uncertain
+        if (retainedHistory && userPrompt && currentNativeItem && (record.turnUncertain !== true || exactPendingPrompt)) {
+          // a new authored turn cannot inherit its predecessor's queue result
+          if (live.retainedNativePrompt?.turnId !== turnId) live.turn = undefined;
+          live.retainedNativePrompt = { turnId, itemId: incoming.id, text: incoming.text };
+        }
+        // a changed item cannot leave a stale recovered prompt behind
+        else if (retainedHistory && live.retainedNativePrompt?.itemId === incoming.id) delete live.retainedNativePrompt;
         // one prompt is delivered at a time, so the next prompt shown (not a steer) is the delivered one
-        if (item.kind === 'message' && item.role === 'user' && item.steer !== true) {
-          live.prompt = item.text;
+        if (userPrompt && (!retainedHistory || currentNativeItem && record.turnUncertain !== true)) {
+          live.prompt = incoming.text;
           // a replacement retains its own metadata without consuming the next prompt's receipt
           const original = previous?.kind === 'message' ? previous : undefined;
           const queued = previous === undefined ? live.queuedNext : original?.queued;
           const label = previous === undefined ? live.labelNext : original?.label;
           const promptId = previous === undefined ? live.promptIdNext : original?.promptId;
-          item = { ...item, ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
+          item = { ...incoming, ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
           // retire pending correlation only when the new user row appears
           if (previous === undefined) {
             live.queuedNext = undefined;
@@ -4770,7 +4901,8 @@ export class StructuredAgents {
           live.observedAt.set(item.id, new Date().toISOString());
           live.transcript.push(item);
         } else live.transcript[index] = item;
-        observePreview(live, item, previous);
+        // late output updates the transcript without advancing the active preview
+        if (!retainedHistory || !live.working || currentNativeItem) observePreview(live, item, previous);
         // only authored prose can change suggestion context
         if (item.kind === 'message' && (item.role === 'user' || item.role === 'assistant')) live.replySourceGeneration += 1;
         live.transcript.splice(0, live.transcript.length - maxTranscriptItems);
@@ -4778,7 +4910,10 @@ export class StructuredAgents {
         const retained = new Set(live.transcript.map(candidate => candidate.id));
         for (const id of live.observedAt.keys()) {
           // discard the timestamp with its removed transcript item
-          if (!retained.has(id)) live.observedAt.delete(id);
+          if (!retained.has(id)) {
+            live.observedAt.delete(id);
+            live.nativeItemTurns?.delete(id);
+          }
         }
         for (const id of live.previewOrder.keys()) {
           // keep preview recency bounded to retained transcript items
@@ -4803,14 +4938,23 @@ export class StructuredAgents {
         live.transcript = [...items, ...live.notices].slice(-maxTranscriptItems);
         live.historyConversationId = event.conversationId;
         live.historyGeneration = live.generation;
+        live.nativeDisplayOnly = record.kind === 'omx' && event.nativeDisplayOnly === true ? true : undefined;
+        live.nativeItemTurns?.clear();
+        delete live.retainedNativePrompt;
         live.replySourceGeneration += 1;
         // history protocols provide no source time, so record bounded server observation explicitly
         live.observedAt = new Map(live.transcript.map(item => [item.id, live.observedAt.get(item.id) ?? new Date().toISOString()]));
         resetPreview(live);
         // an active restored turn starts after its latest native prompt
         live.previewFrontier = live.working ? event.activePrompt === false ? live.previewRevision : restoredPreviewFrontier(live) : undefined;
-        live.prompt = event.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true).at(-1)?.text;
-        this.observeTurnHistory(record, live, event.items);
+        // display snapshots cannot establish a prompt or resolve its uncertainty
+        if (live.nativeDisplayOnly === true) {
+          // preserve queue recovery while the durable turn remains uncertain
+          if (record.turnUncertain === true) live.resyncing = true;
+        } else {
+          live.prompt = event.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true).at(-1)?.text;
+          this.observeTurnHistory(record, live, event.items);
+        }
         // history may restore a protocol-proven completed answer without a live turn event
         if (event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && event.conversationId === record.conversationId) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
         break;

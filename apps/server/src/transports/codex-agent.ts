@@ -421,6 +421,7 @@ type HistoryResult = {
   activePrompt: boolean;
   activeTurnId?: string;
   previewAnswer?: string;
+  previewTextOwners?: Map<string, string | undefined>;
 };
 
 type CodexNativeContext = NonNullable<ClientContext['nativeCodex']> & {
@@ -602,12 +603,18 @@ export function codexTranscriptItem(value: unknown): TranscriptItem | undefined 
 
 // flatten one bounded native thread history in recorded turn order
 export function codexHistory(turnsValue: unknown): HistoryResult {
+  return projectCodexHistory(turnsValue, false);
+}
+
+// a retained stock snapshot can render unfinished rows without selecting any turn
+function projectCodexHistory(turnsValue: unknown, displayOnly: boolean): HistoryResult {
   // reject ambiguous oversized or malformed history rather than truncate silently
   if (!Array.isArray(turnsValue) || turnsValue.length > maxHistoryTurns) throw new Error('Codex app-server history is invalid');
   const items: TranscriptItem[] = [];
   let activePrompt = false;
   let activeTurnId: string | undefined;
   let previewAnswer: string | undefined;
+  const previewTextOwners = displayOnly ? new Map<string, string | undefined>() : undefined;
   let nativeItems = 0;
   // preserve the server's turn order and item replacement ids
   for (const value of turnsValue) {
@@ -624,12 +631,20 @@ export function codexHistory(turnsValue: unknown): HistoryResult {
       // ignore forward-compatible item kinds without misrepresenting them
       if (item === undefined) continue;
       items.push(item);
+      // repeated ids across turns cannot prove a visible prefix owner
+      if (previewTextOwners !== undefined && (item.kind === 'tool' || item.kind === 'message' && item.role === 'assistant')) {
+        const owner = validNativeTurnId(turn.id) ? turn.id : undefined;
+        if (!previewTextOwners.has(item.id)) previewTextOwners.set(item.id, owner);
+        else if (previewTextOwners.get(item.id) !== owner) previewTextOwners.set(item.id, undefined);
+      }
       const source = isObject(raw) ? raw : undefined;
       // retain only authoritative completed final-answer prose
       if (source?.type === 'agentMessage' && source.phase === 'final_answer' && typeof source.text === 'string' && source.text.trim() !== '') finalAnswer = bounded(source.text);
     }
     // one in-progress turn is the thread's active frontier
     if (turn.status === 'inProgress') {
+      // retain incomplete history without assigning it live turn authority
+      if (displayOnly) continue;
       // reject multiple simultaneous active turns in one thread
       if (activeTurnId !== undefined) throw new Error('Codex app-server history has multiple active turns');
       activePrompt = true;
@@ -642,7 +657,12 @@ export function codexHistory(turnsValue: unknown): HistoryResult {
     // the most recent completed final answer is the preview frontier
     if (turn.status === 'completed' && finalAnswer !== '') previewAnswer = finalAnswer;
   }
-  return { items, activePrompt, ...(activeTurnId === undefined ? {} : { activeTurnId }), ...(previewAnswer === undefined ? {} : { previewAnswer }) };
+  return { items, activePrompt, ...(activeTurnId === undefined ? {} : { activeTurnId }), ...(previewAnswer === undefined ? {} : { previewAnswer }), ...(previewTextOwners === undefined ? {} : { previewTextOwners }) };
+}
+
+// a turn target must be nonempty and contain no control characters
+function validNativeTurnId(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0 && value.length <= 512 && value.trim() === value && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
 }
 
 // accept one well-formed non-text user input that authored-message exports intentionally omit
@@ -1436,7 +1456,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
   const featureNames = new Set(options.nativeQuestionFeatureNames ?? ['default_mode_request_user_input']);
   // reject an empty or unsafe compatibility feature declaration
   if (featureNames.size === 0 || [...featureNames].some(name => !safeToken.test(name))) throw new Error('Codex native question feature schema is invalid');
-  return (channel, emit, context) => {
+  return (channel, publish, context) => {
     // capability proof belongs to this exact process generation, never another connection
     let schema = { ...configuredSchema };
     const nativeContext = context.nativeCodex as CodexNativeContext | undefined;
@@ -1493,6 +1513,23 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let compactWaiter: CompactWaiter | undefined;
     let sequence = 0;
     let recoveryUnknownShown = false;
+    const retainedStockAttach = context.attached !== undefined && options.stockOmxActivation !== undefined;
+    let retainedStockBeforeResponse = retainedStockAttach;
+    let retainedStockGoal: Extract<StructuredEvent, { type: 'goal' }> | undefined;
+    let retainedStockUsage: Extract<StructuredEvent, { type: 'usage' }> | undefined;
+    let retainedStockTerminalTarget: string | undefined;
+    let retainedStockPendingIdle = false;
+    let retainedStockPendingTerminal: Extract<StructuredEvent, { type: 'turn' }> | undefined;
+    // hydrate the retained replay privately until the matched history replaces it
+    const emit = (event: StructuredEvent): void => {
+      // preserve receipts and keep only the latest metadata absent from thread history
+      if (retainedStockBeforeResponse) {
+        if (event.type === 'transcript' || event.type === 'turn' || event.type === 'conversation') return;
+        if (event.type === 'goal') { retainedStockGoal = event; return; }
+        if (event.type === 'usage') { retainedStockUsage = event; return; }
+      }
+      publish(event);
+    };
     // a stock wrapper is never ready solely because the native thread was opened
     let stockOwnerReady = options.stockOmxActivation === undefined;
     let stockAccountAuthenticated = options.qualifyStockOmxDeviceLogin === undefined && options.qualifyStockOmxSandboxProbe === undefined;
@@ -1506,30 +1543,39 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let stockActivationViolationStage: string | undefined;
     let stockActivationViolationMethod: string | undefined;
     let stockActivation: { notices: CodexRpcNotification[]; settle: () => void; frozen: boolean } | undefined;
-    const stockReplay: Array<CodexServerRequest | CodexRpcNotification> = [];
     let stockGoalFeatureState: boolean | undefined;
     let stockGoalUnload: { threadId: string; closed(): void; complete: boolean } | undefined;
-    let stockGoalReplay: Array<CodexServerRequest | CodexRpcNotification> | undefined;
+    let stockSelectionReplay: Array<CodexServerRequest | CodexRpcNotification> | undefined;
+    let wakeStockSelectionReplay: (() => void) | undefined;
     let nativeWarningCount = 0;
     let nativeConfigWarningCount = 0;
     const nativeWarnings: string[] = [];
     const nativeMcpStatuses = new Map<string, 'starting' | 'ready' | 'failed' | 'cancelled'>();
     const startedTurns = new Set<string>();
     const notifiedStartedTurns = new Set<string>();
+    const scheduledLifecycleStarts = new Set<string>();
     const publishedLifecycleStarts = new Set<string>();
     const managedStartCorrelations = new Map<string, string>();
-    const pendingLifecycle = new Map<string, NativeAgentLifecycle[]>();
+    type UnavailableLifecycle = Extract<StructuredEvent, { type: 'native-lifecycle-unavailable' }>;
+    type LifecycleReceipt = Exclude<NativeAgentLifecycle, { type: 'started' }> | UnavailableLifecycle;
+    type TerminalLifecycle = Extract<NativeAgentLifecycle, { type: 'settled' }> | UnavailableLifecycle;
+    const pendingLifecycle = new Map<string, LifecycleReceipt[]>();
+    const retainedSettlements = new Map<string, TerminalLifecycle>();
     const settledTurns = new Set<string>();
     const turnOutcomes = new Map<string, 'completed' | 'interrupted' | 'failed'>();
     const lifecycleSettledTurns = new Set<string>();
     const assistantText = new Map<string, string>();
+    const assistantTextOwners = new Map<string, string>();
+    const turnAnswers = new Map<string, { itemId: string; text: string; final: boolean }>();
     const reasoningText = new Map<string, string>();
     const tools = new Map<string, TranscriptTool>();
+    const toolOutputOwners = new Map<string, string>();
     // retain only bounded native file preview digests for the optional private qualification observer
     const approvalPreviews = new Map<string, StockOmxApprovalFilePreview>();
     const dialogs = new Map<string, NativeDialog>();
     const dialogByRequest = new Map<CodexRpcId, NativeDialog>();
     let nativeResolutionFrontier = Promise.resolve();
+    let retainedLifecyclePending = 0;
     const replayChecks: Promise<void>[] = [];
     const replayedResolutions: CodexRpcId[] = [];
     const earlyUnsupported: CodexServerRequest[] = [];
@@ -1543,6 +1589,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       interruptReattach = undefined;
       clearTimeout(reattachTimer);
       reattachTimer = undefined;
+      wakeStockSelectionReplay?.();
+      wakeStockSelectionReplay = undefined;
     };
 
     // stale host or journal completion cannot reopen the closed channel
@@ -1616,12 +1664,65 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       waiter.resolve(true);
     };
 
+    // release public occupancy only after ordered durable receipts are published
+    const releaseRetainedOccupancy = (): void => {
+      if (!retainedStockAttach || ownerClosed || exited || retainedLifecyclePending > 0 || dialogs.size !== 0 || retainedSettlements.size !== 0) return;
+      if (retainedStockPendingTerminal !== undefined) {
+        const terminal = retainedStockPendingTerminal;
+        retainedStockPendingTerminal = undefined;
+        retainedStockPendingIdle = false;
+        working = false;
+        emit(terminal);
+        return;
+      }
+      if (!retainedStockPendingIdle) return;
+      retainedStockPendingIdle = false;
+      const wasWorking = working;
+      working = false;
+      // preserve a known turn only for its late terminal frame
+      if (activeTurnId !== undefined) {
+        retainedStockTerminalTarget = activeTurnId;
+        activeTurnId = undefined;
+      }
+      if (!retainedStockBeforeResponse && threadId !== undefined && wasWorking !== false) emit({ type: 'native-thread-status', conversationId: threadId, working: false });
+    };
+
+    // extend the durable callback frontier only while retained receipts are pending
+    const queueRetainedLifecycle = (operation: () => void | Promise<void>): Promise<void> => {
+      // excessive outstanding receipts detach without affecting the holder
+      if (retainedLifecyclePending >= 2_048) {
+        rpc.close();
+        processFailed();
+        return Promise.resolve();
+      }
+      retainedLifecyclePending += 1;
+      const queued = nativeResolutionFrontier.then(() => {
+        if (!ownerClosed && !exited) return operation();
+      }).finally(() => {
+        retainedLifecyclePending -= 1;
+        // the successor may appear only after all earlier receipts are published
+        if (retainedLifecyclePending === 0 && !reconciling) {
+          releaseRetainedOccupancy();
+          for (const dialog of dialogs.values()) publishNativeQuestion(dialog);
+        }
+      });
+      nativeResolutionFrontier = queued;
+      void queued.catch(() => undefined);
+      return queued;
+    };
+
+    // publish positive and unavailable receipts through the same wire order
+    const emitLifecycleReceipt = (receipt: LifecycleReceipt): void => {
+      if (receipt.type === 'native-lifecycle-unavailable') emit(receipt);
+      else emit({ type: 'native-lifecycle', lifecycle: receipt });
+    };
+
     // queue fresh-child lifecycle until its managed turn correlation is authoritative
-    const nativeLifecycle = (lifecycle: Exclude<NativeAgentLifecycle, { type: 'started' }>): void => {
-      const awaitingManagedStart = starting && !managedStartCorrelations.has(lifecycle.turnId);
+    const nativeLifecycle = (lifecycle: LifecycleReceipt): void => {
+      const awaitingManagedStart = starting || managedStartCorrelations.has(lifecycle.turnId) || scheduledLifecycleStarts.has(lifecycle.turnId);
       // only pre-existing reattach turns bypass new managed-start correlation
       if ((context.attached !== undefined && !awaitingManagedStart) || publishedLifecycleStarts.has(lifecycle.turnId)) {
-        emit({ type: 'native-lifecycle', lifecycle });
+        emitLifecycleReceipt(lifecycle);
         return;
       }
       const queued = pendingLifecycle.get(lifecycle.turnId) ?? [];
@@ -1636,17 +1737,28 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     const publishLifecycleStart = (id: string): void => {
       const clientUserMessageId = managedStartCorrelations.get(id);
       // an unrelated or notification-only turn cannot claim a managed delivery
-      if (threadId === undefined || clientUserMessageId === undefined || !notifiedStartedTurns.has(id) || publishedLifecycleStarts.has(id)) return;
-      publishedLifecycleStarts.add(id);
-      emit({ type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: threadId, turnId: id, clientUserMessageId, at: Date.now() } });
-      const queued = pendingLifecycle.get(id) ?? [];
-      pendingLifecycle.delete(id);
+      if (threadId === undefined || clientUserMessageId === undefined || !notifiedStartedTurns.has(id) || scheduledLifecycleStarts.has(id) || publishedLifecycleStarts.has(id)) return;
+      const conversationId = threadId;
+      scheduledLifecycleStarts.add(id);
+      const startedAt = Date.now();
       // preserve authoritative receipt order after the correlated start
-      for (const lifecycle of queued) emit({ type: 'native-lifecycle', lifecycle });
+      const publish = (): void => {
+        scheduledLifecycleStarts.delete(id);
+        publishedLifecycleStarts.add(id);
+        emit({ type: 'native-lifecycle', lifecycle: { type: 'started', conversationId, turnId: id, clientUserMessageId, at: startedAt } });
+        const queued = pendingLifecycle.get(id) ?? [];
+        pendingLifecycle.delete(id);
+        for (const lifecycle of queued) emitLifecycleReceipt(lifecycle);
+      };
+      if (retainedLifecyclePending > 0) void queueRetainedLifecycle(publish);
+      else publish();
     };
 
     // publish one turn start at most once
     const turnStarted = (id: string, authoritative = false): void => {
+      // historical starts cannot establish a retained control target
+      if (retainedStockBeforeResponse) return;
+      const firstNotice = authoritative && !notifiedStartedTurns.has(id);
       // retain exact notification evidence even when the start response arrived first
       if (authoritative) {
         turnNotificationSequence += 1;
@@ -1656,12 +1768,24 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }
       // another exact turn supersedes an unconfirmed settings observation
       if (pendingCollaborationObservation !== undefined && pendingCollaborationObservation.turnId !== id) pendingCollaborationObservation = undefined;
+      // a first valid retained notice grants controls even after delivery acceptance
+      if (retainedStockAttach && firstNotice && !settledTurns.has(id)) {
+        activeTurnId = id;
+        working = true;
+        retainedStockPendingIdle = false;
+        retainedStockPendingTerminal = undefined;
+        retainedStockTerminalTarget = undefined;
+        emit({ type: 'turn', turn: { type: 'started' }, nativeTurnId: id });
+      }
       // duplicate start notifications replace no lifecycle state
-      if (startedTurns.has(id) || settledTurns.has(id)) return;
+      if (settledTurns.has(id) || startedTurns.has(id)) return;
+      // a new exact target supersedes an earlier completion wait
+      retainedStockTerminalTarget = undefined;
       startedTurns.add(id);
-      activeTurnId = id;
+      // retained managed delivery can mark busy without opening controls
+      if (!retainedStockAttach) activeTurnId = id;
       working = true;
-      emit({ type: 'turn', turn: { type: 'started' } });
+      if (!retainedStockAttach || !firstNotice) emit({ type: 'turn', turn: { type: 'started' } });
     };
 
     // publish one terminal turn transition and preserve unresolved native input
@@ -1671,6 +1795,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const terminal = turn.status === 'completed' ? 'completed' : turn.status === 'interrupted' ? 'interrupted' : turn.status === 'failed' ? 'failed' : undefined;
       // ignore nonterminal turn snapshots
       if (terminal === undefined) return;
+      const historicalTerminal = retainedStockBeforeResponse;
+      const unknownAtTerminal = retainedStockAttach && recoveryUnknownShown;
       // a settled staged turn can no longer acquire current mode from a delayed event
       if (pendingCollaborationObservation?.turnId === turn.id) pendingCollaborationObservation = undefined;
       settledTurns.add(turn.id);
@@ -1678,17 +1804,40 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       lifecycleSettledTurns.add(turn.id);
       lastSettledTurnId = turn.id;
       startedTurns.add(turn.id);
+      const wasCurrent = activeTurnId === turn.id || working === false && retainedStockTerminalTarget === turn.id;
       // only the matching active turn retires current working state
-      if (activeTurnId === turn.id) {
+      if (wasCurrent) {
         activeTurnId = undefined;
-        working = false;
+        retainedStockTerminalTarget = undefined;
+        if (!retainedStockAttach) working = false;
         cancelling = false;
       }
-      const message = assistantText.get(turn.id) ?? '';
-      emit({ type: 'transcript', item: { id: `${turn.id}:settled`, kind: 'settled', outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed' } });
-      emit({ type: 'turn', turn: terminal === 'completed' ? { type: 'settled', message } : terminal === 'interrupted' ? { type: 'aborted' } : { type: 'failed' }, ...(terminal === 'completed' && message.trim() !== '' ? { previewAnswer: message } : {}) });
+      const answer = turnAnswers.get(turn.id);
+      const message = answer?.text ?? '';
+      turnAnswers.delete(turn.id);
+      const turnIdentity = retainedStockAttach ? { nativeTurnId: turn.id } : {};
+      emit({ type: 'transcript', item: { id: `${turn.id}:settled`, kind: 'settled', outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed' }, ...turnIdentity });
+      // an older terminal event cannot release the restored active thread for writes
+      const preview = terminal === 'completed' && answer !== undefined && message.trim() !== ''
+        ? { previewAnswer: message, ...(retainedStockAttach && answer.final ? { previewAnswerItemId: answer.itemId } : {}) } : {};
+      const event: Extract<StructuredEvent, { type: 'turn' }> = { type: 'turn', turn: terminal === 'completed' ? { type: 'settled', message } : terminal === 'interrupted' ? { type: 'aborted' } : { type: 'failed' }, ...preview, ...turnIdentity };
+      if (!retainedStockAttach) emit(event);
+      else if (wasCurrent) retainedStockPendingTerminal = event;
       // terminal native notification is the authoritative calendar boundary
-      if (threadId !== undefined) nativeLifecycle({ type: 'settled', conversationId: threadId, turnId: turn.id, outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed', at: Date.now() });
+      if (threadId !== undefined) {
+        const lifecycle = { type: 'settled', conversationId: threadId, turnId: turn.id, outcome: terminal === 'completed' ? 'done' : terminal === 'interrupted' ? 'cancelled' : 'failed', at: Date.now() } as const;
+        const hasRetainedDialog = retainedStockAttach && [...dialogs.values()].some(dialog => dialog.identity.turnId === lifecycle.turnId);
+        const hasUnprovedClosure = unknownAtTerminal || retainedStockAttach && !hasRetainedDialog && !notifiedStartedTurns.has(lifecycle.turnId);
+        // one resolved callback cannot certify a turn with aggregate uncertainty
+        const receipt: TerminalLifecycle = historicalTerminal || hasUnprovedClosure
+          ? { type: 'native-lifecycle-unavailable', conversationId: lifecycle.conversationId, turnId: lifecycle.turnId, reason: historicalTerminal ? 'reattach-terminal-without-timestamp' : 'retained-terminal-without-question-proof' }
+          : lifecycle;
+        // hold even an unavailable receipt behind a known callback's durable closure
+        if (hasRetainedDialog) retainedSettlements.set(lifecycle.turnId, receipt);
+        else if (retainedLifecyclePending > 0) void queueRetainedLifecycle(() => nativeLifecycle(receipt));
+        else nativeLifecycle(receipt);
+      }
+      releaseRetainedOccupancy();
       // bind a compaction turn to its terminal status
       if (compactWaiter?.turnId === turn.id) {
         compactWaiter.turnSettled = true;
@@ -1701,7 +1850,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // publish the exact native aggregate without any expiry or dismissal path
     const publishNativeQuestion = (dialog: NativeDialog): void => {
       // unresolved journal work cannot grant publication or successor answer authority
-      if (ownerClosed || exited || dialog.published || dialog.resolving || dialog.recoveryUnknown === true || dialogs.get(dialog.identity.questionId) !== dialog || [...dialogs.values()].some(pending => pending.resolving)) return;
+      if (ownerClosed || exited || retainedLifecyclePending > 0 || dialog.published || dialog.resolving || dialog.recoveryUnknown === true || dialogs.get(dialog.identity.questionId) !== dialog || [...dialogs.values()].some(pending => pending.resolving)) return;
       dialog.published = true;
       const first = dialog.native.questions[0]!;
       // qualifications and resumed dialogs do not supply live answer latency
@@ -1742,12 +1891,29 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       emit({ type: 'status', key: 'native-answer-recovery' });
     };
 
+    // only the current journal may clear its aggregate unknown warning
+    const recheckRetainedRecovery = async (resolvedThread: string): Promise<void> => {
+      const epoch = selectionEpoch;
+      const pending = dialogs.values().next().value as NativeDialog | undefined;
+      const fence = (): boolean => !ownerClosed && !exited && !reconciling && recoveryUnknownShown && threadId === resolvedThread && selectionEpoch === epoch
+        && dialogs.size === (pending === undefined ? 0 : 1) && dialogs.values().next().value === pending && pending?.resolving !== true;
+      if (!fence()) return;
+      const result = await options.onNativeResume?.(resolvedThread, pending?.identity, []);
+      if (!fence() || result !== (pending === undefined ? 'none' : 'unanswered')) return;
+      clearRecoveryUnknown();
+      // an independently unanswered current callback can now be published
+      if (pending !== undefined) {
+        delete pending.recoveryUnknown;
+        publishNativeQuestion(pending);
+      }
+    };
+
     // retain one exact native request and reconcile replays before republishing it
     const openNativeQuestion = (request: CodexServerRequest): void => {
       const native = nativeCodexInteractiveRequest(request);
       const questionId = codexQuestionId(request);
       // an invalid native request cannot be answered or hidden
-      if (native === undefined || questionId === undefined) throw new Error('Codex app-server native question is invalid');
+      if (native === undefined || questionId === undefined || !validNativeTurnId(native.turnId)) throw new Error('Codex app-server native question is invalid');
       const expectedThreadId = selecting ? selectingThreadId : threadId;
       // no question may precede selection of its exact thread
       if (expectedThreadId === undefined || native.threadId !== expectedThreadId) throw new Error('Codex app-server native question changed thread');
@@ -1768,7 +1934,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const dialog = { identity, request, native, published: false, resolving: false };
       dialogs.set(questionId, dialog);
       dialogByRequest.set(request.id, dialog);
-      activeTurnId = native.turnId;
+      // a retained callback grants authority for its dialog only
+      if (!retainedStockAttach) activeTurnId = native.turnId;
+      else {
+        retainedStockPendingIdle = false;
+        if (retainedStockPendingTerminal?.nativeTurnId !== native.turnId) retainedStockPendingTerminal = undefined;
+      }
       working = true;
       // every resume must let the durable owner reject already-accepted or changed work
       if (reconciling && options.onNativeResume === undefined && options.onNativeReplay !== undefined) {
@@ -1803,7 +1974,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // durably record exact resolution before releasing any live input
-    const recordNativeResolution = async (dialog: NativeDialog, replayed: boolean): Promise<void> => {
+    const recordNativeResolution = async (dialog: NativeDialog, replayed: boolean, at: number): Promise<void> => {
       // queued journal work cannot reopen a detached connection
       if (ownerClosed || exited) return;
       try {
@@ -1828,15 +1999,24 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         dialog.analytics.resolved = true;
         observeQuestionTerminal(dialog, 'question-closed');
       }
-      nativeLifecycle({ type: 'question-resolved', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at: Date.now() });
-      // exact native resolution retires an unknown recovery warning
-      if (dialog.recoveryUnknown === true) clearRecoveryUnknown();
+      nativeLifecycle({ type: 'question-resolved', conversationId: dialog.identity.threadId, turnId: dialog.identity.turnId, requestId: dialog.identity.requestId, itemId: dialog.identity.itemId, at });
+      // keep a terminal-before-resolution receipt bound to the exact turn
+      const heldSettlement = retainedSettlements.get(dialog.identity.turnId);
+      if (heldSettlement !== undefined && ![...dialogs.values()].some(pending => pending.identity.turnId === dialog.identity.turnId)) {
+        retainedSettlements.delete(dialog.identity.turnId);
+        nativeLifecycle(heldSettlement);
+      }
+      if (!retainedStockAttach && dialog.recoveryUnknown === true) clearRecoveryUnknown();
       // close only an aggregate that this connection actually published
       if (dialog.published) emit({ type: 'question-closed', id: dialog.identity.questionId });
       // publish only the retained live successor after all preceding resolutions settle
-      if (!reconciling) {
+      if (!reconciling && !retainedStockAttach) {
         // intermediate callbacks already resolved on the wire remain hidden
         for (const pending of dialogs.values()) publishNativeQuestion(pending);
+      }
+      // a resolved dialog does not identify which journal operation was unknown
+      if (retainedStockAttach) {
+        try { await recheckRetainedRecovery(dialog.identity.threadId); } catch { /* keep the warning if the read failed */ }
       }
       settleCancel();
     };
@@ -1850,17 +2030,56 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       // the next replay frame may already contain another exact pending callback
       if (replayed) removeNativeQuestion(dialog);
       // preserve native wire order across asynchronous journal callbacks
-      const recorded = nativeResolutionFrontier.then(() => recordNativeResolution(dialog, replayed));
-      nativeResolutionFrontier = recorded;
+      const receivedAt = Date.now();
+      const record = (): Promise<void> => recordNativeResolution(dialog, replayed, receivedAt);
+      const recorded = retainedStockAttach ? queueRetainedLifecycle(record) : nativeResolutionFrontier.then(record);
+      if (!retainedStockAttach) nativeResolutionFrontier = recorded;
       // resumed publication must still await every exact journal callback
       if (replayed) replayChecks.push(recorded);
       // observe failures even before bootstrap can await its replay frontier
       void recorded.catch(() => undefined);
     };
 
+    // tag retained output only with its exact native wire turn
+    const retainedWireTurn = (wireThread: unknown, wireTurn: unknown): { nativeTurnId?: string } => {
+      return retainedStockAttach && threadId !== undefined && wireThread === threadId && validNativeTurnId(wireTurn) ? { nativeTurnId: wireTurn } : {};
+    };
+
+    // replace retained assistant text and retire any invalidated answer candidate
+    const cacheRetainedAssistant = (itemId: string, value: string, owner?: string): void => {
+      const previousOwner = assistantTextOwners.get(itemId);
+      if (previousOwner !== undefined && previousOwner !== owner && turnAnswers.get(previousOwner)?.itemId === itemId) turnAnswers.delete(previousOwner);
+      assistantText.set(itemId, value);
+      if (owner === undefined) assistantTextOwners.delete(itemId);
+      else assistantTextOwners.set(itemId, owner);
+    };
+
+    // revoke exact finality without replacing the displayed answer
+    const revokeRetainedResponse = (itemId: string, priorOwner?: string, wireOwner?: string): void => {
+      const answer = priorOwner === undefined ? undefined : turnAnswers.get(priorOwner);
+      if (answer?.itemId === itemId) answer.final = false;
+      const held = retainedStockPendingTerminal;
+      const heldTurn = held?.nativeTurnId;
+      if (held?.previewAnswerItemId === itemId && heldTurn !== undefined && (heldTurn === priorOwner || heldTurn === wireOwner)) delete held.previewAnswerItemId;
+      // only a settled known owner could have published eligible response evidence
+      if (!retainedStockBeforeResponse && threadId !== undefined && priorOwner !== undefined && notifiedStartedTurns.has(priorOwner) && settledTurns.has(priorOwner)) {
+        emit({ type: 'native-response-unavailable', conversationId: threadId, turnId: priorOwner, itemId });
+      }
+    };
+
     // publish one authoritative item snapshot or replacement
     const itemEvent = (value: unknown, completed = false, notificationTurnId?: unknown, notificationThreadId?: unknown): void => {
       const nativeItem = isObject(value) ? value : undefined;
+      const wireTurn = retainedWireTurn(notificationThreadId, notificationTurnId);
+      // even a filtered replacement must preserve only the exact unchanged final proof
+      if (retainedStockAttach && typeof nativeItem?.id === 'string' && assistantText.has(nativeItem.id)) {
+        const owner = assistantTextOwners.get(nativeItem.id);
+        const unchangedFinal = owner !== undefined && nativeItem.type === 'agentMessage' && completed && nativeItem.phase === 'final_answer' && typeof nativeItem.text === 'string'
+          && nativeItem.text !== '' && nativeItem.text === assistantText.get(nativeItem.id) && owner === wireTurn.nativeTurnId;
+        if (!unchangedFinal) revokeRetainedResponse(nativeItem.id, owner, wireTurn.nativeTurnId);
+        if (nativeItem.type === 'agentMessage' && nativeItem.text === '') cacheRetainedAssistant(nativeItem.id, '', wireTurn.nativeTurnId);
+        else if (nativeItem.type !== 'agentMessage' || typeof nativeItem.text !== 'string') assistantTextOwners.delete(nativeItem.id);
+      }
       // bind only an exact compaction item from the operation's own turn
       if (compactWaiter !== undefined && nativeItem?.type === 'contextCompaction' && typeof nativeItem.id === 'string' && typeof notificationTurnId === 'string' && (compactWaiter.turnId === undefined || compactWaiter.turnId === notificationTurnId)) {
         compactWaiter.turnId = notificationTurnId;
@@ -1892,11 +2111,22 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         // an authored item can prove the first visible response
         if (item.kind === 'message' && item.role === 'assistant' && item.text.trim() !== '') analyticsAttempt.observe({ ...analyticsStamp(), type: 'first-response', turnId: notificationTurnId });
       }
-      // retain final assistant prose for terminal turn settlement
-      if (item.kind === 'message' && item.role === 'assistant' && activeTurnId !== undefined) assistantText.set(activeTurnId, item.text);
+      // keep item replacement separate from exact turn settlement text
+      if (item.kind === 'message' && item.role === 'assistant') {
+        if (retainedStockAttach) cacheRetainedAssistant(item.id, item.text, wireTurn.nativeTurnId);
+        if (activeTurnId !== undefined && (!retainedStockAttach || wireTurn.nativeTurnId === activeTurnId)) {
+          // only a complete final snapshot proves the authored response item
+          const final = completed && nativeItem?.phase === 'final_answer' && nativeItem.text === item.text;
+          turnAnswers.set(activeTurnId, { itemId: item.id, text: item.text, final });
+        }
+      }
       // retain tool records so bounded output deltas replace the same item
-      if (item.kind === 'tool') tools.set(item.id, item);
-      emit({ type: 'transcript', item });
+      if (item.kind === 'tool') {
+        tools.set(item.id, item);
+        if (wireTurn.nativeTurnId === undefined) toolOutputOwners.delete(item.id);
+        else toolOutputOwners.set(item.id, wireTurn.nativeTurnId);
+      }
+      emit({ type: 'transcript', item, ...wireTurn });
     };
 
     // classify only fixed protocol kinds without reading tool names or payloads
@@ -1961,23 +2191,61 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // retain post-proof events until the restored snapshot is installed
-    const bufferStockGoalReplay = (envelope: CodexRpcNotification | CodexServerRequest): boolean => {
-      // other native sessions have no reload buffer
-      if (stockGoalReplay === undefined) return false;
+    const bufferStockSelectionReplay = (envelope: CodexRpcNotification | CodexServerRequest): boolean => {
+      // other native sessions have no post-selection buffer
+      if (stockSelectionReplay === undefined) return false;
       // an excessive replay cannot publish a partial turn
-      if (stockGoalReplay.length >= 2_048) {
-        stockActivationViolationStage = 'goal_reload_overflow';
+      if (stockSelectionReplay.length >= 2_048) {
+        stockActivationViolationStage = retainedStockAttach ? 'reattach_selection_overflow' : 'goal_reload_overflow';
         rpc.close();
         processFailed();
-      } else stockGoalReplay.push(envelope);
+      } else {
+        stockSelectionReplay.push(envelope);
+        wakeStockSelectionReplay?.();
+        wakeStockSelectionReplay = undefined;
+      }
       return true;
+    };
+
+    // native resume may replay its pending callback after sending the snapshot
+    const waitForRetainedQuestion = async (selectedThread: string, selectedTurn: string, waitingOnApproval: boolean): Promise<Map<CodexRpcNotification, CodexRpcId>> => {
+      const replay = stockSelectionReplay!;
+      // scan each buffered envelope only once within the existing reattach deadline
+      for (let index = 0; ; index += 1) {
+        while (index >= replay.length) {
+          await new Promise<void>(resolve => { wakeStockSelectionReplay = resolve; });
+          requireAttachedConnection();
+        }
+        const request = replay[index]!;
+        if (request.kind !== 'request') continue;
+        const native = nativeCodexInteractiveRequest(request);
+        // unrelated protocol callbacks still follow ordinary dispatch after bootstrap
+        if (native === undefined && request.method !== 'item/tool/requestUserInput' && request.method !== 'item/commandExecution/requestApproval' && request.method !== 'item/fileChange/requestApproval') continue;
+        if (native === undefined || native.threadId !== selectedThread || native.turnId !== selectedTurn || ('approval' in native) !== waitingOnApproval) throw new Error('Stock OMX retained question does not match resume');
+        const priorResolutions = new Map<CodexRpcNotification, CodexRpcId>();
+        // a terminal or resolution preceding this replay voids its snapshot claim
+        for (const earlier of replay.slice(0, index)) {
+          if (earlier.kind !== 'notification' || !isObject(earlier.params) || earlier.params.threadId !== selectedThread) continue;
+          const { requestId, status, turn } = earlier.params;
+          if (earlier.method === 'serverRequest/resolved' && requestId === request.id
+              || earlier.method === 'thread/status/changed' && isObject(status) && status.type === 'idle'
+              || earlier.method === 'turn/completed' && isObject(turn) && turn.id === selectedTurn) throw new Error('Stock OMX retained question was superseded');
+          // include earlier exact resolutions in the durable resume check
+          if (earlier.method === 'serverRequest/resolved' && (typeof requestId === 'number' && Number.isSafeInteger(requestId)
+              || typeof requestId === 'string' && requestId.length > 0 && requestId.length <= 256)) priorResolutions.set(earlier, requestId);
+        }
+        // claim only this exact callback and keep all later events in wire order
+        replay.splice(index, 1);
+        openNativeQuestion(request);
+        return priorResolutions;
+      }
     };
 
     // consume one notification only when its exact schema and thread binding are known
     const notification = (notice: CodexRpcNotification): void => {
       const params = isObject(notice.params) ? notice.params : undefined;
       // reload events may arrive before the new response
-      if (bufferStockGoalReplay(notice)) return;
+      if (bufferStockSelectionReplay(notice)) return;
       // accept only the bounded native unload acknowledgement
       if (stockGoalUnload !== undefined && params !== undefined && notice.method === 'thread/closed' && exactStockLifecycleKeys(params, ['threadId'])) {
         // another closure cannot release the selected thread
@@ -2018,14 +2286,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }
       // the fresh stock owner has not yet acquired ordinary turn authority
       if (!stockOwnerReady) {
-        if (context.attached !== undefined) {
-          // retain exact replay order without publishing anything before owner verification
-          if (stockReplay.length < 2_048) stockReplay.push(notice);
-          else {
-            stockActivationViolation = true;
-            stockActivationViolationStage = 'reattach_notice_overflow';
-          }
-        } else if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)) {
+        if (harmlessStockPreOwnerNotification(notice, threadId ?? selectingThreadId)) {
           // the exact global lifecycle refresh has no thread, turn, callback or owner effect
           return;
         } else if (notice.method === stockMcpStartupMethod && selecting && threadId === undefined && selectingThreadId === undefined
@@ -2085,9 +2346,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         }
         // a delayed orphan resolution may close only a journal operation in this process scope
         if (dialog === undefined && requestId !== undefined && exactThread && options.onNativeResolutionRequest !== undefined) {
-          void Promise.resolve(options.onNativeResolutionRequest(params.threadId as string, requestId)).then(matched => {
-            // unrelated resolution ids leave recovery state unchanged
-            if (matched) clearRecoveryUnknown();
+          const resolvedThread = params.threadId as string;
+          void Promise.resolve(options.onNativeResolutionRequest(resolvedThread, requestId)).then(async matched => {
+            if (!matched || !recoveryUnknownShown) return;
+            if (!retainedStockAttach) { clearRecoveryUnknown(); return; }
+            await recheckRetainedRecovery(resolvedThread);
           }).catch(() => {
             // durable resolution failure makes this connection unusable without widening answer authority
             rpc.close();
@@ -2119,7 +2382,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         case 'turn/started': {
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // require one native turn id
-          if (typeof turn?.id === 'string') {
+          if (typeof turn?.id === 'string' && (!retainedStockAttach
+              || params?.threadId === threadId && validNativeTurnId(turn.id) && turn.status === 'inProgress')) {
             // only exact live thread notifications can measure a turn start
             if (!reconciling && analyticsAttempt !== undefined && params?.threadId === analyticsAttempt.conversationId) analyticsAttempt.observe({ ...analyticsStamp(), type: 'turn-started', turnId: turn.id });
             turnStarted(turn.id, true);
@@ -2129,7 +2393,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         case 'turn/completed': {
           const turn = isObject(params?.turn) ? params.turn : undefined;
           // reject no state for malformed completion snapshots
-          if (turn !== undefined) {
+          if (turn !== undefined && (!retainedStockAttach || params?.threadId === threadId && validNativeTurnId(turn.id))) {
             // only the selected thread's successful notification qualifies a topic
             if (freshNamingEpoch === selectionEpoch && threadId !== undefined && params?.threadId === threadId
                 && typeof turn.id === 'string' && !settledTurns.has(turn.id) && turn.status === 'completed') exactCompletedNamingTurn = turn.id;
@@ -2154,11 +2418,26 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (typeof params?.itemId !== 'string' || typeof params.delta !== 'string') return;
           // no fallback to the browser's currently displayed turn
           if (!reconciling && analyticsAttempt !== undefined && params.threadId === analyticsAttempt.conversationId && typeof params.turnId === 'string' && params.delta.trim() !== '') analyticsAttempt.observe({ ...analyticsStamp(), type: 'first-response', turnId: params.turnId });
-          const value = bounded(`${assistantText.get(params.itemId) ?? ''}${params.delta}`);
-          assistantText.set(params.itemId, value);
-          // mirror the current turn's latest assistant frontier
-          if (activeTurnId !== undefined) assistantText.set(activeTurnId, value);
-          emit({ type: 'transcript', item: { id: params.itemId, kind: 'message', role: 'assistant', text: value } });
+          const prefix = assistantText.get(params.itemId);
+          const value = bounded(`${prefix ?? ''}${params.delta}`);
+          const wireTurn = retainedWireTurn(params.threadId, params.turnId).nativeTurnId;
+          const priorOwner = assistantTextOwners.get(params.itemId);
+          // an exact delta does not prove the ownership of earlier cached text
+          const owner = prefix === undefined || priorOwner === wireTurn ? wireTurn : undefined;
+          if (retainedStockAttach) {
+            // a changed aggregate cannot preserve a previously completed full item
+            if (params.delta.length !== 0 || priorOwner !== wireTurn) revokeRetainedResponse(params.itemId, priorOwner, wireTurn);
+            cacheRetainedAssistant(params.itemId, value, owner);
+          }
+          else assistantText.set(params.itemId, value);
+          // late output cannot become the current retained turn's answer
+          if (activeTurnId !== undefined && (!retainedStockAttach || owner === activeTurnId)) {
+            const previous = turnAnswers.get(activeTurnId);
+            // only a no-op preserves the completed full item
+            const final = params.delta.length === 0 && previous?.itemId === params.itemId && previous.text === value && previous.final;
+            turnAnswers.set(activeTurnId, { itemId: params.itemId, text: value, final });
+          }
+          emit({ type: 'transcript', item: { id: params.itemId, kind: 'message', role: 'assistant', text: value }, ...(owner === undefined ? {} : { nativeTurnId: owner }) });
           return;
         }
         case 'item/reasoning/summaryTextDelta':
@@ -2167,7 +2446,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (typeof params?.itemId !== 'string' || typeof params.delta !== 'string') return;
           const value = bounded(`${reasoningText.get(params.itemId) ?? ''}${params.delta}`);
           reasoningText.set(params.itemId, value);
-          emit({ type: 'transcript', item: { id: params.itemId, kind: 'thinking', text: value, live: true } });
+          emit({ type: 'transcript', item: { id: params.itemId, kind: 'thinking', text: value, live: true }, ...retainedWireTurn(params.threadId, params.turnId) });
           return;
         }
         case 'item/commandExecution/outputDelta': {
@@ -2178,7 +2457,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (tool === undefined) return;
           const next = { ...tool, output: bounded(`${tool.output ?? ''}${params.delta}`) };
           tools.set(params.itemId, next);
-          emit({ type: 'transcript', item: next });
+          // command preview cannot adopt an unrelated output or diff prefix
+          const wireTurn = retainedWireTurn(params.threadId, params.turnId).nativeTurnId;
+          const owner = !tool.output && !tool.diff?.patch || toolOutputOwners.get(params.itemId) === wireTurn ? wireTurn : undefined;
+          if (owner === undefined) toolOutputOwners.delete(params.itemId);
+          else toolOutputOwners.set(params.itemId, owner);
+          emit({ type: 'transcript', item: next, ...(owner === undefined ? {} : { nativeTurnId: owner }) });
           return;
         }
         case 'thread/tokenUsage/updated': {
@@ -2264,10 +2548,24 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           return;
         case 'thread/status/changed': {
           const status = isObject(params?.status) ? params.status : undefined;
+          // only an exact selected status can release a retained active display
+          if (retainedStockAttach && (threadId === undefined || params?.threadId !== threadId)) return;
           // status never closes unresolved native input
-          if (status?.type === 'idle' && dialogs.size === 0) working = false;
+          if (status?.type === 'idle') {
+            if (retainedStockAttach) {
+              retainedStockPendingIdle = true;
+              releaseRetainedOccupancy();
+            } else if (dialogs.size === 0) working = false;
+          }
           // active status restores busy state
-          if (status?.type === 'active') working = true;
+          if (status?.type === 'active') {
+            const occupancyChanged = working !== true || retainedStockPendingTerminal !== undefined;
+            working = true;
+            retainedStockPendingIdle = false;
+            retainedStockPendingTerminal = undefined;
+            retainedStockTerminalTarget = undefined;
+            if (retainedStockAttach && !retainedStockBeforeResponse && threadId !== undefined && occupancyChanged) emit({ type: 'native-thread-status', conversationId: threadId, working: true, ...retainedWireTurn(params?.threadId, activeTurnId) });
+          }
           return;
         }
         case 'warning': {
@@ -2301,7 +2599,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // refuse every unsupported callback without exposing or granting its payload
     const serverRequest = (request: CodexServerRequest): void => {
       // keep callbacks ordered with the restored thread's live events
-      if (bufferStockGoalReplay(request)) return;
+      if (bufferStockSelectionReplay(request)) return;
       // a newly arriving request invalidates cancellation eligibility without answering it
       if (stockWorkflowCancel !== undefined && !stockWorkflowCancelApproved) stockWorkflowCancel.fail('owner-unavailable');
       // no native question or approval can be answered by a no-model probe
@@ -2319,16 +2617,13 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         else earlyUnsupported.push(request);
         return;
       }
-      // preserve original-connection replay until proven; never answer startup callbacks
+      // never answer startup callbacks before the fresh owner is proved
       if (!stockOwnerReady) {
-        if (context.attached !== undefined && stockReplay.length < 2_048) stockReplay.push(request);
-        else {
-          stockActivationViolation = true;
-          stockActivationViolationStage = request.method === 'item/tool/requestUserInput'
-            ? 'pre_owner_request_user_input'
-            : nativeCodexApproval(request) !== undefined ? 'pre_owner_request_approval' : 'pre_owner_request_other';
-          stockActivation?.settle();
-        }
+        stockActivationViolation = true;
+        stockActivationViolationStage = request.method === 'item/tool/requestUserInput'
+          ? 'pre_owner_request_user_input'
+          : nativeCodexApproval(request) !== undefined ? 'pre_owner_request_approval' : 'pre_owner_request_other';
+        stockActivation?.settle();
         return;
       }
       // exact native input and installed one-shot approvals are the only accepted callbacks
@@ -2352,13 +2647,24 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       rpc.refuse(request);
     };
 
-    // permit discarding stale history only during same holder reconciliation
-    rpc = new CodexLineClient(channel, { request: serverRequest, notification, failed: () => processFailed(),
-      replayingHolder: () => replayingHolder,
-      ...(options.qualifyStockOmxSandboxProbe === undefined ? {} : { diagnoseStockSandboxProbe: true }) });
+    // subscribe to the original wire stream only after the required owner proof
+    const subscribe = (): void => {
+      rpc = new CodexLineClient(channel, { request: serverRequest, notification, failed: () => processFailed(),
+        replayingHolder: () => replayingHolder,
+        ...(options.qualifyStockOmxSandboxProbe === undefined ? {} : { diagnoseStockSandboxProbe: true }) });
+    };
+    // detect a detached channel even while the retained proof has not returned
+    if (retainedStockAttach) channel.onClose(() => { if (rpc === undefined) processFailed(); });
+    else subscribe();
+
+    // detach the provisional channel even before an rpc client was installed
+    const detach = (): void => {
+      if (rpc === undefined) channel.close();
+      else rpc.close();
+    };
 
     // emit one validated thread snapshot and its authoritative history
-    const observeThread = (snapshot: ThreadSnapshot): void => {
+    const observeThread = (snapshot: ThreadSnapshot, validatedHistory?: HistoryResult): void => {
       const changedThread = threadId !== undefined && threadId !== snapshot.id;
       // no pending evidence can move between conversations
       if (changedThread) analyticsAttempt = undefined;
@@ -2366,6 +2672,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (changedThread) {
         startedTurns.clear();
         notifiedStartedTurns.clear();
+        scheduledLifecycleStarts.clear();
         publishedLifecycleStarts.clear();
         managedStartCorrelations.clear();
         pendingLifecycle.clear();
@@ -2373,8 +2680,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         turnOutcomes.clear();
         lifecycleSettledTurns.clear();
         assistantText.clear();
+        assistantTextOwners.clear();
+        turnAnswers.clear();
         reasoningText.clear();
         tools.clear();
+        toolOutputOwners.clear();
         approvalPreviews.clear();
         // pending settings are scoped to the prior exact conversation
         if (pendingModel !== undefined) {
@@ -2404,14 +2714,40 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }
       threadId = snapshot.id;
       currentName = snapshot.name;
-      const history = codexHistory(snapshot.turns);
+      const history = validatedHistory ?? codexHistory(snapshot.turns);
       lastSettledTurnId = latestSettledTurn(snapshot.turns);
       activeTurnId = history.activeTurnId;
       working = history.activePrompt || snapshot.status === 'active';
+      retainedStockTerminalTarget = undefined;
+      retainedStockPendingIdle = false;
+      retainedStockPendingTerminal = undefined;
+      // the retained snapshot restores prefixes missing from a rotated replay window
+      if (validatedHistory !== undefined && retainedStockAttach) {
+        assistantText.clear();
+        assistantTextOwners.clear();
+        reasoningText.clear();
+        tools.clear();
+        toolOutputOwners.clear();
+        // cache only items present in the authoritative replacement history
+        for (const item of history.items) {
+          if (item.kind === 'message' && item.role === 'assistant') assistantText.set(item.id, item.text);
+          if (item.kind === 'thinking') reasoningText.set(item.id, item.text);
+          if (item.kind === 'tool') tools.set(item.id, item);
+        }
+        // keep snapshot ownership available for future exact deltas only
+        for (const [itemId, owner] of history.previewTextOwners ?? []) {
+          if (owner === undefined) continue;
+          if (assistantText.has(itemId)) assistantTextOwners.set(itemId, owner);
+          if (tools.has(itemId)) toolOutputOwners.set(itemId, owner);
+        }
+      }
       emit({ type: 'conversation', id: snapshot.id, ...(snapshot.name === undefined ? {} : { name: snapshot.name }) });
-      emit({ type: 'history', conversationId: snapshot.id, items: history.items, ...(history.previewAnswer === undefined ? {} : { previewAnswer: history.previewAnswer }), ...(history.activePrompt ? { activePrompt: true } : {}) });
+      // report exact retained occupancy independently of the displayed transcript
+      if (retainedStockAttach) emit({ type: 'native-thread-status', conversationId: snapshot.id, working });
+      const activePrompt = retainedStockAttach && snapshot.status === 'active' || history.activePrompt;
+      emit({ type: 'history', conversationId: snapshot.id, items: history.items, ...(history.previewAnswer === undefined ? {} : { previewAnswer: history.previewAnswer }), ...(activePrompt ? { activePrompt: true } : {}), ...(retainedStockAttach ? { nativeDisplayOnly: true } as const : {}) });
       // a terminal seen only in reattach history has no trustworthy lifecycle timestamp
-      if (context.attached !== undefined && reconciling && !history.activePrompt && lastSettledTurnId !== undefined && !lifecycleSettledTurns.has(lastSettledTurnId)) emit({ type: 'native-lifecycle-unavailable', conversationId: snapshot.id, turnId: lastSettledTurnId, reason: 'reattach-terminal-without-timestamp' });
+      if (context.attached !== undefined && reconciling && !activePrompt && lastSettledTurnId !== undefined && !lifecycleSettledTurns.has(lastSettledTurnId)) emit({ type: 'native-lifecycle-unavailable', conversationId: snapshot.id, turnId: lastSettledTurnId, reason: 'reattach-terminal-without-timestamp' });
       // publish the model only when the native response names it
       if (snapshot.model !== undefined) {
         currentModel = { model: snapshot.model, ...(snapshot.effort === undefined ? {} : { effort: snapshot.effort }) };
@@ -2714,6 +3050,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           ...(context.attached !== undefined || nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
           ...(context.attached !== undefined || nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
         };
+        // separate the live stream from the replay at the matched wire response
+        const beginRetainedSelectionReplay = (): void => {
+          retainedStockBeforeResponse = false;
+          stockSelectionReplay = [];
+        };
         let result = resume === undefined
           ? await rpc.request('thread/start', {
             cwd: context.cwd,
@@ -2722,7 +3063,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             ...(nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
             ...(nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
           })
-          : await rpc.request('thread/resume', deferGoal ? { ...resumeParams, config: { 'features.goals': false, thread_unload_delay_secs: 0 } } : resumeParams);
+          : await rpc.request('thread/resume', deferGoal ? { ...resumeParams, config: { 'features.goals': false, thread_unload_delay_secs: 0 } } : resumeParams,
+            retainedStockAttach ? beginRetainedSelectionReplay : undefined);
         let snapshot = threadSnapshot(result);
         // never accept a start or resume response without the requested identity
         if (snapshot === undefined || resume !== undefined && snapshot.id !== resume) throw new Error('Codex app-server thread response is invalid');
@@ -2739,6 +3081,20 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         const selectedModel = snapshot.model;
         // a real stock owner must settle its visible startup before ordinary history or questions
         if (options.stockOmxActivation !== undefined && context.attached === undefined) snapshot = await activateStockOwner(snapshot, resumed, deferGoal);
+        // an active snapshot is display evidence and does not name a current control target
+        const retainedHistory = retainedStockAttach ? projectCodexHistory(snapshot.turns, true) : undefined;
+        const waitingFlags = snapshot.activeFlags.filter(flag => flag === 'waitingOnUserInput' || flag === 'waitingOnApproval');
+        // two native wait flags cannot identify one exact retained request
+        if (retainedStockAttach && waitingFlags.length > 1) throw new Error('Stock OMX retained question status is ambiguous');
+        const waiting = snapshot.status === 'active' && waitingFlags.length === 1;
+        const retainedWaitingTurn = retainedStockAttach && waiting ? codexHistory(snapshot.turns).activeTurnId : undefined;
+        let retainedPriorResolutions = new Map<CodexRpcNotification, CodexRpcId>();
+        let recheckedRetainedResolutions = false;
+        // a rotated holder may receive its only pending callback after the matched response
+        if (retainedStockAttach && waiting && dialogs.size === 0) {
+          if (!validNativeTurnId(retainedWaitingTurn)) throw new Error('Stock OMX retained question turn is unavailable');
+          retainedPriorResolutions = await waitForRetainedQuestion(snapshot.id, retainedWaitingTurn, waitingFlags[0] === 'waitingOnApproval');
+        }
         // wait for replay checks added while earlier journal writes were pending
         let checked = 0;
         do {
@@ -2751,22 +3107,23 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         if (resumed) {
           // missing native status cannot prove that no input is hidden
           if (snapshot.status === undefined) throw new Error('Codex app-server resume status is unavailable');
-          const waitingFlags = snapshot.activeFlags.filter(flag => flag === 'waitingOnUserInput' || flag === 'waitingOnApproval');
-          const waiting = snapshot.status === 'active' && waitingFlags.length === 1;
           // missing, hidden, or unsolicited replay is an unsafe reconciliation
           if (waiting !== (dialogs.size === 1)) throw new Error('Codex app-server pending question could not be reconciled');
-          const active = codexHistory(snapshot.turns).activeTurnId;
+          // a pending answer still needs a single matching turn and its exact journal receipt
+          const active = retainedStockAttach ? retainedWaitingTurn : codexHistory(snapshot.turns).activeTurnId;
           const dialog = dialogs.values().next().value as NativeDialog | undefined;
           // a waiting request must belong to the exact active turn restored by history
-          if (waiting && (dialog === undefined || active !== dialog.identity.turnId)) throw new Error('Codex app-server pending question changed turn');
+          if (waiting && (!validNativeTurnId(active) || dialog === undefined || active !== dialog.identity.turnId)) throw new Error('Codex app-server pending question changed turn');
           const expectedFlag = dialog === undefined || !('approval' in dialog.native) ? 'waitingOnUserInput' : 'waitingOnApproval';
           // question and approval callbacks cannot satisfy one another's resume status
           if (waiting && waitingFlags[0] !== expectedFlag) throw new Error('Codex app-server pending question kind changed');
-          const checkedResolutions = [...replayedResolutions];
+          const checkedReplayCount = replayedResolutions.length;
+          const checkedResolutions = [...new Set([...replayedResolutions, ...retainedPriorResolutions.values()])];
           const recovery = await options.onNativeResume?.(snapshot.id, dialog?.identity, checkedResolutions);
+          recheckedRetainedResolutions = recovery !== undefined;
           requireAttachedConnection();
           // never expose a question that the native snapshot and journal did not check
-          if (checked !== replayChecks.length || checkedResolutions.length !== replayedResolutions.length
+          if (checked !== replayChecks.length || checkedReplayCount !== replayedResolutions.length
             || dialogs.values().next().value !== dialog) throw new Error('Codex app-server native replay changed during reconciliation');
           // exact pending answers are either new/unanswered or explicitly unknown
           if (waiting && recovery !== undefined) {
@@ -2780,7 +3137,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         // restart the exact unloaded thread under its regular configuration
         if (deferGoal) {
           stockBootstrapStage = 'goal_reload';
-          stockGoalReplay = [];
+          stockSelectionReplay = [];
           result = await stockGoalOperation(rpc.request('thread/resume', resumeParams));
           const restored = exactReadThread(result, snapshot.id, context.cwd);
           // cold resume returns the idle snapshot before starting the goal
@@ -2789,7 +3146,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
               || !await stockGoalOperation(options.stockOmxActivation!.reattach(snapshot.id)) || ownerClosed || exited) throw new Error('Stock OMX restored goal owner is unavailable');
           snapshot = restored;
         }
-        observeThread(snapshot);
+        observeThread(snapshot, retainedHistory);
+        // publish metadata at the same cut before applying post-response changes
+        if (retainedStockGoal !== undefined) { emit(retainedStockGoal); retainedStockGoal = undefined; }
+        if (retainedStockUsage !== undefined) { emit(retainedStockUsage); retainedStockUsage = undefined; }
         // initial reattach is a resume but a later new selection can supply a topic
         freshNamingEpoch = !resumed && snapshot.id !== previousThreadId && nativeContext !== undefined
           && context.role === undefined && options.qualifyStockOmxDeviceLogin === undefined && options.qualifyStockOmxSandboxProbe === undefined
@@ -2802,22 +3162,24 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (mode !== undefined) emit({ type: 'collaboration-mode', current: mode });
           else emit({ type: 'collaboration-mode-cleared' });
         }
-        // publish accepted replays only after authority, status, history, and thread agree
-        if (resumed) {
-          // restore each reconciled aggregate after its conversation history
-          for (const dialog of dialogs.values()) publishNativeQuestion(dialog);
-        }
-        // project live goal work after the exact resume snapshot
-        if (stockGoalReplay !== undefined) {
-          const replay = stockGoalReplay;
-          stockGoalReplay = undefined;
+        // project events received after the matched response onto the installed snapshot
+        if (stockSelectionReplay !== undefined) {
+          const replay = stockSelectionReplay;
+          stockSelectionReplay = undefined;
           reconciling = false;
           // preserve callbacks and turn events in their original order
           for (const envelope of replay) {
             // use the same handlers as later live events
-            if (envelope.kind === 'notification') notification(envelope);
+            if (envelope.kind === 'notification') {
+              // exact prior resolutions were already consumed by the resume journal
+              if (!recheckedRetainedResolutions || !retainedPriorResolutions.has(envelope)) notification(envelope);
+            }
             else serverRequest(envelope);
           }
+        }
+        // a live resolution already queued behind the response can close a replayed dialog
+        if (resumed) {
+          for (const dialog of dialogs.values()) publishNativeQuestion(dialog);
         }
         return true;
       } finally {
@@ -2827,7 +3189,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         selecting = false;
         selectingThreadId = undefined;
         stockMcpSelectionThreadId = undefined;
-        stockGoalReplay = undefined;
+        stockSelectionReplay = undefined;
       }
     };
 
@@ -2852,12 +3214,12 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // initialize a fresh child or reconcile the exact retained thread
     const negotiate = async (): Promise<void> => {
       requireAttachedConnection();
-      // refuse buffered unsupported callbacks only while this channel remains usable
-      for (const request of earlyUnsupported) rpc.refuse(request);
       // managed Codex clients require one explicit native context
       if (nativeContext === undefined) throw new Error('Codex app-server context is unavailable');
       // only a fresh connection performs initialization
       if (context.attached === undefined) {
+        // refuse unsupported callbacks observed while the constructor subscribed
+        for (const request of earlyUnsupported) rpc.refuse(request);
         stockBootstrapStage = 'initialize';
         const initialized = await rpc.request('initialize', { clientInfo: { name: 'remote-agent-console', title: 'Remote Agent Console', version: '1.0.0' }, capabilities: { experimentalApi: true, requestAttestation: false } });
         // accept only one object response before sending the initialization notification
@@ -2889,16 +3251,17 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         throw new Error('Codex app-server reattach lacks an exact thread');
       }
       // revalidate the same retained owner before processing buffered operator requests
-      if (context.attached !== undefined && options.stockOmxActivation !== undefined) {
+      if (retainedStockAttach && options.stockOmxActivation !== undefined) {
         stockBootstrapStage = 'reattach_owner';
         if (nativeContext.resume === undefined || stockActivationViolation || !await options.stockOmxActivation.reattach(nativeContext.resume)) throw new Error('Stock OMX reattach owner is unavailable');
         requireAttachedConnection();
         stockOwnerReady = true;
-        for (const envelope of stockReplay.splice(0)) {
-          // preserve request/resolution ordering on the originating connection
-          if (envelope.kind === 'notification') notification(envelope);
-          else serverRequest(envelope);
-        }
+        subscribe();
+      }
+      // unsupported requests from synchronous replay are refused only after owner proof
+      if (context.attached !== undefined) {
+        requireAttachedConnection();
+        for (const request of earlyUnsupported) rpc.refuse(request);
       }
       // exact selection and pending-request reconciliation precede every optional reattach probe
       stockBootstrapStage = 'select_thread';
@@ -2973,7 +3336,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       if (options.stockOmxActivation !== undefined && nativeContext?.kind === 'omx') console.warn(`[native stock OMX launch] ${stockActivationViolationStage ?? `bootstrap_${stockBootstrapStage}`}`);
       // bootstrap failure detaches and reports the unusable process connection
       if (!ownerClosed) {
-        rpc.close();
+        detach();
         processFailed();
       }
       throw error;
@@ -2994,7 +3357,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     };
 
     // require a fully idle selected thread for between-turn operations
-    const idle = (): boolean => working === false && !starting && !cancelling && !selecting && compactWaiter === undefined && nameWaiter === undefined && dialogs.size === 0 && activeTurnId === undefined;
+    const idle = (): boolean => working === false && !starting && !cancelling && !selecting && compactWaiter === undefined && nameWaiter === undefined && dialogs.size === 0 && activeTurnId === undefined && retainedLifecyclePending === 0;
+
+    // pin an operator control to the occupied turn at entry
+    const retainedControlTarget = (): { threadId: string; turnId: string; epoch: number } | undefined => {
+      return retainedStockAttach && working === true && !retainedStockPendingIdle && threadId !== undefined && validNativeTurnId(activeTurnId)
+        ? { threadId, turnId: activeTurnId, epoch: selectionEpoch } : undefined;
+    };
+
+    // readiness cannot transfer an operator intent to a replacement turn
+    const sameRetainedControlTarget = (target: ReturnType<typeof retainedControlTarget>): boolean => {
+      return !retainedStockAttach || target !== undefined && target.threadId === threadId && target.turnId === activeTurnId && target.epoch === selectionEpoch;
+    };
 
     // consume one exact successful candidate without delaying turns or other threads
     function nameSettledConversation(): void {
@@ -3053,7 +3427,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     // start one native turn without promoting its pending model before observation
     const startTurn = async (input: Json[], requestedClientId: string = randomUUID(), observeAnalytics?: AnalyticsNativeObserver, namingPrompt?: string): Promise<'started' | 'busy' | 'refused'> => {
       // refuse delivery without one idle selected thread
-      if (!stockAccountAuthenticated || !await ready() || !idle() || selectedSettingsAttempt !== undefined || threadId === undefined || requestedClientId.length === 0 || requestedClientId.length > 512 || /[\u0000-\u001f\u007f]/u.test(requestedClientId)) return working === true || starting || selectedSettingsAttempt !== undefined ? 'busy' : 'refused';
+      if (!stockAccountAuthenticated || !await ready() || !idle() || selectedSettingsAttempt !== undefined || threadId === undefined || requestedClientId.length === 0 || requestedClientId.length > 512 || /[\u0000-\u001f\u007f]/u.test(requestedClientId)) return working === true || starting || selectedSettingsAttempt !== undefined || retainedLifecyclePending > 0 ? 'busy' : 'refused';
       starting = true;
       const selectedThreadId = threadId;
       const selectedEpoch = selectionEpoch;
@@ -3084,7 +3458,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         });
         const turn = isObject(result) && isObject(result.turn) ? result.turn : undefined;
         // require the exact native turn start response
-        if (typeof turn?.id !== 'string') {
+        if (typeof turn?.id !== 'string' || retainedStockAttach && !validNativeTurnId(turn.id)) {
           // a refused turn must not silently retain the attempted preference
           if (attachedSummary !== undefined && pendingReasoningSummary === attachedSummary) { pendingReasoningSummary = undefined; emit({ type: 'reasoning-summary-pending' }); }
           // a refused start also clears the exact attached tier transition
@@ -3857,10 +4231,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       },
       // steer only the exact active turn advertised by the proved schema
       async steer(prompt) {
+        const retainedTarget = retainedControlTarget();
         // absent method proof refuses steering
-        if (!stockAccountAuthenticated || !schema.turnSteer || !await ready()) return false;
+        if (!stockAccountAuthenticated || !schema.turnSteer || !await ready() || !sameRetainedControlTarget(retainedTarget)) return false;
         // an idle thread starts a normal turn instead
-        if (working !== true || activeTurnId === undefined || threadId === undefined || dialogs.size > 0) return await this.deliver(prompt) === 'started';
+        if (working !== true || retainedStockPendingIdle || !validNativeTurnId(activeTurnId) || threadId === undefined || dialogs.size > 0) return !retainedStockAttach && await this.deliver(prompt) === 'started';
         try {
           await rpc.request('turn/steer', { threadId, expectedTurnId: activeTurnId, input: [{ type: 'text', text: prompt, text_elements: [] }], clientUserMessageId: randomUUID() });
           return true;
@@ -3871,8 +4246,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       },
       // interrupt one exact active turn without responding to its native question
       async cancel() {
+        const retainedTarget = retainedControlTarget();
         // cancel requires one exact active turn
-        if (!await ready() || cancelling || threadId === undefined || activeTurnId === undefined || working !== true) return undefined;
+        if (!await ready() || !sameRetainedControlTarget(retainedTarget) || cancelling || retainedStockPendingIdle || threadId === undefined || !validNativeTurnId(activeTurnId) || working !== true) return undefined;
         cancelling = true;
         const cancelledTurnId = activeTurnId;
         // freeze only live unanswered dialogs of this exact interrupt attempt
@@ -3976,7 +4352,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         nameWaiter = undefined;
         compactWaiter?.resolve(false);
         compactWaiter = undefined;
-        rpc.close();
+        detach();
       }
     };
   };

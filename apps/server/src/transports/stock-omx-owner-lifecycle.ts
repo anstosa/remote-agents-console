@@ -395,7 +395,7 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
           || holder.pid === undefined || holder.pid <= 1 || holder.startTime === undefined || !/^\d+$/u.test(holder.startTime)
           || holder.stockOmx !== undefined && endpoint.stateRoot !== join(holder.stockOmx.rootPath, '.omx', 'state')
           || !await this.dependencies.windows.holderRunning(holder) || signal?.aborted) return undefined;
-      const connected = await this.connect(holder.socket, { from: holder.read ?? 0, ...(signal === undefined ? {} : { signal }) });
+      const connected = await this.connect(holder.socket, { from: holder.read ?? 0, pauseUntilSubscribed: true, ...(signal === undefined ? {} : { signal }) });
       // a replacement process or stale data socket is never reattached
       if (signal?.aborted || connected?.hello.pid !== holder.pid || connected.hello.startTime !== holder.startTime) { connected?.channel.close(); return undefined; }
       return connected;
