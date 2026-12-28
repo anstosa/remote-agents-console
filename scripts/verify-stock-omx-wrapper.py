@@ -1272,13 +1272,58 @@ def stop_owned_process(
         ) from error
 
 
+def read_finalization_history(paths: CandidatePaths) -> list[dict[str, Any]]:
+    """read bounded private finalization rows from one stable file."""
+    path = lifecycle_logs_dir(paths) / "session-history.jsonl"
+    try:
+        parent = path.parent.lstat()
+        candidate_require(
+            stat.S_ISDIR(parent.st_mode) and parent.st_uid == os.getuid()
+            and parent.st_mode & 0o022 == 0 and path.parent.resolve() == path.parent,
+            "invalidated", "session-finalization", "finalization directory is not private"
+        )
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, "rb") as stream:
+            metadata = os.fstat(stream.fileno())
+            candidate_require(
+                stat.S_ISREG(metadata.st_mode) and metadata.st_uid == os.getuid()
+                and metadata.st_mode & 0o022 == 0 and metadata.st_size <= MAX_DIAGNOSTIC_BYTES,
+                "invalidated", "session-finalization", "finalization file is not private bounded evidence"
+            )
+            raw = stream.read(MAX_DIAGNOSTIC_BYTES + 1)
+            final = path.lstat()
+            candidate_require(
+                len(raw) <= MAX_DIAGNOSTIC_BYTES and metadata.st_dev == final.st_dev
+                and metadata.st_ino == final.st_ino and metadata.st_mode == final.st_mode
+                and metadata.st_uid == final.st_uid and metadata.st_size == final.st_size
+                and metadata.st_mtime_ns == final.st_mtime_ns and metadata.st_ctime_ns == final.st_ctime_ns
+                and file_identity(path.parent, follow_symlinks=False)
+                == FileIdentity(parent.st_dev, parent.st_ino, parent.st_mode, parent.st_uid),
+                "invalidated", "session-finalization", "finalization history changed during capture"
+            )
+        rows = []
+        # every nonempty row must be complete valid json
+        for line in raw.splitlines():
+            # blank separators carry no owner evidence
+            if not line:
+                continue
+            row = json.loads(line)
+            candidate_require(isinstance(row, dict), "invalidated", "session-finalization", "finalization row is not an object")
+            rows.append(row)
+        return rows
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise ProbeFailure("invalidated", "session-finalization", "finalization history is missing or malformed") from error
+
+
 def prove_post_launch_cleanup(
     paths: CandidatePaths,
     wrapper_owner: Mapping[str, Any] | None,
     observed_tree: Mapping[int, ProcessBirth],
     socket_identity: FileIdentity | None,
+    *,
+    native_owner: Mapping[str, Any] | None = None
 ) -> dict[str, Any]:
-    """Prove exact SessionEnd, child-tree exit, and socket cleanup."""
+    """prove exact session finalization, child exit and socket cleanup."""
     # no observed owned birth may remain live
     remaining = [birth.pid for birth in observed_tree.values() if process_birth_matches(birth)]
     candidate_require(remaining == [], "invalidated", "exact-cleanup", f"owned process births remain live: {remaining}")
@@ -1293,6 +1338,27 @@ def prove_post_launch_cleanup(
             for event in events
         )
         candidate_require(session_end, "invalidated", "session-end", "exact SessionEnd history is missing")
+        # native-qualified wrappers owe the artifact required by crash recovery
+        if native_owner is not None:
+            ends = [event for event in events if event.get("event") == "session_end"
+                    and event.get("session_id") == wrapper_owner["sessionId"]]
+            candidate_require(
+                len(ends) == 1 and ends[0].get("native_session_id") == native_owner["nativeSessionId"]
+                and isinstance(ends[0].get("timestamp"), str) and bool(ends[0]["timestamp"]),
+                "invalidated", "session-finalization", "exact native SessionEnd history is ambiguous or missing"
+            )
+            rows = read_finalization_history(paths)
+            owned = [row for row in rows if row.get("session_id") == wrapper_owner["sessionId"]]
+            started_at = wrapper_owner["state"].get("started_at")
+            candidate_require(
+                len(owned) == 1 and isinstance(started_at, str) and bool(started_at)
+                and owned[0].get("native_session_id") == native_owner["nativeSessionId"]
+                and owned[0].get("pid") == native_owner["nativePid"]
+                and owned[0].get("cwd") == str(paths.workspace)
+                and owned[0].get("started_at") == started_at
+                and owned[0].get("ended_at") == ends[0]["timestamp"],
+                "invalidated", "session-finalization", "exact native finalization history is missing or mismatched"
+            )
     socket_status = "not-applicable"
     # never unlink a replaced or foreign socket path
     if paths.socket_path is not None and socket_identity is not None:
@@ -1439,6 +1505,7 @@ def run_stdio(scope: ValidatedScope) -> dict[str, Any]:
     wrapper: ProcessBirth | None = None
     stderr_collector: BoundedCollector | None = None
     wrapper_owner: dict[str, Any] | None = None
+    native_owner: dict[str, Any] | None = None
     observed_tree: dict[int, ProcessBirth] = {}
     result: dict[str, Any] = {"candidateId": candidate_id, "evidenceClass": "no-model actual stock"}
     try:
@@ -1502,7 +1569,7 @@ def run_stdio(scope: ValidatedScope) -> dict[str, Any]:
         if process is not None and wrapper is not None and cleanup_error is None:
             try:
                 result["cleanup"] = prove_post_launch_cleanup(
-                    paths, wrapper_owner, observed_tree, None
+                    paths, wrapper_owner, observed_tree, None, native_owner=native_owner
                 )
             except ProbeFailure as error:
                 cleanup_error = error

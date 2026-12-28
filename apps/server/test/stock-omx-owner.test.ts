@@ -469,6 +469,62 @@ test('stock OMX contained owner evidence maps inner pids and requires exact term
         namespaceInit: { ...exitedObserved.containment!.hostRetirement!.namespaceInit, startTime: '1' },
       } },
     })).toEqual({ ok: false, code: 'exit_containment_terminal_mismatch' });
+    // mirror a clean wrapper exit after its control response was lost
+    const endedAt = '2026-12-08T21:05:00.000Z';
+    await writeFile(join(fixture.logs, 'omx-2026-12-08.jsonl'), JSON.stringify({
+      event: 'session_end', session_id: ownerId, native_session_id: threadId, timestamp: endedAt
+    }) + '\n', { flag: 'a' });
+    await writeFile(join(fixture.logs, 'session-history.jsonl'), JSON.stringify({
+      session_id: ownerId, native_session_id: threadId, pid: inner.child, cwd: fixture.work,
+      started_at: startedAt, ended_at: endedAt
+    }) + '\n', { mode: 0o600 });
+    await rm(join(fixture.stateRoot, 'session.json'));
+    const finalized = await captureStockOmxExitedOwnerObservation(freshExpectation);
+    const recovered = verifyStockOmxExitedOwnerEvidence(freshExpectation, finalized);
+    expect(recovered).toMatchObject({ ok: true, receipt: { pointer: null, finalizedHistory: { kind: 'file' } } });
+    // the host receipt must carry the finalization evidence
+    if (recovered.ok) {
+      expect(decodeStockOmxVerifiedProcessExitReceipt(recovered.receipt, freshExpectation)).toEqual(recovered.receipt);
+      expect(() => decodeStockOmxVerifiedProcessExitReceipt({
+        ...recovered.receipt, finalizedHistory: undefined
+      }, freshExpectation)).toThrow('finalization is invalid');
+    }
+    const noEnd = finalized.historyBefore.slice(0, -1);
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, historyBefore: noEnd, historyAfter: noEnd
+    })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
+    const foreignHistory = {
+      ...finalized.finalizationBefore!,
+      value: finalized.finalizationBefore!.value.replace(threadId, 'foreign-thread')
+    };
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, finalizationBefore: foreignHistory, finalizationAfter: foreignHistory
+    })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, containment: undefined
+    })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, pointerAfter: exitedObserved.pointerAfter
+    })).toEqual({ ok: false, code: 'exit_owner_files_changed' });
+    const finalization = finalized.finalizationAfter!;
+    const replacement = { ...finalization.final, inode: `${finalization.final.inode}0` };
+    const writable = { ...finalization.final, mode: finalization.final.mode | 0o022 };
+    const writableHistory = { ...finalization, frozen: writable, opened: writable, final: writable };
+    const changedFinalizations = {
+      content: { ...finalization, value: `${finalization.value}\n` },
+      inode: { ...finalization, frozen: replacement, opened: replacement, final: replacement },
+      parent: { ...finalization, parent: { ...finalization.parent, inode: `${finalization.parent.inode}0` } }
+    };
+    // each otherwise valid replacement must fail the cross-observation fence
+    for (const [change, finalizationAfter] of Object.entries(changedFinalizations)) {
+      expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+        ...finalized, finalizationAfter
+      }), change).toEqual({ ok: false, code: 'exit_finalization_unproved' });
+    }
+    // a stable writable file must fail independently of the race fences
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, finalizationBefore: writableHistory, finalizationAfter: writableHistory
+    })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
   } finally {
     // settle only the exact disposable containment if the assertion path failed early
     if (!settled) await containment.abort().catch(() => undefined);
@@ -589,8 +645,8 @@ test('stock OMX exited owner evidence requires absent or reused births after a v
   expect(verifyStockOmxExitedOwnerEvidence(fixture.expected, {
     ...fixture.observed,
     pointerAfter: {
-      ...fixture.observed.pointerAfter,
-      value: { ...fixture.observed.pointerAfter.value, launch_lineage_token: 'changed' },
+      ...fixture.observed.pointerAfter!,
+      value: { ...fixture.observed.pointerAfter!.value, launch_lineage_token: 'changed' },
     },
   })).toEqual({ ok: false, code: 'exit_owner_files_changed' });
   const changedSidecar = {
@@ -608,7 +664,7 @@ test('stock OMX exited owner evidence requires absent or reused births after a v
   const legacySidecar = {
     ...fixture.observed.sidecarBefore,
     value: { ...fixture.observed.sidecarBefore.value,
-      started_at: fixture.observed.pointerBefore.value.started_at },
+      started_at: fixture.observed.pointerBefore!.value.started_at },
   };
   expect(verifyStockOmxExitedOwnerEvidence(legacyExpected, {
     ...fixture.observed, sidecarBefore: legacySidecar, sidecarAfter: legacySidecar,

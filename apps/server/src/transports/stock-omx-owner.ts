@@ -252,8 +252,10 @@ export type StockOmxExitedOwnerObservation = Readonly<{
   stateRootAfter: StockOmxFileIdentity;
   workspaceBefore: StockOmxFileIdentity;
   workspaceAfter: StockOmxFileIdentity;
-  pointerBefore: StockOmxFileEvidence<StockOmxSessionState>;
-  pointerAfter: StockOmxFileEvidence<StockOmxSessionState>;
+  pointerBefore: StockOmxFileEvidence<StockOmxSessionState> | null;
+  pointerAfter: StockOmxFileEvidence<StockOmxSessionState> | null;
+  finalizationBefore?: StockOmxFileEvidence<string>;
+  finalizationAfter?: StockOmxFileEvidence<string>;
   sidecarBefore: StockOmxFileEvidence<StockOmxSessionState>;
   sidecarAfter: StockOmxFileEvidence<StockOmxSessionState>;
   historyBefore: readonly StockOmxHistoryEvent[];
@@ -270,14 +272,16 @@ export type StockOmxVerifiedProcessExitReceipt = Readonly<{
   threadId: string;
   rootPath: string;
   rootIdentity: Readonly<{ device: string; inode: string; uid: number }>;
-  pointer: StockOmxFileIdentity;
   sidecar: StockOmxFileIdentity;
   wrapper: StockOmxExitedProcessObservation;
   child: StockOmxExitedProcessObservation;
   census: StockOmxWriterCensus;
   containment?: StockOmxContainedExitEvidence;
   history: Readonly<{ startIndex: number; reconciledIndex: number }>;
-}>;
+}> & (
+  | Readonly<{ pointer: StockOmxFileIdentity; finalizedHistory?: never }>
+  | Readonly<{ pointer: null; finalizedHistory: StockOmxFileIdentity }>
+);
 
 export type StockOmxExitedOwnerVerification =
   | Readonly<{ ok: true; receipt: StockOmxVerifiedProcessExitReceipt }>
@@ -1219,7 +1223,25 @@ export async function captureStockOmxRetainedOwnerObservation(
   };
 }
 
-// capture a stable stale-owner lineage around exact old-birth exit observations
+// distinguish a removed pointer from a file that changed during capture
+async function readExitedPointer(path: string): Promise<StockOmxFileEvidence<StockOmxSessionState> | null> {
+  try {
+    await lstat(path);
+  } catch (error) {
+    // only an absent directory entry can enter finalization recovery
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
+  return await readOwnerFile(path);
+}
+
+// capture the wrapper's separate finalization history
+async function readFinalizationHistory(path: string): Promise<StockOmxFileEvidence<string>> {
+  const { raw, ...identity } = await readFrozenFile(path);
+  return { ...identity, path, value: raw.toString('utf8') };
+}
+
+// capture stable owner evidence around exact old-birth exit observations
 export async function captureStockOmxExitedOwnerObservation(
   expected: StockOmxExitedOwnerExpectation,
 ): Promise<StockOmxExitedOwnerObservation> {
@@ -1233,10 +1255,13 @@ export async function captureStockOmxExitedOwnerObservation(
     throw new Error('stock OMX exited owner selector is invalid');
   }
   const sidecarPath = join(expected.stateRoot, 'sessions', receipt.threadId, 'session-owner.json');
+  const pointerPath = join(expected.stateRoot, 'session.json');
+  const finalizationPath = join(dirname(expected.stateRoot), 'logs', 'session-history.jsonl');
   const rootBefore = await exactDirectory(expected.rootPath, expected.uid);
   const stateRootBefore = await exactDirectory(expected.stateRoot, expected.uid);
   const workspaceBefore = await exactDirectory(expected.workspace, expected.uid);
-  const pointerBefore = await readOwnerFile(join(expected.stateRoot, 'session.json'));
+  const pointerBefore = await readExitedPointer(pointerPath);
+  const finalizationBefore = pointerBefore === null ? await readFinalizationHistory(finalizationPath) : undefined;
   const sidecarBefore = await readOwnerFile(sidecarPath);
   const historyBefore = await readHistory(expected.stateRoot, expected.uid);
   const wrapper = await observeExitedProcess(receipt.wrapper);
@@ -1254,7 +1279,8 @@ export async function captureStockOmxExitedOwnerObservation(
     );
   const historyAfter = await readHistory(expected.stateRoot, expected.uid);
   const sidecarAfter = await readOwnerFile(sidecarPath);
-  const pointerAfter = await readOwnerFile(join(expected.stateRoot, 'session.json'));
+  const finalizationAfter = finalizationBefore === undefined ? undefined : await readFinalizationHistory(finalizationPath);
+  const pointerAfter = await readExitedPointer(pointerPath);
   const workspaceAfter = await exactDirectory(expected.workspace, expected.uid);
   const stateRootAfter = await exactDirectory(expected.stateRoot, expected.uid);
   const rootAfter = await exactDirectory(expected.rootPath, expected.uid);
@@ -1262,6 +1288,7 @@ export async function captureStockOmxExitedOwnerObservation(
     rootBefore, rootAfter, stateRootBefore, stateRootAfter, workspaceBefore, workspaceAfter,
     pointerBefore, pointerAfter, sidecarBefore, sidecarAfter, historyBefore, historyAfter,
     wrapper, child, census, ...(containment === undefined ? {} : { containment }),
+    ...(finalizationBefore === undefined || finalizationAfter === undefined ? {} : { finalizationBefore, finalizationAfter })
   };
 }
 
@@ -1668,7 +1695,51 @@ function validContainedExitEvidence(
     && ['absent', 'reused'].includes(row.namespaceInitState ?? '');
 }
 
-// verify a stable stale owner pointer while both recorded writer births are absent or reused
+// match a stable wrapper history row to the exact lifecycle end
+function finalizedHistoryIdentity(
+  expected: StockOmxExitedOwnerExpectation,
+  observed: StockOmxExitedOwnerObservation,
+  receipt: StockOmxOwnerReceipt,
+  startedAt: string,
+  childPid: number
+): StockOmxFileIdentity | undefined {
+  const { finalizationBefore: before, finalizationAfter: after, historyBefore } = observed;
+  const path = join(dirname(expected.stateRoot), 'logs', 'session-history.jsonl');
+  // require one unchanged private finalization file
+  if (before === undefined || after === undefined || !validFileEvidence(before, path, expected.uid)
+      || !validFileEvidence(after, path, expected.uid) || (before.final.mode & 0o022) !== 0
+      || !sameFile(before.final, after.final) || !sameFile(before.parent, after.parent) || before.value !== after.value) return undefined;
+  const ownerEvents = historyBefore.filter(event => event.session_id === receipt.ownerId);
+  const ends = ownerEvents.filter(event => event.event === 'session_end');
+  const end = ends[0];
+  const endedAt = end?.timestamp;
+  const terminalTime = Date.parse(endedAt ?? '');
+  const startTime = Date.parse(startedAt);
+  // the unique end must follow the exact indexed activation
+  if (ownerEvents.filter(event => event.event === 'session_start').length !== 1
+      || ownerEvents.filter(event => event.event === 'session_start_reconciled').length !== 1
+      || end === undefined || ends.length !== 1 || end.native_session_id !== receipt.threadId
+      || historyBefore.indexOf(end) <= receipt.history.reconciledIndex
+      || !Number.isFinite(startTime) || !Number.isFinite(terminalTime) || terminalTime < startTime
+      || receipt.nativeStartedAt !== undefined && terminalTime < Date.parse(receipt.nativeStartedAt)) return undefined;
+  let matches = 0;
+  // validate each complete row and count only this owner
+  for (const line of before.value.split('\n').filter(Boolean)) {
+    let row: Record<string, unknown> | null;
+    try { row = JSON.parse(line); } catch { return undefined; }
+    // malformed history cannot authorize retirement
+    if (row === null || typeof row !== 'object' || Array.isArray(row)) return undefined;
+    // other finalized owners can remain in this history
+    if (row.session_id !== receipt.ownerId) continue;
+    // bind the finalization to the committed native child and unique end
+    if (row.native_session_id !== receipt.threadId || row.cwd !== expected.workspace
+        || row.pid !== childPid || row.started_at !== startedAt || row.ended_at !== endedAt) return undefined;
+    matches += 1;
+  }
+  return matches === 1 ? before.final : undefined;
+}
+
+// verify the retained owner or the exact finalized exit
 export function verifyStockOmxExitedOwnerEvidence(
   expected: StockOmxExitedOwnerExpectation,
   observed: StockOmxExitedOwnerObservation,
@@ -1701,29 +1772,35 @@ export function verifyStockOmxExitedOwnerEvidence(
   const pointerPath = join(expected.stateRoot, 'session.json');
   const sidecarRoot = join(expected.stateRoot, 'sessions', receipt.threadId);
   const sidecarPath = join(sidecarRoot, 'session-owner.json');
-  // both authoritative owner files must retain the same frozen inode and value around procfs capture
-  if (!validFileEvidence(observed.pointerBefore, pointerPath, expected.uid)
-      || !validFileEvidence(observed.pointerAfter, pointerPath, expected.uid)
-      || !validFileEvidence(observed.sidecarBefore, sidecarPath, expected.uid)
+  const { pointerBefore, pointerAfter } = observed;
+  // the retained native sidecar must remain unchanged around procfs capture
+  if (!validFileEvidence(observed.sidecarBefore, sidecarPath, expected.uid)
       || !validFileEvidence(observed.sidecarAfter, sidecarPath, expected.uid)
-      || !sameFile(observed.pointerBefore.final, observed.pointerAfter.final)
       || !sameFile(observed.sidecarBefore.final, observed.sidecarAfter.final)
-      || !isDeepStrictEqual(observed.pointerBefore.value, observed.pointerAfter.value)
       || !isDeepStrictEqual(observed.sidecarBefore.value, observed.sidecarAfter.value)) {
     return exitedRefusal('exit_owner_files_changed');
   }
-  const pointer = observed.pointerBefore.value;
+  // a pointer transition during capture provides neither form of evidence
+  if (pointerBefore === null ? pointerAfter !== null
+    : pointerAfter === null || !validFileEvidence(pointerBefore, pointerPath, expected.uid)
+      || !validFileEvidence(pointerAfter, pointerPath, expected.uid)
+      || !sameFile(pointerBefore.final, pointerAfter.final)
+      || !isDeepStrictEqual(pointerBefore.value, pointerAfter.value)) {
+    return exitedRefusal('exit_owner_files_changed');
+  }
+  const pointer = pointerBefore?.value;
   const sidecar = observed.sidecarBefore.value;
-  const nativeStartedAt = receipt.nativeStartedAt ?? pointer.started_at;
+  const startedAt = pointer?.started_at ?? observed.historyBefore[receipt.history.startIndex]?.timestamp;
+  const nativeStartedAt = receipt.nativeStartedAt ?? startedAt;
   const wrapperPid = wrapperEventPid(receipt.containment, receipt.wrapper.pid);
   const childPid = childEventPid(receipt.containment, receipt.child.pid);
   // the stale pointer must still be the exact committed wrapper lineage and selected native owner
-  if (pointer.session_id !== receipt.ownerId || pointer.native_session_id !== receipt.threadId
+  if (pointer !== undefined && (pointer.session_id !== receipt.ownerId || pointer.native_session_id !== receipt.threadId
       || pointer.owner_omx_session_id != null || pointer.launch_lineage_token !== receipt.lineageToken
       || pointer.cwd !== expected.workspace || pointer.state_root !== expected.stateRoot
       || pointer.pid !== childPid || pointer.platform !== 'linux'
       || pointer.identity_schema_version !== 2 || pointer.process_identity.platform !== 'linux'
-      || pointer.process_identity.birth !== receipt.child.startTime) {
+      || pointer.process_identity.birth !== receipt.child.startTime)) {
     return exitedRefusal('exit_wrapper_lineage_mismatch');
   }
   // the retained sidecar must remain the same exact native owner and child birth
@@ -1745,13 +1822,13 @@ export function verifyStockOmxExitedOwnerEvidence(
   const reconciled = observed.historyBefore[receipt.history.reconciledIndex]!;
   const starts = observed.historyBefore.map((event, index) => ({ event, index })).filter(row =>
     row.event.event === 'session_start' && row.event.session_id === receipt.ownerId
-    && row.event.pid === wrapperPid && row.event.timestamp === pointer.started_at);
+    && row.event.pid === wrapperPid && row.event.timestamp === startedAt);
   const reconciledEvents = observed.historyBefore.map((event, index) => ({ event, index })).filter(row =>
     row.event.event === 'session_start_reconciled' && row.event.session_id === receipt.ownerId
     && row.event.native_session_id === receipt.threadId && row.event.pid === childPid);
   // indexed lifecycle events must still be the unique original activation pair
   if (start.event !== 'session_start' || start.session_id !== receipt.ownerId
-      || start.pid !== wrapperPid || start.timestamp !== pointer.started_at
+      || start.pid !== wrapperPid || start.timestamp !== startedAt
       || reconciled.event !== 'session_start_reconciled' || reconciled.session_id !== receipt.ownerId
       || reconciled.native_session_id !== receipt.threadId || reconciled.pid !== childPid
       || starts.length !== 1 || starts[0]!.index !== receipt.history.startIndex
@@ -1775,6 +1852,10 @@ export function verifyStockOmxExitedOwnerEvidence(
   if (observed.containment !== undefined && !containedTerminal) {
     return exitedRefusal('exit_containment_terminal_mismatch');
   }
+  const finalizedHistory = pointerBefore === null && startedAt !== undefined && containedTerminal
+    ? finalizedHistoryIdentity(expected, observed, receipt, startedAt, childPid) : undefined;
+  // a removed pointer requires independent finalization and contained terminal evidence
+  if (pointerBefore === null && finalizedHistory === undefined) return exitedRefusal('exit_finalization_unproved');
   // any surviving same-session birth or census ambiguity leaves a possible writer
   if (census.state === 'remaining' && !containedTerminal) return exitedRefusal('exit_writer_census_remaining');
   if (census.state === 'ambiguous' && !containedTerminal) return exitedRefusal('exit_writer_census_ambiguous');
@@ -1794,7 +1875,9 @@ export function verifyStockOmxExitedOwnerEvidence(
     schema: 'rac-stock-omx-verified-process-exit/v1', ownerId: receipt.ownerId,
     threadId: receipt.threadId, rootPath: expected.rootPath,
     rootIdentity: structuredClone(expected.rootIdentity),
-    pointer: structuredClone(observed.pointerBefore.final),
+    ...(pointerBefore === null
+      ? { pointer: null, finalizedHistory: structuredClone(finalizedHistory!) }
+      : { pointer: structuredClone(pointerBefore.final) }),
     sidecar: structuredClone(observed.sidecarBefore.final),
     wrapper: structuredClone(observed.wrapper), child: structuredClone(observed.child),
     census: structuredClone(census),
@@ -1852,10 +1935,16 @@ export function decodeStockOmxVerifiedProcessExitReceipt(
       || contained !== undefined && !validContainedExitEvidence(owner.containment, contained)) {
     throw new Error('stock OMX verified process-exit writer census is invalid');
   }
+  // only a contained terminal receipt can carry finalized history in place of a pointer
+  if (row.pointer === null ? !containedClear || row.finalizedHistory === undefined : row.finalizedHistory !== undefined) {
+    throw new Error('stock OMX verified process-exit finalization is invalid');
+  }
   return {
     schema: row.schema, ownerId: row.ownerId, threadId: row.threadId, rootPath: row.rootPath,
     rootIdentity: structuredClone(expected.rootIdentity),
-    pointer: receiptFileIdentity(row.pointer, expected.uid),
+    ...(row.pointer === null
+      ? { pointer: null, finalizedHistory: receiptFileIdentity(row.finalizedHistory, expected.uid) }
+      : { pointer: receiptFileIdentity(row.pointer, expected.uid) }),
     sidecar: receiptFileIdentity(row.sidecar, expected.uid),
     wrapper: structuredClone(row.wrapper), child: structuredClone(row.child),
     census: structuredClone(census),
