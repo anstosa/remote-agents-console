@@ -1567,7 +1567,7 @@ describe('structured Codex agent client', () => {
       await settle();
       // the selected thread alone cannot authorize an earlier unsolicited notice
       if (early) f.incoming({ method: 'thread/goal/cleared', params });
-      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }, { name: 'goals', enabled: false }] });
       await settle();
       f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
       f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
@@ -1576,6 +1576,11 @@ describe('structured Codex agent client', () => {
       if (!early) f.incoming({ method: 'thread/goal/cleared', params });
       f.respond(resume === undefined ? 'thread/start' : 'thread/resume', threadResult('thread-a'));
       await settle();
+      // a valid resumed snapshot still needs the disabled feature receipt
+      if (permitted) {
+        f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: false }] });
+        await settle();
+      }
       expect(prepare).toHaveBeenCalledTimes(permitted ? 1 : 0);
       // even accepted absence is not an authoritative goal mutation or model request
       expect(f.events.some(event => event.type === 'goal' || event.type === 'conversation' || event.type === 'report')).toBe(false);
@@ -1621,7 +1626,7 @@ describe('structured Codex agent client', () => {
       await settle();
       // an exact thread id is not sufficient before a resume is actually issued
       if (early) f.incoming({ method: 'thread/tokenUsage/updated', params });
-      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }, { name: 'goals', enabled: false }] });
       await settle();
       f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
       f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
@@ -1664,7 +1669,7 @@ describe('structured Codex agent client', () => {
       await settle();
       // exercise an unsolicited status before any thread selection exists
       if (early) emitMcpStatuses();
-      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+      f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }, { name: 'goals', enabled: false }] });
       await settle();
       f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
       f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
@@ -1701,24 +1706,36 @@ describe('structured Codex agent client', () => {
     expect(f.sent.some(message => message.method?.includes('trust'))).toBe(false);
   });
 
+  // cover split resume replies and historical usage during preparation
   it.each([
-    { late: false, restored: false, activationUsage: false },
-    { late: true, restored: false, activationUsage: false },
-    { late: false, restored: true, activationUsage: false },
-    { late: false, restored: true, activationUsage: true },
-  ])('withholds stock OMX readiness until proof (late=$late restored=$restored activationUsage=$activationUsage)', async ({ late, restored, activationUsage }) => {
+    { late: false, restored: false, activationUsage: false, replayAfterResponse: false },
+    { late: true, restored: false, activationUsage: false, replayAfterResponse: false },
+    { late: false, restored: true, activationUsage: false, replayAfterResponse: false },
+    { late: false, restored: true, activationUsage: true, replayAfterResponse: false },
+    { late: false, restored: true, activationUsage: false, replayAfterResponse: true }
+  ])('withholds stock OMX readiness until proof (late=$late restored=$restored activationUsage=$activationUsage replayAfterResponse=$replayAfterResponse)', async ({ late, restored, activationUsage, replayAfterResponse }) => {
     const hooks: StockOmxActivationHook[] = [
       { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
       { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 },
     ];
     let resolveProof!: (proved: boolean) => void;
-    const prove = vi.fn(async () => await new Promise<boolean>(resolve => { resolveProof = resolve; }));
+    // hold proof before its optional unload and durable commit
+    const prove = vi.fn(async (_receipt, _request, beforePersist?: () => Promise<void>) => {
+      const proved = await new Promise<boolean>(resolve => { resolveProof = resolve; });
+      // only a successful host proof may request temporary session teardown
+      if (proved) await beforePersist?.();
+      return proved;
+    });
+    let finishPrepare!: () => void;
+    const preparation = new Promise<void>(resolve => { finishPrepare = resolve; });
+    // hold preparation before the initialization turn
+    const prepare = vi.fn(async () => { await preparation; return hooks; });
     const context: ClientContext = { cwd: '/repo', nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer',
       ...(restored ? { resume: 'thread-a' } : {}) } };
-    const f = fixture({ stockOmxActivation: { prepare: async () => hooks, prove, reattach: async () => false } }, context);
+    const f = fixture({ stockOmxActivation: { prepare, prove, reattach: async () => true } }, context);
     f.respond('initialize', { serverInfo: { version: 'newer' } });
     await settle();
-    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }] });
+    f.respond('experimentalFeature/list', { data: [{ name: 'default_mode_request_user_input', enabled: true }, { name: 'goals', enabled: false }] });
     await settle();
     f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
     f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
@@ -1735,17 +1752,30 @@ describe('structured Codex agent client', () => {
       { method: 'deprecationNotice', params: { summary: 'stock notice', details: null } },
       { method: 'warning', params: { threadId: null, message: 'stock warning' } },
     ]) f.incoming(notice);
-    // historical usage is received before the cold resume response and must not be published
-    if (restored) {
-      expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a' });
+    // verify the selected thread and replay ordering
+    if (restored) expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a', config: { 'features.goals': false, thread_unload_delay_secs: 0 } });
+    else expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
+    // retain coverage for historical usage before the resume response
+    if (restored && !replayAfterResponse) {
       f.incoming({ method: 'thread/tokenUsage/updated', params: historicalUsage });
       // the public schema also permits absent turn identity and signed counters
       f.incoming({ method: 'thread/tokenUsage/updated', params: { ...historicalUsage, turnId: '',
         tokenUsage: { ...historicalUsage.tokenUsage, modelContextWindow: null, last: { ...historicalUsage.tokenUsage.last, totalTokens: -1 } } } });
-    } else expect(f.request('thread/start').params).toMatchObject({ allowProviderModelFallback: false });
+    }
     f.respond(restored ? 'thread/resume' : 'thread/start', threadResult());
     // the actual holder can deliver a selected-thread refresh in this same batch
     f.incoming({ method: 'mcpServer/startupStatus/updated', params: { threadId: 'thread-a', name: 'stock-mcp', status: 'starting' } });
+    await settle();
+    // resumed owners must prove temporary goal suppression before preparation
+    if (restored) {
+      f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: false }] });
+      await settle();
+    }
+    expect(prepare).toHaveBeenCalledWith('thread-a', restored, expect.any(Function));
+    expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+    // codex can send historical usage after replying to resume
+    if (replayAfterResponse) f.incoming({ method: 'thread/tokenUsage/updated', params: historicalUsage });
+    finishPrepare();
     await settle();
     expect(f.request('turn/start').params).toMatchObject({ threadId: 'thread-a', input: [{ type: 'text', text: expect.stringContaining('RAC visible no-model initialization') }] });
     expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
@@ -1775,7 +1805,10 @@ describe('structured Codex agent client', () => {
       expect(f.events).toContainEqual({ type: 'exited' });
       return;
     }
-    expect(prove).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thread-a', turnId: 'bootstrap', terminalTurn: 'completed-empty' }), expect.any(Function));
+    const expectedProof = expect.objectContaining({ threadId: 'thread-a', turnId: 'bootstrap', terminalTurn: 'completed-empty' });
+    // only restored sessions need the unload-before-persist callback
+    if (restored) expect(prove).toHaveBeenCalledWith(expectedProof, expect.any(Function), expect.any(Function));
+    else expect(prove).toHaveBeenCalledWith(expectedProof, expect.any(Function));
     expect(f.events.some(event => event.type === 'report' || event.type === 'conversation')).toBe(false);
     expect(f.events.some(event => event.type === 'turn')).toBe(false);
     // passive invalidation also leaves an asynchronous frozen owner proof intact
@@ -1784,10 +1817,174 @@ describe('structured Codex agent client', () => {
     if (late) f.incoming({ method: 'item/started', params: { threadId: 'thread-a', turnId: 'bootstrap', item: { id: 'unexpected', type: 'agentMessage' } } });
     resolveProof(true);
     await settle();
+    // complete the separate normal reload only after the exact close
+    if (restored) {
+      expect(f.request('thread/unsubscribe').params).toEqual({ threadId: 'thread-a' });
+      f.respond('thread/unsubscribe', { status: 'unsubscribed' });
+      f.incoming({ method: 'thread/closed', params: { threadId: 'thread-a' } });
+      await settle();
+      expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a' });
+      f.respond('thread/resume', { ...threadResult(), thread: { ...threadResult().thread, cwd: '/repo' } });
+      await settle();
+      f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: true }] });
+      await settle();
+    }
     if (late) {
       expect(f.events.some(event => event.type === 'report')).toBe(false);
       expect(f.events).toContainEqual({ type: 'exited' });
     } else expect(f.events).toContainEqual({ type: 'report', report: { loaded: true, sandbox: { engaged: false }, version: 'newer', nonce: 'omx-nonce' } });
+  });
+
+  // restore native goal work only after the exact owner can receive it
+  it.each(['success', 'bad-owner', 'bad-unsubscribe', 'goals-enabled', 'skipped-unload', 'missing-feature', 'missing-feature-unproved-rpc', 'unproved-goal-rpc', 'globally-disabled', 'globally-disabled-unproved-rpc', 'project-disabled', 'bad-reload-feature', 'paginated-feature', 'cyclic-feature', 'reload-model-mismatch'] as const)('restores cold OMX goal continuation after proof (%s)', async scenario => {
+    const hooks: StockOmxActivationHook[] = [
+      { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
+      { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 }
+    ];
+    const prepare = vi.fn(async () => hooks);
+    // wait for the temporary session to unload before committing
+    const prove = vi.fn(async (_receipt, _request, beforePersist?: () => Promise<void>) => {
+      // simulate an incomplete owner proof callback
+      if (scenario !== 'skipped-unload') await beforePersist?.();
+      return true;
+    });
+    const reattach = vi.fn(async () => scenario !== 'bad-owner');
+    const context: ClientContext = { cwd: '/repo', model: { model: 'gpt-test' }, nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer', resume: 'thread-a' } };
+    const unprovedGoalRpc = scenario === 'unproved-goal-rpc' || scenario === 'globally-disabled-unproved-rpc' || scenario === 'missing-feature-unproved-rpc';
+    const f = fixture({ schema: { threadGoalGet: !unprovedGoalRpc }, stockOmxActivation: { prepare, prove, reattach } }, context);
+    const goal = { threadId: 'thread-a', objective: 'Finish this goal', status: 'active', tokenBudget: null, tokensUsed: 12, timeUsedSeconds: 5, createdAt: 1, updatedAt: 2 };
+    const goalNotice = { method: 'thread/goal/updated', params: { threadId: 'thread-a', turnId: null, goal } };
+    f.respond('initialize', { serverInfo: { version: 'newer' } });
+    await settle();
+    const missingFeature = scenario === 'missing-feature' || scenario === 'missing-feature-unproved-rpc';
+    const partialCatalog = scenario === 'success' || missingFeature || scenario === 'paginated-feature' || scenario === 'cyclic-feature';
+    const questionFeature = { name: 'default_mode_request_user_input', enabled: true };
+    f.respond('experimentalFeature/list', partialCatalog
+      ? { data: [questionFeature], nextCursor: 'next-page' }
+      : { data: [questionFeature, { name: 'goals', enabled: scenario !== 'globally-disabled' && scenario !== 'globally-disabled-unproved-rpc' }], nextCursor: null });
+    await settle();
+    f.respond('hooks/list', { data: [{ cwd: '/repo', errors: [], hooks: [{ source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'sessionStart' }, { source: 'plugin', pluginId: 'oh-my-codex@local', enabled: true, trustStatus: 'trusted', eventName: 'userPromptSubmit' }] }] });
+    f.respond('skills/list', { data: [{ cwd: '/repo', skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] });
+    await settle();
+    // discover the goal feature directly when the bulk catalog is incomplete
+    if (partialCatalog) {
+      expect(f.request('experimentalFeature/list').params).toEqual({ names: ['goals'], limit: 100 });
+      // older servers can ignore the filter and require the next catalog page
+      if (scenario === 'paginated-feature' || scenario === 'cyclic-feature') {
+        f.respond('experimentalFeature/list', { data: [questionFeature], nextCursor: 'remaining' });
+        await settle();
+        expect(f.request('experimentalFeature/list').params).toEqual({ names: ['goals'], limit: 100, cursor: 'remaining' });
+      }
+      f.respond('experimentalFeature/list', { data: missingFeature || scenario === 'cyclic-feature' ? [] : [{ name: 'goals', enabled: true }], nextCursor: scenario === 'cyclic-feature' ? 'remaining' : null });
+      await settle();
+      // silence about a supported goal cannot authorize a native resume
+      if (missingFeature || scenario === 'cyclic-feature') {
+        expect(f.sent.some(message => message.method === 'thread/resume')).toBe(false);
+        expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
+        expect(f.events).toContainEqual({ type: 'exited' });
+        return;
+      }
+    }
+    // saved goals and unproved optional reads cannot bypass temporary suppression
+    expect(f.sent.some(message => message.method === 'thread/goal/get')).toBe(false);
+    const initialResume = f.request('thread/resume');
+    expect(initialResume.params).toEqual({ threadId: 'thread-a', model: 'gpt-test', config: { 'features.goals': false, thread_unload_delay_secs: 0 } });
+    f.respond('thread/resume', threadResult());
+    f.incoming(goalNotice);
+    await settle();
+    expect(f.request('experimentalFeature/list').params).toEqual({ threadId: 'thread-a', names: ['goals'], limit: 100 });
+    f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: scenario === 'goals-enabled' }], nextCursor: null });
+    await settle();
+    // an unapplied native override cannot start owner activation
+    if (scenario === 'goals-enabled') {
+      expect(prepare).not.toHaveBeenCalled();
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    const bootstrapTurn = { id: 'bootstrap', status: 'inProgress', items: [] };
+    f.respond('turn/start', { turn: bootstrapTurn });
+    f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: bootstrapTurn } });
+    // supply the installed stopped hook receipt
+    for (const status of ['running', 'terminal']) for (const hook of hooks) {
+      const stopped = status === 'terminal' && hook.role === 'stopper';
+      f.incoming({ method: status === 'running' ? 'hook/started' : 'hook/completed', params: { threadId: 'thread-a', turnId: 'bootstrap', run: { ...hook, id: 'run-' + hook.displayOrder, handlerType: 'command', executionMode: 'sync', scope: 'thread', status: status === 'running' ? 'running' : stopped ? 'stopped' : 'completed', entries: stopped ? [{ kind: 'stop', text: 'RAC visible no-model initialization complete' }] : [] } } });
+    }
+    f.incoming({ method: 'turn/completed', params: { threadId: 'thread-a', turn: { ...bootstrapTurn, status: 'completed' } } });
+    await settle();
+    f.respond('thread/read', { thread: { ...threadResult().thread, cwd: '/repo' } });
+    await settle();
+    expect(prove).toHaveBeenCalledOnce();
+    expect(f.events.some(event => event.type === 'report' || event.type === 'goal')).toBe(false);
+    // reported proof alone cannot authorize reload with the old session loaded
+    if (scenario === 'skipped-unload') {
+      expect(f.request('thread/resume')).toBe(initialResume);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    expect(f.request('thread/unsubscribe').params).toEqual({ threadId: 'thread-a' });
+    f.respond('thread/unsubscribe', { status: scenario === 'bad-unsubscribe' ? 'notSubscribed' : 'unsubscribed' });
+    f.incoming({ method: 'thread/closed', params: { threadId: 'other-thread' } });
+    await settle();
+    expect(f.request('thread/resume')).toBe(initialResume);
+    // only the exact native unload permits another resume
+    if (scenario === 'bad-unsubscribe') {
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    f.incoming({ method: 'thread/closed', params: { threadId: 'thread-a' } });
+    await settle();
+    expect(f.request('thread/resume')).not.toBe(initialResume);
+    expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a', model: 'gpt-test' });
+    f.incoming(goalNotice);
+    // project-disabled goals retain their saved objective without starting work
+    if (scenario !== 'project-disabled') {
+      f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'inProgress', items: [] } } });
+      f.incoming({ id: 'goal-input', method: 'item/tool/requestUserInput', params: nativeParams });
+    }
+    expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
+    const restoredModel = scenario === 'reload-model-mismatch' ? 'changed-model' : 'gpt-test';
+    f.respond('thread/resume', { ...threadResult(), model: restoredModel, thread: { ...threadResult().thread, cwd: '/repo', model: restoredModel } });
+    await settle();
+    // reload cannot change the model proved by the original selection
+    if (scenario === 'reload-model-mismatch') {
+      expect(reattach).not.toHaveBeenCalled();
+      expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    expect(f.request('experimentalFeature/list').params).toEqual({ threadId: 'thread-a', names: ['goals'], limit: 100 });
+    f.respond('experimentalFeature/list', { data: scenario === 'bad-reload-feature' ? [] : [{ name: 'goals', enabled: scenario !== 'project-disabled' }], nextCursor: null });
+    await settle();
+    // unknown reloaded settings cannot expose buffered work
+    if (scenario === 'bad-reload-feature') {
+      expect(reattach).not.toHaveBeenCalled();
+      expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    expect(reattach).toHaveBeenCalledExactlyOnceWith('thread-a');
+    expect(prepare).toHaveBeenCalledOnce();
+    expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(1);
+    expect(f.sent.some(message => message.method === 'thread/goal/set')).toBe(false);
+    // a changed retained owner cannot publish queued work
+    if (scenario === 'bad-owner') {
+      expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'exited' });
+      return;
+    }
+    // an intentionally disabled project must still restore as an idle owner
+    if (scenario === 'project-disabled') {
+      expect(f.events.some(event => event.type === 'report')).toBe(true);
+      expect(f.events.some(event => event.type === 'turn' || event.type === 'question')).toBe(false);
+      expect(f.events).toContainEqual({ type: 'goal', goal: expect.objectContaining({ status: 'active' }) });
+      return;
+    }
+    const events = f.events.map(event => event.type);
+    expect(events.indexOf('history')).toBeLessThan(events.indexOf('turn'));
+    expect(events.indexOf('turn')).toBeLessThan(events.indexOf('question'));
+    expect(events.indexOf('question')).toBeLessThan(events.indexOf('report'));
+    expect(f.events).toContainEqual({ type: 'goal', goal: expect.objectContaining({ status: 'active', tokensUsed: 12 }) });
+    await expect(f.connection.deliver('another prompt')).resolves.toBe('busy');
   });
 
   it.each([true, false])('publishes a proved owner while same-holder login gates ordinary prompts (authenticated=%s)', async authenticated => {

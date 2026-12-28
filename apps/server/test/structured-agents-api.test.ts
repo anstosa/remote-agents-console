@@ -13,9 +13,9 @@ import type { CodexServerRequest } from '../src/transports/codex.js';
 import { DiscoveryService } from '../src/discovery/service.js';
 import { WorktreeLaunchStore } from '../src/worktrees/store.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
-import { QueuedPromptService } from '../src/prompts/queue.js';
+import { promptScope, QueuedPromptService } from '../src/prompts/queue.js';
 import { PromptService } from '../src/prompts/service.js';
-import { StructuredAgents, type HolderRef, type RawLine, type StructuredLaunch, type StructuredProcesses } from '../src/transports/structured-agents.js';
+import { StructuredAgents, type HolderRef, type RawLine, type StructuredLaunch, type StructuredProcesses, type StructuredRecord } from '../src/transports/structured-agents.js';
 import { PushService } from '../src/push-service.js';
 import { AgentNotificationCoordinator, type AgentNotification } from '../src/notifications.js';
 import type { CompactRequest, ConsoleTools, PromptDisposition, LaunchReport, ModelInfo, ModelSetting, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
@@ -3205,6 +3205,63 @@ describe('an Exited structured Agent', () => {
     expect(fake.delivered).toEqual(['First', 'Second', 'Third']);
     expect(await queued()).toEqual([]);
     await app.close();
+  });
+
+  // recover an interrupted stock switch with its saved destination and held work
+  it('resumes the pending stock OMX destination instead of the displayed conversation', async () => {
+    const { root, restart } = await consoleWith(fakeAgent());
+    const id = 'ferry-fixture-agent';
+    const pending = '01a188d1-e7d9-711a-aba8-381b96066aa6';
+    const different = '01a188d1-e7d9-711a-aba8-381b96066aa7';
+    const security = { approvals: 'on-request' };
+    const record: StructuredRecord = {
+      id, kind: 'omx', placeId: adhocScratchPlace(root).id, home: root, sandboxed: false, security,
+      lifecycle: 'exited', origin: 'operator', launchedAt: 1, conversationId: conversation,
+      stockOmxIntent: { schema: 'rac-stock-omx-startup-intent/v1', operation: 'resume', conversation: pending }
+    };
+    await writeFile(join(root, 'structured-agents.json'), JSON.stringify([record]));
+    const sessions = join(root, 'sessions', '2026', '12', '21');
+    await mkdir(sessions, { recursive: true });
+    // each candidate is genuinely readable in this isolated profile
+    for (const threadId of [conversation, pending, different]) {
+      await writeFile(join(sessions, `rollout-2026-12-21T00-00-00-${threadId}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id: threadId, cwd: root, originator: 'codex-tui' } }));
+    }
+    const queue = new QueuedPromptService(join(root, 'queue.json'));
+    const held = await queue.enqueue(promptScope(id), 'Held follow-up');
+    expect(held).toBeDefined();
+    const next = fakeAgent();
+    next.processes.stockOmxStartup = true;
+    // simulate recovery of the settled preparation without altering the display
+    next.processes.recoverStockOmxIntent = vi.fn(async () => ({ state: 'retryable-preparation' as const }));
+    next.processes.preflightStockOmxResume = vi.fn(async () => undefined);
+    next.processes.conversationEnvironment = () => ({ CODEX_HOME: root });
+    next.processes.admitNative = async () => ({
+      kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64),
+      processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString()
+    });
+    const { app, headers, dashboardAgent, structuredAgents, reattached } = await restart(next);
+    try {
+      await reattached;
+      expect(await dashboardAgent(id)).toMatchObject({ conversationId: conversation, structured: { lifecycle: 'exited' } });
+      await expect(structuredAgents.resume(id, different)).resolves.toBe(false);
+      expect(next.processes.preflightStockOmxResume).not.toHaveBeenCalled();
+      expect(next.launches).toEqual([]);
+      const queued = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/queued-prompts`, headers })).json().prompts;
+      expect(await queued()).toEqual([held]);
+
+      const resumed = await app.inject({ method: 'POST', url: `/api/agents/${id}/resume`, headers });
+      expect(resumed.statusCode).toBe(204);
+      expect(next.processes.preflightStockOmxResume).toHaveBeenCalledExactlyOnceWith(pending, undefined);
+      expect(next.launches).toEqual([expect.objectContaining({ id, resume: pending, security })]);
+      expect(await dashboardAgent(id)).toMatchObject({ conversationId: pending, structured: { lifecycle: 'live' } });
+      await vi.waitFor(async () => {
+        await dashboardAgent(id);
+        expect(next.delivered).toEqual(['Held follow-up']);
+      });
+      expect(await queued()).toEqual([]);
+    } finally {
+      await app.close();
+    }
   });
 
   it('resumes when the operator sends it a prompt, which joins the end of its queue', async () => {

@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
-import { bindStockOmxOwnerActivation, createStockOmxFork, stockOmxTrustedInventory, verifyStockOmxActivation, type StockOmxActivationHook, type StockOmxForkCreatorRetirement } from '../src/transports/stock-omx-activation.js';
+import { bindStockOmxOwnerActivation, createStockOmxFork, stockOmxTrustedInventory, verifyStockOmxActivation, type StockOmxActivationHook, type StockOmxActivationReceipt, type StockOmxForkCreatorRetirement } from '../src/transports/stock-omx-activation.js';
 import type { CodexRpcNotification } from '../src/transports/codex.js';
+import type { StockOmxFileEvidence, StockOmxOwnerHostBaseline, StockOmxOwnerHostObservation, StockOmxSessionState } from '../src/transports/stock-omx-owner.js';
 
 const path = '/private/hooks.json';
 const hooks: StockOmxActivationHook[] = [
@@ -155,6 +156,101 @@ describe('stock OMX exact startup inventory', () => {
     { key: 'stopper', currentHash: `sha256:${'b'.repeat(64)}`, eventName: 'sessionStart', enabled: true, trustStatus: 'trusted', handlerType: 'command', async: false, source: 'user', sourcePath: path, displayOrder: 5, command: commands.stopper, matcher: 'startup|resume|clear', timeoutSec: 10 },
     { key: 'prompt', currentHash: `sha256:${'c'.repeat(64)}`, eventName: 'userPromptSubmit', enabled: true, trustStatus: 'trusted' },
   ] }] });
+
+  // prepare a valid frozen owner and capture its persistence
+  async function ownerActivation() {
+    const cwd = '/repo';
+    const stateRoot = '/private/state';
+    const ownerId = 'owner-a';
+    const threadId = '019b0053-f4c5-7e19-8000-000000000001';
+    const startedAt = '2026-12-08T20:00:00.000Z';
+    const reconciledAt = '2026-12-08T20:00:01.000Z';
+    const uid = 1000;
+    const directory = { device: '1', inode: '20', uid, mode: 0o40700, kind: 'directory' as const };
+    const executable = { ...directory, inode: '21', mode: 0o100700, kind: 'file' as const };
+    const wrapper = { pid: 12, startTime: '10', bootId: '00000000-0000-0000-0000-000000000000', uid,
+      parentPid: 1, processGroup: 12, session: 12, executable, cwd: directory };
+    const child = { ...wrapper, pid: 13, startTime: '11', parentPid: wrapper.pid };
+    const provisional: StockOmxSessionState = { session_id: ownerId, launch_lineage_token: 'lineage', cwd, state_root: stateRoot,
+      started_at: startedAt, pid: wrapper.pid, platform: 'linux', identity_schema_version: 2,
+      process_identity: { platform: 'linux', birth: wrapper.startTime } };
+    const reconciled = { ...provisional, native_session_id: threadId, pid: child.pid,
+      process_identity: { platform: 'linux' as const, birth: child.startTime } };
+    const sidecarRoot = `${stateRoot}/sessions/${threadId}`;
+    // bind immutable bytes to one owned file
+    const file = (path: string, inode: string, value: StockOmxSessionState): StockOmxFileEvidence<StockOmxSessionState> => {
+      const identity = { ...executable, inode, mode: 0o100600 };
+      return { path, canonicalPath: path, frozen: identity, opened: identity, final: identity, parent: directory, value };
+    };
+    const before = file(`${stateRoot}/session.json`, '22', provisional);
+    const start = { event: 'session_start', session_id: ownerId, pid: wrapper.pid, timestamp: startedAt };
+    const baseline: StockOmxOwnerHostBaseline = { workspace: cwd, stateRoot, uid, root: directory,
+      workspaceIdentity: directory, before, wrapper, child, history: [start] };
+    const observed: StockOmxOwnerHostObservation = { before, wrapper, child,
+      after: file(`${stateRoot}/session.json`, '23', reconciled),
+      sidecar: file(`${sidecarRoot}/session-owner.json`, '24', { ...reconciled, session_id: threadId,
+        launch_lineage_token: null, state_root: sidecarRoot, started_at: reconciledAt }),
+      history: [start, { event: 'session_start_reconciled', session_id: ownerId, native_session_id: threadId,
+        pid: child.pid, timestamp: reconciledAt }] };
+    const activation: StockOmxActivationReceipt = { ...verifyStockOmxActivation('thread-a', 'turn-a', true, hooks, stopped())!, threadId };
+    const observation = vi.fn(async () => observed);
+    const persist = vi.fn(async () => true);
+    const request = async () => inventory();
+    const binding = bindStockOmxOwnerActivation({ cwd, stateRoot, commands, reviewed: stockOmxTrustedInventory(await request(), cwd, commands)!,
+      baseline: async () => baseline, observation, persist, reattach: async () => false });
+    await binding.prepare(threadId, true, request);
+    // prove the same attempt once with the selected unload
+    const prove = (unload: () => Promise<void>) => binding.prove(activation, request, unload);
+    return { threadId, reconciledAt, observation, observed, persist, prove };
+  }
+
+  it('persists the exact owner only after unload and another valid observation', async () => {
+    const f = await ownerActivation();
+    const entered = Promise.withResolvers<void>();
+    const finished = Promise.withResolvers<void>();
+    // hold the native unload in flight
+    const pending = f.prove(async () => {
+      entered.resolve();
+      await finished.promise;
+    });
+    await Promise.race([entered.promise, pending]);
+    expect(f.observation).toHaveBeenCalledOnce();
+    expect(f.persist).not.toHaveBeenCalled();
+    finished.resolve();
+    await expect(pending).resolves.toBe(true);
+    expect(f.observation).toHaveBeenCalledTimes(2);
+    expect(f.persist).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ threadId: f.threadId, nativeStartedAt: f.reconciledAt }));
+    expect(f.observation.mock.invocationCallOrder[1]).toBeLessThan(f.persist.mock.invocationCallOrder[0]!);
+  });
+
+  it('requires a valid owner before requesting native unload', async () => {
+    const f = await ownerActivation();
+    f.observation.mockResolvedValueOnce({ ...f.observed, history: [] });
+    const unload = vi.fn(async () => {});
+    await expect(f.prove(unload)).resolves.toBe(false);
+    expect(unload).not.toHaveBeenCalled();
+    expect(f.persist).not.toHaveBeenCalled();
+  });
+
+  it.each(['unproved', 'changed'] as const)('refuses to persist when the owner after unload is %s', async result => {
+    const f = await ownerActivation();
+    const after = result === 'unproved' ? { ...f.observed, history: [] }
+      : { ...f.observed, sidecar: { ...f.observed.sidecar, value: { ...f.observed.sidecar.value, started_at: '2026-12-08T20:00:02.000Z' } } };
+    const unload = vi.fn(async () => { f.observation.mockResolvedValueOnce(after); });
+    await expect(f.prove(unload)).resolves.toBe(false);
+    expect(unload).toHaveBeenCalledOnce();
+    expect(f.observation).toHaveBeenCalledTimes(2);
+    expect(f.persist).not.toHaveBeenCalled();
+  });
+
+  it('does not persist when the native unload fails', async () => {
+    const f = await ownerActivation();
+    const error = new Error('unload failed');
+    // fail before recapturing the owner
+    await expect(f.prove(async () => { throw error; })).rejects.toBe(error);
+    expect(f.observation).toHaveBeenCalledOnce();
+    expect(f.persist).not.toHaveBeenCalled();
+  });
 
   it('binds exact hashes and refuses untrusted or changed startup execution', async () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);

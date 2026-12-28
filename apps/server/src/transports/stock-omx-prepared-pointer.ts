@@ -5,14 +5,15 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import type { StockOmxActiveContainment } from './stock-omx-containment.js';
+import type { StockOmxActiveContainment, StockOmxPreparedContainment } from './stock-omx-containment.js';
 import { StockOmxConversationStore, type StockOmxConversationRecord } from './stock-omx-conversation-store.js';
-import { acquireStockOmxAttemptController, readStockOmxLaunchAttemptEvidence, stockOmxLaunchAttemptProcessState, type StockOmxAttemptControllerRelease, type StockOmxLaunchAttempt } from './stock-omx-launch-attempt.js';
-import { observeStockOmxTerminalLaunchAttempt, type StockOmxHostAttemptRetirementEvidence } from './stock-omx-owner.js';
+import { acquireStockOmxAttemptController, readStockOmxLaunchAttemptEvidence, stockOmxLaunchAttemptProcessState, type StockOmxAttemptControllerRelease, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from './stock-omx-launch-attempt.js';
+import { captureStockOmxVerifiedProcessExitReceipt, observeStockOmxTerminalLaunchAttempt, stockOmxActiveContainmentDigest, type StockOmxFileIdentity, type StockOmxHostAttemptRetirementEvidence } from './stock-omx-owner.js';
 
 const run = promisify(execFile);
 const maximumArchivedAttempts = 32;
 const generatedRoot = /^root-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/u;
+const kernelBootId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const helperLimits = { timeout: 5_000, maxBuffer: 32 * 1024, env: { PATH: '/usr/bin:/bin' } };
 
 export type StockOmxPreparedPointerSelection = Readonly<{
@@ -219,57 +220,165 @@ def decode(raw):
     require(type(value) is dict)
     return value
 
-# freeze every relevant daily-log selection and the unique wrapper start
-def lifecycle(omx,p):
+# accept only zero-fill at the boundary after a complete native record
+def lifecycle_rows(raw):
+    lines=raw.split(b'\n')
+    for index,line in enumerate(lines):
+        last=index==len(lines)-1
+        if line.startswith(b'\0') and index>0 and lines[index-1]:
+            line=line.lstrip(b'\0')
+            if last and not line:
+                return
+            require(not last and line.startswith(b'{'))
+        if last:
+            require(not line)
+            return
+        yield decode(line)
+
+# freeze daily logs and verify the uncommitted lifecycle
+def lifecycle(omx,p,committed,reconciled):
     fd=pin('logs',omx)
     try:
         entries=[name for name in names(fd) if re.fullmatch(r'omx-\d{4}-\d{2}-\d{2}\.jsonl',name)]
         receipt=[]
-        starts=0
+        wrapper=None
+        last=None
         remaining=maximum
         for name in entries:
             raw,info,changed=read_exact(fd,name,remaining)
             remaining-=len(raw)
-            require(raw.endswith(b'\n'))
             receipt.append([name,info,changed,hashlib.sha256(raw).hexdigest()])
-            for line in raw.splitlines():
-                e=decode(line)
+            # hash the original bytes even when a crash left padding between records
+            for e in lifecycle_rows(raw):
                 require(type(e.get('event')) is str)
-                if e.get('session_id')!=p['session_id'] and e.get('owner_omx_session_id')!=p['session_id']:
+                # the host exit verifier checks the committed lifecycle
+                if committed or (e.get('session_id')!=p['session_id'] and e.get('owner_omx_session_id')!=p['session_id']):
                     continue
-                # only wrapper-only evidence may ever authorize this transaction
-                require(e.get('native_session_id') is None and e['event'] not in ('session_start_reconciled','session_end'))
+                # a reconciliation must belong to the same start and selected child
+                if reconciled and e['event']=='session_start_reconciled':
+                    timestamp=e.get('timestamp')
+                    require(wrapper is not None and e.get('session_id')==p['session_id']
+                        and e.get('native_session_id')==p['native_session_id'] and e.get('pid')==p['pid']
+                        and e.get('effective_cwd',p['cwd'])==p['cwd'] and instant(timestamp)
+                        and timestamp>(last or p['started_at']))
+                    last=timestamp
+                    continue
+                # reject terminal evidence and unrelated native ownership effects
+                require(e['event'] not in ('session_start_reconciled','session_end')
+                    and (e.get('native_session_id') is None or reconciled and e['event']=='subagent_session_start'))
+                # bind the unique wrapper start to the canonical pointer
                 if e['event']=='session_start':
-                    require(e.get('pid')==p['pid'] and e.get('timestamp')==p['started_at']
+                    pid=e.get('pid')
+                    require(wrapper is None and type(pid) is int and e.get('timestamp')==p['started_at']
+                        and (1<pid<p['pid'] and e.get('session_id')==p['session_id'] if reconciled else pid==p['pid'])
                         and e.get('launch_lineage_token',p['launch_lineage_token'])==p['launch_lineage_token'])
-                    starts+=1
+                    wrapper=pid
         check_dir(fd,'logs',omx)
-        require(starts==1 and [name for name in names(fd) if re.fullmatch(r'omx-\d{4}-\d{2}-\d{2}\.jsonl',name)]==entries)
-        return [identity(os.fstat(fd)),receipt]
+        require((committed or wrapper is not None) and (not reconciled or last is not None)
+            and [name for name in names(fd) if re.fullmatch(r'omx-\d{4}-\d{2}-\d{2}\.jsonl',name)]==entries)
+        return [identity(os.fstat(fd)),receipt],wrapper,last
     finally:
         os.close(fd)
 
-# retain a wrapper birth only from an exact, unreconciled native pointer
+# accept only sortable native millisecond timestamps
+def instant(value):
+    return type(value) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z',value)
+
+# freeze the native sidecar through the pointer move
+def sidecar(state,thread,p,last):
+    sessions=pin('sessions',state)
+    owner=pin(thread,sessions)
+    try:
+        raw,info,changed=read_exact(owner,'session-owner.json',65536,True)
+        # an uncommitted reconciliation must pin the same child birth and workspace
+        if last is not None:
+            row=decode(raw)
+            started=row.get('started_at')
+            require(row.get('session_id')==thread and row.get('native_session_id')==thread
+                and row.get('owner_omx_session_id') is None and row.get('launch_lineage_token') is None
+                and row.get('cwd')==p['cwd'] and row.get('state_root')==os.path.join(p['state_root'],'sessions',thread)
+                and row.get('platform')=='linux' and row.get('identity_schema_version')==2
+                and row.get('pid')==p['pid'] and row.get('process_identity')==p['process_identity']
+                and instant(started) and p['started_at']<=started<=last)
+        check_dir(owner,thread,sessions)
+        check_dir(sessions,'sessions',state)
+        return {'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest(),
+            'sessions':identity(os.fstat(sessions)),'directory':identity(os.fstat(owner))}
+    finally:
+        os.close(owner)
+        os.close(sessions)
+
+# bind the failed attempt to a prior completed pointer move under its lease
+def predecessor(state,omx,s,p):
+    candidates=[]
+    entries=[name for name in names(state) if re.fullmatch(r'\.rac-prepared-pointer-quarantine-[a-f0-9-]{36}',name)]
+    require(len(entries)<=64)
+    for name in entries:
+        directory=pin(name,state)
+        try:
+            raw,info,changed=read_exact(directory,'receipt.json',65536,True)
+            row=decode(raw)
+            attempt=row.get('attemptId')
+            # only archived started attempts may claim a completed predecessor move
+            if type(attempt) is not str or attempt not in s['retiredPreparationClaims']:
+                continue
+            require(row.get('schema')=='rac-stock-omx-prepared-pointer-recovery/v1'
+                and row.get('claimId')==s['retiredPreparationClaims'][attempt] and row.get('rootId')==s['rootId']
+                and row.get('root')==s['rootIdentity'] and row.get('state')==identity(os.fstat(state))
+                and row.get('omx')==identity(os.fstat(omx)) and row.get('reservationId')==s['reservationId']
+                and type(row.get('generation')) is int and 0<row['generation']<s['generation']
+                and row.get('archive')==name and row.get('stagingIdentity')==identity(os.fstat(directory)))
+            archived,archived_info,_=read_exact(directory,pointer,65536,True)
+            require(archived_info==row['pointer']['file'] and hashlib.sha256(archived).hexdigest()==row['pointer']['bytes']
+                and decode(archived).get('session_id')!=p['session_id'])
+            check_dir(directory,name,state)
+            candidates.append({'attemptId':attempt,'directory':name,'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest()})
+        finally:
+            os.close(directory)
+    require(len(candidates)==1)
+    return candidates[0]
+
+# freeze the exact provisional or reconciled pointer
 def snapshot(state,omx,s):
     raw,info,changed=read_exact(state,pointer,65536,True)
     p=decode(raw)
     process=p.get('process_identity')
     owner=p.get('session_id')
     lineage=p.get('launch_lineage_token')
+    thread=p.get('native_session_id')
+    committed=owner in s['archivedOwnerIds']
+    reconciled=thread is not None and not committed
     require(type(owner) is str and re.fullmatch(r'[A-Za-z0-9._:-]{1,160}',owner) and owner not in ('.','..')
-        and owner not in s['archivedOwnerIds'] and p.get('native_session_id') is None and p.get('owner_omx_session_id') is None
+        and p.get('owner_omx_session_id') is None
         and type(lineage) is str and re.fullmatch(r'[A-Za-z0-9_-]{16,128}',lineage)
         and p.get('cwd')==s['workspace'] and p.get('state_root')==s['stateRoot']
-        and type(p.get('started_at')) is str and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z',p['started_at'])
+        and instant(p.get('started_at'))
         and p.get('platform')=='linux' and p.get('identity_schema_version')==2
         and type(p.get('pid')) is int and 1<=p['pid']<=2147483647
         and type(process) is dict and process.get('platform')=='linux'
         and type(process.get('birth')) is str and re.fullmatch(r'[1-9][0-9]{0,19}',process['birth']))
-    history=lifecycle(omx,p)
+    # native thread paths must match the exact resume target
+    if thread is not None:
+        require(type(thread) is str and re.fullmatch(r'[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}',thread,re.I)
+            and thread==s['threadId'])
+    else:
+        require(owner not in s['archivedOwnerIds'])
+    history,wrapper,last=lifecycle(omx,p,committed,reconciled)
     # carry only bounded identity and digests back to the caller
     import_hash=hashlib.sha256(json.dumps(history,separators=(',',':')).encode()).hexdigest()
-    return {'wrapperPid':p['pid'],'birth':process['birth'],'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest(),
+    point={'birth':process['birth'],'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest(),
         'history':import_hash,'omx':identity(os.fstat(omx)),'state':identity(os.fstat(state))}
+    # bind the archived owner or the wrapper from the uncommitted history
+    if committed:
+        point.update({'committedOwnerId':owner,'childPid':p['pid'],'lineage':lineage,'sidecar':sidecar(state,thread,p,None)})
+    else:
+        point['wrapperPid']=wrapper
+        # inherit only the exact predecessor attempt that prepared this slot
+        if reconciled:
+            prior=predecessor(state,omx,s,p)
+            point.update({'preparedAttemptId':prior['attemptId'],'childPid':p['pid'],'predecessor':prior,
+                'sidecar':sidecar(state,thread,p,last)})
+    return point
 
 # use linux's no-replace flag for both directories and regular files
 def move_absent(before_fd,before,after_fd,after):
@@ -413,7 +522,11 @@ except Exception:
 print(json.dumps(result,separators=(',',':')))
 `;
 
-type Point = Readonly<{ wrapperPid: number; birth: string; bytes: string }>;
+type FrozenPointerFile = Readonly<{ device: string; inode: string; uid: number; mode: number }>;
+type Point = Readonly<{ birth: string; bytes: string; file: FrozenPointerFile }> & (
+  | Readonly<{ wrapperPid: number; committedOwnerId?: never; preparedAttemptId?: string }>
+  | Readonly<{ committedOwnerId: string; childPid: number; lineage: string; sidecar: Readonly<{ file: FrozenPointerFile }> }>
+);
 type Transaction = Readonly<{
   status: 'absent' | 'found' | 'ready' | 'refused' | 'recovery-required';
   point?: Point;
@@ -460,37 +573,100 @@ function terminalWrapper(active: StockOmxActiveContainment, bootId: string, uid:
   return /^pid:\[\d+\]$/u.test(pidNamespace) && /^pid:\[\d+\]$/u.test(monitor.pidNamespace)
     && monitor.pidNamespace !== pidNamespace && namespaceInit.pidNamespace === pidNamespace && wrapper.pidNamespace === pidNamespace
     && new Set([monitor.pid, namespaceInit.pid, wrapper.pid]).size === 3
+    && kernelBootId.test(wrapper.bootId) && kernelBootId.test(bootId)
     && [monitor, namespaceInit, wrapper].every(process => Number.isSafeInteger(process.pid) && process.pid > 0
-      && process.bootId === bootId && process.uid === uid && /^[1-9]\d{0,19}$/u.test(process.startTime))
+      && process.bootId === wrapper.bootId && process.uid === uid && /^[1-9]\d{0,19}$/u.test(process.startTime))
     && namespaceInit.namespacePid === 1 && namespaceInit.parentPid === monitor.pid
     && Number.isSafeInteger(wrapper.namespacePid) && wrapper.namespacePid > 1 && wrapper.parentPid === namespaceInit.pid
     && wrapper.sessionId === wrapper.pid && wrapper.processGroupId === wrapper.pid
-    && ['absent', 'reused'].includes(stockOmxLaunchAttemptProcessState(wrapper));
+    && (wrapper.bootId !== bootId || ['absent', 'reused'].includes(stockOmxLaunchAttemptProcessState(wrapper)));
 }
 
-// match a pointer birth to a complete same-boot terminal contained preparation
-function matchesArchivedPointer(evidence: StockOmxHostAttemptRetirementEvidence, prior: StockOmxLaunchAttempt, point: Point, stateRoot: string, bootId: string, uid: number): boolean {
-  const snapshot = evidence.snapshot;
+type TerminalPreparation = Readonly<{ snapshot: StockOmxLaunchAttemptSnapshot; sameBoot?: StockOmxHostAttemptRetirementEvidence }>;
+
+// bind the durable namespace to the exact launch gate
+function matchesPreparationGate(prepared: StockOmxPreparedContainment, attempt: StockOmxLaunchAttempt): boolean {
+  const gate = prepared.gate;
+  return prepared.schema === 'rac-stock-omx-prepared-containment/v1'
+    && gate.stateRoot === attempt.endpoint.stateRoot && gate.claimId === attempt.claimId && gate.generation === attempt.gateGeneration
+    && gate.agentId === attempt.agentId && gate.holderGeneration === attempt.holderGeneration && gate.controlSocket === attempt.endpoint.socket
+    && gate.attemptDirectory === attempt.attemptDirectory && gate.attemptDevice === attempt.attemptIdentity.device && gate.attemptInode === attempt.attemptIdentity.inode
+    && gate.armedDevice === attempt.armedIdentity.device && gate.armedInode === attempt.armedIdentity.inode;
+}
+
+// distinguish an older boot from terminal process observations on this boot
+async function terminalPreparation(attempt: StockOmxLaunchAttempt, bootId: string, uid: number): Promise<TerminalPreparation> {
+  const snapshot = await readStockOmxLaunchAttemptEvidence(attempt);
+  const { active, prepared } = snapshot;
+  // all three exact births from an older boot are terminal as a unit
+  if (snapshot.gate === 'started' && active?.schema === 'rac-stock-omx-active-containment/v1' && active.wrapper.bootId !== bootId
+      && isDeepStrictEqual(snapshot.attempt, attempt) && prepared !== undefined && isDeepStrictEqual(active.prepared, prepared)
+      && matchesPreparationGate(prepared, attempt) && terminalWrapper(active, bootId, uid)) return { snapshot };
+  const sameBoot = await observeStockOmxTerminalLaunchAttempt(attempt);
+  return { snapshot: sameBoot.snapshot, sameBoot };
+}
+
+// match a pointer birth to a complete terminal contained preparation
+function matchesArchivedPointer(observation: TerminalPreparation, prior: StockOmxLaunchAttempt, point: Extract<Point, { wrapperPid: number }>, stateRoot: string, bootId: string, uid: number): boolean {
+  const { snapshot, sameBoot } = observation;
   const prepared = snapshot.prepared;
   const wrapper = snapshot.active?.wrapper;
   const terminal = snapshot.terminal;
-  return evidence.schema === 'rac-stock-omx-host-attempt-retirement/v1' && evidence.monitorStop === 'already-terminal'
-    && evidence.namespaceInitTerminal && ['absent', 'reused'].includes(evidence.monitorState) && ['absent', 'reused'].includes(evidence.namespaceInitState)
+  // an exact archived namespace may have exited before writing its terminal file
+  const preparationMatches = point.preparedAttemptId === undefined
+    ? wrapper?.startTime === point.birth
+    : point.preparedAttemptId === prior.attemptId && wrapper !== undefined
+      && /^[1-9]\d{0,19}$/u.test(wrapper.startTime) && BigInt(point.birth) > BigInt(wrapper.startTime)
+      && snapshot.forkRequest === undefined && snapshot.forkResult === undefined;
+  const terminalBirths = sameBoot === undefined ? wrapper !== undefined && wrapper.bootId !== bootId
+    : sameBoot.schema === 'rac-stock-omx-host-attempt-retirement/v1' && sameBoot.monitorStop === 'already-terminal'
+      && sameBoot.namespaceInitTerminal && ['absent', 'reused'].includes(sameBoot.monitorState) && ['absent', 'reused'].includes(sameBoot.namespaceInitState)
+      && sameBoot.monitorState === snapshot.monitorState && sameBoot.namespaceInitState === snapshot.namespaceInitState
+      && isDeepStrictEqual(sameBoot.monitor, prepared?.monitor) && isDeepStrictEqual(sameBoot.namespaceInit, prepared?.namespaceInit);
+  return terminalBirths
     && snapshot.gate === 'started' && isDeepStrictEqual(snapshot.attempt, prior) && prepared !== undefined
     && snapshot.active?.schema === 'rac-stock-omx-active-containment/v1' && isDeepStrictEqual(snapshot.active.prepared, prepared)
-    && evidence.monitorState === snapshot.monitorState && evidence.namespaceInitState === snapshot.namespaceInitState
-    && isDeepStrictEqual(evidence.monitor, prepared.monitor) && isDeepStrictEqual(evidence.namespaceInit, prepared.namespaceInit)
-    && terminal?.schema === 'rac-stock-omx-containment-exit/v1' && terminal.monitorExited === true && terminal.namespaceInitExited === true
-    && terminal.remainingNamespaceProcesses === 0 && isDeepStrictEqual(terminal.monitor, prepared.monitor)
-    && isDeepStrictEqual(terminal.namespaceInit, prepared.namespaceInit)
-    && wrapper !== undefined && wrapper.namespacePid === point.wrapperPid && wrapper.startTime === point.birth
+    && (terminal === undefined ? sameBoot === undefined || point.preparedAttemptId !== undefined
+      : terminal.schema === 'rac-stock-omx-containment-exit/v1' && terminal.monitorExited === true && terminal.namespaceInitExited === true
+        && terminal.remainingNamespaceProcesses === 0 && isDeepStrictEqual(terminal.monitor, prepared.monitor)
+        && isDeepStrictEqual(terminal.namespaceInit, prepared.namespaceInit))
+    && wrapper !== undefined && wrapper.namespacePid === point.wrapperPid && preparationMatches
     && terminalWrapper(snapshot.active, bootId, uid)
-    && prepared.gate.stateRoot === stateRoot && prepared.gate.claimId === prior.claimId && prepared.gate.generation === prior.gateGeneration
-    && prepared.gate.agentId === prior.agentId && prepared.gate.holderGeneration === prior.holderGeneration
-    && prepared.gate.controlSocket === prior.endpoint.socket && prepared.gate.attemptDirectory === prior.attemptDirectory
-    && prepared.gate.attemptDevice === prior.attemptIdentity.device && prepared.gate.attemptInode === prior.attemptIdentity.inode
-    && prepared.gate.armedDevice === prior.armedIdentity.device && prepared.gate.armedInode === prior.armedIdentity.inode
-    && prior.endpoint.stateRoot === stateRoot;
+    && prior.endpoint.stateRoot === stateRoot && matchesPreparationGate(prepared, prior);
+}
+
+// bind the verifier's inode to the frozen transaction file
+function sameFrozenFile(file: StockOmxFileIdentity, frozen: FrozenPointerFile): boolean {
+  return file.kind === 'file' && file.device === frozen.device && file.inode === frozen.inode
+    && file.uid === frozen.uid && (file.mode & 0o7777) === frozen.mode;
+}
+
+// verify the exact archived committed namespace without signalling processes
+async function committedPredecessor(root: StockOmxConversationRecord, point: Extract<Point, { committedOwnerId: string }>, workspace: string, attempt: StockOmxLaunchAttempt, bootId: string): Promise<StockOmxLaunchAttempt | undefined> {
+  const candidates = root.archivedOwners.filter(entry => entry.owner.ownerId === point.committedOwnerId && entry.retirement.rootId === root.rootId);
+  // reject ambiguous archival identity even when only one proof is usable
+  if (candidates.length !== 1) return undefined;
+  const { owner, retirement, launchAttempt: previous, containmentDigest, recordGeneration } = candidates[0]!;
+  const retained = owner.containment;
+  const stateRoot = attempt.endpoint.stateRoot;
+  // require the same retired generation, thread and contained child birth
+  if (root.threadId !== owner.threadId || retirement.basis !== 'verified-process-exit' || recordGeneration >= root.generation
+      || retained === undefined || previous === undefined || previous.attemptId === attempt.attemptId
+      || previous.endpoint.stateRoot !== stateRoot || !isDeepStrictEqual(previous, retained.attempt)
+      || containmentDigest !== stockOmxActiveContainmentDigest(retained.active)
+      || point.childPid !== retained.child.namespacePid || point.birth !== owner.child.startTime || point.lineage !== owner.lineageToken) return undefined;
+  const exit = await captureStockOmxVerifiedProcessExitReceipt({
+    receipt: owner, rootPath: root.rootPath, rootIdentity: root.rootIdentity, stateRoot, workspace, uid: root.rootIdentity.uid
+  });
+  // require the same present pointer and sidecar under fresh exit proof
+  if (exit.pointer === null || !sameFrozenFile(exit.pointer, point.file) || !sameFrozenFile(exit.sidecar, point.sidecar.file)) return undefined;
+  // a fresh boot proves the old births are gone and still needs the exact durable launch
+  if (exit.census.state === 'boot-changed' && exit.census.currentBootId === bootId) {
+    const observed = await terminalPreparation(previous, bootId, root.rootIdentity.uid);
+    if (observed.sameBoot !== undefined || !isDeepStrictEqual(observed.snapshot.active, retained.active)) return undefined;
+  } else if (exit.containment === undefined || !isDeepStrictEqual(exit.containment.attempt, previous)
+      || !isDeepStrictEqual(exit.containment.active, retained.active)) return undefined;
+  return previous;
 }
 
 // inspect the exact controller-selected armed claim without acquiring a competing lease
@@ -534,7 +710,10 @@ export async function prepareStockOmxPointerForLaunch(selection: StockOmxPrepare
       reservationId: root.reservationId, generation: root.generation, claimId: attempt.claimId, attemptId: attempt.attemptId,
       attemptDirectory: attempt.attemptDirectory, attemptIdentity: attempt.attemptIdentity, armedIdentity: attempt.armedIdentity,
       controllerLockIdentity: attempt.controllerLockIdentity,
-      archivedOwnerIds: root.archivedOwners.map(entry => entry.owner.ownerId),
+      threadId: root.threadId, archivedOwnerIds: root.archivedOwners.map(entry => entry.owner.ownerId),
+      retiredPreparationClaims: Object.fromEntries(archives.filter(entry => entry.basis === 'contained-exit'
+        && entry.attempt.endpoint.stateRoot === stateRoot && entry.attempt.attemptId !== attempt.attemptId)
+        .map(entry => [entry.attempt.attemptId, entry.attempt.claimId]))
     };
     const inspected = await transaction(input, controller);
     // no-op for roots without an existing pointer
@@ -547,20 +726,30 @@ export async function prepareStockOmxPointerForLaunch(selection: StockOmxPrepare
     // examine every exact contained retirement instead of inferring from archive order
     for (const archived of archives) {
       if (archived.basis !== 'contained-exit' || archived.attempt.endpoint.stateRoot !== stateRoot || archived.attempt.attemptId === attempt.attemptId) continue;
-      const observed = await observeStockOmxTerminalLaunchAttempt(archived.attempt).catch(() => undefined);
+      const observed = await terminalPreparation(archived.attempt, bootId, uid).catch(() => undefined);
       // a previously retired candidate with unresolved host births blocks this root
       if (observed === undefined) return false;
       // an unrelated archive cannot be used to excuse a still-live wrapper
       if (observed.snapshot.active !== undefined && !terminalWrapper(observed.snapshot.active, bootId, uid)) return false;
-      if (matchesArchivedPointer(observed, archived.attempt, point, stateRoot, bootId, uid)) matching.push(archived.attempt);
+      // uncommitted pointers use archived preparation evidence
+      if (point.committedOwnerId === undefined && matchesArchivedPointer(observed, archived.attempt, point, stateRoot, bootId, uid)) matching.push(archived.attempt);
     }
-    // only one positively identified retired wrapper can supply the quarantine authority
-    if (matching.length !== 1) return false;
+    // an uncommitted pointer needs one positively identified retired wrapper
+    if (point.committedOwnerId === undefined && matching.length !== 1) return false;
     const barrier = await qualifyEmptyBarrier(wrapperProgram);
     if (barrier === undefined || !await current()) return false;
-    const previous = matching[0]!;
-    const final = await observeStockOmxTerminalLaunchAttempt(previous);
-    if (!matchesArchivedPointer(final, previous, point, stateRoot, bootId, uid) || !await current() || !await barrierStillQualified(barrier)) return false;
+    let previous: StockOmxLaunchAttempt | undefined;
+    // reobserve exact predecessor authority before moving any pointer
+    if (point.committedOwnerId !== undefined) previous = await committedPredecessor(root, point, workspace, attempt, bootId);
+    else {
+      previous = matching[0]!;
+      const final = await terminalPreparation(previous, bootId, uid);
+      // reject changed uncommitted owner evidence
+      if (!matchesArchivedPointer(final, previous, point, stateRoot, bootId, uid)) return false;
+    }
+    // keep the successor and installed barrier proof pinned through capture
+    if (previous === undefined || !await current() || !await barrierStillQualified(barrier)
+        || (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim() !== bootId) return false;
     committing = true;
     const result = await transaction({ ...input, expected: point, quarantineId: randomUUID(), priorAttemptId: previous.attemptId }, controller);
     return result.status === 'ready' && await current() !== undefined;

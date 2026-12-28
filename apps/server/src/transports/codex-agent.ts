@@ -26,6 +26,7 @@ const maxCommands = 512;
 // bound journal work retained behind live native resolution callbacks
 const maxPendingNativeResolutions = 32;
 const defaultReattachTimeoutMs = 30_000;
+const stockGoalOperationTimeoutMs = 10_000;
 const backgroundTerminalReceiptPollWindowMs = 5_000;
 const backgroundTerminalReceiptPollIntervalMs = 250;
 const automaticNameReceiptWaitMs = 2_000;
@@ -1310,6 +1311,17 @@ function agentGoal(value: unknown, expectedThreadId: string): AgentGoal | undefi
   };
 }
 
+// read one unambiguous effective goal feature
+function nativeGoalFeature(value: unknown): boolean | undefined {
+  const response = isObject(value) ? value : undefined;
+  // a partial catalog cannot prove the feature state
+  if (!Array.isArray(response?.data) || response.data.length > 256 || response.nextCursor != null) return undefined;
+  // malformed catalog rows cannot establish capability availability
+  if (response.data.some(row => !isObject(row) || typeof row.name !== 'string' || typeof row.enabled !== 'boolean')) return undefined;
+  const goals = response.data.filter(row => isObject(row) && row.name === 'goals');
+  return goals.length === 1 && typeof goals[0].enabled === 'boolean' ? goals[0].enabled : undefined;
+}
+
 // validate an explicit operator goal mutation before the protocol write
 function goalMutation(value: AgentGoalUpdate): AgentGoalUpdate | undefined {
   const statuses: AgentGoal['status'][] = ['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete'];
@@ -1495,6 +1507,9 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
     let stockActivationViolationMethod: string | undefined;
     let stockActivation: { notices: CodexRpcNotification[]; settle: () => void; frozen: boolean } | undefined;
     const stockReplay: Array<CodexServerRequest | CodexRpcNotification> = [];
+    let stockGoalFeatureState: boolean | undefined;
+    let stockGoalUnload: { threadId: string; closed(): void; complete: boolean } | undefined;
+    let stockGoalReplay: Array<CodexServerRequest | CodexRpcNotification> | undefined;
     let nativeWarningCount = 0;
     let nativeConfigWarningCount = 0;
     const nativeWarnings: string[] = [];
@@ -1945,9 +1960,34 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }
     };
 
+    // retain post-proof events until the restored snapshot is installed
+    const bufferStockGoalReplay = (envelope: CodexRpcNotification | CodexServerRequest): boolean => {
+      // other native sessions have no reload buffer
+      if (stockGoalReplay === undefined) return false;
+      // an excessive replay cannot publish a partial turn
+      if (stockGoalReplay.length >= 2_048) {
+        stockActivationViolationStage = 'goal_reload_overflow';
+        rpc.close();
+        processFailed();
+      } else stockGoalReplay.push(envelope);
+      return true;
+    };
+
     // consume one notification only when its exact schema and thread binding are known
     const notification = (notice: CodexRpcNotification): void => {
       const params = isObject(notice.params) ? notice.params : undefined;
+      // reload events may arrive before the new response
+      if (bufferStockGoalReplay(notice)) return;
+      // accept only the bounded native unload acknowledgement
+      if (stockGoalUnload !== undefined && params !== undefined && notice.method === 'thread/closed' && exactStockLifecycleKeys(params, ['threadId'])) {
+        // another closure cannot release the selected thread
+        if (params.threadId === stockGoalUnload.threadId) stockGoalUnload.closed();
+        return;
+      }
+      // the temporary session can become unloaded while owner proof is frozen
+      if (stockGoalUnload !== undefined && params?.threadId === stockGoalUnload.threadId && notice.method === 'thread/status/changed'
+          && exactStockLifecycleKeys(params, ['threadId', 'status']) && isObject(params.status)
+          && exactStockLifecycleKeys(params.status, ['type']) && (params.status.type === 'idle' || params.status.type === 'notLoaded')) return;
       // initialization notifications are separate from ordinary prompt and transcript state
       if (stockActivation !== undefined) {
         // exact passive lifecycle refreshes have no selected-turn or owner effect
@@ -2000,10 +2040,19 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             && exactStockLifecycleKeys(params, ['threadId']) && params.threadId === nativeContext.resume) {
           // stock resume reports the selected goal absence before the owner is established
           return;
+        } else if (notice.method === 'thread/goal/updated' && nativeContext?.kind === 'omx'
+            && nativeContext.resume !== undefined && selecting && selectingThreadId === nativeContext.resume
+            && (stockBootstrapStage === 'select_thread' || stockBootstrapStage === 'owner_prepare')
+            && params?.threadId === nativeContext.resume && params.turnId == null
+            && exactStockLifecycleKeys(params, ['threadId', 'goal'], ['threadId', 'turnId', 'goal'])
+            && agentGoal(params.goal, nativeContext.resume) !== undefined) {
+          // allow the passive native resume snapshot
+          return;
         } else if (notice.method === 'thread/tokenUsage/updated' && nativeContext?.kind === 'omx'
-            && nativeContext.resume !== undefined && selecting && stockBootstrapStage === 'select_thread'
+            && nativeContext.resume !== undefined && selecting
+            && (stockBootstrapStage === 'select_thread' || stockBootstrapStage === 'owner_prepare')
             && selectingThreadId === nativeContext.resume && params?.threadId === nativeContext.resume && validStockResumeUsage(params)) {
-          // historical usage can precede the cold resume reply and conveys no turn or owner authority
+          // discard historical usage before activation starts
           return;
         } else if (notice.method !== 'thread/started' && notice.method !== 'thread/status/changed' && notice.method !== 'warning' && notice.method !== 'configWarning') {
           stockActivationViolation = true;
@@ -2251,6 +2300,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
 
     // refuse every unsupported callback without exposing or granting its payload
     const serverRequest = (request: CodexServerRequest): void => {
+      // keep callbacks ordered with the restored thread's live events
+      if (bufferStockGoalReplay(request)) return;
       // a newly arriving request invalidates cancellation eligibility without answering it
       if (stockWorkflowCancel !== undefined && !stockWorkflowCancelApproved) stockWorkflowCancel.fail('owner-unavailable');
       // no native question or approval can be answered by a no-model probe
@@ -2463,14 +2514,72 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       }).catch(() => undefined);
     };
 
+    // bound native bootstrapping without imposing a question deadline
+    const stockGoalOperation = async <T>(operation: Promise<T>): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const deadline = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Stock OMX goal operation timed out')), stockGoalOperationTimeoutMs);
+        });
+        return await Promise.race([operation, deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+
+    // read complete catalogs when older servers ignore the name filter
+    const readStockGoalFeature = async (selectedThread?: string): Promise<boolean | undefined> => {
+      const rows: unknown[] = [];
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      // bound pagination and retain the original catalog ceiling
+      for (let page = 0; page < maxCatalogPages; page += 1) {
+        const value = await stockGoalOperation(rpc.request('experimentalFeature/list', {
+          ...(selectedThread === undefined ? {} : { threadId: selectedThread }),
+          names: ['goals'], limit: 100, ...(cursor === undefined ? {} : { cursor })
+        }));
+        const response = isObject(value) ? value : undefined;
+        // incomplete or malformed pages cannot establish a feature state
+        if (!Array.isArray(response?.data) || response.data.length > 100 || rows.length + response.data.length > 256) return undefined;
+        rows.push(...response.data);
+        // only a complete catalog can supply the exact goal entry
+        if (response.nextCursor == null) return nativeGoalFeature({ data: rows });
+        // refuse invalid cursors and cycles without retrying an ambiguous read
+        if (typeof response.nextCursor !== 'string' || response.nextCursor.length === 0 || response.nextCursor.length > 4096 || cursors.has(response.nextCursor)) return undefined;
+        cursors.add(response.nextCursor);
+        cursor = response.nextCursor;
+      }
+      return undefined;
+    };
+
+    // release the temporary session before its owner can become durable
+    const unloadStockGoalSession = async (selectedThread: string): Promise<void> => {
+      stockBootstrapStage = 'goal_unload';
+      let closed!: () => void;
+      const unloaded = new Promise<void>(resolve => { closed = resolve; });
+      const unloading = { threadId: selectedThread, closed, complete: false };
+      stockGoalUnload = unloading;
+      const result = await stockGoalOperation(rpc.request('thread/unsubscribe', { threadId: selectedThread }));
+      // require this client's subscription and the exact native close
+      if (!isObject(result) || result.status !== 'unsubscribed') throw new Error('Stock OMX temporary thread could not unsubscribe');
+      await stockGoalOperation(unloaded);
+      // any intervening effects invalidate the frozen proof
+      if (stockActivationViolation || ownerClosed || exited) throw new Error('Stock OMX temporary thread did not remain idle');
+      unloading.complete = true;
+    };
+
     // establish exact stopped native activation before publishing the selected thread
-    const activateStockOwner = async (snapshot: ThreadSnapshot, restored: boolean): Promise<ThreadSnapshot> => {
+    const activateStockOwner = async (snapshot: ThreadSnapshot, restored: boolean, deferGoal: boolean): Promise<ThreadSnapshot> => {
       const activation = options.stockOmxActivation;
       stockBootstrapStage = 'owner_guard';
       // a pending or active restored turn requires a separate explicit recovery path
       if (activation === undefined || nativeContext?.kind !== 'omx' || snapshot.status !== 'idle' || stockActivationViolation || dialogs.size !== 0) throw new Error('Stock OMX initialization is unavailable');
       const request = (method: string, params?: unknown) => rpc.request(method, params);
       stockBootstrapStage = 'owner_prepare';
+      // native readback must prove the per-session override took effect
+      if (deferGoal && await readStockGoalFeature(snapshot.id) !== false) throw new Error('Stock OMX goal deferral is unproved');
+      // no native effect may cross the pre-activation readback
+      if (stockActivationViolation) throw new Error('Stock OMX initialization observed unexpected activity');
       const hooks = await activation.prepare(snapshot.id, restored, request);
       if (stockActivationViolation) throw new Error('Stock OMX initialization observed unexpected activity');
       emit({ type: 'status', key: 'omx-initialization', text: restored ? 'Initializing OMX (native history compaction may run)' : 'Initializing OMX (no model request)' });
@@ -2515,7 +2624,11 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           throw new Error('Stock OMX native owner could not be proved');
         }
         stockBootstrapStage = 'owner_prove';
-        if (!await Promise.race([activation.prove(receipt, request), deadline]) || stockActivationViolation) throw new Error('Stock OMX native owner could not be proved');
+        const beforePersist = deferGoal ? () => unloadStockGoalSession(snapshot.id) : undefined;
+        const proof = beforePersist === undefined ? activation.prove(receipt, request) : activation.prove(receipt, request, beforePersist);
+        // never publish a proof that lost the native activation frontier
+        if (!await Promise.race([proof, deadline]) || stockActivationViolation
+            || deferGoal && stockGoalUnload?.complete !== true) throw new Error('Stock OMX native owner could not be proved');
         stockOwnerReady = true;
         // retain the exact selection epoch while the fixture independently proves the committed owner
         if (options.qualifyStockOmxSandboxProbe !== undefined) {
@@ -2549,9 +2662,21 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         return current;
       } finally {
         if (timer !== undefined) clearTimeout(timer);
+        stockGoalUnload = undefined;
         stockActivation = undefined;
         emit({ type: 'status', key: 'omx-initialization' });
       }
+    };
+
+    // prove feature availability before suppressing every fresh resume
+    const requireStockGoalFeature = async (): Promise<void> => {
+      // a partial bulk catalog needs a focused capability lookup
+      if (stockGoalFeatureState === undefined) {
+        stockBootstrapStage = 'goal_feature';
+        stockGoalFeatureState = await readStockGoalFeature();
+      }
+      // missing capability evidence cannot authorize automatic work
+      if (stockGoalFeatureState === undefined) throw new Error('Stock OMX native goal feature is unavailable');
     };
 
     // start or resume one exact thread and validate pending input reconciliation
@@ -2575,7 +2700,21 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         reconciling = true;
       }
       try {
-        const result = resume === undefined
+        // project settings can enable goals despite global flags or unproved goal reads
+        const deferGoal = resume !== undefined && context.attached === undefined && options.stockOmxActivation !== undefined
+          && nativeContext?.kind === 'omx';
+        // no saved-goal or optional ui capability can bypass the temporary suppression
+        if (deferGoal) await requireStockGoalFeature();
+        // only the actual selection can receive historical resume notifications
+        stockBootstrapStage = 'select_thread';
+        const resumeParams = {
+          threadId: resume,
+          // only a new admitted child may apply selected launch settings
+          ...(context.attached !== undefined || context.model?.model === undefined ? {} : { model: context.model.model }),
+          ...(context.attached !== undefined || nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
+          ...(context.attached !== undefined || nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
+        };
+        let result = resume === undefined
           ? await rpc.request('thread/start', {
             cwd: context.cwd,
             ...(context.model?.model === undefined ? {} : { model: context.model.model }),
@@ -2583,13 +2722,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
             ...(nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
             ...(nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
           })
-          : await rpc.request('thread/resume', {
-            threadId: resume,
-            // only a new admitted child may apply selected launch settings
-            ...(context.attached !== undefined || context.model?.model === undefined ? {} : { model: context.model.model }),
-            ...(context.attached !== undefined || nativeContext?.approvalPolicy === undefined ? {} : { approvalPolicy: nativeContext.approvalPolicy }),
-            ...(context.attached !== undefined || nativeContext?.sandbox === undefined ? {} : { sandbox: nativeContext.sandbox })
-          });
+          : await rpc.request('thread/resume', deferGoal ? { ...resumeParams, config: { 'features.goals': false, thread_unload_delay_secs: 0 } } : resumeParams);
         let snapshot = threadSnapshot(result);
         // never accept a start or resume response without the requested identity
         if (snapshot === undefined || resume !== undefined && snapshot.id !== resume) throw new Error('Codex app-server thread response is invalid');
@@ -2602,8 +2735,10 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         selectingThreadId = snapshot.id;
         // stock selection never accepts a provider fallback or an unproved resumed model
         if (options.stockOmxActivation !== undefined && context.model?.model !== undefined && snapshot.model !== context.model.model) throw new Error('Stock OMX selected model changed');
+        // retain the resume reply when older thread reads omit model metadata
+        const selectedModel = snapshot.model;
         // a real stock owner must settle its visible startup before ordinary history or questions
-        if (options.stockOmxActivation !== undefined && context.attached === undefined) snapshot = await activateStockOwner(snapshot, resumed);
+        if (options.stockOmxActivation !== undefined && context.attached === undefined) snapshot = await activateStockOwner(snapshot, resumed, deferGoal);
         // wait for replay checks added while earlier journal writes were pending
         let checked = 0;
         do {
@@ -2642,6 +2777,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           if (!waiting && recovery === 'unknown') publishRecoveryUnknown();
           else if (!waiting && recovery !== undefined && recovery !== 'none') throw new Error('Codex app-server native answer resume conflicted');
         }
+        // restart the exact unloaded thread under its regular configuration
+        if (deferGoal) {
+          stockBootstrapStage = 'goal_reload';
+          stockGoalReplay = [];
+          result = await stockGoalOperation(rpc.request('thread/resume', resumeParams));
+          const restored = exactReadThread(result, snapshot.id, context.cwd);
+          // cold resume returns the idle snapshot before starting the goal
+          if (restored?.status !== 'idle' || restored.model !== selectedModel
+              || typeof await readStockGoalFeature(snapshot.id) !== 'boolean'
+              || !await stockGoalOperation(options.stockOmxActivation!.reattach(snapshot.id)) || ownerClosed || exited) throw new Error('Stock OMX restored goal owner is unavailable');
+          snapshot = restored;
+        }
         observeThread(snapshot);
         // initial reattach is a resume but a later new selection can supply a topic
         freshNamingEpoch = !resumed && snapshot.id !== previousThreadId && nativeContext !== undefined
@@ -2660,6 +2807,18 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
           // restore each reconciled aggregate after its conversation history
           for (const dialog of dialogs.values()) publishNativeQuestion(dialog);
         }
+        // project live goal work after the exact resume snapshot
+        if (stockGoalReplay !== undefined) {
+          const replay = stockGoalReplay;
+          stockGoalReplay = undefined;
+          reconciling = false;
+          // preserve callbacks and turn events in their original order
+          for (const envelope of replay) {
+            // use the same handlers as later live events
+            if (envelope.kind === 'notification') notification(envelope);
+            else serverRequest(envelope);
+          }
+        }
         return true;
       } finally {
         // later live questions are ordinary requests rather than resume replay
@@ -2668,6 +2827,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
         selecting = false;
         selectingThreadId = undefined;
         stockMcpSelectionThreadId = undefined;
+        stockGoalReplay = undefined;
       }
     };
 
@@ -2677,6 +2837,7 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       const features = await rpc.request('experimentalFeature/list', {});
       // configuration drift that disabled native input blocks this child
       if (!nativeQuestionFeatureEnabled(features, featureNames)) throw new Error('Codex native questions are not enabled');
+      stockGoalFeatureState = nativeGoalFeature(features);
       // Codex requires no OMX plugin identity
       if (nativeContext?.kind !== 'omx') return;
       stockBootstrapStage = 'validate_runtime';

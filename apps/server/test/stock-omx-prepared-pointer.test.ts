@@ -1,7 +1,7 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { appendFile, link, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -9,12 +9,21 @@ import { promisify } from 'node:util';
 import { afterEach, expect, test, vi } from 'vitest';
 import type { StockOmxActiveContainment, StockOmxContainmentProcess, StockOmxPreparedContainment } from '../src/transports/stock-omx-containment.js';
 import type { StockOmxConversationRecord } from '../src/transports/stock-omx-conversation-store.js';
-import { acquireStockOmxAttemptController, reserveStockOmxLaunchAttempt, type StockOmxLaunchAttempt } from '../src/transports/stock-omx-launch-attempt.js';
-import { observeStockOmxTerminalLaunchAttempt } from '../src/transports/stock-omx-owner.js';
+import { acquireStockOmxAttemptController, readStockOmxLaunchAttemptEvidence, reserveStockOmxLaunchAttempt, type StockOmxLaunchAttempt } from '../src/transports/stock-omx-launch-attempt.js';
+import { captureStockOmxVerifiedProcessExitReceipt, observeStockOmxTerminalLaunchAttempt, stockOmxActiveContainmentDigest, type StockOmxOwnerReceipt, type StockOmxVerifiedProcessExitReceipt } from '../src/transports/stock-omx-owner.js';
 import { prepareStockOmxPointerForLaunch, stockOmxPreparedPointerSelection, StockOmxPreparedPointerRecoveryRequired } from '../src/transports/stock-omx-prepared-pointer.js';
 
-// synthesize host observations without starting or signalling any processes
-vi.mock('../src/transports/stock-omx-owner.js', () => ({ observeStockOmxTerminalLaunchAttempt: vi.fn() }));
+// synthesize terminal host observations and retain real store decoders
+vi.mock('../src/transports/stock-omx-owner.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/transports/stock-omx-owner.js')>(),
+  observeStockOmxTerminalLaunchAttempt: vi.fn(), captureStockOmxVerifiedProcessExitReceipt: vi.fn()
+}));
+
+// substitute durable evidence only for the selected old-boot attempt fixtures
+vi.mock('../src/transports/stock-omx-launch-attempt.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/transports/stock-omx-launch-attempt.js')>();
+  return { ...actual, readStockOmxLaunchAttemptEvidence: vi.fn(actual.readStockOmxLaunchAttemptEvidence) };
+});
 const fault = vi.hoisted(() => ({ after: '' }));
 
 // fault only the disposable fixture subprocess at an exact mutation boundary
@@ -39,12 +48,17 @@ vi.mock('node:crypto', async importOriginal => {
   return { ...actual, randomUUID: vi.fn(actual.randomUUID) };
 });
 const observe = vi.mocked(observeStockOmxTerminalLaunchAttempt);
+const captureExit = vi.mocked(captureStockOmxVerifiedProcessExitReceipt);
+const readAttempt = vi.mocked(readStockOmxLaunchAttemptEvidence);
+const readRealAttempt = readAttempt.getMockImplementation()!;
 const cleanup: Array<() => Promise<void>> = [];
 const installedWrapper = process.env.RAC_TEST_STOCK_OMX_WRAPPER;
 
 // release the controller and remove only isolated fixture paths
 afterEach(async () => {
   observe.mockReset();
+  captureExit.mockReset();
+  readAttempt.mockReset().mockImplementation(readRealAttempt);
   fault.after = '';
   vi.mocked(randomUUID).mockReset();
   // retire resources in reverse allocation order
@@ -112,10 +126,10 @@ export async function writeSessionStart(cwd) {
   const pointerFile = join(state, 'session.json');
 
   // bind one old contained attempt to complete same-boot terminal evidence
-  const terminal = (attempt: StockOmxLaunchAttempt, match: boolean) => {
+  const terminal = (attempt: StockOmxLaunchAttempt, match: boolean, processBootId = bootId) => {
     // fixture host pids are outside linux's process id allocation range
     const process = (pid: number, namespacePid: number, birth: string, parentPid: number, namespace: string): StockOmxContainmentProcess => ({
-      pid, namespacePid, startTime: birth, bootId, uid, parentPid, processGroupId: pid, sessionId: pid,
+      pid, namespacePid, startTime: birth, bootId: processBootId, uid, parentPid, processGroupId: pid, sessionId: pid,
       pidNamespace: namespace, executable: '/usr/bin/node', argvSha256: 'c'.repeat(64),
     });
     const prepared: StockOmxPreparedContainment = {
@@ -151,6 +165,236 @@ export async function writeSessionStart(cwd) {
   const prepare = (record = row, program = wrapper) => prepareStockOmxPointerForLaunch(stockOmxPreparedPointerSelection(record), workspace, successor, program);
   return { row, workspace, state, pointerFile, historyFile, pointer, prior, later, successor, terminal, seed, persist, prepare };
 }
+
+// seed a reconciled pointer owned by a crashed committed namespace
+async function committedFixture(processBootId?: string) {
+  const f = await fixture();
+  const { snapshot } = f.terminal(f.prior, true, processBootId);
+  const active = { ...snapshot.active, wrapper: { ...snapshot.active.wrapper, namespacePid: 2 } };
+  const wrapper = { pid: active.wrapper.pid, startTime: active.wrapper.startTime, bootId: active.wrapper.bootId, uid: active.wrapper.uid };
+  const child = { ...wrapper, pid: wrapper.pid + 1, startTime: '10004' };
+  const threadId = f.row.threadId!;
+  // record the distinct host and namespace coordinates
+  const mapping = (process: typeof wrapper, innerPid: number) => ({
+    hostPid: process.pid, startTime: process.startTime, bootId: process.bootId, uid: process.uid,
+    namespacePids: [process.pid, innerPid], namespacePid: innerPid, pidNamespace: active.prepared.pidNamespace
+  });
+  const owner: StockOmxOwnerReceipt = {
+    schema: 'rac-stock-omx-owner-evidence/v1', ownerId: f.pointer.session_id, threadId, turnId: 'activation-turn',
+    wrapper, child, lineageToken: f.pointer.launch_lineage_token, history: { startIndex: 0, reconciledIndex: 1 },
+    containment: { schema: 'rac-stock-omx-owner-containment/v1', attempt: f.prior, active,
+      wrapper: mapping(wrapper, active.wrapper.namespacePid), child: mapping(child, 4) }
+  };
+  const recordGeneration = f.row.generation - 1;
+  const row: StockOmxConversationRecord = { ...f.row, retiredPreparations: undefined, archivedOwners: [{
+    recordGeneration, owner, launchAttempt: f.prior, containmentDigest: stockOmxActiveContainmentDigest(active),
+    retirement: { schema: 'rac-stock-omx-retirement-proof/v1', proofId: `retirement-${randomUUID()}`,
+      rootId: f.row.rootId, threadId, recordGeneration, ownerId: owner.ownerId, wrapper, child,
+      basis: 'verified-process-exit', retiredAt: '2026-12-22T06:00:00.000Z' }
+  }] };
+  const reconciled = { native_session_id: threadId, pid: 4, process_identity: { platform: 'linux', birth: child.startTime } };
+  await f.persist(row);
+  await f.seed(reconciled);
+  const lifecycle = [
+    { event: 'session_start', session_id: owner.ownerId, pid: active.wrapper.namespacePid, timestamp: f.pointer.started_at },
+    { event: 'session_start_reconciled', session_id: owner.ownerId, native_session_id: threadId, pid: 4, timestamp: '2026-12-22T05:00:01.000Z' }
+  ];
+  await writeFile(f.historyFile, `${lifecycle.map(event => JSON.stringify(event)).join('\n')}\n`);
+  const sidecarRoot = join(f.state, 'sessions', threadId);
+  await mkdir(sidecarRoot, { mode: 0o700, recursive: true });
+  const sidecar = join(sidecarRoot, 'session-owner.json');
+  await writeFile(sidecar, JSON.stringify({ ...f.pointer, ...reconciled, session_id: threadId,
+    launch_lineage_token: null, state_root: sidecarRoot }), { mode: 0o600 });
+  // return the same file identities that the native exit verifier freezes
+  const identify = async (path: string) => {
+    const { dev, ino, uid, mode } = await lstat(path, { bigint: true });
+    return { device: String(dev), inode: String(ino), uid: Number(uid), mode: Number(mode), kind: 'file' as const };
+  };
+  const exit: StockOmxVerifiedProcessExitReceipt = {
+    schema: 'rac-stock-omx-verified-process-exit/v1', ownerId: owner.ownerId, threadId,
+    rootPath: row.rootPath, rootIdentity: row.rootIdentity, history: owner.history,
+    pointer: await identify(f.pointerFile), sidecar: await identify(sidecar),
+    wrapper: { expected: wrapper, state: 'absent' }, child: { expected: child, state: 'absent' },
+    census: { state: 'ambiguous', expectedBootId: wrapper.bootId, sessionId: wrapper.pid, processGroupId: wrapper.pid },
+    containment: { attempt: f.prior, gate: 'started', active, monitorState: 'absent', namespaceInitState: 'absent', terminal: snapshot.terminal }
+  };
+  captureExit.mockResolvedValue(exit);
+  return { ...f, row, owner, sidecar, exit, snapshot: { ...snapshot, active } };
+}
+
+// retry a successor after a committed contained writer crashes
+test('quarantines the verified archived committed pointer and preserves native history', async () => {
+  const f = await committedFixture();
+  const [pointer, sidecar, history] = await Promise.all([f.pointerFile, f.sidecar, f.historyFile].map(file => readFile(file, 'utf8')));
+  const { ino } = await lstat(f.pointerFile);
+  await expect(f.prepare(f.row)).resolves.toBe(true);
+  expect(captureExit).toHaveBeenCalledWith({ receipt: f.owner, rootPath: f.row.rootPath,
+    rootIdentity: f.row.rootIdentity, stateRoot: f.state, workspace: f.workspace, uid: f.row.rootIdentity.uid });
+  const [archive] = (await readdir(f.state)).filter(name => name.startsWith('.rac-prepared-pointer-quarantine-'));
+  expect(await readFile(join(f.state, archive!, 'session.json'), 'utf8')).toBe(pointer);
+  expect((await lstat(join(f.state, archive!, 'session.json'))).ino).toBe(ino);
+  await expect(lstat(f.pointerFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.sidecar, 'utf8')).toBe(sidecar);
+  expect(await readFile(f.historyFile, 'utf8')).toBe(history);
+});
+
+// boot recovery must preserve the original padded log bytes through quarantine
+test.each(['zero-filled tail', 'native append after padding'] as const)('recovers the exact previous-boot pointer with %s', async layout => {
+  const bootId = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+  const oldBootId = randomUUID();
+  const f = await committedFixture(oldBootId);
+  // retain a separate archive from the same old boot
+  const { snapshot: older } = f.terminal(f.later, false, oldBootId);
+  const row = { ...f.row, retiredPreparations: [{ attempt: f.later, basis: 'contained-exit' as const }] };
+  await f.persist(row);
+  await appendFile(f.historyFile, Buffer.alloc(235));
+  // a complete successor row remains visible after the filesystem padding
+  if (layout === 'native append after padding') await appendFile(f.historyFile, '{"event":"unrelated"}\n');
+  const history = await readFile(f.historyFile);
+  readAttempt.mockImplementation(async attempt => {
+    // simulate old active receipts without an orderly process exit record
+    if (attempt.attemptId === f.prior.attemptId) return { ...f.snapshot, terminal: undefined };
+    if (attempt.attemptId === f.later.attemptId) return { ...older, terminal: undefined };
+    return await readRealAttempt(attempt);
+  });
+  captureExit.mockResolvedValue({ ...f.exit, containment: undefined, census: { ...f.exit.census, state: 'boot-changed', currentBootId: bootId } });
+  await expect(f.prepare(row)).resolves.toBe(true);
+  await expect(lstat(f.pointerFile)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.historyFile)).toEqual(history);
+  expect(observe).not.toHaveBeenCalled();
+});
+
+// a boot change does not authorize a mismatched active receipt or malformed row
+test.each(['mixed boots', 'changed active receipt', 'malformed padded row'] as const)('refuses previous-boot pointer recovery with %s', async damage => {
+  const bootId = (await readFile('/proc/sys/kernel/random/boot_id', 'utf8')).trim();
+  const f = await committedFixture(randomUUID());
+  const active = f.snapshot.active;
+  // same-boot observation cannot substitute for altered old-boot evidence
+  observe.mockRejectedValue(new Error('unresolved namespace'));
+  captureExit.mockResolvedValue({ ...f.exit, containment: undefined, census: { ...f.exit.census, state: 'boot-changed', currentBootId: bootId } });
+  readAttempt.mockImplementation(async attempt => {
+    // swap only the retained predecessor evidence
+    if (attempt.attemptId !== f.prior.attemptId) return await readRealAttempt(attempt);
+    const prepared = damage === 'mixed boots' ? { ...active.prepared, monitor: { ...active.prepared.monitor, bootId } } : active.prepared;
+    const wrapper = damage === 'changed active receipt' ? { ...active.wrapper, startTime: '99999' } : active.wrapper;
+    return { ...f.snapshot, terminal: undefined, prepared, active: { ...active, prepared, wrapper } };
+  });
+  // leave nonzero corruption in place and retain the original pointer
+  if (damage === 'malformed padded row') await appendFile(f.historyFile, '\0{bad}\n');
+  const pointer = await readFile(f.pointerFile);
+  await expect(f.prepare(f.row)).resolves.toBe(false);
+  expect(await readFile(f.pointerFile)).toEqual(pointer);
+});
+
+// retirement metadata alone cannot authorize a committed pointer move
+test.each(['unverified exit', 'foreign inode', 'missing containment', 'sidecar race', 'history race'] as const)('refuses committed pointer recovery with %s', async scenario => {
+  const f = await committedFixture();
+  const archived = await readFile(f.pointerFile, 'utf8');
+  // vary the fresh observation or one file frozen before that observation
+  captureExit.mockImplementation(async () => {
+    // refuse an unresolved exact host exit
+    if (scenario === 'unverified exit') throw new Error('exit not proved');
+    // the receipt must identify the pointer inode before capture
+    if (scenario === 'foreign inode') return { ...f.exit, pointer: { ...f.exit.pointer!, inode: '0' } };
+    // a generic process census does not bind the contained namespace
+    if (scenario === 'missing containment') return { ...f.exit, containment: undefined };
+    // keep the file inode while changing its bytes during recapture
+    if (scenario === 'sidecar race') await appendFile(f.sidecar, '\n');
+    else await appendFile(f.historyFile, '{"event":"late-write"}\n');
+    return f.exit;
+  });
+  await expect(f.prepare(f.row)).resolves.toBe(false);
+  expect(captureExit).toHaveBeenCalledOnce();
+  expect(await readFile(f.pointerFile, 'utf8')).toBe(archived);
+  expect(await readdir(f.state)).toEqual(['session.json', 'sessions']);
+});
+
+// seed an abandoned reconciliation after its attempt's prior pointer quarantine
+async function preparedReconciliationFixture() {
+  const f = await fixture();
+  const row: StockOmxConversationRecord = { ...f.row, retiredPreparations: [f.row.retiredPreparations![0]!] };
+  await f.persist(row);
+  const threadId = row.threadId!;
+  const child = { native_session_id: threadId, pid: 27, process_identity: { platform: 'linux', birth: '10004' } };
+  const reconciliation = { event: 'session_start_reconciled', session_id: f.pointer.session_id,
+    native_session_id: threadId, pid: child.pid, timestamp: '2026-12-22T05:00:01.000Z', effective_cwd: f.workspace };
+  await f.seed(child, reconciliation);
+  const namespace = join(f.state, 'sessions', threadId);
+  await mkdir(namespace, { recursive: true, mode: 0o700 });
+  const sidecar = join(namespace, 'session-owner.json');
+  const nativeOwner = { ...f.pointer, ...child, session_id: threadId, state_root: namespace, launch_lineage_token: null,
+    started_at: reconciliation.timestamp };
+  await writeFile(sidecar, JSON.stringify(nativeOwner), { mode: 0o600 });
+  const key = randomUUID();
+  const archive = `.rac-prepared-pointer-quarantine-${key}`;
+  const directory = join(f.state, archive);
+  await mkdir(directory, { mode: 0o700 });
+  // retain an original pointer and the exact attempt that cleared its slot
+  const priorPointer = JSON.stringify({ ...f.pointer, session_id: 'prior-wrapper' });
+  const archivedPointer = join(directory, 'session.json');
+  await writeFile(archivedPointer, priorPointer, { mode: 0o600 });
+  const identity = async (path: string) => {
+    const st = await lstat(path, { bigint: true });
+    return { device: String(st.dev), inode: String(st.ino), uid: Number(st.uid) };
+  };
+  const pointerStat = await lstat(archivedPointer, { bigint: true });
+  const receipt = join(directory, 'receipt.json');
+  await writeFile(receipt, JSON.stringify({ schema: 'rac-stock-omx-prepared-pointer-recovery/v1', root: row.rootIdentity,
+    state: await identity(f.state), omx: await identity(dirname(f.state)), rootId: row.rootId, reservationId: row.reservationId,
+    generation: row.generation - 1, claimId: f.prior.claimId, attemptId: f.prior.attemptId, priorAttemptId: f.later.attemptId,
+    staged: `.rac-prepared-pointer-stage-${key}`, archive, stagingIdentity: await identity(directory),
+    pointer: { file: { ...await identity(archivedPointer), links: 1, mode: 0o600, size: Number(pointerStat.size), modified: String(pointerStat.mtimeNs) },
+      bytes: createHash('sha256').update(priorPointer).digest('hex') }
+  }), { mode: 0o600 });
+  // model a namespace observed terminal after a controller crash left no terminal file
+  observe.mockImplementation(async attempt => {
+    const evidence = f.terminal(attempt, true);
+    return { ...evidence, snapshot: { ...evidence.snapshot, terminal: undefined } };
+  });
+  return { ...f, row, child, reconciliation, sidecar, nativeOwner, receipt, archive };
+}
+
+// quarantine only the retired preparation named by the previous completed move
+test('quarantines a reconciled pointer after its uncommitted namespace exits', async () => {
+  const f = await preparedReconciliationFixture();
+  const pointer = await readFile(f.pointerFile, 'utf8');
+  await expect(f.prepare(f.row)).resolves.toBe(true);
+  expect(captureExit).not.toHaveBeenCalled();
+  const next = (await readdir(f.state)).find(name => name.startsWith('.rac-prepared-pointer-quarantine-') && name !== f.archive);
+  expect(await readFile(join(f.state, next!, 'session.json'), 'utf8')).toBe(pointer);
+  expect(await readFile(f.sidecar, 'utf8')).toBe(JSON.stringify(f.nativeOwner));
+});
+
+// refuse any missing binding or changed evidence for a reconciled preparation
+test.each(['foreign thread', 'older child birth', 'foreign reconciliation', 'changed sidecar', 'missing receipt',
+  'live namespace', 'history race', 'receipt race'] as const)('refuses a reconciled preparation with %s', async scenario => {
+  const f = await preparedReconciliationFixture();
+  // change the pointer's thread without changing the authoritative root
+  if (scenario === 'foreign thread') await f.seed({ ...f.child, native_session_id: '019b0053-f4c5-7e19-8000-000000000005' }, f.reconciliation);
+  // give both files a consistent birth that predates the wrapper
+  if (scenario === 'older child birth') {
+    const process_identity = { platform: 'linux', birth: '10002' };
+    await f.seed({ ...f.child, process_identity }, f.reconciliation);
+    await writeFile(f.sidecar, JSON.stringify({ ...f.nativeOwner, process_identity }));
+  }
+  // reject a different child in either part of the native lifecycle
+  if (scenario === 'foreign reconciliation') await f.seed(f.child, { ...f.reconciliation, pid: 28 });
+  if (scenario === 'changed sidecar') await writeFile(f.sidecar, JSON.stringify({ ...f.nativeOwner, pid: 28 }));
+  // no archived journal means the attempt's pointer provenance is unknown
+  if (scenario === 'missing receipt') await rm(f.receipt);
+  // an unresolved live namespace cannot provide retirement authority
+  if (scenario === 'live namespace') observe.mockRejectedValue(new Error('namespace remains alive'));
+  // mutate frozen evidence during host retirement observation
+  if (scenario === 'history race' || scenario === 'receipt race') observe.mockImplementationOnce(async attempt => {
+    await appendFile(scenario === 'history race' ? f.historyFile : f.receipt,
+      scenario === 'history race' ? '{"event":"late-write"}\n' : '\n');
+    return f.terminal(attempt, true);
+  });
+  const pointer = await readFile(f.pointerFile, 'utf8');
+  await expect(f.prepare(f.row)).resolves.toBe(false);
+  expect(await readFile(f.pointerFile, 'utf8')).toBe(pointer);
+  expect(await readdir(f.state)).toEqual([f.archive, 'session.json', 'sessions']);
+});
 
 // a new root never needs an installed lock probe or an archive read
 test('leaves an absent prepared pointer alone', async () => {

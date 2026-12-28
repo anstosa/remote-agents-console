@@ -1041,7 +1041,10 @@ export class StructuredAgents {
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || record.lifecycle !== 'exited' || live.busy) return false;
       this.live.set(id, live);
-      return await this.relaunch(record, live, conversationId ?? record.conversationId) === true;
+      // retry a pending stock switch before falling back to the displayed conversation
+      const pending = record.kind === 'omx' && this.processes.stockOmxStartup === true && record.stockOmxIntent?.operation === 'resume'
+        ? record.stockOmxIntent.conversation : undefined;
+      return await this.relaunch(record, live, conversationId ?? pending ?? record.conversationId) === true;
     });
   }
 

@@ -483,7 +483,20 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
           prepare: async (thread, restored, request) => {
             if (activation === undefined) throw new Error('Stock OMX activation inventory is unavailable');
             return await activation.prepare(thread, restored, request);
-          }, prove: async (receipt, request) => activation !== undefined && await activation.prove(receipt, request), reattach: async () => false,
+          },
+          // pass the optional unloaded-session proof through to persistence
+          prove: async (receipt, request, beforePersist) => activation !== undefined && await activation.prove(receipt, request, beforePersist),
+          // recheck the exact owner after restoring regular native settings
+          reattach: async thread => {
+            const owner = committedOwner;
+            // a replaced or retired owner cannot restore goal execution
+            if (owner === undefined || owner.threadId !== thread) return false;
+            const current = (await this.deps.store.snapshot()).records.find(record => record.reservationId === prepared.reservationId);
+            return current?.phase === 'committed' && current.generation === prepared.generation + 1 && current.retirement === null
+              && isDeepStrictEqual(current.owner, owner) && isDeepStrictEqual(current.rootIdentity, prepared.rootIdentity)
+              && await this.deps.compatibility.verifyLiveProof(proof)
+              && await this.deps.capture.reattach({ receipt: owner, stateRoot: spec.stockOmx.stateRoot, workspace: context.cwd, uid: owner.wrapper.uid });
+          }
         } });
       const installationRoots = observedInstallationRoots('omx', child.entrypoint.path, child.nativeExecutable.path);
       const process = clientOver({ ...adapter, client }, { ...stagedHolder, ...(installationRoots === undefined ? {} : { installationRoots }) }, connected, emit,
