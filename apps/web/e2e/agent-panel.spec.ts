@@ -299,7 +299,7 @@ test('a starting launch shows the agent panel with its notice and the composer h
   await expect(panel.locator('.panel-header-title .agent-state-pill')).toHaveText('Starting');
   const notice = panel.locator(':scope > .log-loading');
   await expect(notice).toContainText('Starting agent at Cora…');
-  await expect(notice).toContainText('Your prompt waits in the composer');
+  await expect(notice).toContainText('You can queue prompts now; they will send when the agent is ready.');
   await expect(panel.locator('.agent-output')).toBeEmpty();
   await expectSplitProgressBorder(panel, 'blue');
   const prompt = panel.getByRole('region', { name: 'Prompt composer' }).getByRole('textbox', { name: 'Prompt' });
