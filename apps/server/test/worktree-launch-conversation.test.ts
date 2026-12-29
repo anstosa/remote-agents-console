@@ -5,6 +5,7 @@ import { NativeStructuredLaunchError } from '../src/transports/native-launch-err
 import { stated } from './helpers/agent.js';
 import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
 import { testConfig, testWorktree } from './helpers/config.js';
+import { testSocket } from './helpers/discovery-stubs.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const worktree = testWorktree({ id: 'cora', path: '/worktrees/cora' });
@@ -22,15 +23,16 @@ async function launchWorktree({
   refused
 }: {
   enabled?: boolean;
-  agent?: 'none' | 'sibling' | 'review' | 'last-known' | 'outage' | 'alias' | 'other-worktree';
+  agent?: 'none' | 'sibling' | 'review' | 'last-known' | 'outage' | 'alias' | 'other-worktree' | 'unmarked';
   kind?: 'codex' | 'claude' | 'omx';
   stockOmx?: boolean;
   concurrent?: boolean;
   history?: string;
   refused?: 'omx_stock_resume_unowned' | 'omx_workflow_launch_unproved';
 }) {
-  const newAgent = stated({ id: 'new-agent', home: worktree.identity, title: 'Ready', worktreeId: worktree.id });
-  const prior = agent === 'none' || agent === 'outage' || agent === 'alias' ? [] : [{ ...newAgent, id: 'existing', worktreeId: agent === 'other-worktree' ? 'other' : worktree.id, ...(agent === 'review' ? { reviewRun: 'run_abcdefgh1234' } : {}) }];
+  const newAgent = stated({ id: 'new-agent', home: worktree.identity, title: 'Ready', worktreeId: worktree.id,
+    pane: { paneId: '%9', socketFingerprint: testSocket.fingerprint, sessionId: 'socket:$1' }, recoveryProcessKey: 'new-pane' });
+  const prior = agent === 'none' || agent === 'outage' || agent === 'alias' ? [] : [{ ...newAgent, id: 'existing', worktreeId: agent === 'other-worktree' ? 'other' : agent === 'unmarked' ? undefined : worktree.id, ...(agent === 'review' ? { reviewRun: 'run_abcdefgh1234' } : {}) }];
   const listed = agent === 'last-known' ? [] : prior;
   let launched = false;
   let visible = !concurrent;
@@ -41,13 +43,20 @@ async function launchWorktree({
   const gate = new Promise<void>(resolve => { releaseHandoff = resolve; });
   // only the launch primitive can make the new agent visible
   const start = async () => { launched = true; return true; };
-  const launch = { launch: vi.fn(start), resume: vi.fn(start), resumeConversation: vi.fn(start) };
+  const launch = {
+    launch: vi.fn(start), resume: vi.fn(start), resumeConversation: vi.fn(start),
+    // only an owned receipt can allow a fresh launch from a partial census
+    ...(agent === 'outage' ? { observeLaunch: async (dispatch: () => Promise<boolean>) => ({ launched: await dispatch(), receipt: {
+      pane: { socket: testSocket, paneId: '%9', server: { pid: 1, startTime: '1' }, pane: { pid: 2, startTime: '2' } },
+      matches: (candidate: typeof newAgent) => candidate.id === newAgent.id, current: async () => true
+    } }) } : {})
+  };
   const discovery = {
     worktreesNow: () => agent === 'alias' ? [worktree, { ...worktree, id: 'alias' }] : [worktree],
     dashboard: vi.fn(async (_force?: boolean, _freshAgents?: boolean) => ({
       generation: launched ? 2 : 1, places: [], projects: [], agents: launched && visible ? [...listed, newAgent] : listed,
       tmuxLastKnownAgents: agent === 'last-known' ? prior : [],
-      ...(agent === 'outage' ? { tmuxOutage: { unavailableSockets: 1 } } : {})
+      ...(agent === 'outage' && !launched ? { tmuxOutage: { unavailableSockets: 1 } } : {})
     }))
   };
   const nativeCodexRuntime = nativeReadinessFixture();
@@ -98,6 +107,7 @@ describe('manual worktree launch conversation setting', () => {
     { enabled: true, agent: 'review', operation: 'launch' },
     { enabled: true, agent: 'last-known', operation: 'launch' },
     { enabled: true, agent: 'outage', operation: 'launch' },
+    { enabled: true, agent: 'unmarked', operation: 'launch' },
     { enabled: true, agent: 'alias', operation: 'launch' },
     { enabled: true, agent: 'other-worktree', operation: 'resume' }
   ] as const)('selects $operation with setting $enabled and $agent', async ({ enabled, agent, operation }) => {

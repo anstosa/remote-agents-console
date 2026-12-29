@@ -74,6 +74,73 @@ async function cleanup(root: string, socket: string) {
   await rm(root, { recursive: true, force: true, maxRetries: 3 });
 }
 
+// a physical pane keeps its id after respawn but loses the birth of the launch-owned process
+it('guards prompt writes and cleanup against an actual tmux respawn', async () => {
+  const { root, socket, place, launch } = await gateFixture();
+  const tmux = new TmuxAdapter();
+  try {
+    const observed = await launch.observeLaunch(() => launch.launchAt(place, 'claude'));
+    expect(observed.launched).toBe(true);
+    const receipt = observed.receipt!;
+    const original = receipt.pane!;
+    await expect(receipt.current()).resolves.toBe(true);
+    // a guarded option carries literal text through tmux's nested command parser
+    const label = 'Review "quoted" $HOME path\\fixture;';
+    await expect(tmux.label(original.socket, original.paneId, label, original, receipt.current)).resolves.toBe(true);
+    expect((await run('/usr/bin/tmux', ['-S', socket, 'show-options', '-p', '-v', '-t', original.paneId, '@rac_display_label'])).stdout).toBe(`${label}\n`);
+    // validate the guarded command batch on the still-owned pane
+    await expect(tmux.armAndSendKeys(original.socket, original.paneId, 'owned', ['Enter'], { authorize: receipt.current, launchPane: original })).resolves.toBe(true);
+    expect((await run('/usr/bin/tmux', ['-S', socket, 'show-options', '-p', '-v', '-t', original.paneId, '@rac_calendar_arm'])).stdout.trim()).toBe('owned');
+    // respawn only this test's pane, then try writing and closing with its old receipt
+    expect((await run('/usr/bin/tmux', ['-S', socket, 'respawn-pane', '-k', '-t', original.paneId, '/bin/cat'])).code).toBe(0);
+    const current = await run('/usr/bin/tmux', ['-S', socket, 'display-message', '-p', '-t', original.paneId, '#{pane_pid}']);
+    expect(Number(current.stdout.trim())).not.toBe(original.pane.pid);
+    await expect(tmux.pastePrompt(original.socket, original.paneId, 'rac-test', 'private test prompt', undefined, original)).resolves.toBe(false);
+    await expect(tmux.closeLaunchedPane(original)).resolves.toBe(false);
+    await expect(tmux.capture(original.socket, original.paneId)).resolves.not.toContain('private test prompt');
+    expect((await run('/usr/bin/tmux', ['-S', socket, 'display-message', '-p', '-t', original.paneId, '#{pane_pid}'])).stdout).toBe(current.stdout);
+  } finally { await cleanup(root, socket); }
+}, 15_000);
+
+// force metadata failure on the original pane and on a same-id replacement
+it.each([false, true])('rolls back a failed review setup only while it owns the pane (respawn=%s)', async respawn => {
+  const { root, socket, worktree, launch } = await gateFixture();
+  const metadata = launch as unknown as { markReviewRun(socketPath: string | undefined, pane: string, review: { runId: string; label: string }): Promise<boolean> };
+  const markReviewRun = metadata.markReviewRun.bind(metadata);
+  let target: string | undefined;
+  let previous: string | undefined;
+  let replacement: string | undefined;
+  // inspect real tmux state at the start of metadata configuration
+  const mark = vi.spyOn(metadata, 'markReviewRun').mockImplementationOnce(async (...args) => {
+    target = args[1];
+    // keep the pane id but replace the process before applying any Review option
+    if (respawn) {
+      previous = (await run('/usr/bin/tmux', ['-S', socket, 'display-message', '-p', '-t', target, '#{pane_pid}'])).stdout;
+      await run('/usr/bin/tmux', ['-S', socket, 'respawn-pane', '-k', '-t', target, '/bin/cat']);
+      replacement = (await run('/usr/bin/tmux', ['-S', socket, 'display-message', '-p', '-t', target, '#{pane_pid}'])).stdout;
+      await markReviewRun(...args);
+    }
+    return false;
+  });
+  try {
+    const status = await launch.observeLaunch(() => launch.launchReviewRun(worktree.id, 'claude', {
+      runId: 'review-fixture', label: 'Review fixture', extraArgs: [], replacedFlags: new Map()
+    }));
+    expect(status.launched).toBe(false);
+    expect(mark).toHaveBeenCalledOnce();
+    const current = await run('/usr/bin/tmux', ['-S', socket, 'display-message', '-p', '-t', target!, '#{pane_pid}']);
+    // an observed replacement keeps both its process and its own blank Review options
+    if (respawn) {
+      expect(previous?.trim()).toMatch(/^\d+$/u);
+      expect(replacement?.trim()).toMatch(/^\d+$/u);
+      expect(replacement).not.toBe(previous);
+      expect(current.stdout).toBe(replacement);
+      const options = await run('/usr/bin/tmux', ['-S', socket, 'show-options', '-p', '-t', target!]);
+      expect(options.stdout).not.toMatch(/@rac_review_run|@rac_display_label|@rac_console_managed/u);
+    } else expect(current.code).not.toBe(0);
+  } finally { await cleanup(root, socket); }
+}, 15_000);
+
 // prove both configured and scratch entry points stage a real shell before native startup
 it.each([
   { location: 'worktree', pause: 'preparation' },

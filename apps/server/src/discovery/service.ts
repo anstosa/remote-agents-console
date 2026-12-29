@@ -47,6 +47,14 @@ export type WorktreeInventory = {
 
 // invalidation withdraws authority without retiring any checkout
 export type WorktreeInventoryEvent = { type: 'published'; inventory: WorktreeInventory } | { type: 'invalidated' };
+export type LaunchCensus = Pick<Dashboard, 'agents' | 'tmuxOutage' | 'tmuxLastKnownAgents'>;
+type LaunchPaneObservation = {
+  readonly sessionMarks: Map<string, string>;
+  readonly sockets: readonly SocketRef[];
+  readonly reported: ReadonlyMap<string, AttentionState>;
+  readonly questionPayloads: ReadonlyMap<string, string>;
+  readonly outage?: Pick<Required<LaunchCensus>, 'tmuxOutage' | 'tmuxLastKnownAgents'>;
+};
 // keep the input policy even when no process can satisfy its launch receipt
 type DiscoveredTmuxTarget = { agent: TmuxAgent; socket: SocketRef; terminalGeneration?: string; terminalInput?: TerminalInputReceipt };
 
@@ -251,6 +259,7 @@ export class DiscoveryService {
   private readonly serverStartedAt = Date.now();
   private refreshedAt = 0;
   private refreshInFlight?: Promise<Agent[]>;
+  private readonly launchPaneObservations = new WeakMap<Agent[], LaunchPaneObservation>();
   // pending scans and completed snapshots keep separate checkout generations
   private refreshEpoch = -1;
   private snapshotEpoch = -1;
@@ -329,9 +338,9 @@ export class DiscoveryService {
     return configuredPlaces(worktrees, this.projectsNow(), await this.scratchHomeValue);
   }
   // the Place a discovered agent belongs to: its session's; a modal update advisor is never placed
-  private placeOf(agent: Agent, places: readonly Place[]): Place | undefined {
+  private placeOf(agent: Agent, places: readonly Place[], sessionMarks = this.sessionMarks): Place | undefined {
     if (agent.pane === undefined) return agent.placeId === undefined ? undefined : markedPlace(places, agent.placeId);
-    const mark = this.sessionMarks.get(agent.pane.sessionId);
+    const mark = sessionMarks.get(agent.pane.sessionId);
     return isUpdateAdvisorLabel(agent.displayLabel) || mark === undefined ? undefined : markedPlace(places, mark);
   }
   // Claim each unmarked session the last scan saw, once: a session the console did not create
@@ -427,9 +436,11 @@ export class DiscoveryService {
     return found.size === 0 ? undefined : [...this.configuredProjects, ...found.values()];
   }
   // reuse socket discovery across adjacent requests
-  private async sockets(force = false): Promise<SocketRef[]> {
+  private async sockets(force = false, separate = false): Promise<SocketRef[]> {
     // serve the recent socket snapshot
-    if (!force && Date.now() - this.socketsRefreshedAt < DiscoveryService.refreshCacheMs) return this.socketSnapshot;
+    if (!force && !separate && Date.now() - this.socketsRefreshedAt < DiscoveryService.refreshCacheMs) return this.socketSnapshot;
+    // a launch census cannot inherit sockets gathered for an earlier scan
+    while (separate && this.socketRefreshInFlight !== undefined) await this.socketRefreshInFlight.catch(() => undefined);
     // coalesce concurrent socket scans
     if (this.socketRefreshInFlight !== undefined) return this.socketRefreshInFlight;
     const refresh = this.finder.find().then(sockets => {
@@ -444,15 +455,17 @@ export class DiscoveryService {
     return refresh;
   }
   // read agent state, optionally bypassing cache or forcing a separate scan
-  async refresh(force = false, fresh = false): Promise<Agent[]> {
+  async refresh(force = false, fresh = false, separate = false): Promise<Agent[]> {
+    // finish any older pane inventory before taking a launch census with new sockets
+    while (separate && this.refreshInFlight !== undefined) await this.refreshInFlight.catch(() => undefined);
     // finish older scans before a forced or post-checkout read
     if (this.refreshInFlight && (force || this.refreshEpoch !== this.worktreesEpoch)) await this.refreshInFlight;
     // reuse only ordinary fresh snapshots
-    if (!force && !fresh && this.snapshotEpoch === this.worktreesEpoch && Date.now() - this.refreshedAt < DiscoveryService.refreshCacheMs) return this.snapshot;
+    if (!force && !fresh && !separate && this.snapshotEpoch === this.worktreesEpoch && Date.now() - this.refreshedAt < DiscoveryService.refreshCacheMs) return this.snapshot;
     // coalesce matching live scans
     if (this.refreshInFlight) return this.refreshInFlight;
     this.refreshEpoch = this.worktreesEpoch;
-    this.refreshInFlight = this.discover(force).finally(() => { this.refreshInFlight = undefined; });
+    this.refreshInFlight = this.discover(force, separate).finally(() => { this.refreshInFlight = undefined; });
     return this.refreshInFlight;
   }
 
@@ -487,11 +500,11 @@ export class DiscoveryService {
     return entry.value;
   }
   // discover agents while reusing sockets unless the caller forces discovery
-  private async discover(force = false): Promise<Agent[]> {
+  private async discover(force = false, separate = false): Promise<Agent[]> {
     const epoch = this.worktreesEpoch;
     // lifecycle-sensitive reads still revalidate roots, once per forced scan
     if (force) this.workspaceRoots.clear();
-    const sockets = await this.sockets(force);
+    const sockets = await this.sockets(force, separate);
     // dashboard command connections follow the discovered socket inventory
     this.tmux.retainSockets?.(sockets);
     const listings = await Promise.all(sockets.map(async socket => ({
@@ -499,7 +512,7 @@ export class DiscoveryService {
       // legacy injected readers only model complete listings
       inventory: this.tmux.listPaneInventory === undefined
         ? { status: 'available' as const, panes: await this.tmux.listPanes(socket) }
-        : await this.tmux.listPaneInventory(socket)
+        : await this.tmux.listPaneInventory(socket, separate)
     })));
     const health = this.tmux.socketHealthNow?.();
     const unavailable = new Set<string>();
@@ -507,7 +520,6 @@ export class DiscoveryService {
     for (const { socket, inventory } of listings) {
       if (inventory.status === 'unavailable') unavailable.add(socket.fingerprint);
     }
-    this.observeTmuxHealth(sockets, health, unavailable);
     // incomplete listings cannot publish targets, even when some rows parsed successfully
     const panes = listings.flatMap(({ socket, inventory }) => inventory.status === 'available' ? inventory.panes.filter(pane => pane.dead !== true).map(pane => ({ ...pane, socket })) : []);
     const panePids = new Map<string, number>();
@@ -606,6 +618,13 @@ export class DiscoveryService {
     this.paneReported = paneReported;
     this.paneQuestionPayloads = paneQuestionPayloads;
     this.paneConversationProcessProofs = paneConversationProcessProofs;
+    // publish completeness with the pane inventory it describes
+    this.observeTmuxHealth(sockets, health, unavailable);
+    // retain the launch scan's own observations across subsequent refreshes and dashboard claims
+    if (separate) {
+      const outage = this.launchOutage();
+      this.launchPaneObservations.set(agents, { sessionMarks: new Map(this.sessionMarks), sockets, reported: paneReported, questionPayloads: paneQuestionPayloads, ...(outage === undefined ? {} : { outage }) });
+    }
     this.publishReplyTargets(replyCandidates);
     // discard removed panes so late transcript reads cannot restore their state
     for (const id of this.messageStates.keys()) {
@@ -1091,6 +1110,42 @@ export class DiscoveryService {
     return { worktrees, stale, pins, projects, complete };
   }
 
+  // read launch readiness without waiting for git, questions or dashboard publication
+  async launchAgents(checkQuestionFor?: string): Promise<LaunchCensus> {
+    const panes = await this.refresh(false, true, true);
+    const observation = this.launchPaneObservations.get(panes)!;
+    const discovered = [...panes, ...await this.structuredAgents()];
+    const worktrees = await this.worktrees();
+    // managed launches already carry a place mark; only full discovery claims other sessions
+    const places = await this.places(worktrees);
+    // match the same worktree identity used by the dashboard without its enrichment
+    const worktreeById = new Map(worktrees.map(worktree => [worktree.id, worktree]));
+    // place healthy-source observations even when a different socket is unavailable
+    return { ...observation.outage, agents: await Promise.all(discovered.map(async agent => {
+      const place = this.placeOf(agent, places, observation.sessionMarks);
+      // preserve unplaced agents for label-based launch matching
+      if (place === undefined) return agent;
+      const worktree = worktreeById.get(place.id);
+      const placed = { ...agent, home: place.home, placeId: place.id, ...(worktree === undefined ? {} : { worktreeId: worktree.id, projectId: worktree.projectId }) };
+      // check native questions only on the selected terminal that might be closed
+      if (agent.id !== checkQuestionFor || agent.pane === undefined) return placed;
+      const questionFolder = worktree !== undefined && worktreeMatchesWorkspace(worktree, agent.home) ? worktree.identity : agent.home;
+      const reported = observation.reported.get(agent.id);
+      const question = await this.agentQuestion(agent, questionFolder, observation);
+      return { ...placed, attention: resolveAttention({ kind: agent.kind, title: agent.title, reported, hasQuestion: question !== undefined }) };
+    })) };
+  }
+
+  // retain last-known rows for occupancy only when this scan could not check their sockets
+  private launchOutage(): Pick<Required<LaunchCensus>, 'tmuxOutage' | 'tmuxLastKnownAgents'> | undefined {
+    // a complete scan can prove the absence of a prior pane
+    if (this.tmuxOutageSince === undefined) return undefined;
+    return {
+      tmuxOutage: { unavailableSockets: this.unavailableSocketFingerprints.size, since: new Date(this.tmuxOutageSince).toISOString(), ...(this.lastTmuxHealthyAt === undefined ? {} : { lastHealthyAt: new Date(this.lastTmuxHealthyAt).toISOString() }) },
+      tmuxLastKnownAgents: [...this.lastKnownTmuxAgents.values()].filter(agent => this.unavailableSocketFingerprints.has(agent.pane.socketFingerprint)).map(agent => ({ ...agent, stale: true }))
+    };
+  }
+
   // build or reuse one dashboard view; freshAgents bypasses pane snapshots only. `steps` takes
   // the build's step timings (`discovery.*`) when this call builds
   async dashboard(force = false, freshAgents = false, steps?: Record<string, number>): Promise<Dashboard> {
@@ -1121,15 +1176,15 @@ export class DiscoveryService {
   // the Inline question one agent is asking: OMX's structured file (`pending`), else
   // the Claude payload it reported on its pane (`reported`), confirmed live against a
   // fresh capture. One capture per dashboard build per agent that holds a payload.
-  private async agentQuestion(agent: Agent, workspace: string): Promise<InlineQuestion | undefined> {
+  private async agentQuestion(agent: Agent, workspace: string, observation?: Pick<LaunchPaneObservation, 'questionPayloads' | 'sockets'>): Promise<InlineQuestion | undefined> {
     const questions = adapterFor(agent.kind)?.questions;
     if (questions === undefined || agent.pane === undefined) return undefined;
     const { paneId, socketFingerprint } = agent.pane;
     const pending = await questions.pending?.(workspace, paneId);
     if (pending !== undefined || questions.reported === undefined) return pending;
-    const payload = this.paneQuestionPayloads.get(agent.id);
+    const payload = (observation?.questionPayloads ?? this.paneQuestionPayloads).get(agent.id);
     if (payload === undefined) return undefined;
-    const socket = this.socketSnapshot.find(candidate => candidate.fingerprint === socketFingerprint);
+    const socket = (observation?.sockets ?? this.socketSnapshot).find(candidate => candidate.fingerprint === socketFingerprint);
     if (socket === undefined) return undefined;
     const capture = await this.tmux.capture(socket, paneId).catch(() => undefined);
     return capture === undefined ? undefined : questions.reported(payload, capture);

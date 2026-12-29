@@ -1,4 +1,5 @@
 import type { AgentUpdateManagedGate } from '../agent-updates/managed-gate.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { lstat, mkdir, open, opendir, readFile, realpath, unlink } from 'node:fs/promises';
 import { constants as fsConstants, readlinkSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -51,9 +52,11 @@ import { claudeReplyObserverConfiguration } from '../reply-suggestions/claude-ob
 import { withCodexResponseUrlContext } from '../adapters/response-urls.js';
 import type { MaintenanceGate } from '../maintenance/gate.js';
 import type { RestartTmuxReceipt } from '../prompts/queue.js';
+import type { LaunchOwnership } from '../transports/transport.js';
 
 /** How a structured Agent launches: resuming one Conversation, continuing the latest, or a new one on a chosen model; Sandboxed or not. */
 export type StructuredLaunchOptions = { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; nativeDefaultValidated?: true; bindRestartAgent?: BindRestartAgent };
+type LaunchObservation = { receipt?: LaunchOwnership; authorize?: () => Promise<void>; paneCreated?: true };
 // bind a server-owned launch to its reserved source before handing it to discovery
 type BindRestartAgent = (agentId: string, tmux?: RestartTmuxReceipt) => Promise<boolean>;
 type RestartPaneBirth = { generation: string; selector?: string };
@@ -296,6 +299,7 @@ const updateAdvisorReplacedFlags = new Map<string, ReplacedFlagValue>([
 
 export class LaunchService implements HolderWindows {
   private pending = new Set<string>();
+  private readonly launchObservation = new AsyncLocalStorage<LaunchObservation>();
   // authorize one host teardown only after this instance verified and closed that exact holder object
   private readonly closedHolderReceipts = new WeakSet<object>();
   // the configured Scratch folder's realpath, resolved once
@@ -315,7 +319,32 @@ export class LaunchService implements HolderWindows {
   // `openTerminals` returns the `fingerprint\0paneId` keys of panes a browser currently has
   // open as a Terminal (a live pane-socket subscriber); Remove's blind kill skips them.
   // `placeAgentSession` finds the session of a live Agent at a Place, which a Place launch joins.
-  constructor(private readonly config: ValidatedConfig, private readonly finder: SocketFinder = new ProcSocketFinder(), private readonly panes: TmuxAdapter = new TmuxAdapter(), private readonly paneRoot: (path: string) => Promise<string> = workspaceRoot, private readonly worktreeStore: WorktreeLaunchStore = new WorktreeLaunchStore(), private readonly discoveredWorktrees: () => Worktree[] = () => [], private readonly openTerminals: () => ReadonlySet<string> = () => new Set(), private readonly placeAgentSession: (placeId: string) => Promise<TmuxSession | undefined> = async () => undefined, private readonly root = `/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, private readonly launchStructured: (place: Place, kind: AgentKind, options: StructuredLaunchOptions) => Promise<boolean> = async () => false, private readonly maintenance?: MaintenanceGate) {}
+  constructor(private readonly config: ValidatedConfig, private readonly finder: SocketFinder = new ProcSocketFinder(), private readonly panes: TmuxAdapter = new TmuxAdapter(), private readonly paneRoot: (path: string) => Promise<string> = workspaceRoot, private readonly worktreeStore: WorktreeLaunchStore = new WorktreeLaunchStore(), private readonly discoveredWorktrees: () => Worktree[] = () => [], private readonly openTerminals: () => ReadonlySet<string> = () => new Set(), private readonly placeAgentSession: (placeId: string) => Promise<TmuxSession | undefined> = async () => undefined, private readonly root = `/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, private readonly launchStructured: (place: Place, kind: AgentKind, options: StructuredLaunchOptions) => Promise<boolean | string | undefined> = async () => false, private readonly maintenance?: MaintenanceGate) {}
+
+  // retain an exact receipt for this launch across nested asynchronous dispatch
+  async observeLaunch(start: () => Promise<boolean>, authorize?: () => Promise<void>): Promise<{ launched: boolean; receipt?: LaunchOwnership; unverified?: true }> {
+    const observation: LaunchObservation = authorize === undefined ? {} : { authorize };
+    const launched = await this.launchObservation.run(observation, start);
+    return { launched, ...(observation.receipt === undefined
+      ? observation.paneCreated === true ? { unverified: true } : {}
+      : { receipt: observation.receipt }) };
+  }
+
+  // a structured launch already owns the id allocated by its provider
+  private async startStructured(place: Place, kind: AgentKind, options: StructuredLaunchOptions): Promise<boolean> {
+    const launched = await this.launchStructured(place, kind, options);
+    const observation = this.launchObservation.getStore();
+    // record the provider receipt without changing the legacy boolean launch methods
+    if (typeof launched === 'string' && observation !== undefined) {
+      observation.receipt = {
+        // accept only this provider's new agent
+        matches: agent => agent.pane === undefined && agent.id === launched,
+        // the provider allocated this opaque id exclusively
+        current: async () => true
+      };
+    }
+    return launched !== false && launched !== undefined;
+  }
 
   private updateGate?: AgentUpdateManagedGate;
 
@@ -806,8 +835,7 @@ export class LaunchService implements HolderWindows {
   }
   // label a pane (or a session's active pane) so its tab reads as its Place or modal flow
   private async labelPane(socketPath: string | undefined, target: string, label: string): Promise<boolean> {
-    const socket = socketPath === undefined ? [] : ['-S', socketPath];
-    return (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_display_label', tmuxLiteralArg(label)])).code === 0;
+    return await this.setLaunchOption(socketPath, target, 'pane', '@rac_display_label', label);
   }
   // launch one ordinary scratch agent of the resolved (or requested) kind at the Scratch Place:
   // the configured Scratch directory when set, else the account home
@@ -974,7 +1002,7 @@ export class LaunchService implements HolderWindows {
       const validatedModel = resolveAllowedLaunchModel(kind, this.config.adapters[kind], model, { nativeDefaultValidated: prepared !== undefined });
       model = prepared === undefined ? validatedModel : model === undefined ? undefined : { ...model };
       // a structured Agent runs under a holder rather than in a pane (ADR 0015)
-      if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchStructured(place, kind, { ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, sandboxed), ...(prepared === undefined ? {} : { security: prepared.security, nativeDefaultValidated: true as const }) });
+      if (launchTransport(kind, this.config.adapters) === 'structured') return await this.startStructured(place, kind, { ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, sandboxed), ...(prepared === undefined ? {} : { security: prepared.security, nativeDefaultValidated: true as const }) });
       // under the Docker bridge the host-visible path is what the host tmux can cd into; HOME is
       // the default account home for every directory-Project and Scratch launch
       const site: LaunchSite = { cwd: placeHostRoot(place), home: this.agentHome() };
@@ -1008,16 +1036,26 @@ export class LaunchService implements HolderWindows {
   // bridge socket, else the local runner, which keeps the command out of the process table — as a
   // window of the joined session, else as a new session of that name.
   private async openLaunchPane(site: LaunchSite, command: string, id: string, at: TmuxSession | string, logName: string, birth?: RestartPaneBirth): Promise<string | undefined> {
+    const authorize = this.launchObservation.getStore()?.authorize;
     // launch the bridge login shell only after an exact restart release
     if (this.hostSocket !== undefined) {
       const argv = this.hostShellArgv(expandHomeCommand(command, site.cwd), site.home);
-      return await this.openPane(at, site.cwd, birth === undefined ? argv : this.restartGateArgv(argv, 'tmux', birth.generation), logName, birth);
+      // the resolved session can span a launch-options invalidation
+      if (authorize !== undefined) await authorize();
+      return await this.openPane(at, site.cwd, birth === undefined ? argv : this.restartGateArgv(argv, 'tmux', birth.generation), logName, birth, true);
     }
     const { descriptor, runner } = await this.writeLaunchDescriptor(id, command, site, birth);
-    const pane = await this.openPane(at, undefined, terminalColorFallbackArgv(this.tmux, this.paneTheme, [process.execPath, runner, descriptor]), logName, birth);
-    // clean failed launch descriptors
-    if (pane === undefined) await unlink(descriptor).catch(() => {});
-    return pane;
+    let pane: string | undefined;
+    try {
+      const argv = terminalColorFallbackArgv(this.tmux, this.paneTheme, [process.execPath, runner, descriptor]);
+      // validate after both session selection and descriptor preparation
+      if (authorize !== undefined) await authorize();
+      pane = await this.openPane(at, undefined, argv, logName, birth, true);
+      return pane;
+    } finally {
+      // clean failed or refused launch descriptors
+      if (pane === undefined) await unlink(descriptor).catch(() => {});
+    }
   }
 
   // wait before any login shell or adapter setup can run
@@ -1031,22 +1069,59 @@ export class LaunchService implements HolderWindows {
   // Open a detached pane running `argv` as a new window of a joined session, else as a new session
   // of that name on the launch socket, and return its pane id, which later options target: a bare
   // session name can resolve to a window of the same name in another session.
-  private async openPane(at: TmuxSession | string, cwd: string | undefined, argv: readonly string[], logName: string, birth?: RestartPaneBirth): Promise<string | undefined> {
+  private async openPane(at: TmuxSession | string, cwd: string | undefined, argv: readonly string[], logName: string, birth?: RestartPaneBirth, observe = false): Promise<string | undefined> {
+    const observation = observe && birth === undefined ? this.launchObservation.getStore() : undefined;
     const create = typeof at === 'string'
       ? [...(this.hostSocket === undefined ? [] : ['-S', this.hostSocket]), 'new-session', '-d', '-s', tmuxFormatLiteral(at)]
       : ['-S', at.socket.path, 'new-window', '-d', '-t', at.session];
-    const created = await run(this.tmux, [...create, ...(cwd === undefined ? [] : ['-c', tmuxFormatLiteral(cwd)]), '-P', '-F', birth === undefined ? '#{pane_id}' : restartPaneBirthFormat, '--', ...argv]);
+    const format = observation !== undefined ? `${restartPaneBirthFormat}\t#{socket_path}` : birth === undefined ? '#{pane_id}' : restartPaneBirthFormat;
+    const created = await run(this.tmux, [...create, ...(cwd === undefined ? [] : ['-c', tmuxFormatLiteral(cwd)]), '-P', '-F', format, '--', ...argv]);
     if (created.code !== 0) {
       console.error(`[launch] ${logName}: tmux ${typeof at === 'string' ? `new-session '${at}'` : `new-window in '${at.session}'`} failed (code ${created.code})${created.stderr.trim() === '' ? '' : `: ${created.stderr.trim()}`}`);
       return undefined;
     }
     const selector = created.stdout.trim();
+    // capture the created pane and birth before waiting for its agent to appear
+    if (observation !== undefined) {
+      observation.paneCreated = true;
+      return await this.observePane(at, selector, observation);
+    }
     // ordinary launches need only the pane id
     if (birth === undefined) return selector;
     // keep only a valid server and pane birth selector for restart
     if (!restartSelectorPattern.test(selector)) return undefined;
     birth.selector = selector;
     return selector.split(':')[0];
+  }
+
+  // resolve the actual socket and startup process named by tmux at creation
+  private async observePane(at: TmuxSession | string, output: string, observation: LaunchObservation): Promise<string | undefined> {
+    const [selector, reportedSocket] = output.split('\t');
+    const selected = restartSelectorPattern.exec(selector ?? '');
+    // refuse malformed creation metadata before making any readiness claim
+    if (selected === null) return undefined;
+    const [, paneId, serverPid, panePid] = selected;
+    const path = typeof at === 'string' ? this.hostSocket ?? reportedSocket : at.socket.path;
+    // an unproved creation cannot authorize metadata or rollback
+    if (path === undefined || path === '') return undefined;
+    const canonical = await realpath(path).catch(() => path);
+    const [server, pane, socket] = await Promise.all([
+      terminalProcessBirth(Number(serverPid)), terminalProcessBirth(Number(panePid)),
+      typeof at === 'string' ? this.finder.find().then(sockets => sockets.find(candidate => candidate.path === canonical)) : at.socket
+    ]);
+    // inability to prove birth must never fall back to side effects on a bare pane id
+    if (socket === undefined || server === undefined || pane === undefined) return undefined;
+    observation.receipt = {
+      pane: { socket, paneId: paneId!, server, pane },
+      // correlate the launch to exactly one pane on its tmux server
+      matches: agent => agent.pane?.socketFingerprint === socket.fingerprint && agent.pane.paneId === paneId,
+      // fail closed if the selected pane or server was replaced while waiting
+      current: async () => {
+        const current = await this.readRestartPane(socket, paneId!);
+        return isDeepStrictEqual(current?.server, server) && isDeepStrictEqual(current?.pane, pane);
+      }
+    };
+    return paneId;
   }
 
   // the bridge login shell exec'ing `command` through the interactive bootstrap with the account's
@@ -1117,8 +1192,7 @@ export class LaunchService implements HolderWindows {
 
   // mark a Review run's pane with its run id and label it with the run
   private async markReviewRun(socketPath: string | undefined, pane: string, review: ReviewRunLaunch): Promise<boolean> {
-    const socket = socketPath === undefined ? [] : ['-S', socketPath];
-    return (await run(this.tmux, [...socket, 'set-option', '-p', '-t', pane, '@rac_review_run', review.runId])).code === 0 && await this.labelPane(socketPath, pane, review.label);
+    return await this.setLaunchOption(socketPath, pane, 'pane', '@rac_review_run', review.runId) && await this.labelPane(socketPath, pane, review.label);
   }
 
   // resume the previous conversation (Codex: `codex resume --last`), no shell alias
@@ -1174,7 +1248,7 @@ export class LaunchService implements HolderWindows {
       let launched: boolean;
       // preserve the chosen structured provider rather than falling back to a pane
       if (structured) {
-        launched = await this.launchStructured(worktreePlace(worktree), kind, { ...(input.conversationId === undefined ? {} : { resume: input.conversationId }), ...(input.mode === 'continue' ? { continue: true as const } : {}), ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, input.prepared?.security.sandbox === 'off' ? false : input.prepared?.security.sandbox === 'on' ? true : input.sandboxed), ...(input.prepared === undefined ? {} : { security: input.prepared.security, nativeDefaultValidated: true as const }), ...(input.bindRestartAgent === undefined ? {} : { bindRestartAgent: input.bindRestartAgent }) });
+        launched = await this.startStructured(worktreePlace(worktree), kind, { ...(input.conversationId === undefined ? {} : { resume: input.conversationId }), ...(input.mode === 'continue' ? { continue: true as const } : {}), ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, input.prepared?.security.sandbox === 'off' ? false : input.prepared?.security.sandbox === 'on' ? true : input.sandboxed), ...(input.prepared === undefined ? {} : { security: input.prepared.security, nativeDefaultValidated: true as const }), ...(input.bindRestartAgent === undefined ? {} : { bindRestartAgent: input.bindRestartAgent }) });
       } else {
         const id = randomBytes(18).toString('base64url');
         const terminal = terminalLaunch(kind, id);
@@ -1238,6 +1312,7 @@ export class LaunchService implements HolderWindows {
 
   // keep only a fresh pane with all required metadata
   private async finishCreatedPane(socketPath: string | undefined, pane: string, logName: string, configure: () => Promise<boolean>, birth?: RestartPaneBirth): Promise<boolean> {
+    const expected = this.launchObservation.getStore()?.receipt?.pane;
     let configured = false;
     // treat metadata transport errors as incomplete launches
     try {
@@ -1247,9 +1322,15 @@ export class LaunchService implements HolderWindows {
     }
     // close the exact pane created by this launch
     if (!configured) {
-      console.error(`[launch] ${logName}: could not configure new pane ${pane}; closing it`);
+      console.error(`[launch] ${logName}: could not configure new pane ${pane}`);
       const selection = socketPath === undefined ? [] : ['-S', socketPath];
       const exact = birth?.selector;
+      // never fall back to a numeric pane id if observed birth can no longer be proved
+      if (expected !== undefined) {
+        // the receipt belongs only to the pane created by this scope
+        if (expected.paneId === pane) await this.panes.closeLaunchedPane(expected).catch(() => false);
+        return false;
+      }
       // a restart rollback cannot kill a reused pane on a replacement server
       if (exact !== undefined) await run(this.tmux, [...selection, 'if-shell', '-F', '-t', pane, `#{==:${restartPaneBirthFormat},${exact}}`, `kill-pane -t ${pane}`]).catch(() => undefined);
       else await run(this.tmux, [...selection, 'kill-pane', '-t', pane]).catch(() => undefined);
@@ -1362,8 +1443,7 @@ export class LaunchService implements HolderWindows {
   // mark a session the console created as the Workspace of this Place (`@rac_place`), so every
   // pane opened in it belongs there; `target` is one of its pane ids
   private async markSessionPlace(socketPath: string | undefined, target: string, placeId: string): Promise<boolean> {
-    const socket = socketPath === undefined ? [] : ['-S', socketPath];
-    return (await run(this.tmux, [...socket, 'set-option', '-t', target, '@rac_place', tmuxLiteralArg(placeId)])).code === 0;
+    return await this.setLaunchOption(socketPath, target, 'session', '@rac_place', placeId);
   }
 
   // leave managed input disabled until all pane metadata has committed
@@ -1426,18 +1506,26 @@ export class LaunchService implements HolderWindows {
 
   // mark panes the console deliberately owns, so retained OMX workers remain launchable
   private async markConsoleManaged(socketPath: string | undefined, target: string): Promise<boolean> {
-    const socket = socketPath === undefined ? [] : ['-S', socketPath];
-    return (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_console_managed', '1'])).code === 0;
+    return await this.setLaunchOption(socketPath, target, 'pane', '@rac_console_managed', '1');
   }
 
   // record a Sandboxed launch on the pane so `Agent.sandboxed` reflects it (a dead pane's option
   // is cleared by discovery), and a Conductor's worker as `@rac_spawned_by`, its `Agent.spawnedBy`
   private async markLaunch(socketPath: string | undefined, target: string, { sandboxed, spawnedBy, terminal }: PaneMarks): Promise<boolean> {
-    const socket = socketPath === undefined ? [] : ['-S', socketPath];
-    if (sandboxed && (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_sandboxed', '1'])).code !== 0) return false;
+    // stop configuring as soon as the launch loses the pane
+    if (sandboxed && !await this.setLaunchOption(socketPath, target, 'pane', '@rac_sandboxed', '1')) return false;
     // publish a unique queue identity before launch completion, never input authority
-    if (terminal !== undefined && (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, terminalGenerationOption, terminal.generation])).code !== 0) return false;
-    return spawnedBy === undefined || (await run(this.tmux, [...socket, 'set-option', '-p', '-t', target, '@rac_spawned_by', tmuxLiteralArg(spawnedBy)])).code === 0;
+    if (terminal !== undefined && !await this.setLaunchOption(socketPath, target, 'pane', terminalGenerationOption, terminal.generation)) return false;
+    return spawnedBy === undefined || await this.setLaunchOption(socketPath, target, 'pane', '@rac_spawned_by', spawnedBy);
+  }
+
+  // keep each option bound to the observed process, including session options targeted by pane
+  private async setLaunchOption(socketPath: string | undefined, target: string, scope: 'pane' | 'session', option: string, value: string): Promise<boolean> {
+    const expected = this.launchObservation.getStore()?.receipt?.pane;
+    // a mismatched target cannot borrow the exact launch receipt
+    if (expected !== undefined) return expected.paneId === target && await this.panes.setLaunchedPaneOption(expected, scope, option, value);
+    const socket = socketPath === undefined ? [] : ['-S', socketPath];
+    return (await run(this.tmux, [...socket, 'set-option', ...(scope === 'pane' ? ['-p'] : []), '-t', target, option, tmuxLiteralArg(value)])).code === 0;
   }
 
   // The console's private directory, or a folder in it, made owner-only. One that is not the

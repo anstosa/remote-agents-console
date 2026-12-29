@@ -415,8 +415,26 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       if (child.stockOmx === undefined || !await this.deps.compatibility.verifySpawnedExecutable(proof, this.deps.manifest.executableIdentities(child))) throw new NativeStructuredLaunchError('native_spawn_verification_failed');
       const context = nativeStockOmxLaunchContext(launch.place.home, spec, launch.security);
       let activation: StockOmxActivation | undefined;
+      let containment: Awaited<ReturnType<typeof stockOmxActiveReceiptBinding>> | undefined;
       let committedOwner: StockOmxOwnerReceipt | undefined;
       let toolingVersion: string | undefined;
+      // review the complete hook inventory from the selected workspace
+      const reviewInventory = (inventory: unknown) => {
+        const initializer = stockOmxInitializerCommand(inventory, context.cwd);
+        // require the exact stock initializer before reviewing the remaining hooks
+        if (initializer === undefined) {
+          console.warn('[native stock OMX runtime] initializer');
+          return undefined;
+        }
+        const commands = { initializer, stopper: spec.stockOmx.bootstrapStopper.command };
+        const reviewed = stockOmxTrustedInventory(inventory, context.cwd, commands);
+        // any untrusted or malformed row makes the inventory unusable
+        if (reviewed === undefined) {
+          console.warn('[native stock OMX runtime] review');
+          return undefined;
+        }
+        return { commands, reviewed };
+      };
       const journal = bindNativeAnswerJournal(this.deps.journal, proof, { pid: connected.hello.pid, startTime });
       const client = createCodexAgentClient({ ...journal, ...(this.deps.observeLifecycle === undefined ? {} : { observeStockOmxLifecycle: this.deps.observeLifecycle }),
         ...(this.deps.qualifyDeviceLogin === undefined ? {} : { qualifyStockOmxDeviceLogin: async (driver: StockOmxDeviceLoginDriver) => {
@@ -431,6 +449,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
           if (owner === undefined || owner.threadId !== driver.threadId) throw new Error('Stock OMX sandbox qualification owner is unavailable');
           await this.deps.qualifySandboxProbe!({ agentId: launch.id, threadId: owner.threadId, ownerReceiptSha256: stockOmxOwnerReceiptDigest(owner), driver });
         } }),
+        // review the hooks from the same live manifest observation
         verifyNativeRuntime: async (initialized, request) => {
           let runtimeStage = 'collect';
           try {
@@ -438,53 +457,25 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
             // retain only one fixed initialize subfield category for disposable diagnosis
             if (initializeMismatch !== undefined) console.warn(`[native stock OMX initialize] ${initializeMismatch}`);
             // independently reproduce the manifest before allowing any native thread creation
-            const observation = await this.deps.evidence.collectLiveStock(context, spec, connected.hello, initialized, request);
+            let inventory: unknown;
+            const observation = await this.deps.evidence.collectLiveStock(context, spec, connected.hello, initialized, async (method, params) => {
+              const response = await request(method, params);
+              // keep the inventory from the exact observed workspace and child
+              if (method === 'hooks/list') inventory = response;
+              return response;
+            });
             runtimeStage = 'manifest';
             const observedManifest = this.deps.manifest.fromObservation('omx', context, observation);
             if (!await this.deps.compatibility.verifySpawnedManifest(proof, observedManifest)) {
               console.warn('[native stock OMX runtime] manifest');
               return false;
             }
-            runtimeStage = 'inventory';
-            const inventory = await request('hooks/list', { cwds: [context.cwd] });
-            runtimeStage = 'initializer';
-            const initializer = stockOmxInitializerCommand(inventory, context.cwd);
-            if (initializer === undefined) {
-              console.warn('[native stock OMX runtime] initializer');
-              return false;
-            }
-            const commands = { initializer, stopper: spec.stockOmx.bootstrapStopper.command };
             runtimeStage = 'review';
-            const reviewed = stockOmxTrustedInventory(inventory, context.cwd, commands);
-            if (reviewed === undefined) {
-              console.warn('[native stock OMX runtime] review');
-              return false;
-            }
+            // refuse an insufficient manifest inventory before further live probes
+            if (reviewInventory(inventory) === undefined) return false;
             // exact wrapper/child births and the prepared root are frozen before SessionStart
             runtimeStage = 'containment';
-            const containment = attempt === undefined ? undefined : await stockOmxActiveReceiptBinding(attempt);
-            runtimeStage = 'activation_bind';
-            activation = bindStockOmxOwnerActivation({ cwd: context.cwd, stateRoot: spec.stockOmx.stateRoot, commands, reviewed,
-              baseline: () => this.deps.capture.baseline({ stateRoot: spec.stockOmx.stateRoot, workspace: context.cwd,
-                wrapperPid: child.stockOmx!.wrapperPid, wrapperStartTime: child.stockOmx!.wrapperStartTime,
-                childPid: child.runtime.pid, childStartTime: child.runtime.startTime, ...(containment === undefined ? {} : { containment }) }),
-              observation: (baseline, thread) => this.deps.capture.observation(baseline, thread),
-              persist: async owner => {
-                // commit only the actual native owner receipt to the still-selected reservation
-                const publish = async () => {
-                  const snapshot = await this.deps.store.snapshot();
-                  const committed = await this.deps.store.commitPrepared({ reservationId: prepared.reservationId, expectedGeneration: prepared.generation, expectedRevision: snapshot.revision, owner, claimId });
-                  // retain the exact store-decoded owner for the later supervisor request
-                  if (committed.record.owner !== null && isDeepStrictEqual(committed.record.owner, owner)) committedOwner = committed.record.owner;
-                  return committedOwner !== undefined;
-                };
-                // a contained activation cannot publish after its exact lease is closing
-                if (attempt === undefined) return await publish();
-                const persisted = await this.deps.lifecycle.publishForAttempt?.(attempt, publish) === true;
-                // release outside the tracked publication so close can safely wait for it
-                if (persisted) await this.deps.lifecycle.releaseAttempt?.(attempt);
-                return persisted;
-              }, reattach: async () => false });
+            containment = attempt === undefined ? undefined : await stockOmxActiveReceiptBinding(attempt);
             runtimeStage = 'capabilities';
             const capabilities = await this.deps.evidence.featureCapabilities(initialized, context.cwd, request);
             // require the native plugin and exact wrapper package to agree, never the underlying Codex version
@@ -495,6 +486,34 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
             console.warn(`[native stock OMX runtime] ${runtimeStage}`);
             throw error;
           }
+        },
+        // authorize thread selection and activation from the current reviewed inventory
+        reviewStockOmxStartupHooks: inventory => {
+          const authority = reviewInventory(inventory);
+          // the later runtime sweep must independently prove full trust
+          if (authority === undefined) return false;
+          activation = bindStockOmxOwnerActivation({ cwd: context.cwd, stateRoot: spec.stockOmx.stateRoot, ...authority,
+            baseline: () => this.deps.capture.baseline({ stateRoot: spec.stockOmx.stateRoot, workspace: context.cwd,
+              wrapperPid: child.stockOmx!.wrapperPid, wrapperStartTime: child.stockOmx!.wrapperStartTime,
+              childPid: child.runtime.pid, childStartTime: child.runtime.startTime, ...(containment === undefined ? {} : { containment }) }),
+            observation: (baseline, thread) => this.deps.capture.observation(baseline, thread),
+            persist: async owner => {
+              // commit only the actual native owner receipt to the still-selected reservation
+              const publish = async () => {
+                const snapshot = await this.deps.store.snapshot();
+                const committed = await this.deps.store.commitPrepared({ reservationId: prepared.reservationId, expectedGeneration: prepared.generation, expectedRevision: snapshot.revision, owner, claimId });
+                // retain the exact store-decoded owner for the later supervisor request
+                if (committed.record.owner !== null && isDeepStrictEqual(committed.record.owner, owner)) committedOwner = committed.record.owner;
+                return committedOwner !== undefined;
+              };
+              // a contained activation cannot publish after its exact lease is closing
+              if (attempt === undefined) return await publish();
+              const persisted = await this.deps.lifecycle.publishForAttempt?.(attempt, publish) === true;
+              // release outside the tracked publication so close can safely wait for it
+              if (persisted) await this.deps.lifecycle.releaseAttempt?.(attempt);
+              return persisted;
+            }, reattach: async () => false });
+          return true;
         }, stockOmxActivation: {
           prepare: async (thread, restored, request) => {
             if (activation === undefined) throw new Error('Stock OMX activation inventory is unavailable');

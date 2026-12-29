@@ -18,7 +18,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueuedPromptService } from '../src/prompts/queue.js';
-import type { LaunchService } from '../src/launch/service.js';
+import { LaunchService } from '../src/launch/service.js';
 import { PromptService } from '../src/prompts/service.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
@@ -1007,6 +1007,77 @@ describe('agent launches', () => {
       expect(response.statusCode).toBe(201);
       expect(response.json()).toEqual({ agentId: agent.id });
     } finally { await launchApp.close(); }
+  }, 15_000);
+
+  // the cached dashboard can miss a sibling already visible to launch discovery
+  it('excludes an already running scratch agent missing from the cached dashboard', async () => {
+    const scratch = { id: 'scratch:/home/ubuntu', home: '/home/ubuntu' };
+    const sibling = stated({ id: 'socket:%1', home: scratch.home, placeId: scratch.id, title: 'Ready' });
+    const agent = stated({ id: 'socket:%2', home: scratch.home, placeId: scratch.id, title: 'Ready' });
+    let launched = false;
+    let ready = false;
+    const discovery = {
+      worktreesNow: () => [],
+      // expose the sibling only to the fresh inventory used by launch polling
+      dashboard: async () => ({ generation: 1, places: [], agents: [], projects: [] }),
+      launchAgents: async () => ({ agents: ready ? [sibling, agent] : [sibling] })
+    };
+    const launch = {
+      scratchPlace: async () => scratch,
+      // the requested agent becomes visible only after a poll delay
+      launchHome: async () => { launched = true; return true; }
+    };
+    const launchApp = await buildApp({ ...config, adapters: launchAdapters }, {
+      auth: await testAuthService(), discovery: discovery as never, launch: launch as never,
+      // move the new agent into discovery after the sibling has been seen
+      launchPollDelay: async () => { ready = launched; }
+    });
+    try {
+      const response = await launchApp.inject({ method: 'POST', url: '/api/agents/launch', headers: await authenticatedHeaders(launchApp) });
+      expect(response.statusCode).toBe(201);
+      expect(response.json()).toEqual({ agentId: agent.id });
+    } finally {
+      await launchApp.close();
+    }
+  }, 15_000);
+
+  // partial recovery and overlapping same-place launches must not lend one agent to another request
+  it('binds overlapping launches to their own provider receipts during tmux recovery', async () => {
+    const scratchDirectory = '/home/ubuntu';
+    const launchConfig = { ...config, scratchDirectory, adapters: { claude: { ...launchAdapters.claude, transport: 'structured' as const } } };
+    const sibling = stated({ id: 'existing-sibling', home: scratchDirectory, placeId: `scratch:${scratchDirectory}`, title: 'Ready' });
+    // publish both launched native agents after the competing launch starts
+    const created = ['first-owned', 'second-owned'].map(id => ({ id, home: scratchDirectory, placeId: sibling.placeId, title: 'Ready', kind: 'claude', transport: 'structured', panel: 'transcript', structured: { lifecycle: 'live', revision: 1 } }));
+    let started = 0;
+    const firstWaiting = Promise.withResolvers<void>();
+    const releaseFirst = Promise.withResolvers<void>();
+    const launch = new LaunchService(launchConfig, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, async () => created[started++]?.id);
+    const dashboard = { generation: 1, agents: [], projects: [], places: [] };
+    const app = await buildApp(launchConfig, {
+      auth: await testAuthService(), launch,
+      discovery: {
+        worktreesNow: () => [], dashboard: async () => dashboard,
+        // omit the existing sibling from the partial observation until tmux recovers
+        launchAgents: async () => ({ agents: started < 2 ? [] : [sibling, ...created], tmuxOutage: { unavailableSockets: 1 } })
+      } as never,
+      // let the second launch finish while the first waiter is paused
+      launchPollDelay: async () => { firstWaiting.resolve(); await releaseFirst.promise; }
+    });
+    try {
+      const request = { method: 'POST' as const, url: '/api/agents/launch', headers: await authenticatedHeaders(app), payload: { kind: 'claude' } };
+      const first = app.inject(request);
+      expect(await Promise.race([firstWaiting.promise, first])).toBeUndefined();
+      const second = await app.inject(request);
+      expect(second.statusCode).toBe(201);
+      expect(second.json()).toEqual({ agentId: 'second-owned' });
+      releaseFirst.resolve();
+      const firstResult = await first;
+      expect(firstResult.statusCode).toBe(201);
+      expect(firstResult.json()).toEqual({ agentId: 'first-owned' });
+    } finally {
+      releaseFirst.resolve();
+      await app.close();
+    }
   }, 15_000);
 
   it('waits beyond twenty seconds for the requested worktree agent', async () => {

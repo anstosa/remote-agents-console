@@ -1,5 +1,5 @@
 import { rendererChoiceKeys } from '../adapters/omx-renderer.js';
-import { encodeTerminalReceipt, omxQuestionRendererBirth, parseTerminalReceipt, restartReleaseOption, terminalGenerationOption, terminalPolicyOption, type TerminalBirth, type TerminalInputReceipt } from '../launch/terminal-policy.js';
+import { encodeTerminalReceipt, omxQuestionRendererBirth, parseTerminalReceipt, restartReleaseOption, terminalGenerationOption, terminalPolicyOption, terminalProcessBirth, type TerminalBirth, type TerminalInputReceipt } from '../launch/terminal-policy.js';
 import type { TmuxCommandRegistry } from './command-registry.js';
 import type { Pane, PaneListingSnapshot, SocketRef, TmuxSocketHealth } from '../domain/models.js';
 import { lastPromptFromHistory, latestAgentMessageFromHistory, latestCompletedAssistantMessage } from '../adapters/codex-turns.js';
@@ -24,6 +24,8 @@ const paneRetryMaxMs = 30_000;
 const previewRetryMs = 1_000;
 
 type PaneHealthEntry = { fingerprint: string; status: 'healthy'|'unavailable'; failures: number; retryAt: number; since?: number; lastHealthyAt?: number; observedAt?: number; retry?: Promise<PaneListingSnapshot> };
+export type LaunchedPane = { socket: SocketRef; paneId: string; server: TerminalBirth; pane: TerminalBirth };
+type PaneInputGuard = { authorize(): Promise<boolean>; onVeto?: () => void; launchPane?: LaunchedPane };
 
 // sanitize terminal controls without rewriting semantic SGR state
 function safeTerminalText(value: string): string {
@@ -300,7 +302,7 @@ export class TmuxAdapter {
   }
 
   // leave history views but reject unrelated selectors
-  private async preparePaneInput(socket: SocketRef, pane: string): Promise<boolean> {
+  private async preparePaneInput(socket: SocketRef, pane: string, expected?: LaunchedPane): Promise<boolean> {
     const status = await run(this.binary, ['-S', socket.path, 'display-message', '-p', '-t', pane, paneModeFormat]);
     // require one current pane-mode snapshot
     if (status.code !== 0) return false;
@@ -311,7 +313,26 @@ export class TmuxAdapter {
     if (match[1] === '0') return true;
     // never inject into selectors or other pane modes
     if (!inputBlockingPaneModes.has(match[2]!)) return false;
+    // do not cancel history mode in a respawned pane
+    if (expected !== undefined) return await this.mutateLaunchedPane(socket, pane, expected, `send-keys -X -t ${pane} cancel`);
     return (await run(this.binary, ['-S', socket.path, 'send-keys', '-X', '-t', pane, 'cancel'])).code === 0;
+  }
+
+  // prove process birth off-server, then compare pane coordinates in the same tmux command as the mutation
+  private async mutateLaunchedPane(socket: SocketRef, pane: string, expected: LaunchedPane, command: string, onVeto?: () => void): Promise<boolean> {
+    // distinguish proof refusal from an uncertain tmux execution error
+    const veto = () => { onVeto?.(); return false; };
+    // a mismatched or replaced socket cannot supply a target for an exact launch
+    if (this.commandsClosed || !paneId.test(pane) || pane !== expected.paneId || socket.fingerprint !== expected.socket.fingerprint
+      || socket.path !== expected.socket.path || socket.device !== expected.socket.device || socket.inode !== expected.socket.inode || !await socketIsCurrent(socket)) return veto();
+    const [server, process] = await Promise.all([terminalProcessBirth(expected.server.pid), terminalProcessBirth(expected.pane.pid)]);
+    // reject dead or reused processes before touching their numeric coordinates
+    if (this.commandsClosed || server?.startTime !== expected.server.startTime || process?.startTime !== expected.pane.startTime || !await socketIsCurrent(socket)) return veto();
+    const selector = `#{==:#{pane_id}:#{pid}:#{pane_pid}:#{pane_dead},${pane}:${expected.server.pid}:${expected.pane.pid}:0}`;
+    const result = await run(this.binary, ['-S', socket.path, 'if-shell', '-F', '-t', pane, selector, command, 'display-message -p skipped']);
+    // only the explicit false branch proves the action was vetoed
+    if (result.code === 0 && result.stdout.trim() === 'skipped') return veto();
+    return result.code === 0 && result.stdout.trim() === '';
   }
 
   // the mode holding a pane that input cannot leave (a picker such as `choose-tree`'s
@@ -335,10 +356,13 @@ export class TmuxAdapter {
   }
 
   // bind completeness to this read, while retaining dead rows for stack display
-  async listPaneInventory(socket: SocketRef): Promise<PaneListingSnapshot> {
+  async listPaneInventory(socket: SocketRef, fresh = false): Promise<PaneListingSnapshot> {
     // shutdown cannot spawn a fallback from a late refresh
     if (this.commandsClosed) return { status: 'unavailable' };
     const health = this.paneHealth.get(socket.path);
+    const fallback = this.fallbackReads.get(socket.path);
+    // a lifecycle request cannot establish absence from an earlier shared listing
+    if (fresh && (fallback?.fingerprint === socket.fingerprint || health?.fingerprint === socket.fingerprint && health.retry !== undefined)) return { status: 'unavailable' };
     // forced lifecycle reads refresh healthy sockets but cannot bypass outage cooldown
     if (health?.fingerprint === socket.fingerprint && health.status === 'unavailable') {
       // let at most one probe use both the control reader and fallback after expiry
@@ -416,7 +440,9 @@ export class TmuxAdapter {
 
   // hand a Review run's pane back to the operator: drop its `@rac_review_run` mark, so its Agent
   // is an ordinary one again (completion notifications, launch adoption)
-  async unmarkReviewRun(socket: SocketRef, pane: string): Promise<boolean> {
+  async unmarkReviewRun(socket: SocketRef, pane: string, expected?: LaunchedPane): Promise<boolean> {
+    // release a managed review only from the pane it launched
+    if (expected !== undefined) return await this.mutateLaunchedPane(socket, pane, expected, `set-option -p -t ${pane} -u @rac_review_run`);
     return paneId.test(pane) && (await run(this.binary, ['-S', socket.path, 'set-option', '-p', '-t', pane, '-u', '@rac_review_run'])).code === 0;
   }
 
@@ -465,10 +491,22 @@ export class TmuxAdapter {
   }
 
   // assign one server-owned pane label
-  async label(socket: SocketRef, pane: string, label: string): Promise<boolean> {
+  async label(socket: SocketRef, pane: string, label: string, expected?: LaunchedPane, authorize?: () => Promise<boolean>): Promise<boolean> {
     // reject unsafe pane coordinates and control characters
     if (!paneId.test(pane) || label.length === 0 || label.length > 120 || /[\0\r\n]/u.test(label)) return false;
+    // guard the label at the same action boundary as the new pane's other metadata
+    if (expected !== undefined) return socket.fingerprint === expected.socket.fingerprint && pane === expected.paneId
+      && (authorize === undefined || await authorize()) && await this.setLaunchedPaneOption(expected, 'pane', '@rac_display_label', label);
     return (await run(this.binary, ['-S', socket.path, 'set-option', '-p', '-t', pane, '@rac_display_label', label])).code === 0;
+  }
+
+  // apply launch metadata only while the new pane still belongs to its launch
+  async setLaunchedPaneOption(expected: LaunchedPane, scope: 'pane' | 'session', option: string, value: string): Promise<boolean> {
+    // keep the nested command's option name and literal value in their own tokens
+    if (!/^@rac_[a-z0-9_]+$/u.test(option) || /[\0\r\n]/u.test(value)) return false;
+    const literal = value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('$', '\\$');
+    return await this.mutateLaunchedPane(expected.socket, expected.paneId, expected,
+      `set-option ${scope === 'pane' ? '-p ' : ''}-t ${expected.paneId} ${option} "${literal}"`);
   }
 
   // preserve original styles for adapter-owned semantic parsing
@@ -670,16 +708,23 @@ export class TmuxAdapter {
   }
 
   // paste one named buffer into the live process
-  async pastePrompt(socket: SocketRef, pane: string, buffer: string, prompt: string, authorize?: () => Promise<boolean>): Promise<boolean> {
+  async pastePrompt(socket: SocketRef, pane: string, buffer: string, prompt: string, authorize?: () => Promise<boolean>, launchPane?: LaunchedPane): Promise<boolean> {
     // require safe tmux coordinates
     if (!paneId.test(pane) || !/^rac-[a-zA-Z0-9_-]+$/.test(buffer)) return false;
     const load = await run(this.binary, ['-S', socket.path, 'load-buffer', '-b', buffer, '-'], prompt);
     // stop on buffer failure
     if (load.code !== 0) return false;
     // restore the live pane and recheck its recipient before pasting
-    if (!await this.preparePaneInput(socket, pane) || authorize !== undefined && (!await authorize().catch(() => false) || !await socketIsCurrent(socket))) {
+    if (!await this.preparePaneInput(socket, pane, launchPane) || authorize !== undefined && (!await authorize().catch(() => false) || !await socketIsCurrent(socket))) {
       await run(this.binary, ['-S', socket.path, 'delete-buffer', '-b', buffer]);
       return false;
+    }
+    // close the race between authorization and the actual paste
+    if (launchPane !== undefined) {
+      const pasted = await this.mutateLaunchedPane(socket, pane, launchPane, `paste-buffer -p -d -b ${buffer} -t ${pane}`);
+      // a veto leaves the named buffer loaded
+      if (!pasted) await run(this.binary, ['-S', socket.path, 'delete-buffer', '-b', buffer]);
+      return pasted;
     }
     return (await run(this.binary, ['-S', socket.path, 'paste-buffer', '-p', '-d', '-b', buffer, '-t', pane])).code === 0;
   }
@@ -698,21 +743,27 @@ export class TmuxAdapter {
    * being read as Meta, and a key following `Escape` waits so the same does not
    * happen across the pair (Claude's interrupt is `Escape` then `C-c`).
    */
-  async sendKeys(socket: SocketRef, pane: string, keys: readonly (TmuxKey | typeof rendererChoiceKeys[number])[], guard?: { authorize: () => Promise<boolean>; onVeto?: () => void }): Promise<boolean> {
+  async sendKeys(socket: SocketRef, pane: string, keys: readonly (TmuxKey | typeof rendererChoiceKeys[number])[], guard?: PaneInputGuard): Promise<boolean> {
     // distinguish a rejected write from a command with an ambiguous outcome
     const veto = () => { guard?.onVeto?.(); return false; };
     // require one writable pane
     if (!paneId.test(pane) || keys.length === 0) return veto();
     // do not prepare modes on a socket already known to have changed
     if (guard !== undefined && !await socketIsCurrent(socket)) return veto();
-    if (!await this.preparePaneInput(socket, pane).catch(() => false)) return veto();
+    if (!await this.preparePaneInput(socket, pane, guard?.launchPane).catch(() => false)) return veto();
     // preserve adapter key ordering
     for (let index = 0; index < keys.length; index += 1) {
       const key = keys[index]!;
       // do not inject after mode preparation or a previous key invalidates the target
       if (guard !== undefined && (!await guard.authorize().catch(() => false) || !await socketIsCurrent(socket))) return index === 0 ? veto() : false;
-      // stop after the first rejected key
-      if ((await run(this.binary, ['-S', socket.path, 'send-keys', '-t', pane, key])).code !== 0) return false;
+      // apply each key under the launch's exact pane guard when present
+      if (guard?.launchPane !== undefined) {
+        // a forged key cannot extend the guarded tmux command
+        if (!/^[a-zA-Z0-9-]+$/u.test(key)) return index === 0 ? veto() : false;
+        // a late veto cannot erase effects from earlier keys
+        if (!await this.mutateLaunchedPane(socket, pane, guard.launchPane, `send-keys -t ${pane} ${key}`, index === 0 ? guard.onVeto : undefined)) return false;
+      // ordinary adapter keys remain separate argv values
+      } else if ((await run(this.binary, ['-S', socket.path, 'send-keys', '-t', pane, key])).code !== 0) return false;
       // prevent one escape chord
       if (key === 'Escape' && index + 1 < keys.length) await delay(postEscapeDelayMs);
     }
@@ -720,11 +771,16 @@ export class TmuxAdapter {
   }
 
   // keep managed Claude arming and submission in one guarded tmux batch
-  async armAndSendKeys(socket: SocketRef, pane: string, arm: string, keys: readonly TmuxKey[]): Promise<boolean> {
+  async armAndSendKeys(socket: SocketRef, pane: string, arm: string, keys: readonly TmuxKey[], guard?: PaneInputGuard): Promise<boolean> {
     // reject unsafe pane coordinates and unbounded or malformed opaque arm bytes
     if (!paneId.test(pane) || keys.length === 0 || !/^[A-Za-z0-9_-]{1,16384}$/u.test(arm)) return false;
     // apply the same history-view and selector safety as ordinary adapter input
-    if (!await this.preparePaneInput(socket, pane)) return false;
+    if (!await this.preparePaneInput(socket, pane, guard?.launchPane)) return false;
+    // recheck ownership after preparing the terminal
+    if (guard !== undefined && !await guard.authorize().catch(() => false)) return false;
+    // arm and send inside one conditional action on the launch-owned pane
+    if (guard?.launchPane !== undefined) return keys.every(key => /^[a-zA-Z0-9-]+$/u.test(key))
+      && await this.mutateLaunchedPane(socket, pane, guard.launchPane, `set-option -p -t ${pane} @rac_calendar_arm ${arm} ; send-keys -t ${pane} ${keys.join(' ')}`);
     return (await run(this.binary, ['-S', socket.path, 'set-option', '-p', '-t', pane, '@rac_calendar_arm', arm, ';', 'send-keys', '-t', pane, ...keys])).code === 0;
   }
 
@@ -769,6 +825,11 @@ export class TmuxAdapter {
 
   async close(socket: SocketRef, pane: string): Promise<boolean> {
     return paneId.test(pane) && (await run(this.binary, ['-S', socket.path, 'kill-pane', '-t', pane])).code === 0;
+  }
+
+  // a managed launch may close only the pane lifetime it created
+  async closeLaunchedPane(expected: LaunchedPane): Promise<boolean> {
+    return await this.mutateLaunchedPane(expected.socket, expected.paneId, expected, `kill-pane -t ${expected.paneId}`);
   }
 
   // close only while the observed pane and its native activity markers still match

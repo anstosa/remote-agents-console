@@ -5,6 +5,7 @@ import { isReviewRun, type Agent } from '../domain/models.js';
 import { placeHostRoot, type Place } from '../places/places.js';
 import type { PromptService } from '../prompts/service.js';
 import { validPrompt } from '../prompts/validation.js';
+import { launchOwnerCurrent, type LaunchOwnership } from '../transports/transport.js';
 import { ConfiguredButtonCatalog } from './catalog.js';
 import { guardedDirectoryCommand, type DirectoryExecutionLease, type HostCommandInput, type ShellActionResult } from './host-command-runner.js';
 import type { HostFilesOwnerContext } from '../host-files/contracts.js';
@@ -32,10 +33,11 @@ export type ButtonOperation = { id: string; state: 'queued' | 'launching' | 'run
 export type ButtonActionOwner = { key: string; filesOwner?: HostFilesOwnerContext };
 type StoredOperation = { operation: ButtonOperation; sessionId: string; guard: string; touchedAt: number; append?: string; promptRequestId?: string; agentKind?: Agent['kind'] };
 type StartRecord = { fingerprint: string; promise: Promise<ButtonOperation>; operationId?: string; createdAt: number };
+type ButtonAgentTarget = { agent: Agent; ownership?: LaunchOwnership };
 type ButtonActionDependencies = {
   resolvePlace(id: string): Promise<Place | undefined>;
   agents(): Promise<Agent[]>;
-  launchAgent(place: Place): Promise<Agent | undefined>;
+  launchAgent(place: Place): Promise<ButtonAgentTarget | undefined>;
   prompts: Pick<PromptService, 'submitTracked' | 'requestStatus'>;
   observePrompt(agentId: string): Promise<void>;
   warn?(message: string): void;
@@ -72,7 +74,7 @@ export class ButtonActionService {
   private readonly operations = new Map<string, StoredOperation>();
   private readonly starts = new Map<string, StartRecord>();
   private readonly active = new Map<string, string>();
-  private readonly launches = new Map<string, Promise<Agent | undefined>>();
+  private readonly launches = new Map<string, Promise<ButtonAgentTarget | undefined>>();
   private readonly signingKey = randomBytes(32);
   private readonly now: () => number;
   private readonly warn: (message: string) => void;
@@ -149,23 +151,26 @@ export class ButtonActionService {
       return { kind: 'shell', text: lease === undefined ? definition.action.shellCommand : guardedDirectoryCommand(definition.action.shellCommand, lease), placeId: place.id };
     }
     const agents = await this.deps.agents();
-    let selected = input.agentId === undefined ? agents.find(agent => belongs(agent, place)) : agents.find(agent => agent.id === input.agentId && belongs(agent, place));
+    const selected = input.agentId === undefined ? agents.find(agent => belongs(agent, place)) : agents.find(agent => agent.id === input.agentId && belongs(agent, place));
     // never redirect a selected Agent that disappeared or belongs elsewhere
     if (input.agentId !== undefined && selected === undefined) throw new ButtonActionError('agent_unavailable', 404);
+    let resolved: ButtonAgentTarget | undefined;
     // launch only when no eligible existing Agent was selected
     if (selected === undefined) {
-      try { selected = await this.launchForPlace(place); }
+      try { resolved = await this.launchForPlace(place); }
       catch { throw new ButtonActionError('agent_launch_failed'); }
-    }
+    } else resolved = { agent: selected };
+    const current = resolved?.ownership === undefined || resolved.ownership.matches(resolved.agent) && await launchOwnerCurrent(resolved.ownership);
     // an in-flight launch cannot produce an editable target after shutdown
     if (this.closed) throw new ButtonActionError('server_stopped', 503);
-    // unavailable normal launch choices fail without installing or choosing another profile
-    if (selected === undefined) throw new ButtonActionError('agent_launch_failed');
+    // a request cannot draft against a failed launch or its replacement
+    if (resolved === undefined || !current) throw new ButtonActionError('agent_launch_failed');
+    const { agent } = resolved;
     // a launch result cannot redirect a Workspace action into a different Place
-    if (!belongs(selected, place)) throw new ButtonActionError('agent_launch_mismatch');
+    if (!belongs(agent, place)) throw new ButtonActionError('agent_launch_mismatch');
     // support only registered interactive prompt behaviors
-    if (selected.kind !== 'codex' && selected.kind !== 'omx' && selected.kind !== 'claude') throw new ButtonActionError('agent_kind_unavailable');
-    return { kind: 'prompt', text: prompt!, placeId: place.id, agentId: selected.id };
+    if (agent.kind !== 'codex' && agent.kind !== 'omx' && agent.kind !== 'claude') throw new ButtonActionError('agent_kind_unavailable');
+    return { kind: 'prompt', text: prompt!, placeId: place.id, agentId: agent.id };
   }
 
   // read only this browser session's exact operation and delegate prompt observations
@@ -287,23 +292,26 @@ export class ButtonActionService {
       this.finish(stored, result);
       return;
     }
-    let agent = selected;
+    let resolved: ButtonAgentTarget | undefined;
     // launch-first uses a single shared promise per Place
-    if (agent === undefined) {
+    if (selected === undefined) {
       stored.operation.state = 'launching';
-      agent = await this.launchForPlace(place);
-    }
+      resolved = await this.launchForPlace(place);
+    } else resolved = { agent: selected };
     // an in-flight launch cannot submit new work after shutdown
     if (this.closed || !busy(stored.operation)) return;
     // unavailable normal launch choices fail without installing or choosing another profile
-    if (agent === undefined) { this.finish(stored, { state: 'failed', error: 'agent_launch_failed' }); return; }
+    if (resolved === undefined) { this.finish(stored, { state: 'failed', error: 'agent_launch_failed' }); return; }
+    const { agent, ownership } = resolved;
     // a launch result cannot redirect a Workspace action into a different Place
     if (!belongs(agent, place)) { this.finish(stored, { state: 'failed', error: 'agent_launch_mismatch' }); return; }
     // support only registered interactive prompt behaviors
     if (agent.kind !== 'codex' && agent.kind !== 'omx' && agent.kind !== 'claude') { this.finish(stored, { state: 'failed', error: 'agent_kind_unavailable' }); return; }
     stored.operation.agentId = agent.id;
     stored.agentKind = agent.kind;
-    const submitted = await this.deps.prompts.submitTracked(agent.id, prompt!);
+    // preserve launch ownership through tracked delivery while keeping existing agent requests unchanged
+    const submitted = await (ownership === undefined ? this.deps.prompts.submitTracked(agent.id, prompt!)
+      : this.deps.prompts.submitTracked(agent.id, prompt!, [], ownership));
     // a late submission result cannot revive a shutdown operation
     if (this.closed || !busy(stored.operation)) return;
     // queue persistence or target failure never reports success
@@ -314,15 +322,15 @@ export class ButtonActionService {
   }
 
   // recheck for a newly available Agent before normal Workspace launch
-  private async launchAtPlace(place: Place): Promise<Agent | undefined> {
+  private async launchAtPlace(place: Place): Promise<ButtonAgentTarget | undefined> {
     const existing = (await this.deps.agents()).find(agent => belongs(agent, place));
     // discovery may have outlived the server's launch authority
     if (this.closed) return undefined;
-    return existing ?? await this.deps.launchAgent(place);
+    return existing === undefined ? await this.deps.launchAgent(place) : { agent: existing };
   }
 
   // share one normal Agent launch between execution and draft preparation
-  private async launchForPlace(place: Place): Promise<Agent | undefined> {
+  private async launchForPlace(place: Place): Promise<ButtonAgentTarget | undefined> {
     let launch = this.launches.get(place.id);
     // a second request joins the same launch rather than creating another Agent
     if (launch === undefined) {

@@ -725,6 +725,381 @@ test('resumes a same-worktree conversation from the flyout and closes it on succ
   await expect(flyout).toHaveCount(0);
 });
 
+// keep native switch input reserved until a live selection is proved or recovery settles
+for (const scenario of ['live', 'exited', 'missing', 'superseded', 'cross-worktree', 'superseded during attachment encoding', 'first queue entry after timeout', 'repeat Resume after queueing in recovery', 'briefly superseded during attachment encoding', 'outage during attachment encoding'] as const) {
+  test(`keeps native switch ownership through ${scenario} publication`, async ({ page }) => {
+    await mockConsole(page);
+    await page.clock.install();
+    const crossWorktree = scenario === 'cross-worktree';
+    const delayedEncoding = scenario.includes('during attachment encoding');
+    const outageDuringEncoding = scenario === 'outage during attachment encoding';
+    const returnsDuringEncoding = outageDuringEncoding || scenario === 'briefly superseded during attachment encoding';
+    const repeatResume = scenario === 'repeat Resume after queueing in recovery';
+    const queueAfterTimeout = scenario === 'first queue entry after timeout' || repeatResume;
+    const target = crossWorktree ? 'owen' : 'cora';
+    const label = crossWorktree ? 'Owen' : 'Cora';
+    const selectedAgentId = crossWorktree ? 'agent-2' : 'agent-1';
+    let switches = 0;
+    let staleDashboardReads = 0;
+    let published = false;
+    let recovered = false;
+    let supersededWhileEncoding = false;
+    const prompts: unknown[] = [];
+    const draft = 'keep this prepared input with its selected conversation';
+    const prompt = 'retain this queued follow-up';
+    const attachment = { name: 'switch-kept.txt', mimeType: 'text/plain', buffer: Buffer.from('retained attachment') };
+    const expectedPrompt = { prompt, attachments: [{ name: attachment.name, data: attachment.buffer.toString('base64') }] };
+    // stop the real encoder after it starts reading the queued attachment
+    if (delayedEncoding) await page.addInitScript(name => {
+      const read = FileReader.prototype.readAsDataURL;
+      FileReader.prototype.readAsDataURL = function (file) {
+        // hold only the first read of the test attachment
+        if (file instanceof File && file.name === name && document.documentElement.dataset.switchFileRead === undefined) {
+          document.documentElement.dataset.switchFileRead = 'held';
+          this.addEventListener('loadend', () => { document.documentElement.dataset.switchFileRead = 'finished'; }, { once: true });
+          document.addEventListener('release-switch-attachment', () => read.call(this, file), { once: true });
+          return;
+        }
+        read.call(this, file);
+      };
+    }, attachment.name);
+    // the destination has no agent yet, so its input belongs to the worktree
+    if (crossWorktree) await page.addInitScript(value => localStorage.setItem('remote-agent-console:prompt-draft:worktree-prompt:owen', value), draft);
+    const capability = { launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: true, conversations: true, naming: true, inlineQuestions: true, commands: false, sandbox: false };
+    await page.route('**/api/agents/*/transcript*', route => route.fulfill({ json: { items: [], earlier: 0, status: { extension: [] } } }));
+    await page.route('**/api/worktrees/cora/conversations?*', route => route.fulfill({ json: { conversations: baseRows.map(row => row.current ? row : { ...row, worktreeId: target }), canResume: true } }));
+    await page.route('**/api/agents/*/prompt', async route => {
+      prompts.push(route.request().postDataJSON());
+      return route.fulfill({ status: 204 });
+    });
+    await page.route('**/api/dashboard', async route => {
+      const conversationId = published && (!supersededWhileEncoding || outageDuringEncoding) && (!(scenario === 'superseded' || queueAfterTimeout) || recovered) ? baseRows[1]!.id : currentId;
+      const selected = { id: selectedAgentId, kind: 'claude', transport: 'structured', panel: 'transcript', home: `/worktrees/${target}`, placeId: target, worktreeId: target, worktreeLabel: label, worktreeOrder: crossWorktree ? 1 : 0, title: 'Ready', attention: 'finished', conversationId, structured: { lifecycle: published && scenario === 'exited' && !recovered ? 'exited' : 'live', revision: published ? 2 : 1 }, queuedPromptCount: 0 };
+      const source = { ...selected, id: 'agent-1', home: '/worktrees/cora', placeId: 'cora', worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, conversationId: currentId };
+      const agents = scenario === 'missing' && published ? [] : crossWorktree ? [source, ...(switches > 0 ? [selected] : [])] : [selected];
+      // keep the conversation unchanged when only discovery is lost
+      const tmuxOutage = supersededWhileEncoding && outageDuringEncoding ? { unavailableSockets: 1, since: '2026-11-18T17:00:00Z' } : undefined;
+      // track any stale read that might pause the first entry before the second resume
+      if (repeatResume && switches === 1) staleDashboardReads += 1;
+      return route.fulfill({ json: { generation: recovered ? 5 : supersededWhileEncoding ? 4 : published ? 3 : switches > 0 ? 2 : 1, tmuxOutage, adapters: { claude: { ...capability, transport: 'structured', transports: { structured: capability } } }, agents, projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [{ id: target, label, path: `/worktrees/${target}`, available: true, pinned: true, order: 1 }] }] } });
+    });
+    await page.route(`**/api/worktrees/${target}/conversations/switch`, async route => {
+      switches += 1;
+      // publish the desired live selection only for the second receipt
+      if (repeatResume && switches === 2) recovered = true;
+      return route.fulfill({ status: 201, json: { agentId: selectedAgentId } });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: /^Conversations/u }).click();
+    // cross-worktree history belongs to the all-workspaces view
+    if (crossWorktree) await page.locator('.conversations-menu').getByRole('button', { name: 'all', exact: true }).click();
+    const staleDashboard = page.waitForResponse(response => switches > 0 && new URL(response.url()).pathname === '/api/dashboard');
+    await page.locator('.conversations-menu .conversation-row', { hasText: 'Historical conversation 1' }).locator('.conversation-choice').click();
+    await (await staleDashboard).finished();
+    // let the stale response commit before checking that ownership remains reserved
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+    await expect(page.getByRole('tab', { name: `${label} — Restarting` })).toBeVisible();
+    // keep the draft's durable worktree owner until the exact native selection is confirmed
+    if (crossWorktree) {
+      await expect(page.getByRole('region', { name: 'Workspace toolbar' }).getByRole('button', { name: 'Launch agent', exact: true })).toBeDisabled();
+      expect(await page.evaluate(() => ({ worktree: localStorage.getItem('remote-agent-console:prompt-draft:worktree-prompt:owen'), agent: localStorage.getItem('remote-agent-console:prompt-draft:agent-2') }))).toEqual({ worktree: draft, agent: null });
+    } else await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
+    // submit held input before failure so recovery must preserve text and attachment bytes
+    if (!crossWorktree) {
+      const composer = page.getByRole('region', { name: 'Prompt composer' });
+      await composer.locator('input[type=file]').setInputFiles(attachment);
+      await composer.getByRole('textbox', { name: 'Prompt', exact: true }).fill(prompt);
+      // retain only a draft and selected bytes until the timeout case creates its first queue entry
+      if (!queueAfterTimeout) await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+      // leave a separate editable draft while the automatic batch settles
+      if (scenario === 'live') await composer.getByRole('textbox', { name: 'Prompt', exact: true }).fill(draft);
+    }
+    published = true;
+    const nextDashboard = page.waitForResponse(response => new URL(response.url()).pathname === '/api/dashboard');
+    await page.clock.fastForward(5_100);
+    await (await nextDashboard).finished();
+    // only a live admitted matching selection completes the transfer
+    if (scenario === 'live' || crossWorktree || delayedEncoding) {
+      await expect(page.getByRole('tab', { name: `${label} — Prompt done` })).toBeVisible();
+      // an automatic submission can still hold the mutation lock while reading files
+      if (!delayedEncoding) await expect(page.getByRole('button', { name: 'Agent power options' })).toBeEnabled();
+      // text transfers without submitting it on the user's behalf
+      if (crossWorktree) await expect(page.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue(draft);
+      // an unchanged confirmed selection accepts the queue and restores its live composer
+      if (scenario === 'live') {
+        await expect.poll(() => prompts).toEqual([expectedPrompt]);
+        const livePrompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+        await expect(livePrompt).toHaveAttribute('data-prompt-id', selectedAgentId);
+        await expect(livePrompt).toHaveValue(draft);
+        return;
+      }
+      // publish an updated selection while the exact same agent's queue is encoding
+      if (delayedEncoding) {
+        await expect(page.locator('html')).toHaveAttribute('data-switch-file-read', 'held');
+        supersededWhileEncoding = true;
+        const superseding = page.waitForResponse('**/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await superseding).finished();
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        // restore discovery before encoding ends so only the recorded pause can prevent delivery
+        if (returnsDuringEncoding) {
+          supersededWhileEncoding = false;
+          recovered = true;
+          const restored = page.waitForResponse('**/api/dashboard');
+          await page.clock.fastForward(5_100);
+          await (await restored).finished();
+          await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+          await expect(page.locator('html')).toHaveAttribute('data-switch-file-read', 'held');
+        }
+        await page.evaluate(() => document.dispatchEvent(new Event('release-switch-attachment')));
+        await expect(page.locator('html')).toHaveAttribute('data-switch-file-read', 'finished');
+        const settled = page.waitForResponse('**/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await settled).finished();
+        expect(prompts).toEqual([]);
+
+        await page.getByRole('button', { name: 'Queued prompts (1)' }).click();
+        const retained = page.getByLabel('Queued prompts', { exact: true });
+        await expect(retained).toContainText(prompt);
+        await expect(retained).toContainText(attachment.name);
+        const retry = retained.getByRole('button', { name: 'Retry queued prompts' });
+        // persistent supersession also disables Retry until the intended selection returns
+        if (!returnsDuringEncoding) {
+          await expect(retry).toBeDisabled();
+          supersededWhileEncoding = false;
+          recovered = true;
+          const returned = page.waitForResponse('**/api/dashboard');
+          await page.clock.fastForward(5_100);
+          await (await returned).finished();
+        }
+        await retry.click();
+        await expect.poll(() => prompts).toEqual([expectedPrompt]);
+        return;
+      }
+    } else {
+      await expect(page.getByRole('tab', { name: `${label} — Restarting` })).toBeVisible();
+      await page.clock.fastForward(31_000);
+      await expect(page.getByRole('alert').filter({ hasText: 'Conversation switch could not be confirmed' })).toBeVisible();
+      await expect(page.getByRole('tab', { name: `${label} — Restarting` })).toHaveCount(0);
+      // let the timeout refresh settle before freezing polling around Queue and Resume
+      if (repeatResume) {
+        await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 100));
+      }
+      const readsBeforeQueue = staleDashboardReads;
+      // the paused recovery may receive its first submitted item only after the timeout
+      if (queueAfterTimeout) {
+        const composer = page.getByRole('region', { name: 'Prompt composer' });
+        await expect(composer.getByRole('textbox', { name: 'Prompt', exact: true })).toHaveValue(prompt);
+        await expect(composer.getByLabel('Selected attachments')).toContainText(attachment.name);
+        await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+      }
+      // confirm the second receipt before a stale dashboard can pause the entry
+      if (repeatResume) {
+        await page.getByRole('button', { name: /^Conversations/u }).click();
+        const confirmed = page.waitForResponse(response => recovered && new URL(response.url()).pathname === '/api/dashboard');
+        await page.locator('.conversations-menu .conversation-row', { hasText: 'Historical conversation 1' }).locator('.conversation-choice').click();
+        await (await confirmed).finished();
+        expect(staleDashboardReads).toBe(readsBeforeQueue);
+        await expect(page.getByRole('tab', { name: `${label} — Prompt done` })).toBeVisible();
+        const settled = page.waitForResponse('**/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await settled).finished();
+        expect(prompts).toEqual([]);
+
+        await page.getByRole('button', { name: 'Queued prompts (1)' }).click();
+        const retained = page.getByLabel('Queued prompts', { exact: true });
+        await expect(retained.getByRole('status')).toContainText('Delivery paused');
+        await expect(retained).toContainText(prompt);
+        await expect(retained).toContainText(attachment.name);
+        await retained.getByRole('button', { name: 'Retry queued prompts' }).click();
+        await expect.poll(() => prompts).toEqual([expectedPrompt]);
+        return;
+      }
+      // a later recovery must keep the preserved queue paused for an explicit retry
+      if (scenario === 'exited') {
+        recovered = true;
+        const resumedDashboard = page.waitForResponse(response => new URL(response.url()).pathname === '/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await resumedDashboard).finished();
+      }
+      await page.getByRole('button', { name: 'Queued prompts (1)' }).click();
+      const retained = page.getByLabel('Queued prompts', { exact: true });
+      // the late first entry must stay queued until its guarded retry is possible
+      if (!queueAfterTimeout) await expect(retained.getByRole('status')).toContainText('Delivery paused');
+      await expect(retained).toContainText(prompt);
+      await expect(retained).toContainText(attachment.name);
+      // reject a retry until this agent shows the requested conversation
+      if (scenario === 'superseded' || queueAfterTimeout) {
+        const retry = retained.getByRole('button', { name: 'Retry queued prompts' });
+        await expect(retry).toBeDisabled();
+        const refresh = page.waitForResponse('**/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await refresh).finished();
+        expect(prompts).toEqual([]);
+        await expect(retained).toContainText(prompt);
+
+        recovered = true;
+        const selected = page.waitForResponse('**/api/dashboard');
+        await page.clock.fastForward(5_100);
+        await (await selected).finished();
+        await expect(retry).toBeEnabled();
+        expect(prompts).toEqual([]);
+        await retry.click();
+        await expect.poll(() => prompts).toEqual([expectedPrompt]);
+        return;
+      }
+    }
+    expect(prompts).toEqual([]);
+  });
+}
+
+// use a second request in the same document to expose stale continuation callbacks
+for (const oldStatus of [201, 409]) {
+  test(`ignores a late switch response (${oldStatus}) after control returns`, async ({ page }) => {
+    const first = baseRows[1]!;
+    const second = { ...baseRows[2]!, automatic: false, consoleNamed: true };
+    await mockConsole(page, { rows: [baseRows[0]!, first, second] });
+    await page.clock.install();
+    let active = true;
+    let requests = 0;
+    let selected: string | undefined;
+    const old = Promise.withResolvers<void>();
+    const current = Promise.withResolvers<void>();
+    const session = () => ({ csrfToken: 'csrf-token', active, deviceName: 'Test device' });
+    await page.route('**/api/auth/session', route => route.fulfill({ json: session() }));
+    // return control without navigating or destroying the document's pending requests
+    await page.route('**/api/auth/take-control', route => {
+      active = true;
+      return route.fulfill({ json: session() });
+    });
+    await page.route('**/api/dashboard', route => {
+      // transition through the normal dashboard loss-of-control handling
+      if (!active) return route.fulfill({ status: 423, json: { error: 'Control lost' } });
+      return route.fulfill({ json: {
+        generation: selected === undefined ? 1 : 2,
+        adapters: { claude: { launchable: true } },
+        agents: [{ id: selected ?? 'agent-1', sessionId: 'socket:$1', home: '/worktrees/cora', worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready' }],
+        projects: []
+      } });
+    });
+    await page.route('**/api/worktrees/cora/conversations/switch', async route => {
+      requests += 1;
+      const { id } = route.request().postDataJSON() as { id: string };
+      // independently hold both server acknowledgments
+      if (id === first.id) {
+        await old.promise;
+        return route.fulfill({ status: oldStatus, json: oldStatus === 201 ? { agentId: 'old-receipt' } : { error: 'Old switch refused' } });
+      }
+      expect(id).toBe(second.id);
+      await current.promise;
+      selected = 'new-receipt';
+      return route.fulfill({ status: 201, json: { agentId: selected } });
+    });
+    // select each history entry through the real picker
+    const choose = async (name: string) => {
+      await page.getByRole('button', { name: /^Conversations/u }).click();
+      await page.locator('.conversations-menu .conversation-row', { hasText: name }).locator('.conversation-choice').click();
+    };
+    try {
+      await page.goto('/');
+      await choose(first.name);
+      await expect.poll(() => requests).toBe(1);
+      active = false;
+      await page.clock.fastForward(5_100);
+      await page.getByRole('button', { name: 'Take control', exact: true }).click();
+      await choose(second.name);
+      await expect.poll(() => requests).toBe(2);
+
+      const response = page.waitForResponse('**/api/worktrees/cora/conversations/switch');
+      old.resolve();
+      await (await response).finished();
+      // an old success must not install a timer that expires the current request
+      await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+      await page.clock.fastForward(31_000);
+      await expect(page.getByRole('tab', { name: 'Cora — Restarting' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
+      await expect(page.getByText('Old switch refused', { exact: true })).toHaveCount(0);
+
+      current.resolve();
+      await expect(page.getByRole('tab', { name: 'Cora — Prompt done' })).toBeVisible();
+      await expect(page.getByRole('button', { name: 'Agent power options' })).toBeEnabled();
+    } finally {
+      old.resolve();
+      current.resolve();
+    }
+  });
+}
+
+// preserve input accepted while the destination still shows its prior native process
+test('keeps cross-worktree draft and file through replacement of an existing agent', async ({ page }) => {
+  await mockConsole(page, { rows: [baseRows[0]!, { ...baseRows[1]!, worktreeId: 'owen', directory: '/worktrees/owen' }] });
+  await page.clock.install();
+  const selection = baseRows[1]!.id;
+  const capability = { launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: true, conversations: true, naming: true, inlineQuestions: true, commands: false, sandbox: false };
+  const owen = { id: 'owen', label: 'Owen', path: '/worktrees/owen', available: true, pinned: true, order: 1 };
+  // retain separate source, prior destination and replacement identities
+  const agent = (id: string, place: string, conversationId: string) => ({ id, kind: 'claude', transport: 'structured', panel: 'transcript', home: `/worktrees/${place}`, placeId: place, worktreeId: place, worktreeLabel: place === 'owen' ? 'Owen' : 'Cora', worktreeOrder: place === 'owen' ? 1 : 0, title: 'Ready', attention: 'finished', conversationId, structured: { lifecycle: 'live', revision: 1 }, queuedPromptCount: 0 });
+  let phase: 'prior' | 'empty' | 'replacement' = 'prior';
+  const requested = Promise.withResolvers<void>();
+  const receipt = Promise.withResolvers<void>();
+  const promptPosts: Array<{ path: string; body: unknown }> = [];
+  await page.route('**/api/agents/*/transcript*', route => route.fulfill({ json: { items: [], earlier: 0, status: { extension: [] } } }));
+  await page.route('**/api/agents/*/prompt', route => {
+    promptPosts.push({ path: new URL(route.request().url()).pathname, body: route.request().postDataJSON() });
+    return route.fulfill({ status: 204 });
+  });
+  await page.route('**/api/dashboard', route => route.fulfill({ json: {
+    generation: phase === 'prior' ? 1 : phase === 'empty' ? 2 : 3,
+    adapters: { claude: { ...capability, transport: 'structured', transports: { structured: capability } } },
+    agents: [agent('agent-1', 'cora', currentId), ...(phase === 'prior' ? [agent('owen-old', 'owen', currentId)] : phase === 'replacement' ? [agent('owen-new', 'owen', selection)] : [])],
+    projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [owen] }]
+  } }));
+  await page.route('**/api/worktrees/owen/conversations/switch', async route => {
+    requested.resolve();
+    await receipt.promise;
+    return route.fulfill({ status: 201, json: { agentId: 'owen-new' } });
+  });
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const draft = composer.getByRole('textbox', { name: 'Prompt', exact: true });
+  const draftText = 'Keep this draft for the intended selection';
+  const file = { name: 'kept-draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment bytes') };
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: /^Conversations/u }).click();
+    const flyout = page.locator('.conversations-menu');
+    await flyout.getByRole('button', { name: 'all', exact: true }).click();
+    await flyout.locator('.conversation-row', { hasText: baseRows[1]!.name }).locator('.conversation-choice').click();
+    await requested.promise;
+    await expect(page.getByRole('tab', { name: 'Owen — Restarting' })).toHaveAttribute('aria-selected', 'true');
+    await draft.fill(draftText);
+    await composer.locator('input[type=file]').setInputFiles(file);
+    await expect(composer.getByLabel('Selected attachments')).toContainText(file.name);
+
+    phase = 'empty';
+    const disappearance = page.waitForResponse('**/api/dashboard');
+    receipt.resolve();
+    await (await disappearance).finished();
+    await expect(page.getByRole('tab', { name: 'Owen — Restarting' })).toBeVisible();
+    expect(promptPosts).toEqual([]);
+
+    phase = 'replacement';
+    const confirmed = page.waitForResponse('**/api/dashboard');
+    await page.clock.fastForward(5_100);
+    await (await confirmed).finished();
+    await expect(page.getByRole('tab', { name: 'Owen — Prompt done' })).toBeVisible();
+    await expect(draft).toHaveValue(draftText);
+    await expect(composer.getByLabel('Selected attachments')).toContainText(file.name);
+    await draft.press('Enter');
+    await expect.poll(() => promptPosts).toEqual([{
+      path: '/api/agents/owen-new/prompt',
+      body: { prompt: draftText, attachments: [{ name: file.name, data: file.buffer.toString('base64') }] }
+    }]);
+  } finally {
+    receipt.resolve();
+  }
+});
+
 // keep the title and metadata stationary while replacing only the agent glyph
 for (const { width, scope } of [{ width: 900, scope: 'cwd' }, { width: 390, scope: 'all' }] as const) {
   // hold the switch response long enough to inspect the pending presentation

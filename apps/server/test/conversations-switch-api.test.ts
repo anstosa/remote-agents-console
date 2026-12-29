@@ -1,5 +1,5 @@
 import argon2 from 'argon2';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,10 +8,13 @@ import { buildApp } from '../src/app.js';
 import { stated } from './helpers/agent.js';
 import { testConfig, testWorktree } from './helpers/config.js';
 import type { AgentKind } from '../src/adapters/types.js';
+import { structuredAdapterFor } from '../src/adapters/registry.js';
+import { DashboardUpdates } from '../src/dashboard/updates.js';
 import { DiscoveryService } from '../src/discovery/service.js';
 import type { LaunchService } from '../src/launch/service.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import { StructuredAgents } from '../src/transports/structured-agents.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
@@ -203,30 +206,94 @@ describe('conversations switch API', () => {
     }
   }, 15_000);
 
-  it('closes one idle agent before resuming the Conversation in its home Worktree', async () => {
+  // block publication while verifying the exact idle-agent handoff
+  it('closes one idle agent and reports the resumed Conversation while dashboards are pending', async () => {
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
     const cora = testWorktree({ id: 'potato:/wt/cora', projectId: 'potato', label: 'Cora', path: '/wt/cora', identity: '/wt/cora', hostPath: '/host/cora' });
     const firstAgent = stated({ id: 'agent-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/host/cora', projectId: 'potato', worktreeId: cora.id, title: 'Ready' });
     const replacement = { ...firstAgent, id: 'agent-2', pane: { ...firstAgent.pane, paneId: '%2', sessionId: 'socket:$2' } };
     const events: string[] = [];
     let resumed = false;
+    const enrichment = Promise.withResolvers<void>();
+    const census = () => ({ generation: resumed ? 2 : 1, places: [], adapters: {}, agents: [resumed ? replacement : firstAgent], projects: [] });
     const discovery = {
       target: async (id: string) => id === firstAgent.id ? { agent: firstAgent, socket } : undefined,
       worktreesNow: () => [cora],
       conversations: conversationsIn([{ kind: 'claude', id: conversationId, name: 'alpha', lastActiveAt: 100, directory: '/host/cora' }]),
-      dashboard: async () => ({ generation: resumed ? 2 : 1, places: [], adapters: {}, agents: [resumed ? replacement : firstAgent], projects: [] }),
+      // full dashboard enrichment has no bearing on the locked source or replacement
+      dashboard: async () => { await enrichment.promise; return census(); },
+      launchAgents: async () => census()
     };
     // bind the exact replacement before publishing discovery
     const launch = { canResumeConversation: () => true, resumeConversation: async (...[worktreeId, id, kind, , , bind]: Parameters<LaunchService['resumeConversation']>) => { events.push(`resume:${worktreeId}:${id}:${kind}`); resumed = await bind?.(replacement.id) === true; return resumed; } };
     const root = await mkdtemp(join(tmpdir(), 'rac-switch-restart-'));
-    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 52).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: new QueuedPromptService(join(root, 'queue.json')), promptHistory: new PromptHistoryService(join(root, 'history.json')), tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined });
+    const dashboardUpdates = new DashboardUpdates();
+    // leave the dashboard loader pending until the response is checked
+    const { promise: pendingRefresh, resolve: releaseRefresh } = Promise.withResolvers<void>();
+    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 52).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: new QueuedPromptService(join(root, 'queue.json')), promptHistory: new PromptHistoryService(join(root, 'history.json')), tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined, dashboardUpdates });
     try {
       const headers = await authenticatedHeaders(app);
-      const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } });
-      expect(switched.statusCode).toBe(201);
+      // hold the real dashboard refresh promise open until cleanup
+      const loadDashboard = vi.fn(async () => {
+        await pendingRefresh;
+        throw new Error('dashboard unavailable');
+      });
+      dashboardUpdates.setLoader(loadDashboard);
+      const received = vi.fn();
+      const response = app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } }).then(value => {
+        // observe the receipt without releasing dashboard publication
+        received(value.statusCode);
+        return value;
+      });
+      // require both the background refresh and the completed response
+      await vi.waitFor(() => {
+        expect(loadDashboard).toHaveBeenCalled();
+        expect(received).toHaveBeenCalledWith(201);
+      });
+      const switched = await response;
       expect(switched.json()).toEqual({ agentId: replacement.id });
       expect(events).toEqual([`close:${firstAgent.id}`, `resume:${cora.id}:${conversationId}:claude`]);
     } finally {
+      enrichment.resolve();
+      releaseRefresh();
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  // a busy dashboard must not block an in-place native selection
+  it('switches the exact structured agent while unrelated dashboard enrichment is pending', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-native-census-'));
+    const cora = testWorktree();
+    const selected = { id: 'native', kind: 'claude', home: cora.identity, worktreeId: cora.id, transport: 'structured', structured: { lifecycle: 'live' } };
+    const census = () => ({ generation: 1, agents: [selected], projects: [], places: [] });
+    const enrichment = Promise.withResolvers<void>();
+    const structuredAgents = new StructuredAgents({} as never, { file: join(root, 'agents.json') });
+    const switchConversation = vi.spyOn(structuredAgents, 'switchConversation').mockResolvedValue('ok');
+    const locate = vi.spyOn(structuredAdapterFor('claude')!.conversations, 'locate').mockResolvedValue(conversationId);
+    const auth = new AuthService(await argon2.hash('synthetic-password', { type: argon2.argon2id }), Buffer.alloc(32, 68).toString('base64url'));
+    const app = await buildApp(testConfig({ adapters: { claude: { ...terminalSwitchAdapters().claude, transport: 'structured' } } }), {
+      auth, structuredAgents,
+      launch: { canResumeConversation: () => true } as never,
+      discovery: {
+        worktreesNow: () => [cora],
+        conversations: conversationsIn([{ kind: 'claude', id: conversationId, name: 'alpha', lastActiveAt: 100, directory: cora.identity }]),
+        // block any attempt to read the enriched dashboard before switching
+        dashboard: async () => { await enrichment.promise; return census(); },
+        launchAgents: async () => census()
+      } as never
+    });
+    try {
+      const headers = await authenticatedHeaders(app);
+      const received = vi.fn();
+      const response = app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } }).then(received);
+      // require the response while the full dashboard stays blocked
+      await vi.waitFor(() => expect(received).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 201 })));
+      await response;
+      expect(switchConversation).toHaveBeenCalledExactlyOnceWith(selected.id, conversationId);
+    } finally {
+      enrichment.resolve();
+      locate.mockRestore();
       await app.close();
       await rm(root, { recursive: true, force: true });
     }

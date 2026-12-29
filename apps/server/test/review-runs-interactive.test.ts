@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { appendFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -89,6 +89,41 @@ describe('interactive Review runner', () => {
     expect(world.submitted[1]).toBe(correctionPrompt('ok must be true'));
     expect(world.submitted[1]).toBe('Your final message failed validation: ok must be true. Reply again with only the corrected JSON object.');
     expect(world.calls).toContain('close:agent-9');
+  });
+
+  // another process can appear under the same review pane id during reply harvesting
+  it('abandons a replaced review before retrying input or closing the pane', async () => {
+    const world = fakeHost({ attention: ['working', 'finished', 'working', 'finished'] });
+    let original = true;
+    const ownership = { matches: () => original, current: async () => original };
+    const host: InteractiveReviewHost = { ...world.host, launch: async () => ({ agent, ownership }),
+      // replacement happens after the first prompt, before the correction decision
+      beginTurn: async () => async () => { original = false; return 'not JSON'; }
+    };
+    const runner = new InteractiveReviewRunner(host, { promptDirectory: '/tmp/runs' });
+    await expect(runner.run(request(), new AbortController().signal)).rejects.toMatchObject({ code: 'generation_failed' });
+    expect(world.submitted).toHaveLength(1);
+    expect(world.calls).not.toContain('close:agent-9');
+    expect(world.calls).not.toContain('release:agent-9');
+  });
+
+  // an orphaned run id is metadata rather than authorization to adopt a process
+  it('keeps an unproved orphan and its recovery record untouched', async () => {
+    const world = fakeHost({ attention: ['finished'], latest: '{"ok":true}' });
+    const directory = await promptDirectory();
+    const runId = 'retained_run_after_restart';
+    const record = join(directory, `${runId}.json`);
+    const retained = JSON.stringify({ deliveredAt: 1, deadline: 60_000, maxBytes: 8000, recovery: {} });
+    await writeFile(record, retained);
+    const runner = new InteractiveReviewRunner(world.host, { promptDirectory: directory, requireLaunchOwnership: true });
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      await runner.releaseOrphans([{ ...agent, reviewRun: runId }]);
+      await runner.releaseOrphans([{ ...agent, reviewRun: runId }]);
+      expect(warning).toHaveBeenCalledOnce();
+      expect(world.calls).toEqual([]);
+      await expect(readFile(record, 'utf8')).resolves.toBe(retained);
+    } finally { warning.mockRestore(); }
   });
 
   it('leaves the pane open to the operator after a second failed validation', async () => {

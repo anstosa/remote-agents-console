@@ -20,7 +20,7 @@ import { restartTerminalAgentId } from '../launch/terminal-policy.js';
 import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type RestartPaneTarget, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
 import { structuredTurnMarkPrefix } from '../transports/structured-agents.js';
 import type { NativePromptOutcome, PromptHistoryEntry } from '../prompt-history/service.js';
-import type { AgentTransport, Gate, InterruptOutcome, QuestionAnswer, TurnEvent } from '../transports/transport.js';
+import { launchOwnerCurrent, type AgentTransport, type Gate, type InterruptOutcome, type LaunchOwnership, type QuestionAnswer, type TurnEvent } from '../transports/transport.js';
 export { maxPromptAttachmentBytes, promptAttachmentBytes, validPromptAttachments, type PromptAttachment } from './validation.js';
 export { promptScope } from './queue.js';
 export type { RestartHandover, RestartTmuxReceipt } from './queue.js';
@@ -81,6 +81,8 @@ type PromptCloseOptions = { recoveryProcessKey?: string; replacement?: Structure
 export type StructuredTurnTransport = TurnTransport & {
   owns(agentId: string): Promise<boolean>;
   closeScheduledRun(agentId: string): Promise<boolean>;
+  // close only the structured process generation retained by the launch
+  closeLaunched?(agentId: string, expectedGeneration: number, scheduled: boolean): Promise<boolean>;
   // reconcile a retained idle holder only while its exact prompt scope remains unowned
   reconcileUnownedIdle?(agentId: string, proveEmpty: (processGeneration: number) => Promise<(() => boolean) | undefined>): Promise<boolean>;
   // retain ambiguous native ownership through queue mutations and restart
@@ -111,7 +113,7 @@ export type StructuredTurnTransport = TurnTransport & {
 type PromptRecoveryStores = { operations: PromptOperationLedger; calendar?: PromptCalendarLifecycle; policy: Pick<IntegrationPolicyService, 'proveNoLifecycleClaim'>; verifyRestartDestination?: (receipt: RestartTmuxReceipt) => Promise<boolean> };
 type PromptSettlement = boolean | 'scheduled-run';
 type PromptHistoryOwner = Pick<PromptHistoryEntry, 'id' | 'promptId' | 'structuredOwner' | 'selectionStamp'>;
-type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; adoptedHistory?: PromptHistoryOwner; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string; exactTerminal?: true; structuredOwner?: string; terminalOperation?: PromptOperationReceiptIdentity };
+type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; adoptedHistory?: PromptHistoryOwner; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string; exactTerminal?: true; structuredOwner?: string; terminalOperation?: PromptOperationReceiptIdentity; launchOwnership?: LaunchOwnership };
 type SubmitRequestResult = { accepted: boolean; requestId?: string; promptId?: string; handled?: true; failure?: 'target-missing' | 'queue-rejected' | 'queue-conflict' | 'invalid' };
 /**
  * How a queued prompt's Turn, or the prompt itself, ended: its Turn completed, failed, was
@@ -678,6 +680,12 @@ export class PromptService {
     return (await this.submitWithReceipt(agentId, prompt, attachments, resetAt)).accepted;
   }
 
+  // managed terminal input belongs to its launch and cannot be replayed by bare agent id
+  async submitLaunched(agentId: string, prompt: string, attachments: PromptAttachment[], ownership: LaunchOwnership): Promise<boolean> {
+    return await this.runPromptSource(agentId, async () => (await this.submitRequest(agentId, prompt, attachments, undefined, false,
+      {}, undefined, undefined, undefined, undefined, undefined, ownership)).accepted, accepted => accepted, false);
+  }
+
   // expose the durable prompt identity without changing untracked dispatch policy
   async submitWithReceipt(agentId: string, prompt: string, attachments: PromptAttachment[] = [], resetAt?: number, browserOrigin?: CodexConductorBrowserPromptOrigin, analyticsActor?: AnalyticsActor): Promise<SubmitRequestResult> {
     return await this.runPromptSource<SubmitRequestResult>(agentId, () => this.submitRequest(agentId, prompt, attachments, resetAt, false,
@@ -695,9 +703,11 @@ export class PromptService {
   }
 
   // submit one prompt and expose its exact process-local lifecycle identity
-  async submitTracked(agentId: string, prompt: string, attachments: PromptAttachment[] = []): Promise<{ requestId: string } | undefined> {
+  async submitTracked(agentId: string, prompt: string, attachments: PromptAttachment[] = [], ownership?: LaunchOwnership): Promise<{ requestId: string } | undefined> {
     return await this.runPromptSource(agentId, async () => {
-      const result = await this.submitRequest(agentId, prompt, attachments, undefined, true);
+      // a button that launched a terminal tracks direct delivery to that exact owner
+      const result = await this.submitRequest(agentId, prompt, attachments, undefined, true,
+        undefined, undefined, undefined, undefined, undefined, undefined, ownership);
       return result.accepted && result.requestId !== undefined ? { requestId: result.requestId } : undefined;
     }, result => result !== undefined, undefined);
   }
@@ -713,7 +723,7 @@ export class PromptService {
 
   // share ordinary and tracked prompt admission without changing legacy results
   private async submitRequest(agentId: string, prompt: string, attachments: PromptAttachment[], resetAt: number | undefined, tracked: boolean, sender: PromptSender = {}, identity?: StablePromptIdentity, terminalOperation?: PromptOperationIdentity, operatorAction?: QueuedPrompt['operatorAction'],
-    browserOrigin?: CodexConductorBrowserPromptOrigin, actor?: AnalyticsActor): Promise<SubmitRequestResult> {
+    browserOrigin?: CodexConductorBrowserPromptOrigin, actor?: AnalyticsActor, ownership?: LaunchOwnership): Promise<SubmitRequestResult> {
     const ordinaryPrompt = isAnalyticsPrompt(prompt, attachments, operatorAction);
     const analyticsActor: AnalyticsActor = actor ?? (sender.from !== undefined ? 'agent' : sender.label === undefined ? 'unknown' : 'automation');
     // reject invalid content before any durable effect
@@ -726,7 +736,9 @@ export class PromptService {
     const transport = await this.transportFor(agentId);
     const first = await transport.target(agentId);
     // release reservations for vanished targets
-    if (!first) {
+    if (!first || ownership !== undefined && (!ownership.matches(first.agent) || !await launchOwnerCurrent(ownership)
+      || (ownership.pane !== undefined) !== (transport === this.transport)
+      || transport === this.structured && ownership.structuredGeneration === undefined)) {
       releaseMutation?.();
       return { accepted: false, failure: 'target-missing' };
     }
@@ -761,15 +773,52 @@ export class PromptService {
       return added;
     });
     const queuedAnswer = (queued: QueuedPromptSummary | undefined): SubmitRequestResult => ({ accepted: queued !== undefined, ...(queued === undefined ? { failure: queueFailure ?? 'queue-rejected' } : { promptId: queued.id }), ...(tracked && queued !== undefined ? { requestId: queued.id } : {}) });
+    // share history and turn bookkeeping for direct delivery without a replayable row
+    const deliverDirect = async (): Promise<SubmitRequestResult> => {
+      return await this.withQueueAdmission<SubmitRequestResult>(scope, handoverVersion, { accepted: false, failure: 'queue-rejected' }, async () => {
+        const requestId = tracked || this.calendar !== undefined || this.analyticsObserver !== undefined ? randomBytes(18).toString('base64url') : undefined;
+        // keep Calendar intent and tracked history for exact direct sends
+        if (requestId !== undefined && operatorAction === undefined) await this.admitCalendar(transport, requestId, agentId, first.agent.kind, new Date().toISOString(), prompt, attachments);
+        if (requestId !== undefined) this.trackQueuedRequest(requestId, agentId, prompt, terminalOperation);
+        const delivery = await this.send(transport, agentId, prompt, attachments, { discovered: first, resetAt,
+          ...(requestId === undefined ? {} : { queuedPromptId: requestId }), ...(identity === undefined ? {} : { identity }),
+          ...(operatorAction === undefined ? {} : { operatorAction }), ...(ownership === undefined ? {} : { launchOwnership: ownership }),
+          ...(ownership?.pane === undefined ? {} : { durable: this.queued !== undefined }), sender, analyticsActor });
+        // direct admission accounts only for confirmed submission
+        if (ordinaryPrompt && requestId !== undefined && delivery.status === 'submitted' && !delivery.instant) this.observeAnalyticsPrompt('prompt-accepted', first.agent, requestId, analyticsActor);
+        // failed direct delivery has no durable queue to retain it
+        if (delivery.status !== 'submitted' && requestId !== undefined) {
+          this.settleTrackedRequest(requestId, 'failed', 'prompt submission failed');
+          // close unused native admission because there is no queued attempt to retry
+          if (ownership?.structuredGeneration !== undefined) await this.calendar?.invalid(requestId, 'missing_lifecycle_evidence').catch(() => undefined);
+        }
+        return delivery.status === 'submitted'
+          ? { accepted: true, ...(requestId === undefined ? {} : { requestId }), ...(delivery.instant ? { handled: true } : {}) }
+          : { accepted: false, failure: 'queue-rejected' };
+      });
+    };
     // queue work arriving during a restart handoff
     if (releaseMutation === undefined || this.restartLocks.has(scope)) {
       releaseMutation?.();
+      // an exact launch never hands its work to a successor's queue
+      if (ownership !== undefined) return { accepted: false, failure: 'queue-rejected' };
       // retain exact queue identity through the restart handoff
       return queuedAnswer(this.queued === undefined ? undefined : await enqueue(this.queued));
     }
     try {
       const gate = await transport.gate(agentId, 'retry');
       const waiting = await this.queued?.list(scope);
+      // direct launch delivery must reserve the same idle scope as ordinary queue dispatch
+      if (ownership !== undefined) {
+        const refused: SubmitRequestResult = { accepted: false, failure: 'queue-rejected' };
+        return await this.withQueueClaim([scope], refused, async () => {
+          // recheck after queue claim and preserve previously accepted work
+          if (agentAttentionState(first.agent) !== 'finished' || this.phases.has(scope) || this.restartLocks.has(scope)
+            || transport.held(agentId) || gate !== 'none' && gate !== 'anchored' || (waiting?.length ?? 0) > 0
+            || (await this.queued?.list(scope))?.length || !await launchOwnerCurrent(ownership)) return refused;
+          return await deliverDirect();
+        });
+      }
       // retain prompts behind active or halted work
       if (this.queued !== undefined && (agentAttentionState(first.agent) !== 'finished' || this.phases.has(scope) || gate === 'pending' || gate === 'foreign' || (waiting?.length ?? 0) > 0)) {
         const adopting = agentAttentionState(first.agent) !== 'finished' && !this.phases.has(scope) && gate === 'none';
@@ -788,24 +837,23 @@ export class PromptService {
         const handledId = await this.dispatch(transport, agentId, scope, resetAt, false);
         return { ...queuedAnswer(queued), ...(handledId === queued.id ? { handled: true } : {}) };
       }
-      // direct deployments share the same handover fence as durable queue admission
-      return await this.withQueueAdmission<SubmitRequestResult>(scope, handoverVersion, { accepted: false, failure: 'queue-rejected' }, async () => {
-        const requestId = tracked || this.calendar !== undefined || this.analyticsObserver !== undefined ? randomBytes(18).toString('base64url') : undefined;
-        if (requestId !== undefined && operatorAction === undefined) await this.admitCalendar(transport, requestId, agentId, first.agent.kind, new Date().toISOString(), prompt, attachments);
-        // direct deployments still receive a unique process-local identity
-        if (requestId !== undefined) this.trackQueuedRequest(requestId, agentId, prompt, terminalOperation);
-        const delivery = await this.send(transport, agentId, prompt, attachments, { discovered: first, resetAt, ...(requestId === undefined ? {} : { queuedPromptId: requestId }), ...(identity === undefined ? {} : { identity }), ...(operatorAction === undefined ? {} : { operatorAction }), sender, analyticsActor });
-        // a direct deployment accepts only confirmed non-command submission
-        if (ordinaryPrompt && requestId !== undefined && delivery.status === 'submitted' && !delivery.instant) this.observeAnalyticsPrompt('prompt-accepted', first.agent, requestId, analyticsActor);
-        // failed direct delivery has no durable queue to retain it
-        if (delivery.status !== 'submitted' && requestId !== undefined) this.settleTrackedRequest(requestId, 'failed', 'prompt submission failed');
-        return delivery.status === 'submitted'
-          ? { accepted: true, ...(requestId === undefined ? {} : { requestId }), ...(delivery.instant ? { handled: true } : {}) }
-          : { accepted: false, failure: 'queue-rejected' };
-      });
+      return await deliverDirect();
     } finally {
       releaseMutation();
     }
+  }
+
+  // keep tracked completion on the same native launch selection
+  private async confirmLaunchPhase(scope: string, phase: PromptPhase): Promise<boolean> {
+    const current = await launchOwnerCurrent(phase.launchOwnership);
+    // an observation only settles the phase it read
+    if (this.phases.get(scope) !== phase) return false;
+    // a successor cannot supply output for an earlier launch
+    if (!current) {
+      this.settleTrackedRequest(phase.requestId, 'failed', 'agent_exited');
+      this.phases.delete(scope);
+    }
+    return current;
   }
 
   // register one accepted tracked request before dispatch begins
@@ -1103,20 +1151,22 @@ export class PromptService {
   }
 
   // submit one server-owned advisor prompt directly
-  async submitUpdateAdvisor(agentId: string, targetSha: string, prompt: string): Promise<boolean> {
+  async submitUpdateAdvisor(agentId: string, targetSha: string, prompt: string, ownership?: LaunchOwnership): Promise<boolean> {
     // require one exact pending advisor and valid generated prompt
     if (!isFullGitSha(targetSha) || !validPrompt(prompt, [])) return false;
     return await this.runPromptSource(agentId, async () => {
       const target = await this.transport.target(agentId);
-      if (target === undefined || target.agent.displayLabel !== updateAdvisorPendingLabel(targetSha)) return false;
-      return (await this.send(this.transport, agentId, prompt, [], { discovered: target, submission: 'confirmed-enter' })).status === 'submitted';
+      // a pending label on its own does not authorize another process
+      if (target === undefined || target.agent.displayLabel !== updateAdvisorPendingLabel(targetSha) || ownership !== undefined && !ownership.matches(target.agent)) return false;
+      return (await this.send(this.transport, agentId, prompt, [], { discovered: target, submission: 'confirmed-enter',
+        ...(ownership === undefined ? {} : { launchOwnership: ownership }) })).status === 'submitted';
     }, accepted => accepted, false);
   }
 
   // mark one advisor reusable only after its initial prompt is scheduled
-  async markUpdateAdvisorReady(agentId: string, targetSha: string): Promise<boolean> {
+  async markUpdateAdvisorReady(agentId: string, targetSha: string, ownership?: LaunchOwnership): Promise<boolean> {
     return await this.withMaintenanceLease(() => false, async () => {
-      return await this.transport.markUpdateAdvisorReady(agentId, targetSha);
+      return await this.transport.markUpdateAdvisorReady(agentId, targetSha, ownership);
     });
   }
 
@@ -1415,6 +1465,8 @@ export class PromptService {
       }
       const busy = agentAttentionState(agent) !== 'finished';
       const phase = this.phases.get(scope);
+      // retire a previous launch before accepting the successor's state
+      if (phase?.launchOwnership !== undefined && !await this.confirmLaunchPhase(scope, phase)) return;
       // retry failed queue transfers without dispatching
       if (phase?.state === 'halted') {
         // retain halted evidence and queued bytes throughout a drain
@@ -1436,6 +1488,8 @@ export class PromptService {
         // mark the prompt as started
         if (phase?.state === 'awaiting-start' || phase?.state === 'awaiting-answer') {
           const started = await transport.observe(agent, phase);
+          // an asynchronous read may have crossed a native owner change
+          if (phase.launchOwnership !== undefined && !await this.confirmLaunchPhase(scope, phase)) return;
           const mark = started?.type === 'started' ? started.mark : undefined;
           this.phases.set(scope, { ...phase, state: 'working', changedAt: Date.now(), ...(mark ?? {}) });
           await this.baselineTransportObservation(transport, agent, true, mark);
@@ -1484,6 +1538,8 @@ export class PromptService {
         const event = exact ?? await transport.observe(agent, phase);
         // a phase replaced while reading native evidence is no longer ours to settle
         if (this.phases.get(scope) !== phase) return;
+        // reject a terminal owned by a different native selection
+        if (phase.launchOwnership !== undefined && !await this.confirmLaunchPhase(scope, phase)) return;
         // a stale native failure must not drain a successor's waiting queue
         if (guardedReceipt !== undefined && phase.requestId !== undefined && !this.guardedRequestCurrent(phase.requestId, agent.id, guardedReceipt)) {
           this.phases.delete(scope);
@@ -2287,11 +2343,12 @@ export class PromptService {
       return delivery;
     }
     // track real prompts and their answers rather than reset commands
-    const selectionStamp = !guarded && transport === this.structured && requestId !== undefined && sender.from !== undefined ? delivery.selectionStamp : undefined;
+    const launchOwnership = transport === this.structured ? options.launchOwnership : undefined;
+    const selectionStamp = !guarded && transport === this.structured && requestId !== undefined && (sender.from !== undefined || launchOwnership !== undefined) ? delivery.selectionStamp : undefined;
     const entry = deferred ? undefined : await this.history?.record(scope, delivery.prompt, sender, options.identity, requestId,
       guarded ? true : undefined, structuredOwner, selectionStamp).catch(() => undefined);
     // monitor managed prompt completion
-    if (this.queued !== undefined || requestId !== undefined) this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt: delivery.prompt, ...(entry === undefined ? {} : { historyEntryId: entry.id }), ...(delivery.rolloutBaseline === undefined ? {} : { rolloutBaseline: delivery.rolloutBaseline }), sender, ...(guarded ? { exactTerminal: true } : {}), ...(structuredOwner === undefined ? {} : { structuredOwner }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
+    if (this.queued !== undefined || requestId !== undefined) this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt: delivery.prompt, ...(entry === undefined ? {} : { historyEntryId: entry.id }), ...(delivery.rolloutBaseline === undefined ? {} : { rolloutBaseline: delivery.rolloutBaseline }), sender, ...(guarded ? { exactTerminal: true } : {}), ...(structuredOwner === undefined ? {} : { structuredOwner }), ...(launchOwnership === undefined ? {} : { launchOwnership }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
     // the guarded acceptance path publishes its own exact delivery receipts
     if (requestId !== undefined && !deferred) {
       // direct guarded deliveries still require exact output ownership
@@ -2419,8 +2476,14 @@ export class PromptService {
     return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, undefined, true), closed => closed, false, false, 'scheduled-run', true);
   }
 
+  // preserve exact launch authority through the ordinary or scheduled close admission
+  async closeLaunched(agentId: string, ownership: LaunchOwnership, scheduled = false): Promise<boolean> {
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, undefined, scheduled, undefined, ownership),
+      closed => closed, false, false, scheduled ? 'scheduled-run' : false, true);
+  }
+
   // close one exact transport after its caller owns the activity boundary
-  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false, operator?: PromptCloseOptions): Promise<boolean> {
+  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false, operator?: PromptCloseOptions, ownership?: LaunchOwnership): Promise<boolean> {
     const scope = promptScope(agentId);
     const pending = await this.queued?.pendingHandover(scope).catch(() => false as const);
     const reserved = operator?.restartHandover;
@@ -2431,11 +2494,19 @@ export class PromptService {
     // a guarded holder must reconcile before close or replacement
     if (!await this.retryHistoryRelease(scope) || await this.guardedAttempt(agentId)) return false;
     const transport = await this.transportFor(agentId);
+    // a structured id cannot borrow a terminal launch receipt or vice versa
+    if (ownership !== undefined) {
+      const target = await transport.target(agentId);
+      if (target === undefined || !ownership.matches(target.agent) || !await launchOwnerCurrent(ownership)
+        || (ownership.pane !== undefined) !== (transport === this.transport)) return false;
+    }
     // never downgrade an exact restart or scheduled settlement to a different transport
     // a disconnected precondition never falls back to a plain or replacement transport
     const closed = operator?.replacement !== undefined ? restart === undefined && transport === this.structured && await this.structured.closeReplacement?.(agentId, operator.replacement) === true
       : operator !== undefined && reserved === undefined ? restart === undefined && transport === this.structured && await this.structured.closeOperator?.(agentId, operator.recoveryProcessKey) === true
       : restart !== undefined ? transport === this.transport && await this.transport.close(agentId, restart)
+      : ownership?.pane !== undefined ? transport === this.transport && await this.transport.closeLaunched(agentId, ownership)
+      : ownership?.structuredGeneration !== undefined ? transport === this.structured && await this.structured.closeLaunched?.(agentId, ownership.structuredGeneration, scheduled) === true
       : scheduled && transport === this.structured ? await this.structured.closeScheduledRun(agentId)
       : await transport.close(agentId);
     // preserve prompt ownership after refusal
