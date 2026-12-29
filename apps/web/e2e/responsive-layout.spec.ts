@@ -431,7 +431,8 @@ test('a phone shows only the current Workspace, as a dropdown over a sheet of ev
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
-  await page.goto('/');
+  // open the workspace whose dropdown summarizes waiting neighbors
+  await page.goto('/#agent=agent-5');
 
   const tabs = page.locator('nav.tabs');
   // the row's one tab is the current Workspace, and it opens a sheet rather than switching
