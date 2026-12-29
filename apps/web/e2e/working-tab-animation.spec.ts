@@ -136,7 +136,8 @@ test('keeps completed tabs static while preserving their icon, label and dot', a
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
 
-  await page.goto('/');
+  // open cora so delta stays unread in the phone workspace chooser
+  await page.goto('/#agent=agent-1');
   const successTab = page.getByRole('tab', { name: 'Delta — Prompt done — Unread' });
   await expect(successTab).toBeVisible();
   await expectStationaryStatus(successTab);

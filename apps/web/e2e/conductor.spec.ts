@@ -6,6 +6,8 @@ async function mockConsole(page: Page, lifecycle: 'live' | 'exited' = 'live', dy
   await page.route('**/api/**', route => {
     const request = route.request();
     const url = new URL(request.url());
+    // acknowledge workspace selection separately from conductor power actions
+    if (url.pathname.endsWith('/notifications/dismiss')) return route.fulfill({ status: 204 });
     if (request.method() !== 'GET' && url.pathname.startsWith('/api/agents/')) posted.push(`${request.method()} ${url.pathname}`);
     // publish the server-wide launcher density
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device', dynamicWorktrees } });
@@ -34,7 +36,7 @@ async function mockConsole(page: Page, lifecycle: 'live' | 'exited' = 'live', dy
 test('the Conductor\'s tab comes first, and its Panel offers Restart and Compact but no Clear, Turn off or model switch', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   const posted = await mockConsole(page);
-  await page.goto('/');
+  await page.goto('/#agent=conductor-1');
   await expect(page.getByRole('tab').first()).toContainText('Conductor');
   const header = page.locator('.log-split > .log-output .panel-header');
   const status = page.getByRole('status', { name: 'Status line', exact: true });
@@ -52,7 +54,7 @@ test('the Conductor\'s tab comes first, and its Panel offers Restart and Compact
 test('an Exited Conductor offers Resume and no Close', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await mockConsole(page, 'exited');
-  await page.goto('/');
+  await page.goto('/#agent=conductor-1');
   const exited = page.locator('.transcript-exited');
   await expect(exited.getByRole('button', { name: 'Resume' })).toBeVisible();
   await expect(exited.getByRole('button', { name: 'Close' })).toHaveCount(0);

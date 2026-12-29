@@ -102,6 +102,15 @@ import { Screensaver, useScreensaver, type ScreensaverConfig, type ScreensaverWo
 import { screensaverShowsOutput } from '../../server/src/screensaver/contracts.js';
 import './styles.css';
 
+// consume an explicit destination carried across a ui reload before applying saved focus
+const { racPendingWorkspaceLink: pendingWorkspaceReloadLink, ...initialWorkspaceHistoryState } = history.state ?? {};
+// capture only an old reload destination before authentication can delay dashboard mounting
+let originalWorkspaceReloadLink: string | undefined = pendingWorkspaceReloadLink === location.hash ? undefined : location.hash;
+// the pending destination belongs to this startup alone
+if (pendingWorkspaceReloadLink !== undefined) history.replaceState(initialWorkspaceHistoryState, '');
+// explicit navigation replaces the reload destination even while the dashboard is gated
+window.addEventListener('hashchange', () => { originalWorkspaceReloadLink = undefined; }, { once: true });
+
 // preserve both middle-click and context-menu presses
 const preserveWorkspacePress = (event: React.MouseEvent | React.PointerEvent) => {
   preserveMiddleClickPress(event);
@@ -3281,7 +3290,7 @@ function LoadingScreen({ label = 'Restoring secure session' }: { label?: string 
 
 
 // require explicit naming or control handoff before entering the console
-function ControlScreen({ session, claimed }: { session: SessionInfo; claimed: (next: SessionInfo) => void }) {
+function ControlScreen({ session, claimed }: { session: SessionInfo; claimed: (next: SessionInfo, takeover: boolean) => void }) {
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
   const [deviceName, setDeviceName] = useState('');
@@ -3301,7 +3310,7 @@ function ControlScreen({ session, claimed }: { session: SessionInfo; claimed: (n
         throw new Error(typeof payload?.error === 'string' ? payload.error : 'Unable to take control. Try again.');
       }
       const current = await response.json() as SessionInfo;
-      claimedRef.current(current);
+      claimedRef.current(current, !namingOnly);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Unable to take control. Try again.');
       setPending(false);
@@ -12396,9 +12405,23 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     return () => { cancelled = true; };
   }, [launcherOpen]);
   const phone = usePhoneLayout();
+  // restore the exact workspace only when this document reloads
+  const [reloadedWorkspaceKey] = useState<string | undefined>(() => {
+    const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    // fresh navigation starts with current priorities
+    if (navigation?.type !== 'reload') return undefined;
+    try { return sessionStorage.getItem('rac.focused-workspace') ?? undefined; }
+    catch { return undefined; }
+  });
   // Places opened from + (Terminal, Empty workspace) that keep a tab while the operator is on it
   // though nothing keeps them yet (no Agent, shell, pin or draft); leaving one closes it
-  const [openedPlaces, setOpenedPlaces] = useState<ReadonlySet<string>>(() => new Set());
+  const [openedPlaces, setOpenedPlaces] = useState<ReadonlySet<string>>(() => {
+    // ordinary restored workspaces still close when their last agent or shell ends
+    if (!reloadedWorkspaceKey?.startsWith('place-')) return new Set();
+    try {
+      return new Set(sessionStorage.getItem('rac.focused-transient-workspace') === reloadedWorkspaceKey ? [reloadedWorkspaceKey.slice('place-'.length)] : []);
+    } catch { return new Set(); }
+  });
   // the Places whose + Terminal is still finding or creating a shell, so a repeat waits
   const terminalOpening = useRef(new Set<string>());
   const tabsRef = useRef<HTMLElement | null>(null);
@@ -12507,7 +12530,10 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const latestDashboardServerStartedAt = useRef<number | undefined>(undefined);
   const latestDashboardGeneration = useRef<number | undefined>(undefined);
   const notificationSnapshotRevision = useRef(0);
-  const selectedItemKey = useRef<string | undefined>(undefined);
+  const selectedItemKey = useRef<string | undefined>(reloadedWorkspaceKey);
+  const initialWorkspaceSelection = useRef(true);
+  // retain unresolved reload links without letting an old destination replace the restored workspace
+  const reloadedWorkspaceLink = useRef(reloadedWorkspaceKey === undefined ? undefined : originalWorkspaceReloadLink);
   // the Agent each Place tab's switcher shows, by tab key; a tab with no choice (or whose chosen
   // Agent is gone) shows its first Agent
   const [agentChoice, setAgentChoice] = useState<Readonly<Record<string, string>>>({});
@@ -13288,12 +13314,17 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   // retry deep links when a newly launched agent arrives inside an existing tab
   const linkedAgentKey = items.flatMap(item => item.agents.map(agent => agent.id)).join('\u0000');
   const selectedIndex = selectedItemKey.current === undefined ? -1 : items.findIndex(candidate => candidate.key === selectedItemKey.current);
+  // choose the first ready unread workspace, then work, then ordinary open workspaces
+  const unreadReadyIndex = items.findIndex(entry => entry.state === 'prompt-done' && entry.unread);
+  const workingIndex = items.findIndex(entry => entry.state === 'working');
+  const ordinaryIndex = items.findIndex(entry => !entry.agents.some(agent => agent.structured?.role === 'conductor'));
+  const initialIndex = unreadReadyIndex >= 0 ? unreadReadyIndex : workingIndex >= 0 ? workingIndex : ordinaryIndex >= 0 ? ordinaryIndex : 0;
   // return phones to the first populated workspace when the selected tab disappears
   const firstNonEmpty = phone && selectedItemKey.current !== undefined && selectedIndex < 0
     ? items.findIndex(entry => entry.agents.length > 0 || entry.pendingLaunch !== undefined || (entry.worktree?.consoleShells ?? entry.place?.consoleShells ?? 0) > 0)
     : -1;
-  // preserve the initial, empty-only and desktop fallback
-  const fallbackIndex = firstNonEmpty >= 0 ? firstNonEmpty : Math.min(active, Math.max(items.length - 1, 0));
+  // apply priorities on entry and preserve the existing close fallback afterward
+  const fallbackIndex = initialWorkspaceSelection.current ? initialIndex : firstNonEmpty >= 0 ? firstNonEmpty : Math.min(active, Math.max(items.length - 1, 0));
   // keep surviving tabs selected regardless of fallback policy
   const visibleActive = selectedIndex >= 0 ? selectedIndex : fallbackIndex;
   const activeItemKey = items[visibleActive]?.key;
@@ -13302,10 +13333,45 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   viewedAgentId.current = currentAgentOf(items[visibleActive])?.id;
   // keep numeric tab state aligned without rendering a different key between snapshots
   useLayoutEffect(() => {
+    // closing the restored workspace cancels its pending route without erasing newer navigation
+    if (data !== undefined && reloadedWorkspaceLink.current !== undefined && selectedItemKey.current === reloadedWorkspaceKey && activeItemKey !== reloadedWorkspaceKey) {
+      const pendingLink = reloadedWorkspaceLink.current;
+      reloadedWorkspaceLink.current = undefined;
+      // discard only the original workspace address when healthy discovery moves focus away
+      if (location.hash === pendingLink && /^#(?:worktree|agent|launch|tab)=/u.test(pendingLink)) history.replaceState(history.state, '', `${location.pathname}${location.search}`);
+    }
+    // retain reload identity through loading and forget closed workspaces after healthy discovery
+    if (items.length === 0) {
+      // an initial unavailable inventory cannot establish that the workspace closed
+      if (data === undefined) return;
+      selectedItemKey.current = undefined;
+      initialWorkspaceSelection.current = true;
+      try {
+        sessionStorage.removeItem('rac.focused-workspace');
+        sessionStorage.removeItem('rac.focused-transient-workspace');
+      }
+      catch { /* browser storage is optional */ }
+      return;
+    }
+    initialWorkspaceSelection.current = false;
     // adopt the fallback only after a selected item disappears
     if (selectedIndex < 0) selectedItemKey.current = activeItemKey;
     setActive(current => current === visibleActive ? current : visibleActive);
-  }, [activeItemKey, selectedIndex, tabKey, visibleActive]);
+  }, [activeItemKey, selectedIndex, tabKey, visibleActive, data !== undefined]);
+  const activePlaceId = items[visibleActive]?.placeId;
+  const activePlaceExplicitlyOpen = activePlaceId !== undefined && openedPlaces.has(activePlaceId);
+  // retain automatic and explicit selections across reloads without creating deep links
+  useLayoutEffect(() => {
+    // an unavailable dashboard cannot replace the last selected workspace
+    if (activeItemKey === undefined) return;
+    try {
+      sessionStorage.setItem('rac.focused-workspace', activeItemKey);
+      // restore only membership that existed before the reload
+      if (activePlaceExplicitlyOpen) sessionStorage.setItem('rac.focused-transient-workspace', activeItemKey);
+      else sessionStorage.removeItem('rac.focused-transient-workspace');
+    }
+    catch { /* browser storage is optional */ }
+  }, [activeItemKey, activePlaceExplicitlyOpen]);
   // when the switcher's Agent goes (turned off) and the panel falls back to a sibling, the
   // operator is now looking at the sibling's output: mark it read, as choosing it would
   const shownAgentId = viewedAgentId.current;
@@ -13349,8 +13415,11 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   };
   useEffect(() => {
     // activate initial and same-document links
-    const activateLinkedItem = () => {
+    const activateLinkedItem = (event?: HashChangeEvent) => {
+      // new explicit navigation replaces the startup reload destination
+      if (event !== undefined) reloadedWorkspaceLink.current = undefined;
       const hash = location.hash;
+      const restoringLink = reloadedWorkspaceLink.current === hash;
       const separator = hash.indexOf('=');
       const kind = hash.slice(1, separator);
       let target = '';
@@ -13360,6 +13429,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // resolve each supported dashboard destination explicitly
       switch (kind) {
         case 'worktree':
+          // a stale reload address cannot open a different workspace
+          if (restoringLink && placeItemKey(target) !== reloadedWorkspaceKey) return;
           linked = items.findIndex(item => item.placeId === target);
           // a followed link is spent: select publishes the tab's own address in its place, so a later
           // tab change (its Place closing) cannot follow it again
@@ -13381,6 +13452,10 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // ignore unavailable destinations
       if (linked < 0) return;
       const linkedItem = items[linked]!;
+      // allow a delayed sibling while preserving the exact restored workspace
+      if (restoringLink && linkedItem.key !== reloadedWorkspaceKey) return;
+      // a followed destination becomes prior selection on the next takeover
+      if (history.state?.racWorkspaceLink !== hash) history.replaceState({ ...history.state, racWorkspaceLink: hash }, '');
       // keep linked navigation aligned with the stable selection key
       selectedItemKey.current = linkedItem.key;
       // explicit agent destinations restore their output and clear stale empty intent
@@ -13403,6 +13478,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const item = items[index];
     // ignore stale navigation indices
     if (!item) return;
+    reloadedWorkspaceLink.current = undefined;
     selectedItemKey.current = item.key;
     const chosen = item.agents.find(agent => agent.id === agentId);
     // explicit agent navigation restores a previously minimized output
@@ -13419,7 +13495,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     if (item.pendingLaunch !== undefined) target = `launch=${encodeURIComponent(item.pendingLaunch.id)}`;
     // use the exact identity once discovery completes
     else if (agent !== undefined) target = `agent=${encodeURIComponent(agent.id)}`;
-    history.replaceState(null, '', `${location.pathname}${location.search}#${target}`);
+    history.replaceState({ ...history.state, racWorkspaceLink: `#${target}` }, '', `${location.pathname}${location.search}#${target}`);
     setActive(index);
   };
   // select one canonical worktree from voice
@@ -14651,11 +14727,24 @@ function App() {
       finishFullscreenAction('reload');
       return false;
     }
+    // keep an unconsumed explicit destination through another document reload
+    if (/^#(?:worktree|agent|launch|tab)=/u.test(location.hash) && history.state?.racWorkspaceLink !== location.hash) history.replaceState({ ...history.state, racPendingWorkspaceLink: location.hash }, '');
     location.reload();
     return true;
   }, [beginFullscreenAction, finishFullscreenAction]);
   // reload stale clients after control succeeds without opening the old console
-  const claimSession = useCallback((current: SessionInfo) => {
+  const claimSession = useCallback((current: SessionInfo, takeover: boolean) => {
+    // successful takeover starts with current workspace priorities even after a stale ui reload
+    if (current.active && takeover) {
+      try {
+        sessionStorage.removeItem('rac.focused-workspace');
+        sessionStorage.removeItem('rac.focused-transient-workspace');
+      }
+      catch { /* browser storage is optional */ }
+      const workspaceLink = /^#(?:worktree|agent|launch|tab)=/u.test(location.hash);
+      // preserve fresh inbound links and discard only generated or already followed destinations
+      if (workspaceLink && history.state?.racWorkspaceLink === location.hash) history.replaceState(history.state, '', `${location.pathname}${location.search}`);
+    }
     // keep ready-only work paused until the fresh document restores ownership
     if (current.active && clientUpdateAvailable) {
       // continue with control when local work needs the current document

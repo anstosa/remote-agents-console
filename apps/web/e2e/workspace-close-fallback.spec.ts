@@ -63,12 +63,19 @@ for (const scenario of [
   { name: 'mobile includes shell-only worktrees in the fallback', width: 390, entries: [empty, { ...first, content: 'shell' as const }, source, later], expected: 'First' },
   { name: 'mobile preserves the selected pinned worktree after its last agent closes', width: 390, entries: [empty, first, { ...source, pinned: true }, later], expected: 'Source' },
   { name: 'desktop preserves the neighboring worktree fallback', width: 1280, entries: [empty, first, source, later], expected: 'Later' },
+  { name: 'mobile follows the populated workspace fallback when the reloaded agent closes', width: 390, entries: [empty, first, source, later], expected: 'First', reload: true },
+  { name: 'desktop follows the neighboring workspace fallback when the reloaded agent closes', width: 1280, entries: [empty, first, source, later], expected: 'Later', reload: true },
   { name: 'mobile preserves the fallback when only empty worktrees remain', width: 390, entries: [empty, source, { id: 'Later', pinned: true }], expected: 'Later' }
 ]) {
   // close the final agent through its normal power control
   test(scenario.name, async ({ page }) => {
     await page.setViewportSize({ width: scenario.width, height: 844 });
     const closed = await mount(page, scenario.entries);
+    // confirm the workspace is restored before closing its agent
+    if (scenario.reload) {
+      await page.reload();
+      await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(/^Source —/u);
+    }
     await page.getByRole('button', { name: 'Agent power options' }).click();
     await page.getByRole('menuitem', { name: 'Turn off', exact: true }).click();
     await expect.poll(() => closed.has('Source')).toBe(true);
