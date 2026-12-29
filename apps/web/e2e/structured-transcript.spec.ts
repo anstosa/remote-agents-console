@@ -214,6 +214,92 @@ test('new conversation preserves measured zero context', async ({ page }) => {
   await expect(meter.locator(':scope > span')).toHaveCSS('width', '0px');
 });
 
+// reset context even when the new conversation's transcript is slow or unavailable
+for (const refresh of ['delayed', 'failed'] as const) {
+  // retain same-selection usage and recover fresh usage without another dashboard revision
+  test(`context usage resets after /clear with ${refresh} transcript`, async ({ page }) => {
+    await installDashboardSocket(page);
+    const transcript: Transcript = { items: [], status: { extension: [], contextTokens: 75000, contextPercent: 75 } };
+    await mockPi(page, transcript, { kind: 'codex' });
+    // enable dashboard updates and acknowledge the queued console command
+    await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+    await page.route('**/api/agents/agent-1/prompt', route => route.fulfill({ status: 204, headers: { 'x-rac-prompt-handled': 'true' } }));
+    const dashboardResponse = page.waitForResponse('**/api/dashboard');
+    await page.goto('/');
+    const dashboard = await (await dashboardResponse).json();
+    await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+    const status = page.getByRole('status', { name: 'Status line', exact: true });
+    const meter = status.getByRole('progressbar', { name: 'Context usage' });
+    const original = { ...dashboard.agents[0], conversationId: 'original' };
+    const selected = page.waitForResponse('**/api/agents/agent-1/transcript?**');
+    await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...original, structured: { ...original.structured, revision: 5 } }] });
+    await selected;
+    await expect(status).toHaveText('Context 75K · 75%');
+    await expect(meter).toHaveAttribute('aria-valuenow', '75');
+
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    let blocked = true;
+    let failUsage = false;
+    let attempts = 0;
+    // hold post-clear reads and fail the first fresh usage read independently
+    await page.route('**/api/agents/agent-1/transcript?**', async route => {
+      attempts += 1;
+      // preserve the old rows while the selected conversation changes
+      if (blocked) {
+        await gate;
+        // exercise failed selection refreshes without hiding their next retry
+        if (refresh === 'failed') return route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } });
+      }
+      // the final usage revision must recover without another dashboard update
+      if (failUsage) { failUsage = false; return route.fulfill({ status: 503, json: { error: 'Temporarily unavailable' } }); }
+      return route.fulfill({ json: { earlier: 0, ...transcript } });
+    });
+    // a rename and a queued clear acknowledgement do not change the selection
+    await emitDashboard(page, { ...dashboard, generation: 3, agents: [{ ...original, title: 'Renamed', structured: { ...original.structured, revision: 6 } }] });
+    await expect.poll(() => attempts).toBeGreaterThan(0);
+    await expect(meter).toHaveAttribute('aria-valuenow', '75');
+    const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+    const clearedResponse = page.waitForResponse('**/api/agents/agent-1/prompt');
+    await prompt.fill('/clear');
+    await prompt.press('Enter');
+    expect((await clearedResponse).request().postDataJSON()).toMatchObject({ prompt: '/clear' });
+    await expect(meter).toHaveAttribute('aria-valuenow', '75');
+
+    let previousAttempts = attempts;
+    const fresh = { ...original, conversationId: 'fresh', structured: { ...original.structured, revision: 7 } };
+    await emitDashboard(page, { ...dashboard, generation: 4, agents: [fresh] });
+    await expect.poll(() => attempts).toBeGreaterThan(previousAttempts);
+    await expect(status).toHaveText('Context —');
+    await expect(meter).toHaveCount(0);
+    previousAttempts = attempts;
+    // returning to a prior selection cannot revive its superseded cached counters
+    await emitDashboard(page, { ...dashboard, generation: 5, agents: [{ ...original, structured: { ...original.structured, revision: 8 } }] });
+    await expect.poll(() => attempts).toBeGreaterThan(previousAttempts);
+    previousAttempts = attempts;
+    await expect(status).toHaveText('Context —');
+    await expect(meter).toHaveCount(0);
+    await emitDashboard(page, { ...dashboard, generation: 6, agents: [{ ...fresh, structured: { ...fresh.structured, revision: 9 } }] });
+    await expect.poll(() => attempts).toBeGreaterThan(previousAttempts);
+    transcript.status = { extension: [] };
+    blocked = false;
+    const selectionRead = page.waitForResponse(response => response.url().includes('/transcript?limit=') && response.status() === (refresh === 'failed' ? 503 : 200));
+    release();
+    await selectionRead;
+    await expect(status).toHaveText('Context —');
+    // ensure pending or failed reads cannot bring back the old meter
+    await expect(meter).toHaveCount(0);
+
+    transcript.status = { extension: [], contextTokens: 3000, contextPercent: 3 };
+    failUsage = true;
+    const usageReadFailure = page.waitForResponse(response => response.url().includes('/transcript?limit=') && response.status() === 503);
+    await emitDashboard(page, { ...dashboard, generation: 7, agents: [{ ...fresh, structured: { ...fresh.structured, revision: 10 } }] });
+    await usageReadFailure;
+    await expect(status).toHaveText('Context 3K · 3%');
+    await expect(meter).toHaveAttribute('aria-valuenow', '3');
+  });
+}
+
 // missing window data must not look like measured zero usage
 test('known token count without a context percentage has no usage hairline', async ({ page }) => {
   await mockPi(page, { items: [], status: { extension: [], contextTokens: 42 } });

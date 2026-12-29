@@ -661,8 +661,11 @@ test('stock OMX clear preserves the old owner when its pre-retirement marker can
   // suppress the expected permission error from the persistence fault
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   try {
+    f.emit({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
     await f.writable(false);
     expect(await f.agents.newConversation(f.id)).toBe('refused');
+    expect(f.agents.contextTokens(f.id)).toBe(80_000);
+    expect((await f.agents.transcript(f.id, 100))?.status).toMatchObject({ contextTokens: 80_000, contextPercent: 80 });
     expect(f.stop).not.toHaveBeenCalled();
     expect(f.connection.close).not.toHaveBeenCalled();
     expect(f.launches).toHaveLength(1);
@@ -676,6 +679,7 @@ test('stock OMX clear preserves the old owner when its pre-retirement marker can
 // durable clear intent survives losing every in-memory mutation after owner retirement
 test('stock OMX clear never resumes its old conversation after a post-retirement write failure and controller crash', async () => {
   const f = await fixture();
+  f.emit({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
   // fail only the second phase after the exact owner was successfully retired
   f.stop.mockImplementationOnce(async () => {
     expect(await f.read()).toMatchObject({ conversationId: original, stockOmxClear: { conversationId: original, processGeneration: 1 } });
@@ -686,6 +690,8 @@ test('stock OMX clear never resumes its old conversation after a post-retirement
   try {
     expect(await f.agents.newConversation(f.id)).toBe('refused');
     expect(f.launches).toHaveLength(1);
+    expect(f.agents.contextTokens(f.id)).toBeUndefined();
+    expect((await f.agents.transcript(f.id, 100))?.status).toEqual({ extension: [] });
     expect(await f.read()).toMatchObject({ conversationId: original, stockOmxClear: { conversationId: original, processGeneration: 1 } });
     await f.agents.saved();
     await f.writable(true);
@@ -912,8 +918,11 @@ test('stock OMX clear reports post-retirement hook drift without replaying the o
 test('stock OMX failed clear retains only a fresh startup intent', async () => {
   const f = await fixture();
   try {
+    f.emit({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
     f.failStart();
     expect(await f.agents.newConversation(f.id)).toBe('refused');
+    expect(f.agents.contextTokens(f.id)).toBeUndefined();
+    expect((await f.agents.transcript(f.id, 100))?.status).toEqual({ extension: [] });
     expect(f.launches).toHaveLength(2);
     expect(await f.read()).toMatchObject({ lifecycle: 'exited', stockOmxIntent: { operation: 'new' } });
     expect((await f.read()).conversationId).toBeUndefined();

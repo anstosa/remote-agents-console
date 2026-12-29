@@ -374,6 +374,8 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
   const reader = transcriptReader();
   const transcript = (item: TranscriptItem) => emit({ type: 'transcript', item });
   let sessionId = attached?.conversation;
+  // an attached session is already selected by the console
+  let publishedSessionId = sessionId;
   let conversationName: string | undefined;
   // the Conversations this client has asked the CLI to title
   const titled = new Set<string>();
@@ -433,7 +435,11 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
   const reply = (requestId: string, response: Json) => write({ type: 'control_response', response: { subtype: 'success', request_id: requestId, response } });
   const refuse = (requestId: string, error: string) => write({ type: 'control_response', response: { subtype: 'error', request_id: requestId, error } });
   const showSteers = () => emit({ type: 'steers', pending: steers.map(steer => steer.text) });
-  const usage = () => emit({ type: 'usage', usage: { cost: total ?? 0, ...(tokens === undefined ? {} : { contextTokens: tokens, ...(window === undefined ? {} : { contextPercent: tokens / window * 100 }) }) } });
+  // withhold context until its session is published
+  const usage = () => {
+    const publishedTokens = sessionId !== undefined && sessionId === publishedSessionId ? tokens : undefined;
+    emit({ type: 'usage', usage: { cost: total ?? 0, ...(publishedTokens === undefined ? {} : { contextTokens: publishedTokens, ...(window === undefined ? {} : { contextPercent: publishedTokens / window * 100 }) }) } });
+  };
 
   // the Conversation and its history, including a fresh empty launch epoch
   const resync = async (): Promise<void> => {
@@ -442,7 +448,10 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     const [name, lines] = await Promise.all([claudeConversationName(id, cwd, env), claudeTranscriptRecords(id, cwd, env)]);
     if (id !== sessionId) return;
     conversationName = name;
+    publishedSessionId = id;
     emit({ type: 'conversation', id, ...(name === undefined ? {} : { name }) });
+    // replay usage that arrived while the session's history was loading
+    if (tokens !== undefined || total !== undefined) usage();
     const items = lines === undefined ? [] : claudeHistory(lines, { running: working === true });
     const previewAnswer = lines === undefined ? undefined : claudeHistoryPreviewAnswer(lines);
     emit({ type: 'history', conversationId: id, items, ...(previewAnswer === undefined ? {} : { previewAnswer }) });
@@ -464,10 +473,18 @@ export const claudeClient: ProtocolClient = (channel, emit, { cwd, env, model: l
     conversationName = name;
     emit({ type: 'conversation', id, name });
   };
+  // scope context measurements to the reported session
   const session = (id: unknown) => {
+    // repeated reports keep the current measurements
     if (typeof id !== 'string' || !validClaudeSessionId(id) || id === sessionId) return;
     sessionId = id;
-    if (reported) void resync();
+    tokens = undefined;
+    window = undefined;
+    // clear displayed context before reading the new session's history
+    if (reported) {
+      usage();
+      void resync();
+    }
   };
   // why the cli is not running the selected conductor settings
   const readConfinement = async () => whyWrongConductorSettings(await control({ subtype: 'get_settings' }), sandboxed);

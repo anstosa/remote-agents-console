@@ -1751,6 +1751,8 @@ export class StructuredAgents {
       this.discardAcknowledgedOutcome(record, live);
       delete record.holder;
       delete record.conversationId;
+      // retired context cannot return with a persistence recovery marker
+      live.usage = undefined;
       delete record.stockOmxClear;
       record.stockOmxIntent = { schema: 'rac-stock-omx-startup-intent/v1', operation: 'new' };
       record.lifecycle = 'exited';
@@ -2138,6 +2140,8 @@ export class StructuredAgents {
   // persist exact terminal settlement without deleting private history or unresolved receipts
   private async settleConductorRetirement(record: StructuredRecord, live: Live, conversation?: string,
     sandboxTransition?: ConductorSandboxTransition): Promise<boolean> {
+    // direct and recovered retirement both invalidate usage before durable settlement
+    live.usage = undefined;
     const prior = { holder: record.holder, intent: record.codexConductorIntent, marker: record.conductorRetirement,
       thread: record.conversationId, sandboxed: record.sandboxed, transition: record.conductorSandboxTransition, ownership: record.legacyConductorOwnership };
     delete record.holder;
@@ -2163,6 +2167,8 @@ export class StructuredAgents {
       record.conductorSandboxTransition = prior.transition;
       record.lifecycle = 'failed';
       record.reason = 'Its Conductor retirement could not be recorded.';
+      // publish cleared usage even when recovery selectors must remain
+      this.changed(live);
       return false;
     }
     delete live.nativeHolderReconnect;
@@ -2282,7 +2288,8 @@ export class StructuredAgents {
       const next = settings.freshConversation === true ? undefined : conversation ?? record.conversationId;
       // missing history after selection has meaning, not permission to open an unrelated conversation
       if (settings.requireConversation && next === undefined || next !== undefined && !validCodexConductorThread(next)) return false;
-      if (next === undefined) delete record.conversationId;
+      // a fresh replacement relinquishes the prior context before successor startup
+      if (next === undefined) { delete record.conversationId; live.usage = undefined; }
       return await this.startCodexConductor(record, live, place, model, next === undefined ? { kind: 'new' } : { kind: 'resume', threadId: next }, settings.commandId);
     } catch { return false; }
     finally {
@@ -4246,8 +4253,12 @@ export class StructuredAgents {
   }
 
   /** Name the current Conversation while the Agent is idle. */
-  async rename(id: string, name: string, expectedRevision?: string): Promise<'ok' | StructuredRefusal> {
-    return await this.whileIdle(id, async ({ connection }) => await connection.renameConversation(name), expectedRevision);
+  async rename(id: string, name: string, expectedRevision?: string, expectedConversation?: string): Promise<'ok' | StructuredRefusal> {
+    return await this.whileIdle(id, async ({ record, connection }) => {
+      // recovery cannot retarget a name captured for the previous selection
+      if (expectedConversation !== undefined && record.conversationId !== expectedConversation) return false;
+      return await connection.renameConversation(name);
+    }, expectedRevision);
   }
 
   /**
@@ -5671,6 +5682,8 @@ export class StructuredAgents {
           });
         }
         // a Conversation is unready until its matching history arrives
+        // discard usage from the prior selection until this conversation reports its own
+        if (record.conversationId !== event.id) live.usage = undefined;
         if (record.conversationId !== event.id) { live.nativeSelectionRevision += 1; live.goal = undefined; live.pendingModel = undefined; live.serviceTier = undefined; live.pendingServiceTier = undefined; live.pendingReasoningSummary = undefined; live.observedReasoningSummary = undefined; live.collaborationMode = undefined; live.pendingCollaborationMode = undefined; live.historyConversationId = undefined; live.historyGeneration = undefined; live.previewAnswer = undefined; live.replySourceGeneration += 1; }
         record.conversationId = event.id;
         // early selection can precede the live ancestry measurement during startup
@@ -6163,6 +6176,8 @@ export class StructuredAgents {
     // the result belongs only to this still-selected loss fence
     if (!current()) return;
     if (status === 'retired') {
+      // confirmed retirement cannot retain a live context measurement
+      live.usage = undefined;
       this.processExited(record, live, exitOwner);
       live.resyncing = false;
       record.lifecycle = 'exited';

@@ -800,10 +800,13 @@ describe('a structured Agent over HTTP', () => {
       expect(fake.operations).toContain('new');
       // an idle clear completes through the queue without becoming model text
       expect((await send('/clear extra')).statusCode).toBe(400);
+      fake.emit({ type: 'usage', usage: { cost: 1.25, contextTokens: 80_000, contextPercent: 80 } });
       const clear = await send('/clear');
       expect(clear.statusCode).toBe(204);
       expect(clear.headers['x-rac-prompt-handled']).toBe('true');
       expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(2);
+      expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().status).toEqual({ extension: [] });
+      expect(structuredAgents.contextTokens(id)).toBeUndefined();
       // restoring a previous selection is still a new selection epoch
       fake.emit({ type: 'conversation', id: 'original' });
       expect((await send('/compact', selection)).statusCode).toBe(409);
@@ -1691,6 +1694,28 @@ describe('a structured Agent over HTTP', () => {
     await app.close();
   });
 
+  // usage belongs to the selected conversation rather than the long-lived agent
+  it('clears usage only when the selected conversation changes', async () => {
+    const fake = fakeAgent();
+    const { app, headers, structuredAgents } = await consoleWith(fake);
+    const id = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    // read the status payload consumed by the context visualization
+    const status = async () => (await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().status;
+    fake.emit({ type: 'conversation', id: 'original' });
+    fake.emit({ type: 'usage', usage: { cost: 1.25, contextTokens: 80_000, contextPercent: 80 } });
+    fake.emit({ type: 'conversation', id: 'original', name: 'Renamed conversation' });
+    expect(await status()).toEqual({ extension: [], cost: 1.25, contextTokens: 80_000, contextPercent: 80 });
+
+    expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/conversations/new`, headers })).statusCode).toBe(204);
+    expect(await status()).toEqual({ extension: [] });
+    expect(structuredAgents.contextTokens(id)).toBeUndefined();
+    fake.emit({ type: 'usage', usage: { cost: 0.01, contextTokens: 1_000, contextPercent: 1 } });
+    expect(await status()).toEqual({ extension: [], cost: 0.01, contextTokens: 1_000, contextPercent: 1 });
+    fake.emit({ type: 'conversation', id: 'switched' });
+    expect(await status()).toEqual({ extension: [] });
+    await app.close();
+  });
+
   it('shows the background tasks still running on the dashboard, until they end or the process exits', async () => {
     const fake = fakeAgent();
     const { app, headers, dashboardAgent } = await consoleWith(fake);
@@ -1922,6 +1947,25 @@ describe('a structured Agent\'s Named conversations', () => {
     await agents.close(agent!);
   });
 
+  // read-only selection recovery cannot retarget a rename already admitted for another session
+  it('refuses a rename when its captured conversation changes before the idle lock', async () => {
+    const fake = fakeAgent();
+    const { app, headers, structuredAgents } = await consoleWith(fake);
+    const id = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    fake.emit({ type: 'conversation', id: 'original' });
+    const rename = structuredAgents.rename;
+    // recover a changed native selection after the route captures its original identity
+    vi.spyOn(structuredAgents, 'rename').mockImplementationOnce(async (...args) => {
+      fake.emit({ type: 'conversation', id: 'recovered' });
+      return await rename.call(structuredAgents, ...args);
+    });
+    expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/conversations/name`, headers, payload: { name: 'Recovered name' } })).statusCode).toBe(409);
+    expect(fake.operations).toEqual([]);
+    expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/conversations/name`, headers, payload: { name: 'Recovered name' } })).statusCode).toBe(201);
+    expect(fake.operations).toEqual(['rename Recovered name']);
+    await app.close();
+  });
+
   it('lists Named Pi Conversations, one named in a hand-started Pi TUI included, and names, starts and switches them in place while idle', async () => {
     const fake = fakeAgent();
     const { app, headers, dashboardAgent, root } = await consoleWith(fake);
@@ -1994,9 +2038,12 @@ describe('a structured Agent\'s Named conversations', () => {
     const { app, headers, dashboardAgent } = await consoleWith(fake);
     const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
     fake.emit({ type: 'conversation', id: 'first' });
+    // a refused reset preserves the selected conversation's usage
+    fake.emit({ type: 'usage', usage: { cost: 1.25, contextTokens: 80_000, contextPercent: 80 } });
 
     expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/conversations/new`, headers })).statusCode).toBe(409);
     expect(await dashboardAgent(id)).toMatchObject({ conversationId: 'first' });
+    expect((await app.inject({ method: 'GET', url: `/api/agents/${id}/transcript`, headers })).json().status).toEqual({ extension: [], cost: 1.25, contextTokens: 80_000, contextPercent: 80 });
     await app.close();
   });
 
