@@ -425,10 +425,144 @@ test('structured response link context menu copies its URL', async ({ page }) =>
   const link = await mockResponseLink(page);
   await link.click({ button: 'right' });
   const menu = page.getByRole('menu', { name: 'Agent actions' });
+  await expect(menu.getByRole('menuitem', { name: 'Copy response', exact: true })).toBeEnabled();
   await menu.getByRole('menuitem', { name: 'Copy URL', exact: true }).click();
   await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(responseLinkUrl);
   await log(page).locator('p').click({ button: 'right', position: { x: 200, y: 5 } });
   await expect(menu.getByRole('menuitem', { name: 'Copy URL', exact: true })).toHaveCount(0);
+});
+
+// copy the targeted response source without selecting or including adjacent transcript rows
+test('structured response context menu copies the complete clicked response', async ({ page }) => {
+  // record clipboard writes without depending on browser permissions
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      // retain the exact markdown passed to the clipboard
+      writeText: async (text: string) => { (window as unknown as { copied?: string }).copied = text; }
+    } });
+  });
+  const first = '## First response\n\nA **complete** answer.\n\n```ts\nconst result = 42;\n```';
+  const second = 'A different response.';
+  await mockPi(page, { items: [
+    { id: 'u1', kind: 'message', role: 'user', text: 'Summarize the results' },
+    { id: 'm1', kind: 'message', role: 'assistant', text: first },
+    { id: 'm2', kind: 'message', role: 'assistant', text: second },
+    { id: 'e1', kind: 'settled', outcome: 'done', toolCalls: 0 }
+  ] });
+  await page.goto('/');
+  const menu = page.getByRole('menu', { name: 'Agent actions' });
+  await log(page).getByRole('heading', { name: 'First response' }).click({ button: 'right' });
+  await expect(menu.getByRole('menuitem', { name: 'Copy', exact: true })).toBeDisabled();
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(first);
+  await expect(menu).toHaveCount(0);
+  await log(page).getByText(second, { exact: true }).click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(second);
+  const paragraph = log(page).getByText('A complete answer.', { exact: true });
+  // select rendered text independently of the response markdown
+  await paragraph.evaluate(element => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+  });
+  await paragraph.click({ button: 'right', position: { x: 10, y: 5 } });
+  await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('A complete answer.');
+  await paragraph.click({ button: 'right', position: { x: 10, y: 5 } });
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(first);
+  await log(page).locator('.transcript-prompt').click({ button: 'right' });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Copy response', exact: true })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await log(page).locator('.transcript-group-end').click({ button: 'right' });
+  await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem', { name: 'Copy response', exact: true })).toHaveCount(0);
+});
+
+// keep response identity while streaming updates or removes the targeted row
+test('structured response context menu follows streamed text and rejects a removed response', async ({ page }) => {
+  await installDashboardSocket(page);
+  // record copy results while the dashboard delivers transcript revisions
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      // preserve clipboard contents across response replacements
+      writeText: async (text: string) => { (window as unknown as { copied?: string }).copied = text; }
+    } });
+  });
+  await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'assistant', text: `[Test locally](${responseLinkUrl})` }] }, { kind: 'omx', attention: 'working' });
+  // permit the controlled dashboard socket to receive updates
+  await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+  const dashboardResponse = page.waitForResponse('**/api/dashboard');
+  await page.goto('/');
+  const dashboard = await (await dashboardResponse).json();
+  const agent = dashboard.agents[0];
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await log(page).getByRole('link', { name: 'Test locally', exact: true }).click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: 'Agent actions' });
+  const completed = `## Completed response\n\n[Test locally](${responseLinkUrl})\n\nThe **final** result.`;
+  let items = [{ id: 'm1', kind: 'message', role: 'assistant', text: completed }];
+  // refresh the same response through the normal transcript boundary
+  await page.route('**/api/agents/agent-1/transcript?**', route => route.fulfill({ json: { items, earlier: 0 } }));
+  await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...agent, structured: { ...agent.structured, revision: 5 } }] });
+  await expect(log(page).getByRole('heading', { name: 'Completed response' })).toBeVisible();
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(completed);
+  await log(page).getByRole('heading', { name: 'Completed response' }).click({ button: 'right' });
+  items = [{ id: 'm2', kind: 'message', role: 'assistant', text: 'A replacement response.' }];
+  await emitDashboard(page, { ...dashboard, generation: 3, agents: [{ ...agent, structured: { ...agent.structured, revision: 6 } }] });
+  await expect(log(page).getByRole('heading', { name: 'Completed response' })).toHaveCount(0);
+  await expect(log(page).getByText('A replacement response.', { exact: true })).toBeVisible();
+  // report an unavailable target without overwriting the clipboard with another response
+  const failure = page.waitForEvent('console', { predicate: message => message.type() === 'error' && message.text().includes('Copy response') });
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await failure;
+  expect(await page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(completed);
+});
+
+// prevent positional pi history identifiers from aliasing another conversation's response
+test('structured response context menu rejects a reused Pi row after switching conversations', async ({ page }) => {
+  await installDashboardSocket(page);
+  // retain a sentinel clipboard value until a valid response is chosen
+  await page.addInitScript(() => {
+    (window as unknown as { copied?: string }).copied = 'Clipboard before switching';
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      // record only explicit successful writes
+      writeText: async (text: string) => { (window as unknown as { copied?: string }).copied = text; }
+    } });
+  });
+  const previous = 'Previous conversation response.';
+  const next = 'New conversation response.';
+  let items = [{ id: 'h0', kind: 'message', role: 'assistant', text: previous }];
+  await mockPi(page, { items });
+  // deliver conversation changes through the normal dashboard channel
+  await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+  const dashboardResponse = page.waitForResponse('**/api/dashboard');
+  await page.goto('/');
+  const dashboard = await (await dashboardResponse).json();
+  const agent = { ...dashboard.agents[0], conversationId: 'next-conversation' };
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await expect(log(page).getByText(previous, { exact: true })).toBeVisible();
+  // retain the previous rows while the new conversation's history is loading
+  await page.route('**/api/agents/agent-1/transcript?**', route => route.fulfill({ json: { items, earlier: 0 } }));
+  const retained = page.waitForResponse('**/api/agents/agent-1/transcript?**');
+  await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...agent, structured: { ...agent.structured, revision: 5 } }] });
+  await retained;
+  await log(page).getByText(previous, { exact: true }).click({ button: 'right' });
+  const menu = page.getByRole('menu', { name: 'Agent actions' });
+  items = [{ id: 'h0', kind: 'message', role: 'assistant', text: next }];
+  await emitDashboard(page, { ...dashboard, generation: 3, agents: [{ ...agent, structured: { ...agent.structured, revision: 6 } }] });
+  await expect(log(page).getByText(next, { exact: true })).toBeVisible();
+  // reject the stale menu even though the replacement row has the same identifier
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect(menu).toHaveCount(0);
+  expect(await page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('Clipboard before switching');
+  await log(page).getByText(next, { exact: true }).click({ button: 'right' });
+  await menu.getByRole('menuitem', { name: 'Copy response', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(next);
 });
 
 // native structured agents share one response renderer and one touch contract

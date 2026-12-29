@@ -10319,6 +10319,13 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
     return () => observer.disconnect();
   }, []);
   const current = transcript?.agentId === agentId ? transcript : undefined;
+  const responseSource = useRef<{ agent: Agent; transcript: TranscriptPage | undefined } | undefined>(undefined);
+  // resolve menu actions against committed response text and conversation identity
+  useLayoutEffect(() => {
+    responseSource.current = { agent, transcript: current };
+    // invalidate menus when this transcript unmounts or changes
+    return () => { responseSource.current = undefined; };
+  }, [agent, current]);
   // correlate the receipt only after its real user row is present in the transcript
   useLayoutEffect(() => {
     const prompts = current?.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true) ?? [];
@@ -10344,13 +10351,22 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
     if (element === null) return;
     return preserveOutputLongPressSelection(element, () => { /* transcripts have no xterm focus to suppress */ }, { linksOnly: true, linkUrl: currentTranscriptLinkUrl });
   }, [agentId]);
-  // use the same copy and note/prompt context actions as terminal output
-  const openTranscriptSelection = (event: React.MouseEvent<HTMLDivElement>) => {
+  // add response markdown copying to the shared selection and link actions
+  const openTranscriptSelection = (event: React.MouseEvent<HTMLDivElement>, responseItem?: Extract<TranscriptItem, { kind: 'message' }>) => {
     const element = log.current;
     const selected = window.getSelection();
     const selectedText = element !== null && selected?.anchorNode !== null && selected?.focusNode !== null && selected?.anchorNode !== undefined && selected.focusNode !== undefined && element.contains(selected.anchorNode) && element.contains(selected.focusNode) ? selected.toString() : '';
     const linkUrl = currentTranscriptLinkUrl(event.target);
-    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, copyUrl: linkUrl === undefined ? undefined : () => copyText(linkUrl), selectAll: () => {
+    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, copyResponse: responseItem === undefined ? undefined : () => {
+      const source = responseSource.current;
+      // retain the clicked item rather than substituting a newer response
+      const response = source?.transcript?.items.find(item => item.id === responseItem.id);
+      // reject menus whose response or conversation is no longer displayed
+      if (source === undefined || source.agent.id !== agentId || source.agent.conversationId !== agent.conversationId || response?.kind !== 'message' || response.role !== 'assistant') throw new Error('Response is no longer available');
+      // pi history reuses positional identifiers across conversations without streaming text updates
+      if (agent.kind === 'pi' && response.text !== responseItem.text) throw new Error('Response is no longer available');
+      return copyText(response.text);
+    }, copyUrl: linkUrl === undefined ? undefined : () => copyText(linkUrl), selectAll: () => {
       // select only this transcript, not the entire browser document
       if (element === null || selected === null) return;
       const range = document.createRange(); range.selectNodeContents(element); selected.removeAllRanges(); selected.addRange(range);
@@ -10412,7 +10428,7 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
             // responses use the full message width without a glyph column
             if (line.kind === 'message') return line.role === 'user'
               ? <TranscriptLine key={line.id} className="transcript-steer">{line.text}<span className="transcript-dim"> (steer)</span></TranscriptLine>
-              : <div key={line.id} className="transcript-line transcript-answer"><div className="note-markdown transcript-markdown"><MarkdownBlocks text={line.text} onOpenFile={onOpenFile} /></div></div>;
+              : <div key={line.id} className="transcript-line transcript-answer" onContextMenu={event => { /* copy the response whose menu was opened */ openTranscriptSelection(event, line); }}><div className="note-markdown transcript-markdown"><MarkdownBlocks text={line.text} onOpenFile={onOpenFile} /></div></div>;
             // a compaction's notice opens on the summary it left
             if (line.kind === 'notice') return line.detail === undefined
               ? <TranscriptLine key={line.id} className={`transcript-notice ${line.tone}`} glyph="※">{line.text}</TranscriptLine>

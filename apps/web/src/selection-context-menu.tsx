@@ -32,6 +32,7 @@ type SelectionContextMenuOptions = {
   selectAll: () => void;
   cut?: () => void | Promise<void>;
   copy: () => void | Promise<void>;
+  copyResponse?: () => void | Promise<void>;
   copyUrl?: () => void | Promise<void>;
   paste?: (contents: ClipboardContents) => void | Promise<void>;
   pasteAcceptsFiles?: boolean;
@@ -130,6 +131,7 @@ function selectionItems(options: SelectionContextMenuOptions): ContextMenuItem[]
     { type: 'action', id: 'select-all', label: 'Select all', onSelect: options.selectAll },
     ...(options.cut === undefined ? [] : [{ type: 'action' as const, id: 'cut', label: 'Cut', disabled: !selected, onSelect: options.cut }]),
     { type: 'action', id: 'copy', label: 'Copy', disabled: !selected, onSelect: options.copy },
+    ...(options.copyResponse === undefined ? [] : [{ type: 'action' as const, id: 'copy-response', label: 'Copy response', onSelect: options.copyResponse }]),
     ...(options.copyUrl === undefined ? [] : [{ type: 'action' as const, id: 'copy-url', label: 'Copy URL', onSelect: options.copyUrl }]),
     { type: 'action', id: 'paste', label: 'Paste', disabled: options.pasteDisabled || paste === undefined, onSelect: async () => {
       const contents = await readClipboard();
