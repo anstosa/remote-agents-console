@@ -1841,7 +1841,7 @@ describe('structured Codex agent client', () => {
   });
 
   // restore native goal work only after the exact owner can receive it
-  it.each(['success', 'bad-owner', 'bad-unsubscribe', 'goals-enabled', 'skipped-unload', 'missing-feature', 'missing-feature-unproved-rpc', 'unproved-goal-rpc', 'globally-disabled', 'globally-disabled-unproved-rpc', 'project-disabled', 'bad-reload-feature', 'paginated-feature', 'cyclic-feature', 'reload-model-mismatch'] as const)('restores cold OMX goal continuation after proof (%s)', async scenario => {
+  it.each(['success', 'bad-owner', 'bad-unsubscribe', 'goals-enabled', 'skipped-unload', 'missing-feature', 'missing-feature-unproved-rpc', 'unproved-goal-rpc', 'globally-disabled', 'globally-disabled-unproved-rpc', 'project-disabled', 'bad-reload-feature', 'paginated-feature', 'cyclic-feature', 'reload-model-mismatch', 'quiet-recovery', 'quiet-reload-enabled', 'quiet-reload-work'] as const)('restores a cold OMX owner under the authorized goal configuration (%s)', async scenario => {
     const hooks: StockOmxActivationHook[] = [
       { eventName: 'sessionStart', role: 'initializer', source: 'plugin', sourcePath: '/profile/hooks.json', displayOrder: 4 },
       { eventName: 'sessionStart', role: 'stopper', source: 'user', sourcePath: '/profile/hooks.json', displayOrder: 5 }
@@ -1854,7 +1854,8 @@ describe('structured Codex agent client', () => {
       return true;
     });
     const reattach = vi.fn(async () => scenario !== 'bad-owner');
-    const context: ClientContext = { cwd: '/repo', model: { model: 'gpt-test' }, nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer', resume: 'thread-a' } };
+    const quietRecovery = scenario.startsWith('quiet-');
+    const context: ClientContext = { cwd: '/repo', model: { model: 'gpt-test' }, nativeCodex: { kind: 'omx', nonce: 'omx-nonce', runtimeVersion: 'newer', resume: 'thread-a', ...(quietRecovery ? { quietRecovery: true } : {}) } };
     const unprovedGoalRpc = scenario === 'unproved-goal-rpc' || scenario === 'globally-disabled-unproved-rpc' || scenario === 'missing-feature-unproved-rpc';
     const f = fixture({ schema: { threadGoalGet: !unprovedGoalRpc }, stockOmxActivation: { prepare, prove, reattach } }, context);
     const goal = { threadId: 'thread-a', objective: 'Finish this goal', status: 'active', tokenBudget: null, tokensUsed: 12, timeUsedSeconds: 5, createdAt: 1, updatedAt: 2 };
@@ -1939,10 +1940,10 @@ describe('structured Codex agent client', () => {
     f.incoming({ method: 'thread/closed', params: { threadId: 'thread-a' } });
     await settle();
     expect(f.request('thread/resume')).not.toBe(initialResume);
-    expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a', model: 'gpt-test' });
+    expect(f.request('thread/resume').params).toEqual(quietRecovery ? initialResume.params : { threadId: 'thread-a', model: 'gpt-test' });
     f.incoming(goalNotice);
-    // project-disabled goals retain their saved objective without starting work
-    if (scenario !== 'project-disabled') {
+    // quiet or project-disabled goals retain their objective without starting work
+    if ((!quietRecovery && scenario !== 'project-disabled') || scenario === 'quiet-reload-work') {
       f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'turn-a', status: 'inProgress', items: [] } } });
       f.incoming({ id: 'goal-input', method: 'item/tool/requestUserInput', params: nativeParams });
     }
@@ -1958,10 +1959,10 @@ describe('structured Codex agent client', () => {
       return;
     }
     expect(f.request('experimentalFeature/list').params).toEqual({ threadId: 'thread-a', names: ['goals'], limit: 100 });
-    f.respond('experimentalFeature/list', { data: scenario === 'bad-reload-feature' ? [] : [{ name: 'goals', enabled: scenario !== 'project-disabled' }], nextCursor: null });
+    f.respond('experimentalFeature/list', { data: scenario === 'bad-reload-feature' ? [] : [{ name: 'goals', enabled: quietRecovery ? scenario === 'quiet-reload-enabled' : scenario !== 'project-disabled' }], nextCursor: null });
     await settle();
-    // unknown reloaded settings cannot expose buffered work
-    if (scenario === 'bad-reload-feature') {
+    // unknown or unquiet reloaded settings cannot expose buffered work
+    if (scenario === 'bad-reload-feature' || scenario === 'quiet-reload-enabled') {
       expect(reattach).not.toHaveBeenCalled();
       expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
       expect(f.events).toContainEqual({ type: 'exited' });
@@ -1971,14 +1972,14 @@ describe('structured Codex agent client', () => {
     expect(prepare).toHaveBeenCalledOnce();
     expect(f.sent.filter(message => message.method === 'turn/start')).toHaveLength(1);
     expect(f.sent.some(message => message.method === 'thread/goal/set')).toBe(false);
-    // a changed retained owner cannot publish queued work
-    if (scenario === 'bad-owner') {
+    // a changed retained owner or unexpected quiet work cannot publish queued work
+    if (scenario === 'bad-owner' || scenario === 'quiet-reload-work') {
       expect(f.events.some(event => event.type === 'report' || event.type === 'turn' || event.type === 'question')).toBe(false);
       expect(f.events).toContainEqual({ type: 'exited' });
       return;
     }
-    // an intentionally disabled project must still restore as an idle owner
-    if (scenario === 'project-disabled') {
+    // a quiet owner can restore the saved objective without starting it
+    if (scenario === 'project-disabled' || scenario === 'quiet-recovery') {
       expect(f.events.some(event => event.type === 'report')).toBe(true);
       expect(f.events.some(event => event.type === 'turn' || event.type === 'question')).toBe(false);
       expect(f.events).toContainEqual({ type: 'goal', goal: expect.objectContaining({ status: 'active' }) });
@@ -2636,6 +2637,358 @@ describe('structured Codex agent client', () => {
     await expect(f.connection.deliver('hold after new activity')).resolves.toBe('busy');
     await expect(f.connection.cancel()).resolves.toBeUndefined();
     expect(f.sent.filter(message => message.method?.startsWith('turn/'))).toEqual([]);
+  });
+
+  // retain a guarded configuration across the original wrapper's reattachment
+  it.each(['quiet', 'enabled before resume', 'enabled after resume', 'work before response'] as const)('reattaches a quiet OMX owner only with proved suppression (%s)', async scenario => {
+    const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a', quietRecovery: true } };
+    const f = fixture({ stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach: async () => true } }, context);
+    await settle();
+    const featureRequest = { threadId: 'thread-a', names: ['goals'], limit: 100 };
+    expect(f.request('experimentalFeature/list').params).toEqual(featureRequest);
+    expect(f.sent.some(message => message.method === 'thread/resume')).toBe(false);
+    f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: scenario === 'enabled before resume' }] });
+    await settle();
+    // an unsafe retained setting never reaches native resume
+    if (scenario === 'enabled before resume') {
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(false);
+      expect(f.sent.some(message => message.method === 'thread/resume')).toBe(false);
+      return;
+    }
+    expect(f.request('thread/resume').params).toEqual({ threadId: 'thread-a', config: { 'features.goals': false, thread_unload_delay_secs: 0 } });
+    const goal = { threadId: 'thread-a', objective: 'Saved goal', status: 'active', tokensUsed: 12, timeUsedSeconds: 5, createdAt: 1, updatedAt: 2 };
+    f.incoming({ method: 'thread/goal/updated', params: { threadId: 'thread-a', turnId: null, goal } });
+    // a productive frame on either side of resume response invalidates quiet admission
+    if (scenario === 'work before response') f.incoming({ method: 'turn/started', params: { threadId: 'thread-a', turn: { id: 'unexpected-work', status: 'inProgress', items: [] } } });
+    f.respond('thread/resume', { thread: { ...threadResult().thread, cwd: '/repo' } });
+    await settle();
+    expect(f.request('experimentalFeature/list').params).toEqual(featureRequest);
+    f.respond('experimentalFeature/list', { data: [{ name: 'goals', enabled: scenario === 'enabled after resume' }] });
+    await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(scenario === 'quiet');
+    expect(f.events.some(event => event.type === 'turn' || event.type === 'question')).toBe(false);
+    expect(f.sent.some(message => message.method?.startsWith('turn/'))).toBe(false);
+    expect(f.events.some(event => event.type === 'goal')).toBe(scenario === 'quiet');
+  });
+
+  // exercise fresh native readback independently from cached occupancy
+  describe('retained idle proof', () => {
+    const goal = { threadId: 'thread-a', objective: 'Finish recovery', status: 'complete', tokenBudget: null, tokensUsed: 25, timeUsedSeconds: 4, createdAt: 10, updatedAt: 20 };
+
+    // restore unfinished turns as display history under a positively idle status
+    async function retained(recovery?: 'unknown') {
+      const context: ClientContext = { cwd: '/repo', attached: { dropped: 20, conversation: 'thread-a' }, nativeCodex: { kind: 'omx', resume: 'thread-a' } };
+      const reattach = vi.fn(async () => true);
+      const f = fixture({
+        stockOmxActivation: { prepare: async () => [], prove: async () => false, reattach },
+        verifyReattachedCapabilities: async () => ({ threadGoalGet: true, skillsList: true, skillsTypedInput: true }),
+        onNativeResume: async () => recovery ?? 'none'
+      }, context);
+      await settle();
+      f.respond('thread/resume', threadResult('thread-a', { type: 'idle' }, [
+        { id: 'unfinished-a', status: 'inProgress', items: [] },
+        { id: 'unfinished-b', status: 'inProgress', items: [] }
+      ]));
+      await expect(f.connection.reconcileNative?.('thread-a')).resolves.toBe(true);
+      expect(f.events).toContainEqual(expect.objectContaining({ type: 'history', nativeDisplayOnly: true }));
+      f.sent.length = 0;
+      f.events.length = 0;
+      return { ...f, reattach };
+    }
+
+    // return a bounded exact status response with no selected history
+    function readThread(status: unknown = { type: 'idle' }, id = 'thread-a', cwd = '/repo') {
+      const result = threadResult(id, status);
+      return { thread: { ...result.thread, cwd } };
+    }
+
+    // drive both content-free recovery reads in wire order
+    async function beginRead(f: Awaited<ReturnType<typeof retained>>, result: unknown = { goal: null }) {
+      const proof = f.connection.confirmIdle!('thread-a');
+      await settle();
+      f.respond('thread/goal/get', result);
+      await settle();
+      return { proof };
+    }
+
+    // pair a real retained proof with one private dispatch observation
+    async function recoveredCorrelation(f: Awaited<ReturnType<typeof retained>>) {
+      const { proof } = await beginRead(f);
+      f.respond('thread/read', readThread());
+      const current = await proof;
+      expect(current?.()).toBe(true);
+      return { clientUserMessageId: 'recovered-prompt', retainedIdle: { current: current!, attempted: vi.fn() } };
+    }
+
+    // represent an exact persisted user echo and assistant message beyond attach history
+    const ownedEcho = { id: 'native-echo', clientId: 'projected-echo', type: 'userMessage', content: [{ type: 'text', text: 'managed prompt' }] };
+    const ownedAnswer = { id: 'owned-answer', type: 'agentMessage', text: ' complete answer\n', phase: 'final_answer' };
+    const ownedTurn = { id: 'owned-turn', status: 'completed', itemsView: 'full', items: [ownedEcho, ownedAnswer] };
+
+    // serve private outcome history without replaying any turn or transcript events
+    async function ownedRead(f: Awaited<ReturnType<typeof retained>>, turns: unknown[], selected = readThread().thread, userItemId = ownedEcho.clientId) {
+      const result = f.connection.recoverOwnedTerminal!('thread-a', ownedTurn.id, userItemId);
+      await settle();
+      expect(f.request('thread/read').params).toEqual({ threadId: 'thread-a', includeTurns: true });
+      f.respond('thread/read', { thread: { ...selected, turns } });
+      return await result;
+    }
+
+    it.each(['completed', 'failed', 'interrupted'] as const)('recovers only the exact owned %s outcome after reattach', async status => {
+      const f = await retained();
+      const items = status === 'completed' ? ownedTurn.items : [ownedEcho];
+      const result = await ownedRead(f, [{ ...ownedTurn, status, items }]);
+      expect(result).toEqual(status === 'completed' ? { outcome: 'completed', answer: ownedAnswer.text } : { outcome: status });
+      expect(f.reattach).toHaveBeenCalledTimes(3);
+      expect(f.events).toEqual([]);
+      expect(f.sent.map(message => message.method)).toEqual(['thread/read']);
+    });
+
+    it.each([
+      { label: 'mismatched thread', turns: [ownedTurn], selected: readThread({ type: 'idle' }, 'thread-b').thread },
+      { label: 'mismatched workspace', turns: [ownedTurn], selected: readThread({ type: 'idle' }, 'thread-a', '/other').thread },
+      { label: 'in-progress turn', turns: [{ ...ownedTurn, status: 'inProgress' }] },
+      { label: 'incomplete view', turns: [{ ...ownedTurn, itemsView: 'summary' }] },
+      { label: 'the same text in a different turn', turns: [{ ...ownedTurn, id: 'other-turn' }, { ...ownedTurn, items: [ownedAnswer] }] },
+      { label: 'mismatched native echo id', turns: [ownedTurn], userItemId: ownedEcho.id },
+      { label: 'contradictory echo identity', turns: [{ ...ownedTurn, items: [ownedEcho, { ...ownedEcho, id: 'duplicate-wire-id' }, ownedAnswer] }] },
+      { label: 'duplicate turn', turns: [ownedTurn, ownedTurn] },
+      { label: 'malformed owned user message', turns: [{ ...ownedTurn, items: [{ ...ownedEcho, content: [] }, ownedAnswer] }] },
+      { label: 'commentary without final text', turns: [{ ...ownedTurn, items: [ownedEcho, { ...ownedAnswer, phase: 'commentary' }] }] },
+      { label: 'final text from before the echo', turns: [{ ...ownedTurn, items: [ownedAnswer, ownedEcho] }] },
+      { label: 'oversized final text', turns: [{ ...ownedTurn, items: [ownedEcho, { ...ownedAnswer, text: 'x'.repeat(65_537) }] }] }
+    ])('keeps owned recovery pending with $label', async ({ turns, selected, userItemId }) => {
+      const f = await retained();
+      await expect(ownedRead(f, turns, selected, userItemId)).resolves.toBeUndefined();
+      expect(f.events).toEqual([]);
+    });
+
+    it('rejects an owned outcome if the retained owner changes during the read', async () => {
+      const f = await retained();
+      f.reattach.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      await expect(ownedRead(f, [ownedTurn])).resolves.toBeUndefined();
+      expect(f.events).toEqual([]);
+    });
+
+    it('rejects an owned outcome if the selected connection closes during the final owner check', async () => {
+      const f = await retained();
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      f.reattach.mockResolvedValueOnce(true).mockImplementationOnce(async () => { await held; return true; });
+      const result = ownedRead(f, [ownedTurn]);
+      await settle();
+      expect(f.reattach).toHaveBeenCalledTimes(3);
+      f.disconnect();
+      release();
+      await expect(result).resolves.toBeUndefined();
+      expect(f.events).toEqual([{ type: 'exited' }]);
+    });
+
+    it.each([
+      { method: 'thread/status/changed', params: { status: { type: 'systemError' } } },
+      { method: 'thread/status/changed', params: { status: { type: 'notLoaded' } } },
+      { method: 'thread/status/changed', params: { status: { type: 'idle' } } },
+      { method: 'thread/closed', params: {} }
+    ])('publishes immediate private invalidation for a silent selected notice (case %#)', async ({ method, params }) => {
+      const f = await retained();
+      const correlation = await recoveredCorrelation(f);
+      f.incoming({ method, params: { ...params, threadId: 'thread-b' } });
+      expect(f.events).toEqual([]);
+      expect(correlation.retainedIdle.current()).toBe(true);
+
+      f.incoming({ method, params: { ...params, threadId: 'thread-a' } });
+      expect(correlation.retainedIdle.current()).toBe(false);
+      expect(f.events).toEqual([{ type: 'native-idle-invalidated', conversationId: 'thread-a' }]);
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+    });
+
+    it.each(['prompt', 'skill'] as const)('blocks a recovered %s if its idle proof expires during preflight', async delivery => {
+      const f = await retained();
+      const correlation = await recoveredCorrelation(f);
+      const result = delivery === 'skill'
+        ? f.connection.invokeSkill!('repo-skill', undefined, correlation)
+        : f.connection.deliver('new work', correlation);
+      // activate a goal while the skill catalog request is unresolved
+      if (delivery === 'skill') await settle();
+      f.incoming({ method: 'thread/goal/updated', params: { threadId: 'thread-a', goal: { ...goal, status: 'active' } } });
+      // even a valid catalog reply cannot revive the earlier idle observation
+      if (delivery === 'skill') f.respond('skills/list', { data: [{ cwd: '/repo', errors: [], skills: [{ name: 'repo-skill', enabled: true, path: '/repo/.codex/skills/repo-skill/SKILL.md' }] }] });
+      await settle();
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      expect(correlation.retainedIdle.attempted).not.toHaveBeenCalled();
+      await expect(result).resolves.toBe('busy');
+    });
+
+    it('marks only the actual wire attempt even when its acknowledgement is malformed', async () => {
+      const f = await retained();
+      const correlation = await recoveredCorrelation(f);
+      await expect(f.connection.deliver('invalid correlation', { ...correlation, clientUserMessageId: '' })).resolves.toBe('refused');
+      expect(correlation.retainedIdle.attempted).not.toHaveBeenCalled();
+      expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      correlation.retainedIdle.attempted.mockImplementation(() => {
+        expect(f.sent.some(message => message.method === 'turn/start')).toBe(false);
+      });
+      const result = f.connection.deliver('new work', correlation);
+      await settle();
+      expect(correlation.retainedIdle.attempted).toHaveBeenCalledOnce();
+      expect(f.request('turn/start').params).toMatchObject({ threadId: 'thread-a', clientUserMessageId: correlation.clientUserMessageId });
+      f.respond('turn/start', { turn: { id: null } });
+      await expect(result).resolves.toBe('refused');
+      expect(correlation.retainedIdle.attempted).toHaveBeenCalledOnce();
+    });
+
+    it.each(['final snapshot', 'deltas', 'competing turn', 'incompatible replacement', 'foreign item reuse'] as const)('binds a replayed echo and late answer to the exact managed turn (%s)', async scenario => {
+      const f = await retained();
+      const correlation = await recoveredCorrelation(f);
+      const turn = { id: 'managed-turn', status: 'inProgress', items: [] };
+      const scope = { threadId: 'thread-a', turnId: turn.id };
+      const echo = { id: 'managed-item', type: 'userMessage', content: [{ type: 'text', text: 'new work' }] };
+      const answer = { id: 'managed-answer', type: 'agentMessage', text: 'full answer', phase: 'final_answer' };
+      const delivered = f.connection.deliver('new work', correlation);
+      await settle();
+      f.respond('turn/start', { turn });
+      await expect(delivered).resolves.toBe('started');
+      f.incoming({ method: 'turn/started', params: { threadId: scope.threadId, turn } });
+      f.incoming({ method: 'item/started', params: { ...scope, item: echo } });
+      f.incoming({ method: 'item/agentMessage/delta', params: { ...scope, itemId: answer.id, delta: 'full' } });
+      f.incoming({ method: 'thread/status/changed', params: { threadId: scope.threadId, status: { type: 'idle' } } });
+      expect(f.events).toContainEqual({ type: 'native-thread-status', conversationId: scope.threadId, working: false });
+
+      const successor = { ...turn, id: 'competing-turn' };
+      const terminal = { ...turn, status: 'completed' };
+      // a competing exact start displaces the old turn as a live settlement target
+      if (scenario === 'competing turn') f.incoming({ method: 'turn/started', params: { threadId: scope.threadId, turn: successor } });
+      f.incoming({ method: 'item/completed', params: { ...scope, item: echo } });
+      f.incoming({ method: 'item/completed', params: { ...scope, turnId: successor.id, item: { ...echo, id: 'other-item' } } });
+      f.incoming({ method: 'item/agentMessage/delta', params: { ...scope, itemId: answer.id, delta: ' answer' } });
+      // only a complete final snapshot establishes the response item
+      if (scenario !== 'deltas') f.incoming({ method: 'item/completed', params: { ...scope, item: answer } });
+      f.incoming({ method: 'item/completed', params: { ...scope, turnId: successor.id, item: { ...answer, id: 'other-answer', text: 'other turn' } } });
+      f.incoming({ method: 'item/completed', params: { ...scope, threadId: 'thread-b', item: { ...answer, text: 'foreign thread' } } });
+      // reused ids cannot preserve stale final content across incompatible replacements
+      if (scenario === 'incompatible replacement') f.incoming({ method: 'item/completed', params: { ...scope, item: { id: answer.id, type: 'reasoning', summary: ['replacement'] } } });
+      // another turn cannot donate content under a reused item id
+      if (scenario === 'foreign item reuse') f.incoming({ method: 'item/completed', params: { ...scope, turnId: successor.id, item: { ...answer, text: 'reused elsewhere' } } });
+      f.incoming({ method: 'turn/completed', params: { threadId: 'thread-b', turn: terminal } });
+      expect(f.events.filter(event => event.type === 'turn' && event.turn.type === 'settled')).toEqual([]);
+
+      f.incoming({ method: 'turn/completed', params: { threadId: scope.threadId, turn: terminal } });
+      f.incoming({ method: 'turn/completed', params: { threadId: scope.threadId, turn: terminal } });
+      const exactEcho = { type: 'transcript', nativeTurnId: turn.id, item: { id: echo.id, kind: 'message', role: 'user', text: 'new work' } };
+      expect(f.events.filter(event => event.type === 'transcript' && event.item.id === echo.id)).toEqual([exactEcho, exactEcho]);
+      expect(f.events).toContainEqual({ ...exactEcho, nativeTurnId: successor.id, item: { ...exactEcho.item, id: 'other-item' } });
+      const lateAnswer = scenario === 'final snapshot' || scenario === 'deltas';
+      expect(f.events.filter(event => event.type === 'turn' && event.turn.type === 'settled')).toEqual(scenario === 'competing turn' ? [] : [{
+        type: 'turn', nativeTurnId: turn.id, turn: { type: 'settled', message: lateAnswer ? answer.text : '' },
+        ...(lateAnswer ? { previewAnswer: answer.text } : {}), ...(scenario === 'final snapshot' ? { previewAnswerItemId: answer.id } : {})
+      }]);
+      expect(f.events.filter(event => event.type === 'native-lifecycle')).toEqual([
+        { type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: scope.threadId, turnId: turn.id, clientUserMessageId: correlation.clientUserMessageId, at: expect.any(Number) } },
+        { type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: scope.threadId, turnId: turn.id, outcome: 'done', at: expect.any(Number) } }
+      ]);
+    });
+
+    it.each([null, goal])('confirms exact idle without emitting a lifecycle event (case %#)', async nativeGoal => {
+      const f = await retained();
+      const { proof } = await beginRead(f, { goal: nativeGoal });
+      f.respond('thread/read', readThread());
+      const current = await proof;
+      expect(current?.()).toBe(true);
+      expect(f.reattach).toHaveBeenCalledTimes(2);
+      expect(f.sent).toEqual([
+        expect.objectContaining({ method: 'thread/goal/get', params: { threadId: 'thread-a' } }),
+        expect.objectContaining({ method: 'thread/read', params: { threadId: 'thread-a', includeTurns: false } })
+      ]);
+      expect(f.events).toEqual([]);
+      f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-b', status: { type: 'active', activeFlags: [] } } });
+      expect(current?.()).toBe(true);
+      f.incoming({ method: 'thread/goal/updated', params: { threadId: 'thread-a', goal: { ...goal, status: 'active' } } });
+      expect(current?.()).toBe(false);
+    });
+
+    it.each([
+      readThread({ type: 'active', activeFlags: ['waitingOnUserInput'] }),
+      readThread({ type: 'systemError' }),
+      readThread({ type: 'notLoaded' }),
+      readThread({ type: 'idle', activeFlags: ['waitingOnUserInput'] }),
+      { thread: { ...readThread().thread, turns: [{ id: 'unexpected-turn', status: 'inProgress', items: [] }] } },
+      readThread({ type: 'idle' }, 'thread-b'),
+      readThread({ type: 'idle' }, 'thread-a', '/other')
+    ])('requires positive idle and exact selected identity (case %#)', async result => {
+      const f = await retained();
+      const { proof } = await beginRead(f);
+      f.respond('thread/read', result);
+      await expect(proof).resolves.toBeUndefined();
+    });
+
+    it.each([
+      { goal: { ...goal, status: 'active' } }, { goal: { ...goal, threadId: 'thread-b' } }, {}
+    ])('does not equate an active or unproved goal to an empty goal (case %#)', async result => {
+      const f = await retained();
+      const { proof } = await beginRead(f, result);
+      await expect(proof).resolves.toBeUndefined();
+      expect(f.sent.map(message => message.method)).toEqual(['thread/goal/get']);
+    });
+
+    it('requires the requested conversation and current retained owner before any read', async () => {
+      const f = await retained();
+      await expect(f.connection.confirmIdle!('thread-b')).resolves.toBeUndefined();
+      f.reattach.mockResolvedValueOnce(false);
+      await expect(f.connection.confirmIdle!('thread-a')).resolves.toBeUndefined();
+      expect(f.sent).toEqual([]);
+    });
+
+    it('refuses idle readback after intervening activity even when occupancy becomes idle again', async () => {
+      const f = await retained();
+      const { proof } = await beginRead(f);
+      f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'active', activeFlags: [] } } });
+      f.incoming({ method: 'thread/status/changed', params: { threadId: 'thread-a', status: { type: 'idle' } } });
+      f.respond('thread/read', readThread());
+      await expect(proof).resolves.toBeUndefined();
+    });
+
+    it('refuses idle while an exact native question awaits its response', async () => {
+      const f = await retained();
+      f.incoming({ id: 91, method: 'item/tool/requestUserInput', params: nativeParams });
+      await expect(f.connection.confirmIdle!('thread-a')).resolves.toBeUndefined();
+      expect(f.sent).toEqual([]);
+      expect(f.events).toContainEqual(expect.objectContaining({ type: 'question' }));
+    });
+
+    it('preserves an unknown native answer even with idle occupancy', async () => {
+      const f = await retained('unknown');
+      await expect(f.connection.confirmIdle!('thread-a')).resolves.toBeUndefined();
+      expect(f.sent).toEqual([]);
+    });
+
+    it('preserves the fence if the native goal read fails', async () => {
+      const f = await retained();
+      const proof = f.connection.confirmIdle!('thread-a');
+      await settle();
+      f.incoming({ id: f.request('thread/goal/get').id, error: { code: -32601, message: 'goal read unavailable' } });
+      await expect(proof).resolves.toBeUndefined();
+      expect(f.sent.map(message => message.method)).toEqual(['thread/goal/get']);
+    });
+
+    it('retires a lost read and proves a fresh attempt with its own response', async () => {
+      const f = await retained();
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        const { proof: lost } = await beginRead(f);
+        const lostId = f.request('thread/read').id;
+        await vi.advanceTimersByTimeAsync(10_000);
+        await expect(lost).resolves.toBeUndefined();
+
+        const { proof: fresh } = await beginRead(f);
+        expect(f.request('thread/read').id).not.toBe(lostId);
+        f.incoming({ id: lostId, result: readThread({ type: 'systemError' }) });
+        f.respond('thread/read', readThread());
+        const current = await fresh;
+        expect(current?.()).toBe(true);
+        expect(f.events).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   // managed delivery holds occupancy until a valid lifecycle notice opens controls

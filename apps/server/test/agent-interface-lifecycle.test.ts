@@ -3,6 +3,8 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
+import type { LaunchService } from '../src/launch/service.js';
+import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 import { stated } from './helpers/agent.js';
@@ -54,7 +56,7 @@ describe('ordinary agent interface lifecycle', () => {
     }
     const close = vi.fn(async () => true);
     // observe exact resume without providing any structured readiness service
-    const resume = vi.fn(async () => { replaced = true; return true; });
+    const resume = vi.fn(async (...[, , , , , bind]: Parameters<LaunchService['resumeConversation']>) => { replaced = await bind?.(replacement.id) === true; return replaced; });
     const app = await buildApp(testConfig({ adapters: { codex: { program: '/bin/false', args: [], env: { CODEX_HOME: root }, transport: 'tmux', launchable: true } } }), {
       auth: await testAuthService(),
       discovery: {
@@ -66,6 +68,7 @@ describe('ordinary agent interface lifecycle', () => {
       } as never,
       launch: { canResumeConversation: () => true, resumeConversation: resume } as never,
       tmux: { closePaneForRestart: close } as never,
+      promptHistory: new PromptHistoryService(join(root, 'history.json')),
       queuedPrompts: new QueuedPromptService(join(root, 'queue.json')),
       launchPollDelay: async () => {}
     });
@@ -75,7 +78,7 @@ describe('ordinary agent interface lifecycle', () => {
       expect(close).toHaveBeenCalledTimes(available ? 1 : 0);
       expect(resume).toHaveBeenCalledTimes(available ? 1 : 0);
       // exact history can never become a latest or fresh launch
-      if (available) expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.anything(), undefined);
+      if (available) expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.anything(), undefined, expect.any(Function));
     } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
   });
 });
@@ -91,7 +94,7 @@ describe('interface-aware conversation selection', () => {
     let replaced = false;
     const close = vi.fn(async () => true);
     // retain the selected id rather than the source's different provider history
-    const resume = vi.fn(async () => { replaced = true; return true; });
+    const resume = vi.fn(async (...[, , , , , bind]: Parameters<LaunchService['resumeConversation']>) => { replaced = await bind?.(replacement.id) === true; return replaced; });
     const app = await buildApp(testConfig({ adapters: { codex: { program: '/bin/false', args: [], env: { CODEX_HOME: root }, transport: 'tmux', launchable: true }, claude: { program: '/bin/false', args: [], env: {}, transport: 'tmux', launchable: true } } }), {
       auth: await testAuthService(),
       discovery: {
@@ -102,6 +105,7 @@ describe('interface-aware conversation selection', () => {
       } as never,
       launch: { canResumeConversation: () => true, isLaunchableKind: () => true, resumeConversation: resume } as never,
       tmux: { close } as never,
+      promptHistory: new PromptHistoryService(join(root, 'history.json')),
       queuedPrompts: new QueuedPromptService(join(root, 'queue.json')),
       launchPollDelay: async () => {}
     });
@@ -111,7 +115,7 @@ describe('interface-aware conversation selection', () => {
       expect(close).toHaveBeenCalledTimes(available ? 1 : 0);
       expect(resume).toHaveBeenCalledTimes(available ? 1 : 0);
       // exact selection cannot silently become a fresh or latest launch
-      if (available) expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.anything(), undefined);
+      if (available) expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.anything(), undefined, expect.any(Function));
     } finally { await app.close(); await rm(root, { recursive: true, force: true }); }
   });
 

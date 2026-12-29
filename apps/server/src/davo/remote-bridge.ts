@@ -546,14 +546,16 @@ export function createDavoRemoteBridge(options: Options) {
         && result.grantExpiresAt === grant.expiresAt ? result : undefined;
     },
     // expose destination lifecycle persistence only to the local correlated prompt observer
-    recordLifecycle: async (input: { requestId: string; operationId: string; promptId: string; state: 'completed' | 'failed' | 'question'; safeExcerpt?: string; completionEnvelope?: ReturnType<typeof import('./bridge.js').readDavoCompletion>; question?: z.infer<typeof davoRemoteQuestionSchema> }) => {
+    recordLifecycle: async (input: { requestId: string; operationId: string; promptId: string; operationExpiresAt: string; state: 'completed' | 'failed' | 'question'; safeExcerpt?: string; completionEnvelope?: ReturnType<typeof import('./bridge.js').readDavoCompletion>; question?: z.infer<typeof davoRemoteQuestionSchema> }) => {
       // local revocation stops retained destination continuation updates
       if (!canWrite('delegate_request')) return;
       const state = await options.store.read();
       const grants = state.remoteGrants.filter(row => row.destinationInstanceId === options.instanceId
         && row.requestId === input.requestId
+        && row.expiresAt === input.operationExpiresAt
         && row.operationReceiptBodies.some(receipt => receipt.body.kind === 'prompt-operation-receipt'
           && receipt.body.result === 'published'
+          && receipt.body.grantExpiresAt === input.operationExpiresAt
           && receipt.body.promptId === input.promptId
           && (receipt.body.operationId === input.operationId || remoteOperationKey(row.originInstanceId, receipt.body.operationId) === input.operationId)));
       // reject ambiguous colliding request and prompt ids
@@ -562,7 +564,9 @@ export function createDavoRemoteBridge(options: Options) {
       const authority = grant === undefined ? undefined : destinations.get(grant.originInstanceId);
       // ordinary prompts have no remote grant or destination side effect
       if (grant === undefined || authority === undefined) return;
-      const receipt = grant.operationReceiptBodies.find(row => row.body.kind === 'prompt-operation-receipt' && row.body.result === 'published' && row.body.promptId === input.promptId);
+      const receipt = grant.operationReceiptBodies.find(row => row.body.kind === 'prompt-operation-receipt' && row.body.result === 'published'
+        && row.body.grantExpiresAt === input.operationExpiresAt && row.body.promptId === input.promptId
+        && (row.body.operationId === input.operationId || remoteOperationKey(grant.originInstanceId, row.body.operationId) === input.operationId));
       // require the exact owned logical operation
       if (receipt === undefined || receipt.body.kind !== 'prompt-operation-receipt') return;
       // reject a cross-request or cross-prompt completion envelope
@@ -577,7 +581,12 @@ export function createDavoRemoteBridge(options: Options) {
         || frontier.processGeneration !== grant.target.processGeneration
         || frontier.conversationId !== grant.target.conversationId
         || parsedQuestion?.success === true && parsedQuestion.data.agentProcessGeneration !== frontier.processGeneration) return;
-      await authority.recordLifecycle({ kind: 'lifecycle-receipt', version: 1, grantId: grant.grantId, immutableGrantDigest: grant.immutableGrantDigest, originInstanceId: grant.originInstanceId, destinationInstanceId: options.instanceId, eventId: `davo-lifecycle-${input.promptId}`, operationId: receipt.body.operationId, promptId: input.promptId, state: input.state, ...(input.safeExcerpt === undefined ? {} : { safeExcerpt: input.safeExcerpt }), ...(input.completionEnvelope === undefined ? {} : { completionEnvelope: input.completionEnvelope }), ...(parsedQuestion?.success === true ? { question: parsedQuestion.data } : {}), targetActivityEpoch: activityEpoch(frontier), grantExpiresAt: grant.expiresAt });
+      const operation = await options.operations.lookupReceipt({ agentId: grant.target.agentId, operationKey: remoteOperationKey(grant.originInstanceId, receipt.body.operationId),
+        promptId: input.promptId, davoRequestId: input.requestId, expiresAt: input.operationExpiresAt }).catch(() => undefined);
+      // recheck exact operation authority after all awaited grant and frontier reads
+      if (!canWrite('delegate_request') || operation?.state !== 'published' || (input.state === 'question' ? operation.lifecycle?.state !== 'delivered'
+        : operation.lifecycle?.state !== 'ended' || (operation.lifecycle.outcome === 'completed' ? 'completed' : 'failed') !== input.state)) return;
+      await authority.recordLifecycle({ kind: 'lifecycle-receipt', version: 1, grantId: grant.grantId, immutableGrantDigest: grant.immutableGrantDigest, originInstanceId: grant.originInstanceId, destinationInstanceId: options.instanceId, eventId: `davo-lifecycle-${input.promptId}`, operationId: receipt.body.operationId, promptId: input.promptId, state: input.state, ...(input.safeExcerpt === undefined ? {} : { safeExcerpt: input.safeExcerpt }), ...(input.completionEnvelope === undefined ? {} : { completionEnvelope: input.completionEnvelope }), ...(parsedQuestion?.success === true ? { question: parsedQuestion.data } : {}), targetActivityEpoch: activityEpoch(frontier), grantExpiresAt: input.operationExpiresAt });
     }
   };
 }

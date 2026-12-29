@@ -23,7 +23,9 @@ function fixture(capture = asyncCapture, kind = 'codex') {
     sendKeys: vi.fn(async () => true)
   };
   // expose queue activity and no pending reset
-  const queued = { enqueue: vi.fn(), list: vi.fn(), resets: { get: vi.fn().mockResolvedValue(undefined) } };
+  const queued = { enqueue: vi.fn(), list: vi.fn(),
+    // no durable transfer competes with this isolated question
+    pendingHandover: vi.fn(async () => undefined), resets: { get: vi.fn().mockResolvedValue(undefined) } };
   const service = new PromptService({ target, worktreesNow: () => [] } as never, tmux as never, undefined, queued as never);
   return { service, target, tmux, queued };
 }

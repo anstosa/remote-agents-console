@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { AuthService } from '../src/auth/service.js';
 import { DiscoveryService } from '../src/discovery/service.js';
+import type { RestartHandover } from '../src/prompts/queue.js';
 import { stated } from './helpers/agent.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
@@ -54,6 +55,10 @@ describe('conversation account MCP boundary', () => {
     vi.stubEnv('RAC_INTEGRATION_AUTH_FILE', join(root, 'integration-auth.json'));
     vi.stubEnv('RAC_INTEGRATION_STATE_FILE', join(root, 'integration-state.json'));
     vi.stubEnv('RAC_INTEGRATION_AUDIT_FILE', join(root, 'integration-audit.jsonl'));
+    // each invocation owns its own handover history and prompt receipts
+    vi.stubEnv('RAC_PROMPT_HISTORY_FILE', join(root, 'prompt-history.json'));
+    vi.stubEnv('RAC_DISPATCHES_FILE', join(root, 'dispatches.json'));
+    vi.stubEnv('RAC_PROMPT_OPERATIONS_FILE', join(root, 'prompt-operations.json'));
     const adapters = {
       codex: { program: '/bin/false', args: [], env: { CODEX_HOME: targetStore }, launchable: true },
       pi: { program: '/bin/false', args: [], env: { HOME: targetHome }, launchable: true, allowedModels: [{ model: 'test-model', efforts: ['medium'] }] },
@@ -100,20 +105,35 @@ describe('conversation account MCP boundary', () => {
     // execute the real switch callback while recording its guarded lifecycle
     const externalActivity = vi.fn(async (_id: string, effect: () => unknown | Promise<unknown>) => await effect());
     const close = vi.fn(async (id: string) => { lifecycle.push(`close:${id}`); return true; });
-    const handOver = vi.fn(async (from: string, to: string) => { lifecycle.push(`handover:${from}:${to}`); });
+    const intent: RestartHandover = { from: `agent:${agent.id}`, restartToken: 'fixture-handover' };
+    let bound: string | undefined;
+    // bind only this fixture's reserved source and launch-owned replacement
+    const bindRestartHandover = vi.fn(async (reserved: RestartHandover, destination: string) => {
+      if (reserved !== intent || destination !== replacement.id) return false;
+      bound = destination;
+      return true;
+    });
+    // report success only after the launch binds the exact destination
+    const handOver = vi.fn(async (from: string, to: string) => {
+      lifecycle.push(`handover:${from}:${to}`);
+      return from === agent.id && to === bound;
+    });
     const prompts = {
       withExternalActivity: externalActivity,
       mutationVersion: () => 0,
       mutationGeneration: () => 0,
       acquireRestartLock: async () => () => undefined,
+      prepareRestartHandover: async (source: string) => source === agent.id ? intent : undefined,
+      bindRestartHandover,
       close,
       handOver,
       useDispatches: () => undefined,
     };
     // resume only the selected id through the already configured current account
-    const resume = vi.fn(async (worktreeId: string, id: string, kind: string) => {
+    const resume = vi.fn(async (worktreeId: string, id: string, kind: string, _choice: unknown, _model: unknown, bind?: (id: string) => Promise<boolean>) => {
       lifecycle.push(`resume:${worktreeId}:${id}:${kind}`);
-      resumed = worktreeId === worktree.id && id === conversationId && kind === 'codex';
+      // make the launched fixture visible only after its identity is recorded
+      resumed = worktreeId === worktree.id && id === conversationId && kind === 'codex' && await bind?.(replacement.id) === true;
       return resumed;
     });
     const launchOptions = {
@@ -165,7 +185,8 @@ describe('conversation account MCP boundary', () => {
       if (mode === 'shared') {
         expect(switched).toMatchObject({ ok: true, data: { conversation_id: conversationId, active: true, queue_preserved: true } });
         expect(externalActivity).toHaveBeenCalled();
-        expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.objectContaining({ kind: 'codex' }), undefined);
+        expect(resume).toHaveBeenCalledWith(worktree.id, conversationId, 'codex', expect.objectContaining({ kind: 'codex' }), undefined, expect.any(Function));
+        expect(bindRestartHandover).toHaveBeenCalledExactlyOnceWith(intent, replacement.id, undefined);
         expect(lifecycle).toEqual([`close:${agent.id}`, `resume:${worktree.id}:${conversationId}:codex`, `handover:${agent.id}:${replacement.id}`]);
       } else {
         expect(switched).toMatchObject({ ok: false, error: { code: 'invalid_state' } });

@@ -255,6 +255,26 @@ describe('Codex structured protocol feasibility client', () => {
     expect(f.failed).toHaveBeenCalledOnce();
   });
 
+  // expire one local read without changing any other request or the channel
+  it('drops the exact expired read and ignores its late response', async () => {
+    const f = fixture();
+    const controller = new AbortController();
+    const observeExpired = vi.fn();
+    const expired = f.client.request('thread/read', {}, observeExpired, { signal: controller.signal });
+    const regular = f.client.request('thread/read');
+    const expiredId = JSON.parse(f.sent[0]!).id;
+    const regularId = JSON.parse(f.sent[1]!).id;
+    controller.abort();
+    await expect(expired).rejects.toThrow(/read expired/);
+    await expect(f.client.request('thread/read', {}, undefined, { signal: controller.signal })).rejects.toThrow(/read expired/);
+    expect(f.sent).toHaveLength(2);
+    f.receive({ id: expiredId, result: 'old' });
+    expect(observeExpired).not.toHaveBeenCalled();
+    f.receive({ id: regularId, result: 'current' });
+    await expect(regular).resolves.toBe('current');
+    expect(f.failed).not.toHaveBeenCalled();
+  });
+
   // the feasibility client refuses unsupported approvals rather than granting them
   it('does not allow native question handling to answer other methods', () => {
     const f = fixture();

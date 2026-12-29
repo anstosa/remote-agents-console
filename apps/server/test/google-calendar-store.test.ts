@@ -9,7 +9,12 @@ import { ActivityStore, AuthStore } from '../src/google-calendar/store.js';
 import type { CalendarActivity, GoogleAuthState } from '../src/google-calendar/provider-types.js';
 import { tempDir } from './helpers/codex-fixtures.js';
 import { createGoogleCalendarService } from '../src/google-calendar/runtime.js';
-import { GoogleCalendarLifecycle } from '../src/google-calendar/lifecycle.js';
+import { GoogleCalendarLifecycle, type StructuredCalendarUnavailableEvent } from '../src/google-calendar/lifecycle.js';
+import { buildApp } from '../src/app.js';
+import { StructuredAgents, type HolderRef, type StructuredRecord } from '../src/transports/structured-agents.js';
+import { testAuthService } from './helpers/auth.js';
+import { testConfig } from './helpers/config.js';
+import * as privateFiles from '../src/settings/files.js';
 
 // observe the real filesystem publication boundary without replacing storage behavior
 vi.mock('node:fs', async () => {
@@ -23,6 +28,7 @@ afterEach(() => {
   vi.mocked(openSync).mockReset().mockImplementation(actualFs.openSync);
   vi.mocked(fsyncSync).mockReset().mockImplementation(actualFs.fsyncSync);
   vi.mocked(closeSync).mockReset().mockImplementation(actualFs.closeSync);
+  vi.unstubAllEnvs();
 });
 
 const config = { enabled: true, titleTemplate: '{worktree}', startMoment: 'work_started' as const, endMoment: 'work_finished' as const };
@@ -45,7 +51,7 @@ function estimatedActivity(id: string) {
 }
 
 // restore real service admission against isolated durable rows and a fake provider
-async function connectedService(records: CalendarActivity[] = []) {
+async function connectedFixture(records: CalendarActivity[], policy: CalendarActivity['policy'] = config) {
   const directory = await tempDir('rac-google-calendar-');
   const key = `active:${randomBytes(32).toString('base64url')}`;
   const authPath = join(directory, 'auth.json');
@@ -53,12 +59,174 @@ async function connectedService(records: CalendarActivity[] = []) {
   const auth: GoogleAuthState = { version: 1, clientId: 'client', principal: { sub: 'subject' }, tokens: { accessToken: 'access', expiresAt: Date.now() + 3_600_000 }, calendars: [{ id: 'calendar', name: 'RAC Work' }], selectedCalendarId: 'calendar' };
   await new AuthStore(authPath, parseTokenKey(key)).save(auth);
   await writeFile(activitiesPath, JSON.stringify({ version: 1, activities: records }), { mode: 0o600 });
-  const service = await createGoogleCalendarService({ config, publicOrigin: 'https://agents.example.com', env: { RAC_GOOGLE_CALENDAR_CLIENT_ID: 'client', RAC_GOOGLE_CALENDAR_CLIENT_SECRET: 'synthetic-secret', RAC_GOOGLE_CALENDAR_TOKEN_KEY: key }, authPath, activitiesPath, fetch: vi.fn(async () => new Response(JSON.stringify({ id: 'created' }), { status: 200 })) as typeof fetch });
-  return service;
+  const fetcher = vi.fn(async () => new Response(JSON.stringify({ id: 'created' }), { status: 200 }));
+  const create = (enabled = true) => createGoogleCalendarService({ config: { ...policy, enabled }, publicOrigin: 'https://agents.example.com', env: { RAC_GOOGLE_CALENDAR_CLIENT_ID: 'client', RAC_GOOGLE_CALENDAR_CLIENT_SECRET: 'synthetic-secret', RAC_GOOGLE_CALENDAR_TOKEN_KEY: key }, authPath, activitiesPath, fetch: fetcher as typeof fetch });
+  return { create, directory, activitiesPath, fetcher };
 }
+
+// return the original test service from its durable fixture
+async function connectedService(records: CalendarActivity[] = []) { return await (await connectedFixture(records)).create(); }
 
 // cover atomic private persistence and key rotation
 describe('Google Calendar stores', () => {
+  // close the original activity using the proved replacement turn after a restart
+  it.each(['unbound', 'started', 'question', 'legacy'] as const)('settles a handed-over native capture with %s evidence', async evidence => {
+    const fixture = await connectedFixture([], { ...config, endMoment: 'first_question_or_finished' });
+    const file = join(fixture.directory, 'lifecycle.json');
+    const sink = await fixture.create();
+    await sink.stop();
+    const labels = async () => ({ worktree: 'Here', agent: 'OMX' });
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink, labels });
+    const id = 'handed-capture';
+    const submittedAt = '2026-10-23T17:00:00.000Z';
+    const startedAt = '2026-10-23T17:00:01.000Z';
+    const questionAt = '2026-10-23T17:00:02.000Z';
+    const event: StructuredCalendarUnavailableEvent = { activityId: id, agentId: 'replacement', kind: 'omx', processProofId: `proof_${'a'.repeat(24)}`,
+      holderPid: 42, holderStartTime: '17', processGeneration: 2, conversationId: 'thread', turnId: 'turn' };
+    await lifecycle.admit({ id, agentId: 'original', kind: 'codex', transport: 'structured', submittedAt });
+    await lifecycle.handOver('original', 'replacement');
+    // bind progress only when the original controller captured it
+    if (evidence === 'started' || evidence === 'question') await expect(lifecycle.confirmStructuredStart({ ...event, type: 'started', at: startedAt })).resolves.toBe(true);
+    // preserve the first question interval without substituting a finish
+    if (evidence === 'question') await expect(lifecycle.confirmStructuredQuestion({ ...event, type: 'question-opened', requestId: 1, itemId: 'question', at: questionAt })).resolves.toBe(true);
+    // emulate a correlation written before it carried immutable admission coordinates
+    if (evidence === 'legacy') {
+      const document = JSON.parse(await readFile(file, 'utf8'));
+      delete document.records[0].admittedAs;
+      await writeFile(file, JSON.stringify(document));
+    }
+    const before = JSON.parse(await readFile(fixture.activitiesPath, 'utf8')).activities[0];
+    const recoveredSink = await fixture.create();
+    await recoveredSink.stop();
+    const reopened = new GoogleCalendarLifecycle({ file, sink: recoveredSink, labels });
+    await expect(reopened.confirmStructuredUnavailable({ ...event, agentId: 'other' })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredUnavailable(event)).resolves.toBe(true);
+    await expect(reopened.confirmStructuredUnavailable(event, true)).resolves.toBe(true);
+    expect(JSON.parse(await readFile(file, 'utf8')).records).toEqual([]);
+    const after = JSON.parse(await readFile(fixture.activitiesPath, 'utf8')).activities[0];
+    expect(after).toMatchObject({ id, agentId: 'original', kind: 'codex', submittedAt });
+    expect(after.finishedAt).toBeUndefined();
+    expect(after.estimatedInterval).toBeUndefined();
+    // an unavailable finish never creates an interval
+    if (evidence === 'question') {
+      expect(after).toEqual(before);
+      expect(after).toMatchObject({ status: 'ready', startAt: startedAt, endAt: questionAt });
+    } else {
+      expect(after).toMatchObject({ status: 'awaiting_evidence', reason: 'missing_lifecycle_evidence' });
+      expect(after.eventId).toBeUndefined();
+    }
+    expect(fixture.fetcher).not.toHaveBeenCalled();
+  });
+
+  // retry an unavailable suppression after switching the provider back on
+  it('retains local suppression through a failed write and capture re-enable', async () => {
+    const fixture = await connectedFixture([]);
+    const file = join(fixture.directory, 'lifecycle.json');
+    const labels = async () => ({ worktree: 'Main', agent: 'OMX' });
+    const identity: StructuredCalendarUnavailableEvent = { activityId: 'unavailable', agentId: 'native', kind: 'omx', processProofId: `proof_${'a'.repeat(24)}`,
+      holderPid: 42, holderStartTime: '17', processGeneration: 2, conversationId: 'thread', turnId: 'turn' };
+    const sink = await fixture.create();
+    await sink.stop();
+    const active = new GoogleCalendarLifecycle({ file, sink, labels });
+    await active.admit({ id: identity.activityId, agentId: identity.agentId, kind: identity.kind, transport: 'structured', submittedAt: '2026-10-23T17:00:00.000Z' });
+    const disabled = new GoogleCalendarLifecycle({ file, sink: await fixture.create(false), labels, captureDisabled: true });
+    const write = privateFiles.writePrivate;
+    const fault = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      if (path === fixture.activitiesPath) throw new Error('fixture suppression write failed');
+      await write(path, value);
+    });
+    try { await expect(disabled.confirmStructuredUnavailable(identity)).resolves.toBe(false); }
+    finally { fault.mockRestore(); }
+    const reopened = new GoogleCalendarLifecycle({ file, sink: await fixture.create(), labels });
+    await expect(reopened.confirmStructuredUnavailable(identity, undefined, true)).resolves.toBe(true);
+    await expect(reopened.confirmStructuredUnavailable(identity, true)).resolves.toBe(true);
+    expect(JSON.parse(await readFile(file, 'utf8')).records).toEqual([]);
+    expect(JSON.parse(await readFile(fixture.activitiesPath, 'utf8')).activities[0]).toMatchObject({ status: 'suppressed', reason: 'capture_disabled', attempts: 0 });
+    expect(fixture.fetcher).not.toHaveBeenCalled();
+  });
+
+  // recover through app wiring while the disabled provider leaves new capture off
+  it('releases a guarded holder after disabled Calendar recovery retries its local write', async () => {
+    const fixture = await connectedFixture([]);
+    const file = join(fixture.directory, 'lifecycle.json');
+    const agentsFile = join(fixture.directory, 'agents.json');
+    const sink = await fixture.create();
+    await sink.stop();
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink, labels: async () => ({ worktree: 'Main', agent: 'OMX' }) });
+    const holder: HolderRef = { agentId: 'native', socket: '/fixture/holder.sock', pane: '%12', pid: 42, startTime: '17',
+      nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: `proof_${'a'.repeat(24)}`, contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() } };
+    const activityId = 'old-capture';
+    const startedAt = Date.parse('2026-10-23T17:00:01.000Z');
+    const terminal = { at: startedAt + 1_000, outcome: 'done' as const };
+    await lifecycle.admit({ id: activityId, agentId: holder.agentId, kind: 'omx', transport: 'structured', submittedAt: '2026-10-23T17:00:00.000Z' });
+    const record: StructuredRecord = { id: holder.agentId, kind: 'omx', home: fixture.directory, placeId: 'scratch', sandboxed: false,
+      origin: 'operator', lifecycle: 'live', launchedAt: startedAt, processGeneration: 2, conversationId: 'thread', turnState: 'idle', holder,
+      calendarActivity: { activityId, clientUserMessageId: 'old-client', conversationId: 'thread', processGeneration: 2, turnId: 'turn', retainedRecovery: true, startedAt, terminal } };
+    await privateFiles.writePrivate(agentsFile, JSON.stringify([record]));
+    const deliver = vi.fn(async () => 'started' as const);
+    const agents = new StructuredAgents({ start: async () => undefined, stop: async () => {}, stderr: async () => undefined,
+      attach: async (selected, _kind, emit) => {
+        emit({ type: 'conversation', id: 'thread' });
+        emit({ type: 'history', conversationId: 'thread', items: [] });
+        return { holder: selected, connection: { deliver, close: () => {} } as never };
+      } }, { file: agentsFile });
+    vi.stubEnv('RAC_GOOGLE_CALENDAR_LIFECYCLE_FILE', file);
+    const app = await buildApp(testConfig({ googleCalendar: { ...config, enabled: false } }), { auth: await testAuthService(), googleCalendar: await fixture.create(false), structuredAgents: agents });
+    const write = privateFiles.writePrivate;
+    const failed = vi.fn();
+    const fault = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      if (path === fixture.activitiesPath) { failed(); throw new Error('fixture suppression write failed'); }
+      await write(path, value);
+    });
+    try {
+      await app.structuredAgents.reattach();
+      await vi.waitFor(() => expect(failed).toHaveBeenCalledOnce());
+      await expect(agents.deliver(holder.agentId, 'fresh', { activityId: 'fresh-capture' })).resolves.toBe('busy');
+      fault.mockRestore();
+      await vi.waitFor(async () => {
+        await agents.turns.reconcileUnownedIdle?.(holder.agentId, async () => undefined);
+        expect(JSON.parse(await readFile(agentsFile, 'utf8'))[0].calendarActivity).toBeUndefined();
+        expect(JSON.parse(await readFile(file, 'utf8')).records).toEqual([]);
+      });
+      await expect(agents.deliver(holder.agentId, 'fresh', { activityId: 'fresh-capture' })).resolves.toBe('started');
+      expect(deliver).toHaveBeenCalledOnce();
+      expect(JSON.parse(await readFile(agentsFile, 'utf8'))[0].calendarActivity).toBeUndefined();
+      expect(JSON.parse(await readFile(fixture.activitiesPath, 'utf8')).activities).toEqual([expect.objectContaining({ id: activityId, status: 'suppressed', reason: 'capture_disabled' })]);
+      expect(fixture.fetcher).not.toHaveBeenCalled();
+    } finally {
+      fault.mockRestore();
+      await app.close();
+    }
+  });
+
+  // a known missing capture must record unavailable without generating an estimated Calendar event
+  it('retries durable unavailable capture without creating an interval or delivery', async () => {
+    const original = { ...activity('old-capture'), kind: 'omx', startedAt: '2026-10-23T17:01:00.000Z' };
+    const service = await connectedService([original]);
+    const identity = { id: original.id, agentId: original.agentId, kind: original.kind };
+    await expect(service.confirmUnavailable?.({ ...identity, agentId: 'foreign-agent' })).resolves.toBe(false);
+    // fail only the first persistence attempt for the capture's unavailable state
+    const persist = privateFiles.writePrivate;
+    const write = vi.spyOn(privateFiles, 'writePrivate').mockRejectedValueOnce(new Error('fixture capture persistence failed')).mockImplementation(persist);
+    let file: string | undefined;
+    try {
+      await expect(service.confirmUnavailable?.(identity)).rejects.toThrow('fixture capture persistence failed');
+      await expect(service.confirmUnavailable?.(identity)).resolves.toBe(true);
+      file = write.mock.lastCall?.[0];
+    } finally { write.mockRestore(); }
+    expect(file).toBeDefined();
+    const reopened = new ActivityStore(file!);
+    await reopened.load();
+    const capture = reopened.get(original.id)!;
+    expect(capture).toMatchObject({ status: 'awaiting_evidence', reason: 'missing_lifecycle_evidence', attempts: 0, startedAt: original.startedAt });
+    expect(capture.finishedAt).toBeUndefined();
+    expect(capture.endAt).toBeUndefined();
+    expect(capture.eventId).toBeUndefined();
+    expect(capture.estimatedInterval).toBeUndefined();
+    await expect(service.confirmUnavailable?.(identity)).resolves.toBe(true);
+    expect(service.summary().counts).toMatchObject({ pending: 0, delivered: 0, captureFailures: { missing_lifecycle_evidence: 1 } });
+  });
+
   // connected lifecycle rows need the immutable destination pair before rehydration
   it.each(['admitted', 'awaiting_evidence', 'suppressed'] as const)('validates destination identity for %s rows', async status => {
     const directory = await tempDir('rac-google-calendar-admission-schema-');

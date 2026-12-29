@@ -45,7 +45,7 @@ import { TmuxCommandRegistry } from './tmux/command-registry.js';
 import { TmuxAdapter } from './tmux/adapter.js';
 import { maxPromptAttachmentBytes, PromptService, promptScope, type PromptAttachment } from './prompts/service.js';
 import { launchTmuxAgent, TmuxTransport } from './transports/tmux.js';
-import { consoleTokenPrefix, holderProcesses, StructuredAgents, type StructuredConversationResetReceipt } from './transports/structured-agents.js';
+import { consoleTokenPrefix, holderProcesses, NativeCloseBeforeStopError, StructuredAgents, type StructuredConversationResetReceipt } from './transports/structured-agents.js';
 import type { NativeCodexComposition } from './transports/native-codex-runtime.js';
 import { buildProductionNativeRuntime } from './transports/production-native-runtime.js';
 import { NativeQuestionAdmissionError } from './agent-compatibility/service.js';
@@ -57,7 +57,7 @@ import { Conductor, handoffStateText, type HandoffState } from './conductor/serv
 import { Dispatches, reviewReportText } from './conductor/dispatches.js';
 import { redactIntegrationText } from './integrations/text.js';
 import { promptAttachmentBytes, promptAttachmentData, promptAttachmentName, validPrompt, validPromptAttachments } from './prompts/validation.js';
-import { QueuedPromptService, type QueuedPrompt, type QueuedPromptOrigin } from './prompts/queue.js';
+import { QueuedPromptService, type QueuedPrompt, type QueuedPromptOrigin, type RestartHandover, type RestartTmuxReceipt } from './prompts/queue.js';
 import { LaunchService, type TmuxSession } from './launch/service.js';
 import { LaunchOptionsService, LaunchOptionsError, resolveAllowedLaunchModel, resolveReviewLaunchModel, type LaunchOptionsContext } from './launch/options.js';
 import type { LaunchSelectionTarget, PreparedLaunchChoice } from './launch/options-types.js';
@@ -291,15 +291,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     ...(process.env.RAC_GOOGLE_CALENDAR_AUTH_FILE === undefined ? {} : { authPath: process.env.RAC_GOOGLE_CALENDAR_AUTH_FILE }),
     ...(process.env.RAC_GOOGLE_CALENDAR_ACTIVITIES_FILE === undefined ? {} : { activitiesPath: process.env.RAC_GOOGLE_CALENDAR_ACTIVITIES_FILE })
   });
-  // avoid touching lifecycle files on installations that have not enabled capture
-  const calendarLifecycle = deps.calendarLifecycle ?? (config.googleCalendar?.enabled === true ? new GoogleCalendarLifecycle({
+  // keep a lazy owner for old correlations even when capture is disabled
+  const calendarStore = deps.calendarLifecycle ?? new GoogleCalendarLifecycle({
     sink: googleCalendar,
+    captureDisabled: config.googleCalendar?.enabled !== true,
     // resolve only safe configured labels and closed adapter names
     labels: async (agentId): Promise<CalendarLabels> => {
       const agent = (await discovery.target(agentId))?.agent ?? await structuredAgents.agent(agentId);
       return calendarLabelsForAgent(agent, discovery.worktreesNow(), discovery.projectsNow());
     }
-  }) : undefined);
+  });
+  const calendarLifecycle = deps.calendarLifecycle !== undefined || config.googleCalendar?.enabled === true ? calendarStore : undefined;
 
   const codexProgram = resolveAgentProgram(config, 'codex');
   // use the service-visible binary for codex and omx runtime discovery
@@ -323,7 +325,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     ? await buildProductionNativeRuntime(launch, config.adapters, deps.enableStockOmx === true, undefined, config.agentsAutoTrustHooks === true) : undefined);
   // report preview registration without exposing profile details
   if (deps.enableStockOmx === true) process.stderr.write(nativeCodexRuntime?.stockOmx === undefined ? '[stock-omx] Preview provider unavailable; new OMX admission remains closed.\n' : '[stock-omx] Contained preview provider registered; native admission required.\n');
-  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
+  // share one owner for active operations and retained recovery reads
+  const davoOperations = new PromptOperationLedger(process.env.RAC_PROMPT_OPERATIONS_FILE ?? '.data/prompt-operations.json');
+  // read retained claims even when the integration entry points are disabled
+  const integrationPolicy = new IntegrationPolicyService();
+  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance, { operations: davoOperations, calendar: calendarStore, policy: integrationPolicy, verifyRestartDestination: receipt => launch.restartPaneCurrent(receipt) }); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
     // reviews share model enforcement but never manual security
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
@@ -345,9 +351,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     prompts.useAnalyticsSource?.(analyticsSource, analyticsWorktree);
     structuredAgents.useAnalyticsSource?.(analyticsSource, analyticsWorktree);
   }
-  // bind structured Turn events only after their PromptService observer exists
-  // do not reserve or persist Calendar correlations when activity capture is disabled
-  if (calendarLifecycle !== undefined) structuredAgents.useCalendarLifecycle(event => prompts.observeStructuredCalendar(event), (id, reason) => prompts.invalidateStructuredCalendar(id, reason));
+  // reconcile retained receipts even when new capture is disabled
+  structuredAgents.useCalendarLifecycle?.(
+    (event, confirmTerminal) => prompts.observeStructuredCalendar(event, confirmTerminal),
+    (id, reason) => prompts.invalidateStructuredCalendar(id, reason),
+    event => prompts.releaseStructuredCalendarTerminal(event),
+    (activityId, agentId) => prompts.ownsStructuredCalendarActivity(activityId, agentId),
+    (event, released, retryOnly) => prompts.confirmStructuredCalendarUnavailable(event, released, retryOnly),
+    event => prompts.confirmStructuredCalendarStart(event),
+    event => prompts.confirmStructuredCalendarQuestion(event),
+    calendarLifecycle !== undefined
+  );
   const reviewTours = deps.reviewTours ?? new ReviewTourService(discovery, new ConfiguredReviewTourGenerator(reviewRunner, review.tour, review.agents[review.tour.agent].mode === 'interactive' ? INTERACTIVE_REVIEW_GENERATION_TIMEOUT_MS : REVIEW_GENERATION_TIMEOUT_MS), github); const reviewStore = deps.reviewStore ?? new ReviewTourStore(); const serverAdmin = deps.serverAdmin ?? new ServerAdminService(config); const resourceMonitor = deps.resourceMonitor ?? new ResourceMonitorService(config);
   const resourceMonitoringEnabled = config.resourceMonitoring;
   const recoveryResources = deps.recoveryResources ?? new RecoveryResourceSampler();
@@ -411,8 +425,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const dispatches = new Dispatches({
     submit: (agentId, text, sender) => prompts.submitFrom(agentId, text, sender),
     queued: agentId => queuedPrompts.list(promptScope(agentId)),
-    history: agentId => promptHistory.list(promptScope(agentId)),
+    hasQueuedPrompt: promptId => queuedPrompts.hasQueuedPrompt(promptId),
+    history: (agentId, entryId, promptId) => promptHistory.findDispatchEntry(promptScope(agentId), entryId, promptId, true),
     inFlight: agentId => prompts.inFlight(agentId)?.promptId,
+    // compare retained dispatches with the current durable holder selection
+    currentSelection: async agentId => await structuredAgents.turns.deliverySelectionStamp?.(agentId),
+    guardedAttempt: async (agentId, promptId) => await structuredAgents.turns?.guardedAttempt?.(agentId, promptId) ?? false,
     ...(config.conductor === undefined ? {} : { selfStartedPerHour: config.conductor.maxSelfStartedTurnsPerHour }),
     notify: message => { void push.notify(message).catch(() => undefined); }
   });
@@ -932,6 +950,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // recover durable intervals even when the original agent is no longer listed
     if (calendarLifecycle !== undefined) await timed(steps, 'reconcileCalendar', async () => await prompts.reconcileCalendar?.(discovered.agents.map(agent => agent.id)).catch(() => undefined));
     await timed(steps, 'observeAgents', () => Promise.all(discovered.agents.map(agent => prompts.observe(agent).catch(() => undefined))));
+    // publish the exact transfer state after attempting durable reconciliation
+    const pendingRestartHandovers = await prompts.pendingRestartHandovers?.().then(ids => new Set(ids)).catch(() => undefined);
     await timed(steps, 'retireDeparted', () => prompts.retireDeparted(discovered.agents.map(agent => agent.id)).catch(() => undefined));
     await timed(steps, 'dispatchSweep', () => dispatches.sweep(discovered.agents).catch(() => undefined));
     // suppress completions while more work waits
@@ -966,7 +986,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const notificationSuppressed = source.notificationSuppressed?.(agent) ?? false;
       return { notificationSuppressed, ...(notificationEvent === undefined ? {} : { notificationEvent }), ...(notificationState === undefined ? {} : { notificationState }) };
     };
-    return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, ...(agent.stale || agent.structured?.resyncing || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('agent', agent.id) }), unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(!project.available || !worktree.available || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('worktree', worktree.id) }), ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), ...(analyticsEnabled ? { analytics: true as const } : {}), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
+    return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, ...(agent.stale || agent.structured?.resyncing || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('agent', agent.id) }), unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(pendingRestartHandovers === undefined ? {} : { handoverPending: pendingRestartHandovers.has(agent.id) }), ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(!project.available || !worktree.available || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('worktree', worktree.id) }), ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), ...(analyticsEnabled ? { analytics: true as const } : {}), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
   };
   // observe only agent state needed by cross-instance attention
   const localInstanceAttention = async () => {
@@ -1033,7 +1053,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // ordinary structured Agents' tools over their own protocol while Agents are switched on
   if (integrationConfig.enabled || config.conductor !== undefined || config.agentsEnabled) {
     const resource = `${config.publicOrigin.origin}/mcp`;
-    const integrationPolicy = new IntegrationPolicyService();
     const integrationAudit = new IntegrationAuditService();
     const integrationControl = new IntegrationControlService(() => control.ownerSessionId(), Date.now, 25_000, process.env.RAC_SESSION_SECRET ?? '');
     developerControl = integrationControl;
@@ -1215,7 +1234,6 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         session(request);
         return { enabled: true, control: integrationControl.snapshot(), realtime: { enabled: integrationConfig.realtime.enabled, available: integrationConfig.realtime.enabled && realtime.available() } };
       });
-      const davoOperations = new PromptOperationLedger(process.env.RAC_PROMPT_OPERATIONS_FILE ?? '.data/prompt-operations.json');
       // send only durably claimed cutoff hangups before retiring private handles
       const davoStore: DavoStore = new DavoStore({ file: process.env.RAC_DAVO_STATE_FILE, onFence: async (fence): Promise<DavoGenerationFenceOutcome> => { davoRuntime.fence(); const outcome = await davoRuntime.calls.closeFenced(fence.providerCalls); await Promise.allSettled([push.pruneDavoAttempts(), davoOperations.pruneExpired()]); return outcome; } });
       const davoRuntime = new DavoRuntime({ store: davoStore, control: integrationControl, realtime, apiKey: process.env.RAC_OPENAI_API_KEY, mcpUrl: resource, instanceId: config.publicOrigin.origin, selectWorktree: async id => (await orchestration.worktreeStatus(id)).ok, allowedTools: () => {
@@ -3002,7 +3020,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     controlled(request, true);
     const id = (request.params as { id: string }).id;
     if (!await structuredAgents.has(id)) return reply.code(await discovery.target(id) === undefined ? 404 : 409).send({ error: 'This agent starts a new conversation with its own command.' });
-    const started = await prompts.withExternalActivity(id, async () => await structuredAgents.newConversation(id), result => result === 'ok');
+    const started = await prompts.withExternalActivity(id, async () => await structuredAgents.newConversation(id), result => result === 'ok', false, { refused: 'busy' });
     if (started === 'ok') return reply.code(204).send();
     if (started === 'unavailable') return reply.code(404).send({ error: 'agent unavailable' });
     return reply.code(409).send({ error: started === 'busy' ? 'The agent is working. Start a new conversation once its turn ends.' : 'The agent refused to start a new conversation.' });
@@ -3537,10 +3555,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       } else if (name === '/new') {
         // preserve the immediate new-conversation argument contract
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
-        outcome = await prompts.withExternalActivity(id, () => structuredAgents.newConversation(id, revision), result => result === 'ok');
+        outcome = await prompts.withExternalActivity(id, () => structuredAgents.newConversation(id, revision), result => result === 'ok', false, { refused: 'busy' });
       } else if (name === '/fork') {
         if (args !== '') return reply.code(400).send({ error: 'Fork the last settled native conversation without arguments.' });
-        outcome = await prompts.withExternalActivity(id, () => structuredAgents.forkConversation(id, revision), result => result === 'ok');
+        outcome = await prompts.withExternalActivity(id, () => structuredAgents.forkConversation(id, revision), result => result === 'ok', false, { refused: 'busy' });
       } else if (name === '/rename') {
         if (!args || args.length > 120 || /[\u0000-\u001f\u007f]/u.test(args) || structured.conversationId === undefined) return reply.code(400).send({ error: 'Use /rename followed by a conversation name of at most 120 characters.' });
         const persistence = await agentPersistence(id);
@@ -3645,7 +3663,7 @@ Tokens used: ${goal.tokensUsed}`;
       return reply.code(404).send({ error: 'target unavailable' });
     }
     // a prompt to an Exited Agent waits in its queue while the Agent resumes
-    if ((await structuredAgents.agent(id))?.structured?.lifecycle === 'exited') void prompts.withExternalActivity(id, async () => await structuredAgents.resume(id), result => result === true).catch(error => { console.error(`[structured] ${id} could not resume:`, error); });
+    if ((await structuredAgents.agent(id))?.structured?.lifecycle === 'exited') void prompts.withExternalActivity(id, async () => await structuredAgents.resume(id, undefined, { automatic: true }), result => result === true).catch(error => { console.error(`[structured] ${id} could not resume:`, error); });
     const deletedNote = source === undefined ? undefined : await consumeSentNote(source.saveKey, source.sent);
     acknowledge(receipt);
     return deletedNote === undefined ? reply.code(204).send() : reply.code(200).send({ deletedNote });
@@ -4427,7 +4445,7 @@ Tokens used: ${goal.tokensUsed}`;
     const resetAt = Date.now();
     let receipt: StructuredConversationResetReceipt | undefined;
     // capture the reset owner's exact receipt before releasing its idle selection lock
-    const reset = await prompts.withExternalActivity(agentId, async () => await structuredAgents.newConversation(agentId, undefined, settled => { receipt = settled; }), result => result === 'ok');
+    const reset = await prompts.withExternalActivity(agentId, async () => await structuredAgents.newConversation(agentId, undefined, settled => { receipt = settled; }), result => result === 'ok', false, { refused: 'busy' });
     // a refused or raced reset leaves the Note undelivered
     if (reset !== 'ok') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
     const current = await structuredAgents.agent(agentId);
@@ -4826,7 +4844,44 @@ Tokens used: ${goal.tokensUsed}`;
     const agentId = await withUpdateAdvisorLifecycle(() => launchUpdateAdvisor(targetSha));
     return agentId === undefined ? reply.code(503).send({ error: 'Unable to start the update advisor.' }) : reply.code(201).send({ agentId, targetSha });
   });
-  type IdleRestartResult = { status: 'restarted'; worktreeId: string; agentId: string } | { status: 'skipped'|'failed'; worktreeId: string; reason: 'unavailable'|'not-idle'|'launch-failed'|'timed-out'; error: string; agentId?: string };
+  type IdleRestartResult = { status: 'restarted'; worktreeId: string; agentId: string } | { status: 'skipped'|'failed'; worktreeId: string; reason: 'unavailable'|'not-idle'|'launch-failed'|'timed-out'; error: string; agentId?: string; handoverPending?: true };
+  const restartReservationError = 'The restart could not preserve queued work and prompt history. The original agent is still open.';
+  const restartCloseError = 'The restart could not confirm that the source stayed open. Queued work and prompt history are held for recovery.';
+  const restartLaunchError = 'The source closed before its replacement could be confirmed. Queued work and prompt history are held for recovery.';
+  const restartTransferError = 'The replacement opened, but queued work has not finished transferring. Refresh before sending more work.';
+  // let only the launch owner name the durable replacement
+  const restartBinding = (intent: RestartHandover, currentAgents: readonly Agent[]) => {
+    const before = new Set(currentAgents.map(agent => agent.id));
+    let id: string | undefined;
+    let tmux: RestartTmuxReceipt | undefined;
+    return {
+      before,
+      get id() { return id; },
+      // verify a terminal pane lifetime separately from its dashboard id
+      current: async (): Promise<boolean> => tmux === undefined || await launch.restartPaneCurrent(tmux).catch(() => false),
+      // persist the exact new identity before accepting it
+      bind: async (candidate: string, receipt?: RestartTmuxReceipt): Promise<boolean> => {
+        // reject an existing sibling or a second candidate
+        if (before.has(candidate) || id !== undefined && id !== candidate) return false;
+        // a refused write leaves the original intent fenced
+        if (!await prompts.bindRestartHandover(intent, candidate, receipt).catch(() => false)) return false;
+        id = candidate;
+        tmux = receipt;
+        return true;
+      }
+    };
+  };
+  // prepared identities cannot receive work before discovery proves readiness
+  const readyRestartDestination = (agent: Agent): boolean => !agent.stale && agent.manualInputOnly !== true
+    && (agent.transport !== 'structured' || agent.structured?.lifecycle === 'live' && !agent.structured.preparing && !agent.structured.resyncing);
+  // cancel only when the original process is still present after a refused close
+  const cancelUnclosedRestart = async (source: Agent, intent: RestartHandover): Promise<boolean> => {
+    const known = await discovery.dashboard(true).catch(() => undefined);
+    // no id-only or stale observation can clear a durable intent
+    if (source.recoveryProcessKey === undefined || !known?.agents.some(agent => agent.id === source.id && !agent.stale && agent.transport === source.transport
+      && agent.recoveryProcessKey === source.recoveryProcessKey && agent.conversationId === source.conversationId && agent.structured?.lifecycle === source.structured?.lifecycle)) return false;
+    return await prompts.cancelRestartHandover(intent).then(() => true).catch(() => false);
+  };
   // only trust refusals before the source closes may be replayed
   const afterSourceClose = (error: string): string => error === 'omx_hook_trust_required' ? 'native_admission_changed' : error;
   const activeAccountBusy = 'The active Codex account is changing or an agent restart is in progress. Try again shortly.';
@@ -4907,7 +4962,6 @@ Tokens used: ${goal.tokensUsed}`;
       const resumeKind = kind;
       // validate exact resume before closing the current agent
       if (resumeThread !== undefined && !launch.canResumeConversation(worktree.id)) return { status: 'failed', worktreeId, reason: 'launch-failed', error: 'Exact chat resume is not configured for this worktree.' };
-      const before = new Set(current.agents.map(agent => agent.id));
       releaseAccountRestart = await reserveAccountRestart(kind, launchTransport(kind, config.adapters) === 'structured', manual.context.home);
       // keep the source open while its active credentials are being removed
       if (releaseAccountRestart === undefined) return { status: 'skipped', worktreeId, reason: 'not-idle', error: activeAccountBusy };
@@ -4924,24 +4978,46 @@ Tokens used: ${goal.tokensUsed}`;
       // a native source must retain the exact idle conversation captured before preflight
       const nativeSource = observed.transport === 'structured';
       if (nativeSource && (observed.recoveryProcessKey === undefined || observed.structured?.lifecycle !== 'live')) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The structured source changed before restart.' };
-      // exact structured and terminal closure share prompt-owned settlement without stale id-only fallback
-      const closed = nativeSource
-        ? await prompts.close(id, undefined, { replacement: { recoveryProcessKey: observed.recoveryProcessKey!, conversationId: observed.conversationId, lifecycle: 'live' } })
-        : await prompts.close(id, sourceTarget === undefined ? undefined : { ...sourceTarget, ...(sourceThread === undefined ? {} : { conversation: sourceThread }) });
-      if (!closed) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
+      const intent = await prompts.prepareRestartHandover(id);
+      // an unconfirmed reservation cannot authorize source closure
+      if (intent === undefined) return { status: 'failed', worktreeId, reason: 'launch-failed', error: restartReservationError };
+      let closed: boolean;
+      try {
+        // exact structured and terminal closure share prompt-owned settlement
+        closed = nativeSource
+          ? await prompts.close(id, undefined, { restartHandover: intent, replacement: { recoveryProcessKey: observed.recoveryProcessKey!, conversationId: observed.conversationId, lifecycle: 'live' } })
+          : await prompts.close(id, sourceTarget === undefined ? undefined : { ...sourceTarget, ...(sourceThread === undefined ? {} : { conversation: sourceThread }) }, { restartHandover: intent });
+      } catch (error) {
+        // only a proved pre-stop failure may clear the reservation
+        const unchanged = error instanceof NativeCloseBeforeStopError && await cancelUnclosedRestart(observed, intent);
+        return { status: 'failed', worktreeId, reason: 'launch-failed', error: unchanged ? 'The worktree agent could not be safely closed. The original agent is still open.' : restartCloseError };
+      }
+      // retain the reservation when closure is ambiguous
+      if (!closed) {
+        await cancelUnclosedRestart(observed, intent);
+        return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent could not be closed.' };
+      }
       // the model kept, for a kind whose resume does not restore it
       const kept = manual.choice.keepCurrent === true && observed.structured?.model !== undefined ? { model: observed.structured.model.id, ...(observed.structured.model.effort === undefined ? {} : { effort: observed.structured.model.effort }) } : undefined;
-      const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept)
-        : hasSiblings || !sameKind || unwritten || observed.transport === 'structured' && codexFamily(kind) ? launch.launch(worktree.id, kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice) : launch.resume(worktree.id, kind, manual.choice, kept));
+      const replacement = restartBinding(intent, current.agents);
+      // wait only for the launch-owned identity or its actionable startup failure
+      const matchesReplacement = (agent: Agent): boolean => agent.id === replacement.id && inWorktree(worktree.id)(agent)
+        && (readyRestartDestination(agent) || agent.structured?.lifecycle === 'failed');
+      const launched = await launchTmuxAgent(waitForAgent, replacement.before, matchesReplacement, () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept, replacement.bind)
+        : hasSiblings || !sameKind || unwritten || observed.transport === 'structured' && codexFamily(kind) ? launch.launch(worktree.id, kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice, replacement.bind) : launch.resume(worktree.id, kind, manual.choice, kept, replacement.bind));
       // require the resumed agent to start, and retain recovery controls after a timeout
       if (!('agent' in launched)) {
         await dashboardUpdates.refresh().catch(() => undefined);
         return launched.failure === 'refused'
-          ? { status: 'failed', worktreeId, reason: 'launch-failed', error: afterSourceClose(launched.error ?? 'The agent closed, but it could not be resumed.'), ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) }
-          : { status: 'failed', worktreeId, reason: 'timed-out', error: `The agent closed and resumed, but Codex did not become ready within ${launchReadyTimeoutSeconds} seconds.` };
+          ? { status: 'failed', worktreeId, reason: 'launch-failed', error: afterSourceClose(launched.error ?? restartLaunchError), ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) }
+          : { status: 'failed', worktreeId, reason: 'timed-out', error: `The replacement did not become ready within ${launchReadyTimeoutSeconds} seconds. Queued work and prompt history are held for recovery.`, ...(replacement.id === undefined ? {} : { agentId: replacement.id, handoverPending: true as const }) };
       }
-      await prompts.handOver(id, launched.agent.id).catch(() => undefined);
+      // a reused terminal pane cannot receive work reserved for the original launch
+      if (!await replacement.current()) return { status: 'failed', worktreeId, reason: 'launch-failed', error: restartLaunchError };
+      const transferred = await prompts.handOver(id, launched.agent.id).catch(() => false);
       await dashboardUpdates.refresh().catch(() => undefined);
+      // preserve the replacement identity while reporting an unfinished queue transfer
+      if (!transferred) return { status: 'failed', worktreeId, reason: 'launch-failed', agentId: launched.agent.id, handoverPending: true, error: restartTransferError };
       return { status: 'restarted', worktreeId, agentId: launched.agent.id };
     } finally {
       releaseAccountRestart?.();
@@ -4983,7 +5059,7 @@ Tokens used: ${goal.tokensUsed}`;
         releaseAccountRestart = await reserveAccountRestart(agent.kind, true);
         // refuse before stopping the holder when the account is changing
         if (releaseAccountRestart === undefined) return reply.code(409).send({ error: activeAccountBusy });
-        const restarted = await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id, { requireConversation: true }), result => result === true);
+        const restarted = await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id, { requireConversation: true }), result => result === true, false, { refused: false });
         await dashboardUpdates.refresh().catch(() => undefined);
         return restarted ? reply.code(201).send({ agentId: id }) : reply.code(409).send({ error: 'The scratch conversation is not available to restart or the agent is no longer idle.' });
       }
@@ -5004,28 +5080,59 @@ Tokens used: ${goal.tokensUsed}`;
       const destinationEnv = structuredReplacement ? structuredAgents.conversationEnvironment(agent.kind) : conversationEnvironment(agent.kind, config.adapters[agent.kind]?.env, manual.context.home, config.launchHome ?? undefined);
       // validate the exact scratch conversation in the selected account before either mode closes
       if (history === undefined || await history.locate(conversationId, placeHostRoot(place), destinationEnv) === undefined) return reply.code(409).send({ error: 'This scratch conversation is not available to the selected agent interface.' });
+      let binding: ReturnType<typeof restartBinding> | undefined;
+      let reservationFailed = false;
+      // reserve accepted source work immediately before either launch closes it
+      const closeSource = async (): Promise<boolean> => {
+        const intent = await prompts.prepareRestartHandover(id);
+        // a failed first journal write must leave the source open
+        if (intent === undefined) {
+          reservationFailed = true;
+          return false;
+        }
+        const closed = await prompts.close(id, { ...target, conversation: conversationId }, { restartHandover: intent });
+        // retain uncertain closure evidence for recovery
+        if (!closed) await cancelUnclosedRestart(agent, intent);
+        else binding = restartBinding(intent, current.agents);
+        return closed;
+      };
+      // reject any destination outside the close-owned launch
+      const bindRestartAgent = async (replacementId: string, receipt?: RestartTmuxReceipt): Promise<boolean> => await binding?.bind(replacementId, receipt) === true;
+      // a receipt may precede discovery or managed input admission
+      const transferToReadyScratch = async (replacementId: string): Promise<boolean> => {
+        const snapshot = await discovery.dashboard(true).catch(() => undefined);
+        // only the exact ready replacement can receive the queued work
+        if (!snapshot?.agents.some(candidate => candidate.id === replacementId && candidate.placeId === placeId && readyRestartDestination(candidate)) || !await binding?.current()) return false;
+        return await prompts.handOver(id, replacementId).catch(() => false);
+      };
       // a structured replacement has no pane fallback and must preserve its source until admitted
       if (structuredReplacement) {
         await requireNativeLaunchReady(manual);
         await requireStockResumeReady(agent.kind, conversationId, agent);
-        if (!await prompts.close(id, { ...target, conversation: conversationId })) return reply.code(409).send({ error: 'The scratch agent changed before restart.' });
-        const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }) }).catch(async error => {
+        // close only with the saved intent and a prepared native destination
+        if (!await closeSource()) return reply.code(409).send({ error: reservationFailed ? restartReservationError : 'The scratch agent changed before restart.' });
+        const replacement = await structuredAgents.launch(place, agent.kind, { resume: conversationId, ...(manual.choice.model === undefined ? {} : { model: manual.choice.model }), security: manual.choice.security, nativeDefaultValidated: true, ...(agent.spawnedBy === undefined ? {} : { spawnedBy: agent.spawnedBy }), bindRestartAgent }).catch(async error => {
           // publish the closed source before propagating a replacement failure
           await dashboardUpdates.refresh().catch(() => undefined);
           // a second admission refusal came after the original pane closed
           if (error instanceof NativeQuestionAdmissionError && error.reason === 'omx_hook_trust_required') throw new NativeStructuredLaunchError('native_admission_changed');
           throw error;
         });
-        if (replacement === undefined) return reply.code(409).send({ error: 'The source closed but its structured replacement was refused. Check the native runtime and hook trust before retrying.' });
-        await prompts.handOver(id, replacement).catch(() => undefined);
+        // an unbound or refused launch cannot pass work to another holder
+        if (replacement === undefined || replacement !== binding?.id) return reply.code(409).send({ error: restartLaunchError });
+        const transferred = await transferToReadyScratch(replacement);
         await dashboardUpdates.refresh().catch(() => undefined);
+        // report partial lifecycle success without losing the replacement handle
+        if (!transferred) return reply.code(503).send({ agentId: replacement, handoverPending: true, error: restartTransferError });
         return reply.code(201).send({ agentId: replacement });
       }
       // close the source only after launch owns the destination and proves the source is unchanged
-      const resumed = await launch.resumeScratch(place, conversationId, manual.choice, () => prompts.close(id, { ...target, conversation: conversationId }), agent.spawnedBy);
+      const resumed = await launch.resumeScratch(place, conversationId, manual.choice, closeSource, agent.spawnedBy, bindRestartAgent);
       // a refused restart may have reached the close but cannot return an unrelated agent
-      if (!('agentId' in resumed)) return reply.code(409).send({ error: resumed.sourceClosed ? 'The agent closed, but its resumed conversation could not be opened.' : 'The scratch agent or folder is busy or has changed. No pane was closed by this restart.' });
-      await prompts.handOver(id, resumed.agentId).catch(() => undefined);
+      if (!('agentId' in resumed)) return reply.code(409).send({ error: reservationFailed ? restartReservationError : resumed.sourceClosed ? restartLaunchError : 'The scratch agent or folder is busy or has changed. No pane was closed by this restart.' });
+      // keep source ownership if launch cannot prove the exact receipt
+      if (resumed.agentId !== binding?.id) return reply.code(409).send({ error: restartLaunchError });
+      const transferred = await transferToReadyScratch(resumed.agentId);
       // an exact pane receipt can precede cli startup, so transfer its reservation to readiness polling
       if (releaseAccountRestart !== releaseUnmanagedRestart) {
         const release = releaseAccountRestart;
@@ -5049,6 +5156,8 @@ Tokens used: ${goal.tokensUsed}`;
       }
       // return the exact receipt without waiting for the first dashboard listing
       void dashboardUpdates.refresh().catch(() => undefined);
+      // retain readiness polling while exposing an unfinished accepted transfer
+      if (!transferred) return reply.code(503).send({ agentId: resumed.agentId, handoverPending: true, error: 'The replacement started, but queued work has not finished transferring. Refresh before sending more work.' });
       return reply.code(201).send({ agentId: resumed.agentId });
     } finally {
       releaseAccountRestart?.();
@@ -5340,7 +5449,7 @@ Tokens used: ${goal.tokensUsed}`;
     // a structured Agent of the row's kind switches in place, between Turns, keeping its queue
     if (activeAgent?.transport === 'structured') {
       if (activeAgent.kind !== resumeKind) return reply.code(409).send({ error: 'Close this agent before resuming another kind\'s conversation here.' });
-      const switched = await prompts.withExternalActivity(activeAgent.id, async () => await structuredAgents.switchConversation(activeAgent.id, conversationId), result => result === 'ok');
+      const switched = await prompts.withExternalActivity(activeAgent.id, async () => await structuredAgents.switchConversation(activeAgent.id, conversationId), result => result === 'ok', false, { refused: 'busy' });
       if (switched === 'unavailable') return reply.code(404).send({ error: 'The worktree agent is no longer open.' });
       if (switched !== 'ok') return reply.code(409).send({ error: switched === 'busy' ? 'The agent is working. Switch once its turn ends.' : 'The agent refused the switch.' });
       await dashboardUpdates.refresh().catch(() => undefined);
@@ -5387,7 +5496,7 @@ Tokens used: ${goal.tokensUsed}`;
       // preserve a holder using the active credential during logout
       if (release === undefined) return reply.code(409).send({ error: activeAccountBusy });
       try {
-        return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
+        return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true, false, { refused: false }) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
       } finally {
         release();
       }
@@ -5406,7 +5515,7 @@ Tokens used: ${goal.tokensUsed}`;
     if (result.status === 'restarted') return reply.code(201).send({ agentId: result.agentId });
     // distinguish missing targets from active work
     if (result.status === 'skipped') return reply.code(result.reason === 'unavailable' ? 404 : 409).send({ error: result.error });
-    return reply.code(result.reason === 'timed-out' ? 504 : 409).send({ error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }) });
+    return reply.code(result.reason === 'timed-out' ? 504 : 409).send({ error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }), ...(result.handoverPending === undefined ? {} : { handoverPending: result.handoverPending }) });
   });
   // resume only a first manual launch; prompt-driven and explicit lifecycle routes keep their mode
   const startManualWorktreeAgent = async (worktreeId: string, manual: PreparedManual, firstAgent: boolean): Promise<boolean> => {
@@ -6397,7 +6506,7 @@ Tokens used: ${goal.tokensUsed}`;
         // validate the selected history without inheriting its source account's credentials
         if (!await listedConversationAvailable(conversation.kind, conversation.id, directory, nativeHome(persistence.worktree?.projectId ?? persistence.agent.projectId), agent.transport === 'structured' || launchTransport(conversation.kind, config.adapters) === 'structured')) return false;
         // current structured conversations switch through their native transport
-        if (agent.transport === 'structured') return await prompts.withExternalActivity(agent.id, async () => await structuredAgents.switchConversation(agent.id, conversation.id), result => result === 'ok') === 'ok';
+        if (agent.transport === 'structured') return await prompts.withExternalActivity(agent.id, async () => await structuredAgents.switchConversation(agent.id, conversation.id), result => result === 'ok', false, { refused: 'busy' }) === 'ok';
         // pane restarts retain the existing idle/queue/generation guard
         if (agent.worktreeId === undefined) return false;
         return (await prompts.withExternalActivity(agent.id, async () => await switchByRestart(agent.id, { kind: conversation.kind, id: conversation.id, worktreeId: agent.worktreeId!, chosenAt: prompts.mutationGeneration() }), result => result.status === 'switched')).status === 'switched';
@@ -6463,7 +6572,7 @@ Tokens used: ${goal.tokensUsed}`;
         // stamp every model switch before process effects
         setModel: (id, model) => prompts.withExternalActivity(id, () => structuredAgents.setModel(id, model), result => result === 'ok'),
         // fence a conversation replacement before delivery
-        newConversation: id => prompts.withExternalActivity(id, () => structuredAgents.newConversation(id), result => result === 'ok'),
+        newConversation: id => prompts.withExternalActivity(id, () => structuredAgents.newConversation(id), result => result === 'ok', false, { refused: 'busy' }),
         // fence native rename commands before delivery
         rename: (id, name) => prompts.withExternalActivity(id, () => structuredAgents.rename(id, name), result => result === 'ok'),
         // fence process resumption before delivery
@@ -6475,7 +6584,7 @@ Tokens used: ${goal.tokensUsed}`;
         // retain exact item reads
         transcriptItem: (id, item) => structuredAgents.transcriptItem(id, item),
         // fence generation-bound lifecycle commands before execution
-        restartAtGeneration: (id, generation, command) => prompts.withExternalActivity(id, () => structuredAgents.restartAtGeneration(id, generation, command), result => result === 'ok')
+        restartAtGeneration: (id, generation, command) => prompts.withExternalActivity(id, () => structuredAgents.restartAtGeneration(id, generation, command), result => result === 'ok', false, { refused: 'invalid_state' })
       },
       comparison,
       resolveAgent: developerAgent,

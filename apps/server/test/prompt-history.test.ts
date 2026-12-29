@@ -86,4 +86,52 @@ describe('PromptHistoryService', () => {
       expect(history?.at(-1)?.text).toBe('Prompt 6');
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
+
+  // protect exact acceptance through capacity pressure, restart, and terminal publication
+  it('reserves guarded history independently of presentation eviction', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-protected-prompt-history-'));
+    const file = join(directory, 'history.json');
+    const scope = 'agent:guarded';
+    const promptId = 'guarded-prompt-one';
+    const pressure = 'agent:pressure';
+    try {
+      const history = new PromptHistoryService(file);
+      const reserved = (await history.record(scope, 'Exact prompt', { from: 'sender' }, undefined, promptId, true, 'selected-owner', undefined, true))!;
+      expect(reserved.guarded).toBe('reserved');
+      await expect(history.list(scope)).resolves.toEqual([]);
+      await expect(history.findOwnedEntry(scope, promptId)).resolves.toBeUndefined();
+      const stored = JSON.parse(await readFile(file, 'utf8'));
+      stored[pressure] = Array.from({ length: 156 }, (_, index) => ({ id: `PressureRow_${String(index).padStart(12, '0')}`,
+        text: 'x'.repeat(64_000), createdAt: new Date(index + 1).toISOString() }));
+      await writeFile(file, JSON.stringify(stored));
+      await history.record(pressure, 'A new presentation row');
+      const reopened = new PromptHistoryService(file);
+      // reveal only the exact acceptance and reuse its original pre-wire identity
+      await expect(reopened.record(scope, 'Exact prompt', { from: 'sender' }, undefined, promptId, true, 'selected-owner'))
+        .resolves.toMatchObject({ id: reserved.id, guarded: 'delivered' });
+      const answer = 'y'.repeat(64_000);
+      await expect(reopened.recordOwnedTerminal(scope, reserved.id, promptId, 'completed', answer)).resolves.toMatchObject({ answer, guarded: 'delivered' });
+      await expect(reopened.proveSettled(scope)).resolves.toBeUndefined();
+      await reopened.releaseOwned(scope, reserved.id, promptId);
+      await expect(reopened.proveSettled(scope)).resolves.toEqual(expect.any(Function));
+      await expect(reopened.list(scope)).resolves.toMatchObject([{ id: reserved.id, promptId, answer }]);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
+
+  // full recovery capacity cannot evict active owners to admit another send
+  it('refuses a guarded pre-wire reservation beyond terminal receipt capacity', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-protected-history-capacity-'));
+    const file = join(directory, 'history.json');
+    const scope = 'agent:guarded';
+    try {
+      const rows = Array.from({ length: 156 }, (_, index) => ({ id: `HistoryRow_${String(index).padStart(12, '0')}`, promptId: `PromptRow_${String(index).padStart(12, '0')}`,
+        text: 'x', exactTerminal: true, guarded: 'delivered', createdAt: new Date(index + 1).toISOString() }));
+      const prior = JSON.stringify({ [scope]: rows });
+      await writeFile(file, prior);
+      const history = new PromptHistoryService(file);
+      await expect(history.record(scope, 'Never sent', {}, undefined, 'too-many-prompts', true, undefined, undefined, true))
+        .rejects.toThrow('protected history text capacity reached');
+      expect(await readFile(file, 'utf8')).toBe(prior);
+    } finally { await rm(directory, { recursive: true, force: true }); }
+  });
 });

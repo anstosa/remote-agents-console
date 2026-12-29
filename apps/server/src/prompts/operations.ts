@@ -25,11 +25,18 @@ export type PromptOperationIdentity = {
   expectedActivityEpoch: number;
 };
 
+export type PromptOperationReceiptIdentity = Pick<PromptOperationIdentity, 'agentId' | 'operationKey' | 'davoRequestId' | 'promptId' | 'expiresAt'>;
+
+// a reused public tuple cannot inherit a prior deadline's receipt
+export const sameOperationReceipt = (left: PromptOperationReceiptIdentity, right: PromptOperationReceiptIdentity): boolean => left.agentId === right.agentId
+  && left.operationKey === right.operationKey && left.davoRequestId === right.davoRequestId && left.promptId === right.promptId && left.expiresAt === right.expiresAt;
+
 export type PromptOperationLifecycle = {
   state: PromptOperationLifecycleState;
   updatedAt: string;
   historyEntryId?: string;
   outcome?: PromptOutcome;
+  exactTerminal?: true;
 };
 
 export type PromptOperationRecord = PromptOperationIdentity & {
@@ -107,16 +114,17 @@ const validIdentity = (value: PromptOperationIdentity): boolean => validBounded(
 const validLifecycle = (value: unknown): value is PromptOperationLifecycle => {
   // require a plain receipt object
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const lifecycle = value as { state?: unknown; updatedAt?: unknown; historyEntryId?: unknown; outcome?: unknown };
+  const lifecycle = value as { state?: unknown; updatedAt?: unknown; historyEntryId?: unknown; outcome?: unknown; exactTerminal?: unknown };
   const states: readonly unknown[] = ['queued', 'delivered', 'ended'];
   const outcomes: readonly unknown[] = ['completed', 'failed', 'interrupted', 'exited', 'not-delivered', 'withdrawn', 'gone'];
-  const allowed = new Set(['state', 'updatedAt', 'historyEntryId', 'outcome']);
+  const allowed = new Set(['state', 'updatedAt', 'historyEntryId', 'outcome', 'exactTerminal']);
   return Object.keys(value).every(key => allowed.has(key))
     && states.includes(lifecycle.state)
     && typeof lifecycle.updatedAt === 'string'
     && validInstant(lifecycle.updatedAt)
     && (lifecycle.historyEntryId === undefined || typeof lifecycle.historyEntryId === 'string' && validPromptId(lifecycle.historyEntryId))
-    && (lifecycle.outcome === undefined || outcomes.includes(lifecycle.outcome));
+    && (lifecycle.outcome === undefined || outcomes.includes(lifecycle.outcome))
+    && (lifecycle.exactTerminal === undefined || lifecycle.exactTerminal === true && lifecycle.state !== 'queued');
 };
 
 // validate one persisted operation
@@ -211,19 +219,41 @@ export class PromptOperationLedger {
   async lookup(operationKey: string): Promise<PromptOperationRecord | undefined> {
     // reject invalid lookup keys
     if (!validBounded(operationKey, 256)) return undefined;
-    return await this.mutate(stored => structuredClone(stored.operations.find(operation => operation.operationKey === operationKey)));
+    const stored = await this.snapshot();
+    return stored.operations.find(operation => operation.operationKey === operationKey);
   }
 
   // look up one operation by its stable prompt id
   async lookupByPrompt(promptId: string): Promise<PromptOperationRecord | undefined> {
     // reject invalid prompt identity
     if (!validPromptId(promptId)) return undefined;
-    return await this.mutate(stored => structuredClone(stored.operations.find(operation => operation.promptId === promptId)));
+    const stored = await this.snapshot();
+    return stored.operations.find(operation => operation.promptId === promptId);
   }
 
   // read the exact latest correlated publication independently of presentation history
   async latestPublished(agentId: string): Promise<PromptOperationRecord | undefined> {
-    return await this.mutate(stored => structuredClone(stored.operations.filter(operation => operation.agentId === agentId && operation.state === 'published').sort((left, right) => (right.publicationActivityEpoch ?? -1) - (left.publicationActivityEpoch ?? -1))[0]));
+    const stored = await this.snapshot();
+    return stored.operations
+      .filter(operation => operation.agentId === agentId && operation.state === 'published')
+      .sort((left, right) => (right.publicationActivityEpoch ?? -1) - (left.publicationActivityEpoch ?? -1))[0];
+  }
+
+  // read unresolved ownership without pruning or writing the ledger
+  async proveNoPendingWork(agentId: string): Promise<(() => boolean) | undefined> {
+    // reject invalid target identity
+    if (!validBounded(agentId, 4_096)) return undefined;
+    const boundary = this.mutation;
+    await boundary;
+    const stored = await this.readDisk();
+    // preserve unresolved operations and activity attempts, regardless of their publication state
+    const hasPending = (source: StoredPromptOperations | undefined) => source !== undefined
+      && (source.operations.some(operation => operation.agentId === agentId && operation.lifecycle?.state !== 'ended')
+        || source.frontiers.some(frontier => frontier.agentId === agentId && frontier.pending));
+    // reject ownership in either the durable or process-owned snapshot
+    if (hasPending(stored) || hasPending(this.stored)
+      || this.mutation !== boundary) return undefined;
+    return () => this.mutation === boundary;
   }
 
   // erase elapsed receipts even when no new prompt arrives
@@ -246,22 +276,96 @@ export class PromptOperationLedger {
   }
 
   // persist one content-free lifecycle receipt monotonically
-  async recordLifecycle(promptId: string, lifecycle: Omit<PromptOperationLifecycle, 'updatedAt'>): Promise<PromptOperationRecord | undefined> {
+  async recordLifecycle(promptId: string, lifecycle: Omit<PromptOperationLifecycle, 'updatedAt'>,
+    expected?: Pick<PromptOperationReceiptIdentity, 'agentId' | 'operationKey' | 'davoRequestId'> & { expiresAt?: string }): Promise<PromptOperationRecord | undefined> {
     // reject malformed receipt identity
     if (!validPromptId(promptId)) return undefined;
-    return await this.mutate(stored => {
-      const operation = stored.operations.find(candidate => candidate.promptId === promptId);
+    // apply the same monotonic outcome rules to both durable write paths
+    const stamp = (operation: PromptOperationRecord | undefined): PromptOperationRecord | undefined => {
       // ignore unrelated prompt lifecycles
       if (operation === undefined) return undefined;
+      // a guarded receipt cannot stamp a carried prompt's predecessor operation
+      if (expected !== undefined && (operation.agentId !== expected.agentId || operation.operationKey !== expected.operationKey
+        || operation.davoRequestId !== expected.davoRequestId)) return undefined;
       const ranks: Record<PromptOperationLifecycleState, number> = { queued: 0, delivered: 1, ended: 2 };
       // reject lifecycle regression after restart or duplicate observation
       if (operation.lifecycle !== undefined && ranks[lifecycle.state] < ranks[operation.lifecycle.state]) return structuredClone(operation);
       // preserve the first durable terminal outcome
       if (operation.lifecycle?.state === 'ended') return structuredClone(operation);
-      operation.lifecycle = { ...lifecycle, updatedAt: this.clock().toISOString() };
+      const prior = operation.lifecycle;
+      operation.lifecycle = { ...(prior?.exactTerminal === true ? { exactTerminal: true, ...(prior.historyEntryId === undefined ? {} : { historyEntryId: prior.historyEntryId }) } : {}),
+        ...lifecycle, updatedAt: this.clock().toISOString() };
       operation.updatedAt = operation.lifecycle.updatedAt;
       return structuredClone(operation);
+    };
+    // legacy lifecycle observations still use their existing admission contract
+    if (expected?.expiresAt === undefined) return await this.mutate(stored => stamp(stored.operations.find(candidate => candidate.promptId === promptId)));
+    const { expiresAt } = expected;
+    return await this.serialize(async () => {
+      const durable = await this.readDisk();
+      const operation = this.receiptOperation(durable, { ...expected, promptId, expiresAt });
+      // compare the original deadline under the same reservation as the write
+      if (durable === undefined || !operation || !validInstant(expiresAt) || Date.parse(expiresAt) <= this.clock().getTime()) return undefined;
+      const recorded = stamp(operation);
+      // retry a visible receipt through the same durable publication
+      if (recorded !== undefined) await this.publishReceipt(durable);
+      return recorded;
     });
+  }
+
+  // classify and publish one guarded receipt under the same durable ledger reservation
+  async confirmGuardedDelivery(expected: PromptOperationReceiptIdentity,
+    historyEntryId: string): Promise<'recorded' | 'expired' | 'conflict'> {
+    // require the exact deadline captured before native input
+    if (!validInstant(expected.expiresAt) || !validPromptId(historyEntryId)) return 'conflict';
+    return await this.serialize(async () => {
+      const durable = await this.readDisk();
+      const operation = this.receiptOperation(durable, expected);
+      // a reused tuple with a different deadline never owns this input
+      if (operation === false) return 'conflict';
+      const now = this.clock();
+      // expired authority permits cleanup without a lifecycle notification or new write
+      if (Date.parse(expected.expiresAt) <= now.getTime()) return 'expired';
+      // a vanished or differently attached live operation cannot confirm delivery
+      if (durable === undefined || operation === undefined || operation.lifecycle?.historyEntryId !== undefined
+        && operation.lifecycle.historyEntryId !== historyEntryId) return 'conflict';
+      // preserve a matching terminal receipt while confirming a visible prior write
+      if (operation.lifecycle?.state === 'ended') {
+        if (operation.lifecycle.exactTerminal !== true || operation.lifecycle.historyEntryId !== historyEntryId) return 'conflict';
+      } else {
+        operation.lifecycle = { state: 'delivered', historyEntryId, exactTerminal: true, updatedAt: now.toISOString() };
+        operation.updatedAt = now.toISOString();
+      }
+      await this.publishReceipt(durable);
+      return 'recorded';
+    });
+  }
+
+  // revalidate callback authority after preparing observer data
+  async lookupReceipt(expected: PromptOperationReceiptIdentity): Promise<PromptOperationRecord | undefined> {
+    return await this.serialize(async () => {
+      const operation = this.receiptOperation(await this.readDisk(), expected);
+      return operation && Date.parse(expected.expiresAt) > this.clock().getTime() ? operation : undefined;
+    });
+  }
+
+  // distinguish missing authority from a conflicting durable or cached epoch
+  private receiptOperation(durable: StoredPromptOperations | undefined, expected: PromptOperationReceiptIdentity): PromptOperationRecord | false | undefined {
+    // compare both lookup keys so a split binding cannot pass
+    const select = (stored: StoredPromptOperations | undefined): PromptOperationRecord[] => (stored?.operations ?? [])
+      .filter(row => row.operationKey === expected.operationKey || row.promptId === expected.promptId);
+    const found = select(durable);
+    // conflicting cache bytes keep the receipt uncertain until reconciled
+    const cached = select(this.stored);
+    return found.length <= 1 && cached.length <= 1 && [...found, ...cached].every(row => sameOperationReceipt(row, expected)) ? found[0] : false;
+  }
+
+  // publish a freshly read ledger and update the cache only after sync
+  private async publishReceipt(stored: StoredPromptOperations): Promise<void> {
+    this.prune(stored);
+    this.assertBounds(stored);
+    await this.write(stored);
+    this.stored = stored;
   }
 
   // begin durable activity tracking only for an eligible target
@@ -286,14 +390,9 @@ export class PromptOperationLedger {
   async activitySnapshot(agentId: string): Promise<AgentActivitySnapshot | undefined> {
     // reject invalid target identity
     if (!validBounded(agentId, 4_096)) return undefined;
-    const operation = this.mutation.then(async () => {
-      const stored = structuredClone(await this.read());
-      this.prune(stored);
-      const frontier = stored.frontiers.find(candidate => candidate.agentId === agentId);
-      return frontier === undefined ? undefined : activityOf(frontier);
-    });
-    this.mutation = operation.then(() => undefined, () => undefined);
-    return await operation;
+    const stored = await this.snapshot();
+    const frontier = stored.frontiers.find(candidate => candidate.agentId === agentId);
+    return frontier === undefined ? undefined : activityOf(frontier);
   }
 
   // stamp an external attempt before its effect begins
@@ -434,7 +533,7 @@ export class PromptOperationLedger {
 
   // serialize, prune, validate, and atomically persist one mutation
   private async mutate<T>(change: (stored: StoredPromptOperations) => T | Promise<T>): Promise<T> {
-    const operation = this.mutation.then(async () => {
+    return await this.serialize(async () => {
       const stored = structuredClone(await this.read());
       this.prune(stored);
       const result = await change(stored);
@@ -443,8 +542,21 @@ export class PromptOperationLedger {
       this.stored = stored;
       return result;
     });
+  }
+
+  // bind a writer to the current ledger frontier
+  private async serialize<T>(task: () => Promise<T>): Promise<T> {
+    const operation = this.mutation.then(task);
     this.mutation = operation.then(() => undefined, () => undefined);
     return await operation;
+  }
+
+  // read a private snapshot without invalidating idle evidence
+  private async snapshot(): Promise<StoredPromptOperations> {
+    await this.mutation;
+    const stored = structuredClone(await this.read());
+    this.prune(stored);
+    return stored;
   }
 
   // remove only expired authority and orphaned frontiers
@@ -459,13 +571,21 @@ export class PromptOperationLedger {
   private async read(): Promise<StoredPromptOperations> {
     // reuse the process-owned durable snapshot
     if (this.stored !== undefined) return this.stored;
+    const stored = await this.readDisk();
+    // avoid retaining a default snapshot before explicit use
+    if (stored === undefined) return this.stored ?? { schemaVersion, operations: [], frontiers: [] };
+    return this.stored ??= stored;
+  }
+
+  // validate the durable ledger without publishing a snapshot
+  private async readDisk(): Promise<StoredPromptOperations | undefined> {
     const serialized = await readFile(this.file, 'utf8').catch(error => {
       // treat missing storage as an empty ledger
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
       throw error;
     });
     // avoid creating a default file before explicit use
-    if (serialized === undefined) return { schemaVersion, operations: [], frontiers: [] };
+    if (serialized === undefined) return undefined;
     if (Buffer.byteLength(serialized) > this.maxBytes) throw new Error('prompt operation ledger exceeds storage limits');
     const raw = JSON.parse(serialized) as unknown;
     // require the exact current schema
@@ -481,7 +601,6 @@ export class PromptOperationLedger {
     if (operationKeys.size !== value.operations.length || promptIds.size !== value.operations.length || agentIds.size !== value.frontiers.length) throw new Error('invalid prompt operation ledger');
     const stored: StoredPromptOperations = { schemaVersion, operations: value.operations as PromptOperationRecord[], frontiers: value.frontiers as StoredFrontier[] };
     this.assertBounds(stored);
-    this.stored = stored;
     return stored;
   }
 

@@ -46,15 +46,22 @@ export type StockOmxRetirementProof = Readonly<{
   retiredAt: string;
 }>;
 
+type StockOmxLaunchClaim = Readonly<{ reservationId: string; generation: number }>;
+
 export type StockOmxArchivedOwner = Readonly<{
   recordGeneration: number;
   owner: StockOmxOwnerReceipt;
   retirement: StockOmxRetirementProof;
   launchAttempt?: StockOmxLaunchAttempt;
+  launchClaim?: StockOmxLaunchClaim;
   containmentDigest?: string;
 }>;
 
-export type StockOmxRetiredPreparation = Readonly<{ attempt: StockOmxLaunchAttempt; basis: 'revoked-before-start' | 'contained-exit'; }>;
+export type StockOmxRetiredPreparation = Readonly<{
+  attempt: StockOmxLaunchAttempt;
+  basis: 'revoked-before-start' | 'contained-exit';
+  launchClaim?: StockOmxLaunchClaim;
+}>;
 
 export type StockOmxForkSource = Readonly<{
   threadId: string;
@@ -102,6 +109,7 @@ export type StockOmxConversationRecord = Readonly<{
   abandonedAgentId?: string;
   claimedBy?: string;
   launchAttempt?: StockOmxLaunchAttempt;
+  launchClaim?: StockOmxLaunchClaim;
   containmentDigest?: string;
   retiredPreparations?: readonly StockOmxRetiredPreparation[];
   operation: 'new' | 'fork' | 'cold-resume';
@@ -440,6 +448,18 @@ async function privateDirectory(path: string): Promise<DirectoryIdentity> {
   return { path, device: metadata.dev, inode: metadata.ino, uid };
 }
 
+// preserve legacy records without assigning them an inferred claim
+function launchClaim(value: unknown, latestGeneration: number): StockOmxLaunchClaim | undefined {
+  if (value === undefined) return undefined;
+  const row = value as Partial<StockOmxLaunchClaim> | null;
+  // coordinates have one reservation and a bounded initial claim generation
+  if (row === null || typeof row !== 'object') throw new Error('stock OMX launch claim coordinates are invalid');
+  const generation = requireGeneration(row.generation, 'launch claim generation');
+  // a durable claim predates subsequent owner and retirement writes
+  if (generation > latestGeneration) throw new Error('stock OMX launch claim generation changed');
+  return { reservationId: requireReservationId(row.reservationId), generation };
+}
+
 // decode one record while binding its root to the fixed generated-root directory
 function conversationRecord(value: unknown, rootDirectory: string): StockOmxConversationRecord {
   const row = value as Partial<StockOmxConversationRecord> | null;
@@ -465,6 +485,9 @@ function conversationRecord(value: unknown, rootDirectory: string): StockOmxConv
   const preparedAgentId = row.preparedAgentId === undefined ? undefined : requireId(row.preparedAgentId, 'prepared agent id');
   const abandonedAgentId = row.abandonedAgentId === undefined ? undefined : requireId(row.abandonedAgentId, 'abandoned agent id');
   const attempt = row.launchAttempt === undefined ? undefined : launchAttempt(row.launchAttempt, rootPath, rootDirectory);
+  const claim = launchClaim(row.launchClaim, row.phase === 'prepared' ? generation : generation - 1);
+  // coordinates are meaningful only for their exact stored contained attempt
+  if (claim !== undefined && (attempt === undefined || claim.reservationId !== reservationId)) throw new Error('stock OMX launch claim coordinates changed');
   // only New carries its original RAC launch intent and any contained attempt must match it
   if (preparedAgentId !== undefined && (row.operation !== 'new' || attempt !== undefined && attempt.agentId !== preparedAgentId)) throw new Error('stock OMX prepared agent identity changed');
   // abandonment is terminal only for one exact unclaimed New reservation
@@ -478,7 +501,9 @@ function conversationRecord(value: unknown, rootDirectory: string): StockOmxConv
     if (!Array.isArray(row.retiredPreparations) || row.retiredPreparations.length > maxArchivedOwners) throw new Error('stock OMX retired preparation metadata is invalid');
     return row.retiredPreparations.map(value => {
       if (value === null || typeof value !== 'object' || !['revoked-before-start', 'contained-exit'].includes(value.basis)) throw new Error('stock OMX retired preparation is invalid');
-      return { attempt: launchAttempt(value.attempt, rootPath, rootDirectory), basis: value.basis } as StockOmxRetiredPreparation;
+      const historicalClaim = launchClaim(value.launchClaim, generation - 1);
+      return { attempt: launchAttempt(value.attempt, rootPath, rootDirectory), basis: value.basis,
+        ...(historicalClaim === undefined ? {} : { launchClaim: historicalClaim }) } as StockOmxRetiredPreparation;
     });
   })();
   // committed records must have evidence and prepared records must not
@@ -548,16 +573,20 @@ function conversationRecord(value: unknown, rootDirectory: string): StockOmxConv
       throw new Error('stock OMX archived owner proof is invalid');
     }
     const historicalAttempt = archived.launchAttempt === undefined ? undefined : launchAttempt(archived.launchAttempt, join(rootDirectory, retirement.rootId), rootDirectory);
+    const historicalClaim = launchClaim(archived.launchClaim, recordGeneration - 1);
     const historicalDigest = archived.containmentDigest === undefined ? undefined : requireContainmentDigest(archived.containmentDigest);
-    if ((historicalAttempt === undefined) !== (historicalDigest === undefined)) throw new Error('stock OMX archived containment evidence is invalid');
-    return { recordGeneration, owner: retainedOwner, retirement, ...(historicalAttempt === undefined ? {} : { launchAttempt: historicalAttempt, containmentDigest: historicalDigest }) };
+    // a committed claim cannot outlive its matching archived attempt identity
+    if ((historicalAttempt === undefined) !== (historicalDigest === undefined) || historicalClaim !== undefined && historicalAttempt === undefined) throw new Error('stock OMX archived containment evidence is invalid');
+    return { recordGeneration, owner: retainedOwner, retirement, ...(historicalAttempt === undefined ? {} : { launchAttempt: historicalAttempt, containmentDigest: historicalDigest }),
+      ...(historicalClaim === undefined ? {} : { launchClaim: historicalClaim }) };
   });
   return {
     schema: recordSchema, reservationId, threadId, rootId, rootPath, rootIdentity: retainedRoot,
     generation, phase: row.phase, operation: row.operation,
     owner, retirement, forkSource, archivedOwners, ...(claimedBy === undefined ? {} : { claimedBy }),
     ...(preparedAgentId === undefined ? {} : { preparedAgentId }), ...(abandonedAgentId === undefined ? {} : { abandonedAgentId }),
-    ...(attempt === undefined ? {} : { launchAttempt: attempt }), ...(containmentDigest === undefined ? {} : { containmentDigest }),
+    ...(attempt === undefined ? {} : { launchAttempt: attempt }), ...(claim === undefined ? {} : { launchClaim: claim }),
+    ...(containmentDigest === undefined ? {} : { containmentDigest }),
     ...(retiredPreparations === undefined ? {} : { retiredPreparations }),
     ...(effect === undefined ? {} : { forkEffect: effect }),
   };
@@ -812,7 +841,9 @@ export class StockOmxConversationStore {
       if (current.preparedAgentId !== undefined && attempt?.agentId !== current.preparedAgentId) throw new Error('stock OMX prepared agent identity changed');
       // a durable contained launch must be armed and bound before any holder can open
       if (attempt !== undefined && (attempt.claimId !== claimId || await validateStockOmxLaunchAttempt(attempt) !== 'armed')) throw new Error('stock OMX prepared launch attempt changed');
-      const claimed: StockOmxConversationRecord = { ...current, claimedBy: claimId, generation: current.generation + 1, ...(attempt === undefined ? {} : { launchAttempt: attempt }) };
+      const generation = current.generation + 1;
+      const claimed: StockOmxConversationRecord = { ...current, claimedBy: claimId, generation,
+        ...(attempt === undefined ? {} : { launchAttempt: attempt, launchClaim: { reservationId, generation } }) };
       this.replaceRecord(snapshot, current.reservationId, claimed);
       return claimed;
     });
@@ -856,14 +887,15 @@ export class StockOmxConversationStore {
         throw new StockOmxConversationWriteConflict('attempt-evidence');
       }
       const reconciledEffect = settledForkEffect(current, attempt, retained, snapshot.records);
-      const { claimedBy: _claim, launchAttempt: _attempt, ...remaining } = current;
+      const { claimedBy: _claim, launchAttempt: _attempt, launchClaim: claim, ...remaining } = current;
       const archived = current.retiredPreparations ?? [];
       // never truncate unresolved launch attempt evidence or silently evict its lineage
       if (archived.length >= maxArchivedOwners) throw new Error('stock OMX retired preparation bound reached');
       const settled: StockOmxConversationRecord = {
         ...remaining, generation: current.generation + 1,
         ...(reconciledEffect === undefined ? {} : { forkEffect: reconciledEffect }),
-        retiredPreparations: [...archived, { attempt, basis: gate === 'revoked' ? 'revoked-before-start' : 'contained-exit' }],
+        retiredPreparations: [...archived, { attempt, basis: gate === 'revoked' ? 'revoked-before-start' : 'contained-exit',
+          ...(claim === undefined ? {} : { launchClaim: claim }) }],
       };
       this.replaceRecord(snapshot, reservationId, settled);
       return settled;
@@ -891,7 +923,7 @@ export class StockOmxConversationStore {
       // thread publication consumes only the durable result for this exact child
       if (effect?.phase !== 'result' || effect.childThreadId !== threadId) throw new Error('stock OMX fork effect result is unresolved');
       // the exact creator claim is released only after its independently proved retirement
-      const { claimedBy, launchAttempt: attempt, ...remaining } = current;
+      const { claimedBy, launchAttempt: attempt, launchClaim: claim, ...remaining } = current;
       if (claimedBy !== input.claimId) throw new Error('stock OMX fork creator claim changed');
       // an existing retained thread cannot be rebound to a second root
       if (snapshot.records.some(record => record !== current && record.threadId === threadId)) {
@@ -920,7 +952,8 @@ export class StockOmxConversationStore {
         }
       }
       const bound: StockOmxConversationRecord = { ...remaining, threadId, generation: current.generation + 1,
-        ...(attempt === undefined ? {} : { retiredPreparations: [...archived, { attempt, basis: 'contained-exit' }] }) };
+        ...(attempt === undefined ? {} : { retiredPreparations: [...archived, { attempt, basis: 'contained-exit',
+          ...(claim === undefined ? {} : { launchClaim: claim }) }] }) };
       this.replaceRecord(snapshot, current.reservationId, bound);
       return bound;
     });
@@ -1022,7 +1055,7 @@ export class StockOmxConversationStore {
       }
       // preserve the complete bounded archived lineage rather than truncating it
       if (current.archivedOwners.length >= maxArchivedOwners) throw new Error('stock OMX archived owner bound reached');
-      const { launchAttempt: priorAttempt, containmentDigest: priorDigest, preparedAgentId: _newAgent, ...previous } = current;
+      const { launchAttempt: priorAttempt, launchClaim: priorClaim, containmentDigest: priorDigest, preparedAgentId: _newAgent, ...previous } = current;
       const prepared: StockOmxConversationRecord = {
         ...previous,
         reservationId: this.createReservationId(),
@@ -1034,6 +1067,7 @@ export class StockOmxConversationStore {
         archivedOwners: [...current.archivedOwners, {
           recordGeneration: current.generation, owner: current.owner, retirement,
           ...(priorAttempt === undefined ? {} : { launchAttempt: priorAttempt, containmentDigest: priorDigest }),
+          ...(priorClaim === undefined ? {} : { launchClaim: priorClaim }),
         }],
       };
       this.replaceRecord(snapshot, current.reservationId, prepared);

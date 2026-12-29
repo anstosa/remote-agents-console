@@ -2,10 +2,252 @@ import { chmod, mkdir, readFile, rm, stat, truncate, writeFile } from 'node:fs/p
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { CalendarAdmission, CalendarSignal } from '../src/google-calendar/contracts.js';
-import { GoogleCalendarLifecycle } from '../src/google-calendar/lifecycle.js';
+import { GoogleCalendarLifecycle, type StructuredCalendarQuestionEvent, type StructuredCalendarStartEvent, type StructuredCalendarTerminalEvent, type StructuredCalendarUnavailableEvent } from '../src/google-calendar/lifecycle.js';
+import * as privateFiles from '../src/settings/files.js';
 import { tempDir } from './helpers/codex-fixtures.js';
 
 describe('Google Calendar managed lifecycle', () => {
+  // preserve idle evidence across parallel calendar scans
+  it('keeps an empty proof current through pending reads', async () => {
+    const file = join(await tempDir('rac-calendar-pending-proof-'), 'lifecycle.json');
+    const lifecycle = new GoogleCalendarLifecycle({
+      file,
+      sink: { admit: async () => true, signal: async () => undefined },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' })
+    });
+    const [proof, pending] = await Promise.all([lifecycle.proveNoPendingWork('agent'), lifecycle.pending()]);
+    expect(pending).toEqual([]);
+    expect(proof?.()).toBe(true);
+    await lifecycle.pending();
+    expect(proof?.()).toBe(true);
+
+    await lifecycle.admit({ id: 'activity', agentId: 'agent', kind: 'omx', submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    expect(proof?.()).toBe(false);
+    await expect(lifecycle.proveNoPendingWork('agent')).resolves.toBeUndefined();
+  });
+
+  // exempt only the named unattempted admission until its native start
+  it('includes durable Calendar ownership once an otherwise unsent prompt starts', async () => {
+    const file = join(await tempDir('rac-calendar-unsent-proof-'), 'lifecycle.json');
+    const lifecycle = new GoogleCalendarLifecycle({ file, sink: { admit: async () => true, signal: async () => undefined },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' }) });
+    const id = 'queued';
+    await lifecycle.admit({ id, agentId: 'agent', kind: 'omx', transport: 'structured', submittedAt: '2026-10-23T17:00:00.000Z' });
+    await expect(lifecycle.proveNoPendingWork('agent', new Set(['other']))).resolves.toBeUndefined();
+    const proof = await lifecycle.proveNoPendingWork('agent', new Set([id]));
+    expect(proof?.()).toBe(true);
+    await lifecycle.confirmStructuredStart({ type: 'started', activityId: id, agentId: 'agent', kind: 'omx', processProofId: `proof_${'a'.repeat(24)}`,
+      holderPid: 4, holderStartTime: '77', processGeneration: 2, conversationId: 'thread', turnId: 'turn', at: '2026-10-23T17:00:01.000Z' });
+    expect(proof?.()).toBe(false);
+    await expect(lifecycle.proveNoPendingWork('agent', new Set([id]))).resolves.toBeUndefined();
+  });
+
+  // retry an exact transfer after its rename without moving sibling admissions
+  it('acknowledges only the selected Calendar handover after reopen', async () => {
+    const file = join(await tempDir('rac-calendar-exact-handover-'), 'lifecycle.json');
+    const options = { file, sink: { admit: async () => true, signal: async () => undefined }, labels: async () => ({ worktree: 'Main', agent: 'OMX' }) };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    const common = { agentId: 'old', kind: 'omx', transport: 'structured' as const, submittedAt: '2026-10-23T17:00:00.000Z' };
+    await lifecycle.admit({ ...common, id: 'selected' });
+    await lifecycle.admit({ ...common, id: 'unlisted' });
+    const write = privateFiles.writePrivate;
+    const fault = vi.spyOn(privateFiles, 'writePrivate').mockImplementationOnce(async (path, contents) => {
+      await write(path, contents);
+      throw new Error('fixture handover acknowledgment failed');
+    });
+    try { await expect(lifecycle.handOver('old', 'new', ['selected'])).rejects.toThrow('capture_store_unavailable'); }
+    finally { fault.mockRestore(); }
+    const reopened = new GoogleCalendarLifecycle(options);
+    const retry = vi.spyOn(privateFiles, 'writePrivate').mockRejectedValueOnce(new Error('fixture handover retry failed'));
+    try { await expect(reopened.handOver('old', 'new', ['selected'])).rejects.toThrow('capture_store_unavailable'); }
+    finally { retry.mockRestore(); }
+    await reopened.handOver('old', 'new', ['selected']);
+    expect(JSON.parse(await readFile(file, 'utf8')).records).toEqual([
+      expect.objectContaining({ id: 'selected', agentId: 'new', admittedAs: { agentId: 'old', kind: 'omx' } }),
+      expect.objectContaining({ id: 'unlisted', agentId: 'old' })
+    ]);
+  });
+
+  // a guarded terminal keeps its original bounds even when the initial start write fails
+  it('replays the exact saved start before confirming a terminal after reopen', async () => {
+    const file = join(await tempDir('rac-calendar-guarded-start-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const confirmFinished = vi.fn(async () => true);
+    const options = { file, sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); }, confirmFinished },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' }) };
+    const start: StructuredCalendarStartEvent = { type: 'started', activityId: 'guarded-start', agentId: 'native', kind: 'omx',
+      processProofId: `proof_${'a'.repeat(24)}`, holderPid: 4, holderStartTime: '33', processGeneration: 2, conversationId: 'thread', turnId: 'turn', at: '2026-10-23T17:00:01.000Z' };
+    const terminal: StructuredCalendarTerminalEvent = { ...start, type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' };
+    const opened: StructuredCalendarQuestionEvent = { ...start, type: 'question-opened', requestId: 42, itemId: 'question', at: '2026-10-23T17:00:01.250Z' };
+    const resolved: StructuredCalendarQuestionEvent = { ...opened, type: 'question-resolved', at: '2026-10-23T17:00:01.750Z' };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    await lifecycle.admit({ id: start.activityId, agentId: start.agentId, kind: start.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockRejectedValueOnce(new Error('fixture start write failed before rename'));
+    try { await expect(lifecycle.confirmStructuredStart(start)).resolves.toBe(false); }
+    finally { persist.mockRestore(); }
+    await expect(lifecycle.confirmStructuredQuestion(opened)).resolves.toBe(false);
+    await expect(lifecycle.confirmStructuredQuestion(resolved)).resolves.toBe(false);
+    await expect(lifecycle.confirmStructuredTerminal(terminal)).resolves.toBe(false);
+    expect(signals).toEqual([]);
+
+    const reopened = new GoogleCalendarLifecycle(options);
+    await expect(reopened.confirmStructuredStart(start)).resolves.toBe(true);
+    await expect(reopened.confirmStructuredStart({ ...start, processGeneration: 3 })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredStart({ ...start, at: '2026-10-23T17:00:03.000Z' })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredStart(start)).resolves.toBe(true);
+    await expect(reopened.confirmStructuredQuestion(resolved)).resolves.toBe(false);
+    await expect(reopened.confirmStructuredQuestion(opened)).resolves.toBe(true);
+    await expect(reopened.confirmStructuredQuestion({ ...resolved, itemId: 'other' })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredQuestion(resolved)).resolves.toBe(true);
+    expect(signals).toEqual([{ id: start.activityId, type: 'sent', at: start.at }, { id: start.activityId, type: 'started', at: start.at, labels: expect.any(Object) },
+      { id: start.activityId, type: 'question', at: opened.at }]);
+    await expect(reopened.confirmStructuredTerminal(terminal)).resolves.toBe(true);
+    expect(confirmFinished).toHaveBeenCalledExactlyOnceWith({ id: terminal.activityId, at: terminal.at, questionAt: opened.at });
+    const afterTerminal = new GoogleCalendarLifecycle(options);
+    await expect(afterTerminal.confirmStructuredQuestion(opened)).resolves.toBe(true);
+    await expect(afterTerminal.confirmStructuredQuestion(resolved)).resolves.toBe(true);
+    await expect(afterTerminal.confirmStructuredTerminal(terminal)).resolves.toBe(true);
+    expect(confirmFinished).toHaveBeenCalledOnce();
+    expect(signals).toHaveLength(3);
+  });
+
+  // unavailable capture remains tied to the original generation across either durable write failure
+  it.each(['unbound sink failure', 'started sink failure', 'started receipt failure'] as const)('retries a cold unavailable receipt after %s without inventing an end', async failure => {
+    const file = join(await tempDir('rac-calendar-cold-unavailable-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const unavailable = new Set<string>();
+    const confirmUnavailable = vi.fn(async ({ id }: { id: string }) => { unavailable.add(id); return true; });
+    const confirmFinished = vi.fn(async () => true);
+    const options = { file, sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); }, confirmUnavailable, confirmFinished },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' }) };
+    const identity: StructuredCalendarUnavailableEvent = { activityId: 'cold-owned', agentId: 'native', kind: 'omx', processProofId: `proof_${'a'.repeat(24)}`,
+      holderPid: 4, holderStartTime: '33', processGeneration: 2, conversationId: 'thread', turnId: 'turn' };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    await lifecycle.admit({ id: identity.activityId, agentId: identity.agentId, kind: identity.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    const started = failure !== 'unbound sink failure';
+    const firstQuestion = '2026-10-23T17:00:02.000Z';
+    // established start and question evidence fixes the original generation
+    if (started) {
+      await expect(lifecycle.confirmStructuredStart({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' })).resolves.toBe(true);
+      await expect(lifecycle.confirmStructuredQuestion({ ...identity, type: 'question-opened', requestId: 3, itemId: 'question', at: firstQuestion })).resolves.toBe(true);
+      await expect(lifecycle.confirmStructuredUnavailable({ ...identity, processGeneration: 3 })).resolves.toBe(false);
+      expect(confirmUnavailable).not.toHaveBeenCalled();
+    }
+    // a retry can never publish the first unavailable marker
+    await expect(lifecycle.confirmStructuredUnavailable(identity, undefined, true)).resolves.toBe(false);
+    expect(confirmUnavailable).not.toHaveBeenCalled();
+    // exercise sink failure after the exact marker reaches disk
+    if (failure !== 'started receipt failure') confirmUnavailable.mockRejectedValueOnce(new Error('capture write failed'));
+    const writePrivate = privateFiles.writePrivate;
+    const write = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      // fail only the acknowledgment tombstone after the capture sink commits
+      if (failure === 'started receipt failure' && path === file && JSON.parse(value).records.some((row: { terminal?: boolean }) => row.terminal === true)) throw new Error('tombstone write failed');
+      await writePrivate(path, value);
+    });
+    try { await expect(lifecycle.confirmStructuredUnavailable(identity)).resolves.toBe(false); }
+    finally { write.mockRestore(); }
+
+    const reopened = new GoogleCalendarLifecycle(options);
+    // a bound pending receipt rejects another generation even without start telemetry
+    await expect(reopened.confirmStructuredUnavailable({ ...identity, processGeneration: 3 })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredUnavailable({ ...identity, processGeneration: 3 }, undefined, true)).resolves.toBe(false);
+    await expect(reopened.confirmStructuredUnavailable({ ...identity, agentId: 'unrelated' })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredUnavailable(identity, true)).resolves.toBe(false);
+    await reopened.invalid(identity.activityId, 'missing_lifecycle_evidence');
+    await reopened.missing(identity.activityId);
+    await expect(reopened.confirmStructuredUnavailable(identity, undefined, true)).resolves.toBe(true);
+    const record = JSON.parse(await readFile(file, 'utf8')).records[0];
+    expect(record).toMatchObject({ captureUnavailable: identity, terminal: true });
+    expect(record.finishedAt).toBeUndefined();
+    expect(record.outcome).toBeUndefined();
+    expect(record.questionAt).toBe(started ? firstQuestion : undefined);
+    expect(signals.map(signal => signal.type)).toEqual(started ? ['sent', 'started', 'question'] : []);
+    expect(confirmFinished).not.toHaveBeenCalled();
+    expect([...unavailable]).toEqual([identity.activityId]);
+    const calls = confirmUnavailable.mock.calls.length;
+    const restarted = new GoogleCalendarLifecycle(options);
+    await expect(restarted.confirmStructuredUnavailable(identity, undefined, true)).resolves.toBe(true);
+    expect(confirmUnavailable).toHaveBeenCalledTimes(calls);
+    await expect(restarted.confirmStructuredUnavailable(identity, true)).resolves.toBe(true);
+    await expect(new GoogleCalendarLifecycle(options).confirmStructuredUnavailable(identity)).resolves.toBe(false);
+    expect(confirmUnavailable).toHaveBeenCalledTimes(calls);
+  });
+
+  // the recovered owner's unavailable fallback must preserve an already recorded exact finish
+  it('retries a cold timestamped receipt unchanged and keeps it until holder release', async () => {
+    const file = join(await tempDir('rac-calendar-cold-timestamped-'), 'lifecycle.json');
+    const confirmFinished = vi.fn(async () => true).mockRejectedValueOnce(new Error('capture write failed'));
+    const confirmUnavailable = vi.fn(async () => true);
+    const signals: CalendarSignal[] = [];
+    const options = { file, sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); }, confirmUnavailable, confirmFinished },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' }) };
+    const identity: StructuredCalendarUnavailableEvent = { activityId: 'stamped', agentId: 'native', kind: 'omx', processProofId: `proof_${'a'.repeat(24)}`,
+      holderPid: 4, holderStartTime: '33', processGeneration: 2, conversationId: 'thread', turnId: 'turn' };
+    const first = new GoogleCalendarLifecycle(options);
+    const terminal: StructuredCalendarTerminalEvent = { ...identity, type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' };
+    await first.admit({ id: identity.activityId, agentId: identity.agentId, kind: identity.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await first.observeStructured({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' });
+    await expect(first.confirmStructuredTerminal(terminal)).resolves.toBe(false);
+    const reopened = new GoogleCalendarLifecycle(options);
+    await reopened.observe(identity.activityId, undefined);
+    expect(confirmFinished.mock.calls).toEqual([[{ id: identity.activityId, at: terminal.at }], [{ id: identity.activityId, at: terminal.at }]]);
+    await expect(reopened.confirmStructuredUnavailable({ ...identity, processGeneration: 3 })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredUnavailable(identity)).resolves.toBe(true);
+    expect(JSON.parse(await readFile(file, 'utf8')).records).toMatchObject([{ finishedAt: terminal.at, outcome: terminal.outcome, terminal: true }]);
+    expect(confirmUnavailable).not.toHaveBeenCalled();
+    expect(signals.map(signal => signal.type)).toEqual(['sent', 'started']);
+    await expect(reopened.confirmStructuredUnavailable(identity, true)).resolves.toBe(true);
+  });
+
+  // neither the capture sink nor the local receipt may be assumed durable after a write error
+  it.each(['terminal evidence', 'capture sink', 'terminal receipt'] as const)('retries the exact guarded terminal after a failed %s write', async failed => {
+    const file = join(await tempDir('rac-calendar-guarded-terminal-'), 'lifecycle.json');
+    const signals: CalendarSignal[] = [];
+    const finishes = new Map<string, string>();
+    const confirmFinished = vi.fn(async ({ id, at }: { id: string; at: string }) => {
+      finishes.set(id, at);
+      return true;
+    });
+    const options = { file, sink: { admit: async () => true, signal: async (signal: CalendarSignal) => { signals.push(signal); }, confirmFinished },
+      labels: async () => ({ worktree: 'Main', agent: 'OMX' }) };
+    const lifecycle = new GoogleCalendarLifecycle(options);
+    const terminal: StructuredCalendarTerminalEvent = { type: 'settled', activityId: 'guarded', agentId: 'native', kind: 'omx',
+      processProofId: `proof_${'a'.repeat(24)}`, holderPid: 4, holderStartTime: '33', processGeneration: 2, conversationId: 'thread', turnId: 'turn',
+      at: '2026-10-23T17:00:02.000Z', outcome: 'done' };
+    await lifecycle.admit({ id: terminal.activityId, agentId: terminal.agentId, kind: terminal.kind, submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
+    await expect(lifecycle.ownsStructuredActivity(terminal.activityId, terminal.agentId)).resolves.toBe(true);
+    await expect(lifecycle.ownsStructuredActivity('suppressed', terminal.agentId)).resolves.toBe(false);
+    const { outcome: _outcome, ...identity } = terminal;
+    await lifecycle.observeStructured({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' });
+    const persist = privateFiles.writePrivate;
+    // fault only the selected durable stage after the exact start has persisted
+    const write = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      const record = path === file ? JSON.parse(value).records[0] : undefined;
+      const failsHere = failed === 'terminal evidence' && record?.finishedAt === terminal.at && record.terminal === undefined
+        || failed === 'terminal receipt' && record?.terminal === true;
+      if (failsHere) throw new Error(`failed ${failed}`);
+      await persist(path, value);
+    });
+    // the capture sink must explicitly acknowledge the terminal before the receipt can retire
+    if (failed === 'capture sink') confirmFinished.mockRejectedValueOnce(new Error('capture persistence failed'));
+    try { await expect(lifecycle.confirmStructuredTerminal(terminal)).resolves.toBe(false); }
+    finally { write.mockRestore(); }
+
+    const reopened = new GoogleCalendarLifecycle(options);
+    await expect(reopened.pending()).resolves.toEqual([{ id: terminal.activityId, agentId: terminal.agentId, kind: terminal.kind }]);
+    await expect(reopened.confirmStructuredTerminal({ ...terminal, turnId: 'foreign' })).resolves.toBe(false);
+    await expect(reopened.confirmStructuredTerminal(terminal)).resolves.toBe(true);
+    expect([...finishes]).toEqual([[terminal.activityId, terminal.at]]);
+    const calls = confirmFinished.mock.calls.length;
+    const reopenedAgain = new GoogleCalendarLifecycle(options);
+    await expect(reopenedAgain.confirmStructuredTerminal(terminal)).resolves.toBe(true);
+    await expect(reopenedAgain.confirmStructuredTerminal({ ...terminal, outcome: 'failed' })).resolves.toBe(false);
+    expect(confirmFinished).toHaveBeenCalledTimes(calls);
+    expect(signals.map(signal => signal.type)).toEqual(['sent', 'started']);
+    await reopenedAgain.releaseStructuredTerminal(terminal);
+    await expect(new GoogleCalendarLifecycle(options).confirmStructuredTerminal(terminal)).resolves.toBe(false);
+  });
+
   // every successful snapshot must remain readable across restart
   it.each([
     ['x'.repeat(90), 'x'.repeat(80)],
@@ -591,23 +833,36 @@ describe('Google Calendar managed lifecycle', () => {
   });
 
   // retain one structured activity when an undispatched queue changes native kind and owner
-  it('hands an undispatched structured capture from Codex to OMX', async () => {
+  it.each([false, true])('hands an undispatched structured capture from Codex to OMX (guarded %s)', async guarded => {
     const file = join(await tempDir('rac-calendar-structured-handover-'), 'lifecycle.json');
     const signals: CalendarSignal[] = [];
+    const confirmFinished = vi.fn(async (_event: { id: string; at: string }) => true);
     const lifecycle = new GoogleCalendarLifecycle({
       file,
-      sink: { admit: async () => true, signal: async signal => { signals.push(signal); } },
+      sink: { admit: async () => true, signal: async signal => { signals.push(signal); }, confirmFinished },
       labels: async agentId => ({ worktree: agentId === 'new-agent' ? 'New' : 'Old', project: 'RAC', agent: 'native' })
     });
     await lifecycle.admit({ id: 'handover', agentId: 'old-agent', kind: 'codex', submittedAt: '2026-10-23T17:00:00.000Z', transport: 'structured' });
     await lifecycle.handOver('old-agent', 'new-agent');
     const identity = { activityId: 'handover', agentId: 'new-agent', kind: 'omx' as const, processProofId: 'proof_0123456789abcdef01234567', holderPid: 42, holderStartTime: '123456', processGeneration: 7, conversationId: 'thread', turnId: 'turn' };
-    await lifecycle.observeStructured({ ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' });
-    await lifecycle.observeStructured({ ...identity, type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' });
+    const start: StructuredCalendarStartEvent = { ...identity, type: 'started', at: '2026-10-23T17:00:01.000Z' };
+    const terminal: StructuredCalendarTerminalEvent = { ...identity, type: 'settled', outcome: 'done', at: '2026-10-23T17:00:02.000Z' };
+    // the same pre-dispatch handover rule holds for guarded replay
+    if (guarded) {
+      await expect(lifecycle.confirmStructuredStart(start)).resolves.toBe(true);
+      await expect(lifecycle.confirmStructuredStart({ ...start, kind: 'codex' })).resolves.toBe(false);
+      await expect(lifecycle.confirmStructuredTerminal(terminal)).resolves.toBe(true);
+      await lifecycle.releaseStructuredTerminal(terminal);
+      expect(confirmFinished).toHaveBeenCalledExactlyOnceWith({ id: terminal.activityId, at: terminal.at });
+      expect(JSON.parse(await readFile(file, 'utf8')).records).toEqual([]);
+    } else {
+      await lifecycle.observeStructured(start);
+      await lifecycle.observeStructured(terminal);
+    }
     expect(signals).toEqual([
       { id: 'handover', type: 'sent', at: '2026-10-23T17:00:01.000Z' },
       { id: 'handover', type: 'started', at: '2026-10-23T17:00:01.000Z', labels: { worktree: 'New', project: 'RAC', agent: 'OMX' } },
-      { id: 'handover', type: 'finished', at: '2026-10-23T17:00:02.000Z' }
+      ...(guarded ? [] : [{ id: 'handover', type: 'finished', at: '2026-10-23T17:00:02.000Z' }])
     ]);
   });
 

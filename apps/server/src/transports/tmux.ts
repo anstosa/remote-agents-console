@@ -95,8 +95,8 @@ export type SendIntent = { kind: AgentKind; prompt: string; baseline?: Completio
 // `intent` records the send once the draft is proven and before any key; an `arm` it returns is
 // sent in the same tmux batch as the keys
 export type DeliveryOptions = { discovered?: TmuxTarget; submission?: 'queue' | 'enter' | 'confirmed-enter'; durable?: boolean; resetAt?: number; queuedPromptId?: string; intent?: (send: SendIntent) => Promise<{ arm?: string }>; observeDelivery?: (agent: Agent) => void };
-// what restart recovery reads back from the pane, including whether it matched the durable prompt
-export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string; correlation: 'exact' | 'heuristic' };
+// classify recovered answers without lending notification hints to newer turns
+export type RecoveredAnswer = 'pending' | 'settled' | { entryId: string; text: string; correlation: 'exact' | 'heuristic'; quietCurrent?: () => boolean };
 // what the queue policy lends the Transport: its per-Agent input reservation, taken by every
 // delivery, and word that a reset boundary was restored after a console restart, with the reset
 // command it had already delivered (which leaves the queue)

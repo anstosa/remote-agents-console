@@ -5,7 +5,7 @@ import { developerFailure, developerSuccess } from '../integrations/mcp/develope
 import { redactIntegrationText } from '../integrations/text.js';
 import { promptScope, type PromptService } from '../prompts/service.js';
 import type { PromptHistoryService } from '../prompt-history/service.js';
-import type { PromptOperationLedger } from '../prompts/operations.js';
+import type { PromptOperationLedger, PromptOperationRecord } from '../prompts/operations.js';
 import { utf8Bytes, type DavoInstanceQualifiedTargetV1, type DavoRequestV1 } from './contracts.js';
 import { DavoCoordinator, sanitizeDavoCompletion } from './coordinator.js';
 import { activityEpoch, continuationPayloadDigest, DavoContinuationAuthority, type DavoActivityFrontierV1, type DavoPromptPublication, type DavoPromptResult } from './continuation.js';
@@ -279,6 +279,15 @@ export function createDavoBridge(options: DavoBridgeOptions) {
     return value;
   }
 
+  // guarded answer bytes belong only to their saved pre-wire operation epoch
+  async function terminalAnswer(operation: PromptOperationRecord): Promise<string | undefined> {
+    const history = await options.history.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId);
+    // older ordinary history has no native guard deadline
+    if (history === undefined || history.davoRequestId !== operation.davoRequestId || (history.exactTerminal === true
+      || operation.lifecycle?.exactTerminal === true) && history.operationExpiresAt !== operation.expiresAt) return undefined;
+    return history.answer;
+  }
+
   // reconstruct lifecycle only from the exact durable prompt operation
   async function lifecycle(request: DavoRequestV1): Promise<DavoLifecycleReceipt | undefined> {
     // never substitute another prompt for an unpublished operation
@@ -293,11 +302,15 @@ export function createDavoBridge(options: DavoBridgeOptions) {
     }
     const operation = await prompts.lookupOperation(request.dispatch.operationId);
     // require every durable identity component, not the latest agent output
-    if (operation?.state !== 'published' || operation.promptId !== request.dispatch.promptId || operation.agentId !== request.instanceQualifiedTarget.agentId || operation.davoRequestId !== request.id) return undefined;
+    if (operation?.state !== 'published' || operation.promptId !== request.dispatch.promptId || operation.agentId !== request.instanceQualifiedTarget.agentId
+      || operation.davoRequestId !== request.id || operation.expiresAt !== request.principal.expiresAt) return undefined;
     // terminal receipts survive process-local phase and presentation eviction
     if (operation.lifecycle?.state === 'ended') {
-      const history = await options.history.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId);
-      return { ...common, state: operation.lifecycle.outcome === 'completed' ? 'completed' : 'failed', completionEnvelope: readDavoCompletion(history?.answer), safeExcerpt: excerpt(history?.answer) };
+      const answer = await terminalAnswer(operation);
+      const current = await operations.lookupReceipt(operation).catch(() => undefined);
+      // a replacement cannot acquire the recovered terminal while history is read
+      if (current?.lifecycle?.state !== 'ended' || current.lifecycle.outcome !== operation.lifecycle.outcome) return undefined;
+      return { ...common, state: current.lifecycle.outcome === 'completed' ? 'completed' : 'failed', completionEnvelope: readDavoCompletion(answer), safeExcerpt: excerpt(answer) };
     }
     const question = await options.question(operation.agentId);
     const host = await options.target(operation.agentId);
@@ -330,13 +343,28 @@ export function createDavoBridge(options: DavoBridgeOptions) {
       const operation = event.operationKey === undefined ? undefined : await prompts.lookupOperation(event.operationKey);
       // recheck after durable operation access
       if (!canWrite('delegate_request')) return;
-      // remote destinations persist only exact correlated logical lifecycle bodies
-      if (operation?.promptId === event.promptId) await remote?.recordLifecycle({ requestId: operation.davoRequestId, operationId: operation.operationKey, promptId: event.promptId, state: event.outcome === 'completed' ? 'completed' : 'failed', safeExcerpt: excerpt(event.answer), completionEnvelope: readDavoCompletion(event.answer) });
+      // an old callback cannot borrow the current operation's terminal authority
+      if (event.operationExpiresAt === undefined ? operation?.lifecycle?.exactTerminal === true
+        : operation?.expiresAt !== event.operationExpiresAt || operation.promptId !== event.promptId || operation.davoRequestId !== event.davoRequestId
+          || operation.agentId !== event.agentId || operation.lifecycle?.state !== 'ended' || operation.lifecycle.outcome !== event.outcome) return;
+      // confirm receipt ownership before any remote publication
+      if (event.operationExpiresAt !== undefined && operation !== undefined) {
+        const confirmed = await operations.lookupReceipt(operation).catch(() => undefined);
+        if (!canWrite('delegate_request') || confirmed?.lifecycle?.state !== 'ended' || confirmed.lifecycle.outcome !== event.outcome) return;
+        await remote?.recordLifecycle({ requestId: confirmed.davoRequestId, operationId: confirmed.operationKey, promptId: event.promptId, operationExpiresAt: event.operationExpiresAt,
+          state: event.outcome === 'completed' ? 'completed' : 'failed', safeExcerpt: excerpt(event.answer), completionEnvelope: readDavoCompletion(event.answer) });
+      }
       // recheck after optional remote lifecycle persistence
       if (!canWrite('delegate_request')) return;
       const request = state.requests.find(candidate => candidate.dispatch.state === 'published' && candidate.dispatch.promptId === event.promptId && (event.operationKey === undefined || candidate.dispatch.operationId === event.operationKey));
       // ignore unrelated, expired and already consumed lifecycle rows
-      if (request === undefined || request.state !== 'awaiting-agent') return;
+      if (request === undefined || request.state !== 'awaiting-agent' || event.operationExpiresAt !== undefined && request.principal.expiresAt !== event.operationExpiresAt) return;
+      // optional remote persistence may outlast the exact local terminal authority
+      if (event.operationExpiresAt !== undefined && operation !== undefined) {
+        const current = await operations.lookupReceipt(operation).catch(() => undefined);
+        // recheck the deadline after the remote observer may have yielded
+        if (current?.lifecycle?.state !== 'ended' || current.lifecycle.outcome !== event.outcome) return;
+      }
       await terminal(request, event.answer, event.outcome);
     }
   });
@@ -406,17 +434,23 @@ export function createDavoBridge(options: DavoBridgeOptions) {
           if (publication.body.kind !== 'prompt-operation-receipt' || publication.body.promptId === undefined) continue;
           const operation = await operations.lookupByPrompt(publication.body.promptId);
           // no lifecycle exists before exact destination publication
-          if (operation?.state !== 'published' || operation.davoRequestId !== grant.requestId) continue;
-          // recover the precise terminal answer from ordinary prompt history
+          if (operation?.state !== 'published' || operation.davoRequestId !== grant.requestId || operation.expiresAt !== publication.body.grantExpiresAt
+            || operation.expiresAt !== grant.expiresAt) continue;
+          // recover the precise terminal answer for this publication deadline
           if (operation.lifecycle?.state === 'ended') {
-            const history = await options.history.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId);
-            await remote.recordLifecycle({ requestId: grant.requestId, operationId: operation.operationKey, promptId: operation.promptId, state: operation.lifecycle.outcome === 'completed' ? 'completed' : 'failed', safeExcerpt: excerpt(history?.answer), completionEnvelope: readDavoCompletion(history?.answer) });
+            const answer = await terminalAnswer(operation);
+            const current = await operations.lookupReceipt(operation).catch(() => undefined);
+            // recheck original authority before sending any recovered terminal bytes
+            if (current?.lifecycle?.state !== 'ended' || current.lifecycle.outcome !== operation.lifecycle.outcome) continue;
+            await remote.recordLifecycle({ requestId: grant.requestId, operationId: operation.operationKey, promptId: operation.promptId, operationExpiresAt: current.expiresAt,
+              state: current.lifecycle.outcome === 'completed' ? 'completed' : 'failed', safeExcerpt: excerpt(answer), completionEnvelope: readDavoCompletion(answer) });
             continue;
           }
           const question = await options.question(operation.agentId);
           const host = await options.target(operation.agentId);
           // only a delivered owned prompt can surface a live remote question
-          if (question !== undefined && host !== undefined && operation.lifecycle?.state === 'delivered') await remote.recordLifecycle({ requestId: grant.requestId, operationId: operation.operationKey, promptId: operation.promptId, state: 'question', question: { questionId: question.id, question: question.text, agentProcessGeneration: host.processGeneration, answerShape: question.choices.length === 0 ? 'text' : 'single-choice', ...(question.choices.length === 0 ? {} : { choices: question.choices }) } });
+          if (question !== undefined && host !== undefined && operation.lifecycle?.state === 'delivered') await remote.recordLifecycle({ requestId: grant.requestId, operationId: operation.operationKey, promptId: operation.promptId,
+            operationExpiresAt: operation.expiresAt, state: 'question', question: { questionId: question.id, question: question.text, agentProcessGeneration: host.processGeneration, answerShape: question.choices.length === 0 ? 'text' : 'single-choice', ...(question.choices.length === 0 ? {} : { choices: question.choices }) } });
         }
       }
       await compact();

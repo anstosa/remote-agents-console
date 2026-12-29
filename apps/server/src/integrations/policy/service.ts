@@ -120,6 +120,19 @@ export class IntegrationPolicyService {
     return await this.mutate(stored => stored.lifecycleCommands.filter(command => command.state === 'pending').map(command => ({ ...command })));
   }
 
+  // prove that no executable lifecycle claim owns this exact generation
+  async proveNoLifecycleClaim(agentId: string, processGeneration: number): Promise<(() => boolean) | undefined> {
+    // refuse an invalid target fence
+    if (agentId.length === 0 || !Number.isSafeInteger(processGeneration) || processGeneration < 0) return undefined;
+    const boundary = this.mutation;
+    await boundary;
+    const stored = await this.read();
+    // claims own the target before they acquire the transport reservation
+    if (stored.lifecycleCommands.some(command => command.targetAgentId === agentId && command.expectedGeneration === processGeneration
+      && (command.state === 'pending' || command.state === 'running')) || this.mutation !== boundary) return undefined;
+    return () => this.mutation === boundary;
+  }
+
   // reconcile interrupted commands from observed process generations
   async reconcileLifecycleCommands(generation: (targetAgentId: string) => number | undefined | Promise<number | undefined>, marker?: (targetAgentId: string) => LifecycleCommandMarker | undefined | Promise<LifecycleCommandMarker | undefined>): Promise<void> {
     await this.mutate(async stored => {

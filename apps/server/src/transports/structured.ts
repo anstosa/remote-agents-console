@@ -301,6 +301,7 @@ export type StructuredEvent =
   | { type: 'history'; items: TranscriptItem[]; conversationId?: string; previewAnswer?: string; activePrompt?: boolean; nativeDisplayOnly?: true }
   // exact selected-thread occupancy without a turn identity or terminal outcome
   | { type: 'native-thread-status'; conversationId: string; working: boolean; nativeTurnId?: string }
+  | { type: 'native-idle-invalidated'; conversationId: string }
   // a status line the Agent's extension set, or cleared (no `text`)
   | { type: 'status'; key: string; text?: string }
   | { type: 'usage'; usage: AgentUsage }
@@ -334,6 +335,12 @@ export type StructuredEvent =
  * is `busy` (already working, for now), or it was refused outright.
  */
 export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
+// private managed start correlation and its optional retained idle guard
+export type NativePromptCorrelation = Readonly<{
+  clientUserMessageId: string;
+  operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof;
+  retainedIdle?: Readonly<{ current(): boolean; attempted(): void }>;
+}>;
 /**
  * A protocol client's connection to one Agent process; closing it leaves the process running.
  * The Conversation and model operations run between Turns; each answers false when the Agent
@@ -342,8 +349,7 @@ export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
  */
 export interface StructuredConnection {
   /** Deliver a prompt as a Turn; an Agent already working answers `busy`. */
-  deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string;
-    operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof }>, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
+  deliver(prompt: string, correlation?: NativePromptCorrelation, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   newConversation(): Promise<boolean>;
   /**
    * Switch to a Conversation by the reference its kind's store located; absent when the process
@@ -392,6 +398,10 @@ export interface StructuredConnection {
   commitBackgroundTerminalStop?(operationId: string, confirmed: true): Promise<NativeBackgroundTerminalStopReceipt | undefined>;
   /** Confirm the exact saved thread and pending request have reconciled on a reattached native child. */
   reconcileNative?(conversationId: string): Promise<boolean>;
+  /** Prove the selected retained thread is idle and return a fence for that observation. */
+  confirmIdle?(conversationId: string): Promise<(() => boolean) | undefined>;
+  /** Read one exact durable managed turn without selecting, resuming, or mutating it. */
+  recoverOwnedTerminal?(conversationId: string, turnId: string, userItemId: string): Promise<Readonly<{ outcome: 'completed'; answer: string } | { outcome: 'failed' | 'interrupted' }> | undefined>;
   /** Read one proved native diagnostics surface without changing native or account state. */
   readNative?(kind: NativeReadKind): Promise<NativeReadResult | undefined>;
   /** List exact direct native children for server-private opaque-key minting. */
@@ -413,7 +423,7 @@ export interface StructuredConnection {
   /** The commands the Agent's process offers at its prompt, as typed there; absent when its protocol cannot list them. */
   commands?(): Promise<PromptCommand[]>;
   /** Revalidate an inferred short OMX alias against the same freshly selected skill. */
-  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>, requestedAlias?: string, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
+  invokeSkill?(name: string, prompt?: string, correlation?: NativePromptCorrelation, requestedAlias?: string, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   /** Redirect the working Agent with `prompt` (an idle one starts a Turn with it); false when refused. */
   steer(prompt: string): Promise<boolean>;
   /**
@@ -459,7 +469,7 @@ export interface LineChannel {
  */
 export type StockOmxForkBoundary = Readonly<{ sourceThreadId: string; lastTurnId: string }>;
 // the process owner supplies the mode that a sealed conductor client must verify
-export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; sandboxed?: boolean; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
+export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; sandboxed?: boolean; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string; quietRecovery?: true } };
 /**
  * The console's tools an Agent may call, as the console decides them for that Agent: what the
  * Agent is told of them (its own identifiers), the MCP descriptors of those it may call now, and a

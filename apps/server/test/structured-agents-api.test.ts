@@ -37,6 +37,7 @@ import { graphqlGithub, sha, type PullFixture } from './helpers/github-graphql.j
 import { adhocScratchPlace, scratchProjectId } from '../src/places/places.js';
 import { screensaverRuntimeIdentity } from '../src/screensaver/identity.js';
 import { MaintenanceGate } from '../src/maintenance/gate.js';
+import * as privateFiles from '../src/settings/files.js';
 import { fakeReadyNativeOmxHolder } from './helpers/native-omx-owner.js';
 
 const dirs: string[] = [];
@@ -62,7 +63,7 @@ const report = { loaded: true as const, sandbox: { engaged: false, reason: 'not 
 // console restart) resumes from; `attaches` lists the holders it was reattached to. A reattach
 // reports `attached` (as a client reading its state afresh does), or finds the holder `gone`.
 // It takes the console's access unless it `refusesAccess`.
-function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined, refusesAccess = false, distinctHolders = false, skillDispatch = {} as Pick<StructuredConnection, 'commands' | 'invokeSkill'>, nativeReadViews = {} as Pick<StructuredConnection, 'listNativeChildren' | 'inspectNativeChild' | 'exportNativeHistory' | 'collaborationModes' | 'setCollaborationMode' | 'memoryState' | 'setMemoryMode' | 'recap' | 'topology' | 'ideContext' | 'sharedScope' | 'backgroundTerminals' | 'previewBackgroundTerminalStop' | 'commitBackgroundTerminalStop' | 'readNative' | 'setReasoningSummary'> } = {}) {
+function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefined, reports = true, exits = false, refuses = false, models = [] as ModelInfo[], initialModel = undefined as ModelSetting | undefined, synchronousInitialModel = false, switchedTo = undefined as ModelSetting | undefined, unavailable = [] as string[], version = report.version, attaching = Promise.resolve(), dropped = 0, attached = [] as StructuredEvent[], synchronousAttached = false, gone = false, sandboxFails = false, nonce = undefined as string | undefined, sandboxGeneration = undefined as string | undefined, sandboxGenerationFails = false, stopFails = false, bridged = false, compacting = Promise.resolve(), switchesInPlace = true, notice = undefined as string | undefined, refusesAccess = false, distinctHolders = false, delayedCancel = false, skillDispatch = {} as Pick<StructuredConnection, 'commands' | 'invokeSkill'>, nativeReadViews = {} as Pick<StructuredConnection, 'listNativeChildren' | 'inspectNativeChild' | 'exportNativeHistory' | 'collaborationModes' | 'setCollaborationMode' | 'memoryState' | 'setMemoryMode' | 'recap' | 'topology' | 'ideContext' | 'sharedScope' | 'backgroundTerminals' | 'previewBackgroundTerminalStop' | 'commitBackgroundTerminalStop' | 'readNative' | 'setReasoningSummary'> } = {}) {
   const delivered: string[] = [];
   const launches: StructuredLaunch[] = [];
   const operations: string[] = [];
@@ -117,7 +118,8 @@ function fakeAgent({ raw = undefined as ((token: string) => RawLine[]) | undefin
       const returned = pending;
       pending = [];
       emit({ type: 'steers', pending });
-      emit({ type: 'turn', turn: { type: 'aborted' } });
+      // allow an acceptance reply before a later native terminal
+      if (!delayedCancel) emit({ type: 'turn', turn: { type: 'aborted' } });
       return returned;
     },
     answer: async (id, answer) => { answers.push([id, answer]); emit({ type: 'question-closed', id }); return true; },
@@ -524,6 +526,33 @@ describe('a structured Agent over HTTP', () => {
       expect(await structuredAgents.deliver(id, 'Repeated prompt', { queued: true, label: 'event', activityId: 'fresh-prompt-00000001' })).toBe('started');
       fake.emit({ type: 'transcript', item: fresh });
       expect(await read()).toEqual([unrelated, { ...fresh, queued: true, label: 'event', promptId: 'fresh-prompt-00000001' }]);
+    } finally { await app.close(); }
+  });
+
+  // an in-place session change cannot reach Pi until old ownership is durably revoked
+  it('writes dispatch revocation before sending an in-place Pi reset', async () => {
+    const fake = fakeAgent();
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const file = join(root, 'structured-agents.json');
+    const id: string = (await app.inject({ method: 'POST', url: '/api/agents/launch', headers, payload: { kind: 'pi' } })).json().agentId;
+    try {
+      fake.emitTo(id, { type: 'conversation', id: 'first-session' });
+      await structuredAgents.saved();
+      const original = await structuredAgents.turns.originalDeliveryOwner!(id);
+      const persist = privateFiles.writePrivate;
+      const write = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+        if (path === file && JSON.parse(value)[0]?.deliverySelectionRevision !== undefined) throw new Error('revocation write failed');
+        await persist(path, value);
+      });
+      const reset = async () => await app.inject({ method: 'POST', url: `/api/agents/${id}/conversations/new`, headers });
+      try {
+        expect((await reset()).statusCode).toBe(409);
+        expect(fake.operations).not.toContain('new');
+        expect(JSON.parse(await readFile(file, 'utf8'))[0]).toMatchObject({ conversationId: 'first-session' });
+      } finally { write.mockRestore(); }
+      expect((await reset()).statusCode).toBe(204);
+      expect(fake.operations.filter(operation => operation === 'new')).toHaveLength(1);
+      expect(await structuredAgents.turns.originalDeliveryOwner!(id)).not.toBe(original);
     } finally { await app.close(); }
   });
 
@@ -2945,7 +2974,7 @@ describe('a structured Agent across a console restart', () => {
     const replayed = await restarted.dashboardAgent(conductor);
     expect(replayed).toMatchObject({ attention: 'working' });
     expect(replayed.structured.resyncing).toBeUndefined();
-    // a transient persistence failure cannot make an exact background turn operator-owned
+    // transient history failure must preserve the background notification policy
     if (failWrite) vi.spyOn(promptHistory, 'recordAnswer').mockResolvedValueOnce(undefined);
     next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Background handled' } });
     const settled = await restarted.dashboardAgent(conductor);
@@ -2957,6 +2986,40 @@ describe('a structured Agent across a console restart', () => {
     expect(retried.completionId).toBeUndefined();
     await new Promise(resolve => setTimeout(resolve, 20));
     expect(pushed).toEqual([]);
+
+    const notification = vi.spyOn(notifications, 'observe');
+    // two native events can arrive before the dashboard observes working
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+    next.emitTo(conductor, { type: 'transcript', item: { id: 'quick', kind: 'message', role: 'user', text: 'Quick native prompt' } });
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Quick native answer' } });
+    expect(await restarted.dashboardAgent(conductor)).toMatchObject({ attention: 'finished' });
+    expect(notification.mock.calls.filter(([agent]) => agent.id === conductor).at(-1)).toEqual([expect.objectContaining({ attention: 'finished' }), expect.any(Boolean), expect.anything(), false, false]);
+
+    // a later native turn with visible work gets an ordinary completion
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+    next.emitTo(conductor, { type: 'transcript', item: { id: 'manual', kind: 'message', role: 'user', text: 'Manual native prompt' } });
+    expect(await restarted.dashboardAgent(conductor)).toMatchObject({ attention: 'working' });
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Manual native answer' } });
+    const native = await vi.waitFor(async () => {
+      const agent = await restarted.dashboardAgent(conductor);
+      expect(agent).toMatchObject({ attention: 'finished', unread: true, notificationSuppressed: false, completionId: expect.any(String) });
+      expect(pushed).toEqual([expect.objectContaining({ kind: 'finished', agentId: conductor })]);
+      return agent;
+    });
+
+    // a browser prompt also owns its own notification after replay
+    expect((await restarted.app.inject({ method: 'POST', url: `/api/agents/${conductor}/prompt`, headers: restarted.headers, payload: { prompt: 'Operator prompt', attachments: [] } })).statusCode).toBe(204);
+    expect(next.delivered).toEqual(['Operator prompt']);
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
+    expect(await restarted.dashboardAgent(conductor)).toMatchObject({ attention: 'working' });
+    next.emitTo(conductor, { type: 'turn', turn: { type: 'settled', message: 'Operator answer' } });
+    await vi.waitFor(async () => {
+      const agent = await restarted.dashboardAgent(conductor);
+      expect(agent).toMatchObject({ attention: 'finished', unread: true, notificationSuppressed: false, completionId: expect.any(String) });
+      expect(agent.completionId).not.toBe(native.completionId);
+      expect(pushed).toHaveLength(2);
+      expect(pushed[1]).toMatchObject({ kind: 'finished', agentId: conductor });
+    });
     await restarted.app.close();
   });
 
@@ -3909,6 +3972,57 @@ describe('the Conductor\'s dispatches', () => {
     expect(fake.delivered).toHaveLength(2);
     await app.close();
   });
+
+  // a Pi worker can receive its first dispatch before the conversation read finishes
+  it.each(['completed', 'exited', 'interrupted', 'selection changed', 'holder replaced'] as const)('keeps dispatch attribution scoped after the first Pi conversation (%s)', async outcome => {
+    const fake = fakeAgent({ delayedCancel: true, distinctHolders: true });
+    const { app, call, worker, tick, dashboardAgent, history, structuredAgents } = await conducting(fake);
+    try {
+      const target = await worker();
+      expect((await dashboardAgent(target)).conversationId).toBeUndefined();
+      const initialStamp = await structuredAgents.turns.deliverySelectionStamp!(target);
+      expect(initialStamp).toBeDefined();
+      const sent = await call('queue_prompt', { agent_id: target, prompt: 'Check this checkout' });
+      expect(sent).toMatchObject({ ok: true, data: { prompt_id: expect.any(String) } });
+      expect(fake.delivered).toEqual(['Check this checkout']);
+      fake.emitTo(target, { type: 'turn', turn: { type: 'started' } });
+      await tick();
+      fake.emitTo(target, { type: 'conversation', id: 'first-session' });
+      await expect(structuredAgents.turns.deliverySelectionStamp!(target)).resolves.toBe(initialStamp);
+      // a later selection cannot reacquire the old dispatch by returning to the same id
+      if (outcome === 'selection changed') {
+        fake.emitTo(target, { type: 'conversation', id: 'different-session' });
+        fake.emitTo(target, { type: 'conversation', id: 'first-session' });
+      }
+      // a new holder cannot conclude the old turn even on the same saved conversation
+      if (outcome === 'holder replaced') {
+        await expect(structuredAgents.stop(target, 'Fixture retirement')).resolves.toBe(true);
+        await expect(structuredAgents.resume(target)).resolves.toBe(true);
+        fake.emitTo(target, { type: 'conversation', id: 'first-session' });
+      }
+      // interrupt acceptance leaves the dispatch pending until its own abort appears
+      if (outcome === 'interrupted') {
+        expect(await call('cancel_agent', { agent_id: target })).toMatchObject({ ok: true });
+        expect(fake.cancels()).toBe(1);
+        await tick();
+        expect(fake.delivered).toEqual(['Check this checkout']);
+        fake.emitTo(target, { type: 'turn', turn: { type: 'aborted' } });
+      } else if (outcome === 'exited') fake.emitTo(target, { type: 'exited' });
+      else fake.emitTo(target, { type: 'turn', turn: { type: 'settled', message: 'Checkout verified.' } });
+      await tick();
+      await tick();
+      await tick();
+      // foreign operations cannot report or write an answer to the original dispatch
+      if (outcome === 'selection changed' || outcome === 'holder replaced') {
+        expect(fake.delivered).toEqual(['Check this checkout']);
+        expect((await history(target))[0].answer).toBeUndefined();
+      } else {
+        const expected = outcome === 'exited' ? "failed: the Agent's process exited." : outcome === 'interrupted' ? 'was interrupted.' : 'completed.';
+        expect(fake.delivered).toEqual(['Check this checkout', expect.stringContaining(`The prompt ${sent.data.prompt_id} you queued to Agent ${target} ${expected}`)]);
+      }
+    } finally { await app.close(); }
+  });
+
   it('reports a Turn its target\'s process exited under, and a prompt that never went out because its target closed', async () => {
     const fake = fakeAgent();
     const { app, headers, conductor, call, worker, tick } = await conducting(fake);
@@ -3965,6 +4079,52 @@ describe('the Conductor\'s dispatches', () => {
     expect(history[0]).toMatchObject({ label: 'report' });
     await deployed.app.close();
   });
+
+  // a durably changed selection prevents matching text from adopting an earlier dispatch
+  it('holds a Pi dispatch after a recorded conversation round trip and controller restart', async () => {
+    const fake = fakeAgent();
+    const { app, headers, conductor, call, restart, root, structuredAgents } = await conducting(fake);
+    const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects.find((project: { id: string }) => project.id !== 'home').worktrees[0].id as string;
+    const target = (await call('spawn_agent', { worktree_id: worktree })).data.agent_id as string;
+    fake.emitTo(target, { type: 'conversation', id: 'first-session' });
+    await structuredAgents.saved();
+    const sent = await call('queue_prompt', { agent_id: target, prompt: 'Check the parser' });
+    expect(sent).toMatchObject({ ok: true, data: { prompt_id: expect.any(String) } });
+    const history = new PromptHistoryService(join(root, 'history.json'));
+    const before = (await history.list(promptScope(target), true))?.[0];
+    const originalStamp = await structuredAgents.turns.deliverySelectionStamp!(target);
+    expect(originalStamp).toMatch(/^[A-Za-z0-9_-]{43}$/u);
+    expect(before).toMatchObject({ promptId: sent.data.prompt_id, selectionStamp: originalStamp });
+
+    // the latest session id is the same but both selection changes survived the old controller
+    fake.emitTo(target, { type: 'conversation', id: 'different-session' });
+    fake.emitTo(target, { type: 'conversation', id: 'first-session' });
+    await structuredAgents.saved();
+    const currentStamp = await structuredAgents.turns.deliverySelectionStamp!(target);
+    expect(currentStamp).toBeDefined();
+    expect(currentStamp).not.toBe(originalStamp);
+
+    const next = fakeAgent();
+    const deployed = await restart(next);
+    try {
+      await deployed.reattached;
+      await deployed.app.conductor.start();
+      next.emitTo(conductor, { type: 'conversation', id: 'conducting' });
+      next.emitTo(target, { type: 'conversation', id: 'first-session' });
+      await expect(deployed.structuredAgents.turns.deliverySelectionStamp!(target)).resolves.toBe(currentStamp);
+      next.emitTo(target, { type: 'turn', turn: { type: 'started' } });
+      next.emitTo(target, { type: 'transcript', item: { id: 'repeated-text', kind: 'message', role: 'user', text: 'Check the parser' } });
+      expect(await deployed.dashboardAgent(target)).toMatchObject({ attention: 'working', spawnedBy: conductor });
+      next.emitTo(target, { type: 'turn', turn: { type: 'settled', message: 'A different turn completed.' } });
+      const idle = await deployed.dashboardAgent(target);
+      expect(idle).toMatchObject({ attention: 'finished' });
+      expect(idle.notificationSuppressed).not.toBe(true);
+      await deployed.dashboardAgent(target);
+      expect(next.delivered).toEqual([]);
+      expect((await new PromptHistoryService(join(root, 'history.json')).list(promptScope(target), true))?.[0]).toEqual(before);
+    } finally { await deployed.app.close(); }
+  });
+
   it('lists, edits and removes only its own queued prompts, and cancels only a Turn it dispatched', async () => {
     const fake = fakeAgent();
     const { app, headers, call, worker, queued, tick } = await conducting(fake);

@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
 import { run } from '../tmux/command.js';
 import { TmuxAdapter } from '../tmux/adapter.js';
-import { parseTerminalReceipt, terminalAgentId, terminalProcessBirth, terminalReceiptMatches, type TerminalInputReceipt } from '../launch/terminal-policy.js';
+import { parseTerminalReceipt, restartTerminalAgentId, terminalAgentId, terminalProcessBirth, terminalReceiptMatches, terminalRestartRelease, type TerminalInputReceipt } from '../launch/terminal-policy.js';
 import { ProcInspector, type ProcessInspector } from './processes.js';
 import { GithubService } from '../github/service.js';
 import { messageAsksQuestion, parseReportedAttention, resolveAttention } from '../adapters/attention.js';
@@ -532,10 +532,14 @@ export class DiscoveryService {
         return undefined;
       }
       const home = await this.cachedWorkspaceRoot(pane.path);
-      // only deliberate ordinary terminal launches opt into distinct queue ids
+      // preserve regular codex launch scopes and gate restarted scopes on the exact pane birth
       const ordinaryCodexPane = codexFamily(recognized.kind) && pane.reviewRun === undefined && !isUpdateAdvisorLabel(pane.displayLabel);
-      const generation = ordinaryCodexPane && pane.consoleManaged === true ? pane.terminalGeneration : undefined;
-      const id = terminalAgentId(pane.socket.fingerprint, pane.paneId, generation);
+      const generation = pane.consoleManaged === true ? pane.terminalGeneration : undefined;
+      const restartBirth = pane.restartRelease === undefined || generation === undefined ? undefined : await terminalProcessBirth(pane.pid);
+      const exactRestart = generation !== undefined && restartBirth !== undefined && pane.restartRelease === terminalRestartRelease(generation, restartBirth);
+      // inherited release metadata cannot give a respawn the previous queue scope
+      const id = exactRestart ? restartTerminalAgentId(pane.socket.fingerprint, pane.paneId, generation, restartBirth)
+        : terminalAgentId(pane.socket.fingerprint, pane.paneId, ordinaryCodexPane && pane.restartRelease === undefined ? generation : undefined);
       panePids.set(id, pane.pid);
       restartPanes.set(id, pane);
       agentPids.set(id, recognized.pid);
@@ -562,7 +566,7 @@ export class DiscoveryService {
       // expose only an opaque match hint when discovery proved one exact process lifetime
       const processKey = recognized.startTime === undefined ? {} : { recoveryProcessKey: recoveryProcessKey(recognized.kind, recognized.pid, recognized.startTime) };
       // only the deliberately launched lifetime can restore managed terminal input
-      const terminal = ordinaryCodexPane ? await this.paneTerminalReceipt(pane, recognized) : undefined;
+      const terminal = ordinaryCodexPane && (pane.restartRelease === undefined || exactRestart) ? await this.paneTerminalReceipt(pane, recognized) : undefined;
       const manualInputOnly = ordinaryCodexPane && terminal === undefined;
       const agent: Agent = { id, home, title: pane.title, kind: recognized.kind, attention, ...processKey, ...(pane.reportedSandboxed === '1' ? { sandboxed: true } : {}), ...(conversationId === undefined ? {} : { conversationId }), ...(previewConversationId === undefined ? {} : { previewConversationId }), ...(pane.displayLabel === undefined ? {} : { displayLabel: pane.displayLabel }), ...(pane.reviewRun === undefined ? {} : { reviewRun: pane.reviewRun }), ...(pane.spawnedBy === undefined ? {} : { spawnedBy: pane.spawnedBy }), transport: 'tmux', panel: agentPanel('tmux'), pane: agentPane, ...(manualInputOnly ? { manualInputOnly: true as const } : {}) };
       // reply inference requires a closed native kind and a proven process lifetime
@@ -649,7 +653,7 @@ export class DiscoveryService {
     // retain the generation marker alongside the exact atomic agent snapshot even when its receipt failed
     const pane = this.restartPanes.get(id);
     const physicalId = terminalAgentId(agent.pane.socketFingerprint, agent.pane.paneId);
-    const terminalGeneration = id === physicalId ? undefined : pane?.terminalGeneration;
+    const terminalGeneration = !codexFamily(agent.kind) || id === physicalId ? undefined : pane?.terminalGeneration;
     const terminalInput = terminalGeneration === undefined || agent.manualInputOnly === true ? undefined : parseTerminalReceipt(pane?.terminalInputReceipt);
     const socket = (await this.sockets()).find(candidate => candidate.fingerprint === agent.pane.socketFingerprint);
     return socket === undefined ? undefined : { agent, socket, ...(terminalGeneration === undefined ? {} : { terminalGeneration }),

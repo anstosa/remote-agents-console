@@ -11,6 +11,8 @@ import { ControlService } from '../src/auth/control.js';
 import { AccountConflictError, InvalidAccountOrderError, UnsupportedAccountOperationError } from '../src/accounts/index.js';
 import type { ValidatedConfig } from '../src/config/schema.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import { PromptHistoryService } from '../src/prompt-history/service.js';
+import type { LaunchService } from '../src/launch/service.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const baseConfig: ValidatedConfig = { name: 'Remote Agents', remoteServers: [], listen: { host: '127.0.0.1', port: 8787 }, publicOrigin: new URL('https://agents.example.com'), trustedProxyIps: new Set(['127.0.0.1']), pollIntervalMs: 500, adapters: { codex: { program: '/bin/false', args: [], env: {}, launchable: true } }, projects: [] };
@@ -24,11 +26,18 @@ const login = async (app: Awaited<ReturnType<typeof buildApp>>) => {
 
 describe('Codex account API', () => {
   let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+  let restartStores: string | undefined;
   // close each isolated server
-  afterEach(async () => { await app?.close(); });
+  afterEach(async () => {
+    await app?.close();
+    // clear only the account switch test's private stores
+    if (restartStores !== undefined) await rm(restartStores, { recursive: true, force: true });
+    restartStores = undefined;
+  });
 
   it('queries safe limits and restarts only open idle worktrees after switching', async () => {
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
+    restartStores = await mkdtemp(join(tmpdir(), 'rac-account-restart-'));
     const cora = testWorktree({ id: 'cora', projectId: 'cora', label: 'Cora', path: '/worktrees/cora', pinned: false });
     const owen = testWorktree({ id: 'owen', projectId: 'owen', label: 'Owen', path: '/worktrees/owen', pinned: false });
     const firstCora = stated({ id: 'agent-cora-1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: cora.path, worktreeId: cora.id, title: 'Ready' });
@@ -71,7 +80,14 @@ describe('Codex account API', () => {
       launch: async () => false,
       launchHome: async () => false,
       // expose a new agent after the selected account is active
-      resume: async (id: string) => { markResumeStarted(); await resumeGate; events.push(`resume:${id}`); coraResumed = true; return true; }
+      resume: async (...[id, , , , bind]: Parameters<LaunchService['resume']>) => {
+        const bound = await bind?.(secondCora.id) === true;
+        markResumeStarted();
+        await resumeGate;
+        events.push(`resume:${id}`);
+        coraResumed = bound;
+        return coraResumed;
+      }
     };
     app = await buildApp({ ...baseConfig }, {
       nativeCodexRuntime: nativeReadinessFixture(),
@@ -80,8 +96,9 @@ describe('Codex account API', () => {
       discovery: discovery as never,
       launch: launch as never,
       launchPollDelay: async () => {},
-      // expose no pending queue or reset during account switching
-      queuedPrompts: { list: async () => [], resets: { get: async () => undefined } } as never,
+      // use the real durable restart reservation in the isolated account fixture
+      queuedPrompts: new QueuedPromptService(join(restartStores, 'queue.json')),
+      promptHistory: new PromptHistoryService(join(restartStores, 'history.json')),
       tmux: { close: async () => { events.push(`close:${firstCora.id}`); coraClosed = true; return true; } } as never
     });
     const headers = await login(app);

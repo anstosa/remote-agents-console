@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, test, vi } from 'vitest';
 import { adhocScratchPlace } from '../src/places/places.js';
-import { StructuredAgents, type HolderRef, type StructuredProcesses } from '../src/transports/structured-agents.js';
+import { StructuredAgents, type HolderRef, type StructuredProcesses, type StructuredRecord } from '../src/transports/structured-agents.js';
 import { validStockOmxHolderControl, type StockOmxHolderControl } from '../src/transports/stock-omx-provider-contract.js';
 import { StockOmxConversationSnapshotChanged, StockOmxConversationStore, StockOmxConversationWriteConflict, type StockOmxConversationRecord } from '../src/transports/stock-omx-conversation-store.js';
 import { inspectStockOmxLaunchAttempt, reserveStockOmxLaunchAttempt, revokeStockOmxLaunchAttempt, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from '../src/transports/stock-omx-launch-attempt.js';
@@ -12,7 +12,7 @@ import { StockOmxProvider, stockOmxOwnerReceiptDigest, type StockOmxProviderDepe
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { launchTmuxAgent } from '../src/transports/tmux.js';
-import type { StructuredConnection } from '../src/transports/structured.js';
+import type { LineChannel, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 
 const rootId = 'root-019b0053-f4c5-4e19-8000-000000000001';
 const reservationId = 'reservation-019b0053-f4c5-4e19-8000-000000000002';
@@ -104,6 +104,51 @@ test.each(['proof', 'capture', 'hello'] as const)('stock provider cancels reatta
     expect(attach).toHaveBeenCalledWith(holder, controller.signal);
     expect(close).toHaveBeenCalledOnce();
   } else expect(attach).not.toHaveBeenCalled();
+});
+
+// exercise provider intent through the real native client's wire requests
+test.each([false, true])('stock provider carries quiet reattach authority to native selection (guarded=%s)', async guarded => {
+  const stockOmx = { ...provisional('/private'), owner, generation: 2 };
+  const holder: HolderRef = { agentId: 'agent-1', socket: '/private/data.sock', pane: '%10', host: true, pid: wrapper.pid, startTime: wrapper.startTime, stockOmx,
+    nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64), processProofId: 'proof_123456789012345678901234', admittedAt: new Date().toISOString() } };
+  const sent: { id?: string; method: string; params?: unknown }[] = [];
+  const events: StructuredEvent[] = [];
+  const goal = { threadId, status: 'active', objective: 'Saved goal', tokensUsed: 0, timeUsedSeconds: 0, createdAt: 1, updatedAt: 2 };
+  let receive = (_line: string): void => {};
+  const channel: LineChannel = {
+    close: () => {}, onClose: () => {}, onLine: listener => { receive = listener; },
+    // reply in protocol order without opening an external process
+    send(line) {
+      const request = JSON.parse(line) as typeof sent[number];
+      sent.push(request);
+      queueMicrotask(() => {
+        // provide only the scoped read and the selected idle snapshot
+        if (request.method === 'experimentalFeature/list') receive(JSON.stringify({ id: request.id, result: { data: [{ name: 'goals', enabled: false }] } }));
+        else if (request.method === 'thread/resume') {
+          receive(JSON.stringify({ id: request.id, result: { thread: { id: threadId, cwd: '/workspace', status: { type: 'idle' }, turns: [] } } }));
+          receive(JSON.stringify({ method: 'thread/goal/updated', params: { threadId, turnId: null, goal } }));
+        }
+      });
+    }
+  };
+  const provider = new StockOmxProvider({
+    store: { snapshot: async () => ({ records: [{ ...stockOmx, threadId, phase: 'committed' }] }) },
+    compatibility: { verifyLiveProof: async () => true }, capture: { reattach: async () => true },
+    lifecycle: { attach: async () => ({ channel, hello: { holder: 1, pid: wrapper.pid, startTime: wrapper.startTime, from: 0, dropped: 0 } }) },
+    journal: { reconcileResume: async () => ({ pending: 'none' }) }, evidence: { featureCapabilities: async () => ({}) }
+  } as unknown as StockOmxProviderDependencies);
+  const process = await provider.attach(holder, event => events.push(event), { cwd: '/workspace', conversation: threadId, ...(guarded ? { guardedColdResume: true } : {}) });
+  try {
+    await expect(process?.connection.reconcileNative?.(threadId)).resolves.toBe(true);
+    const feature = { method: 'experimentalFeature/list', params: { threadId, names: ['goals'], limit: 100 } };
+    const resume = { method: 'thread/resume', params: guarded ? { threadId, config: { 'features.goals': false, thread_unload_delay_secs: 0 } } : { threadId } };
+    expect(sent.filter(row => row.method === feature.method || row.method === resume.method).map(({ method, params }) => ({ method, params })))
+      .toEqual(guarded ? [feature, resume, feature] : [resume]);
+    expect(sent.some(row => row.method.startsWith('turn/'))).toBe(false);
+    expect(events).toContainEqual({ type: 'goal', goal });
+  } finally {
+    process?.connection.close();
+  }
 });
 
 // construct one structurally exact persisted attempt without creating a process or network route
@@ -319,7 +364,8 @@ test.each([[8, 0], [0, 2], [8, 2]])('stock provider archives %i staged and %i ho
     // assert one archived receipt and one generation advance per exact attempt
     expect(records).toEqual(pending.map(holder => expect.objectContaining({
       reservationId: holder.stockOmx?.reservationId, generation: holder.stockOmx!.generation + 1,
-      retiredPreparations: [{ attempt: holder.stockOmxAttempt, basis: 'revoked-before-start' }],
+      retiredPreparations: [{ attempt: holder.stockOmxAttempt, basis: 'revoked-before-start',
+        launchClaim: { reservationId: holder.stockOmx!.reservationId, generation: holder.stockOmx!.generation } }],
     })));
     expect(records.every(record => record.claimedBy === undefined && record.launchAttempt === undefined)).toBe(true);
   } finally {
@@ -843,14 +889,66 @@ test('stock provider excludes retired history from fresh startup recovery', asyn
       await expect(provider.recoverIntent(agentId, root, intent), `${intent.operation} recovery`).resolves.toEqual({ state: 'no-effect' });
       await expect(provider.closeIntent(agentId, root, intent), `${intent.operation} close`).resolves.toEqual({ state: 'no-effect' });
     }
-    await expect(provider.recoverIntent(agentId, root, resume)).resolves.toBeUndefined();
-    await expect(provider.closeIntent(agentId, root, resume)).resolves.toBeUndefined();
+    // the exact retired owner settles only the matching retained Resume
+    await expect(provider.recoverIntent(agentId, root, resume)).resolves.toEqual({ state: 'retired-owner', conversation: threadId });
+    await expect(provider.closeIntent(agentId, root, resume)).resolves.toEqual({ state: 'retired-owner', conversation: threadId });
+    await expect(provider.recoverIntent('foreign-rac-agent', root, resume)).resolves.toEqual({ state: 'no-effect' });
+    await expect(provider.closeIntent('foreign-rac-agent', root, resume)).resolves.toEqual({ state: 'no-effect' });
+
+    // a current attempt takes precedence over the original preparation identity
+    const attempt = retainedAttempt(root, 'current-rac-agent', join(retired.record.rootPath, '.omx', 'state'));
+    const current = { ...retired.record, launchAttempt: attempt };
+    const withAttempt = new StockOmxProvider({ store: { snapshot: async () => ({ records: [current] }) } } as unknown as StockOmxProviderDependencies);
+    await expect(withAttempt.recoverIntent(agentId, root, resume)).resolves.toBeUndefined();
+    await expect(withAttempt.closeIntent(agentId, root, resume)).resolves.toBeUndefined();
+    await expect(withAttempt.recoverIntent(attempt.agentId, root, resume)).resolves.toEqual({ state: 'retired-owner', conversation: threadId });
+    await expect(withAttempt.closeIntent(attempt.agentId, root, resume)).resolves.toEqual({ state: 'retired-owner', conversation: threadId });
+
+    // Close removes the failed row without touching its retired conversation
+    const file = join(root, 'agents.json');
+    const place = adhocScratchPlace(root);
+    const source: StructuredRecord = { id: agentId, kind: 'omx', home: root, placeId: place.id, lifecycle: 'failed',
+      sandboxed: false, origin: 'operator', launchedAt: 1, processGeneration: 2, conversationId: threadId, stockOmxIntent: resume };
+    const start = vi.fn<StructuredProcesses['start']>(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const attach = vi.fn(async () => undefined);
+    const processes: StructuredProcesses = { stockOmxStartup: true, start, stop, attach, stderr: async () => undefined,
+      recoverStockOmxIntent: (...args) => provider.recoverIntent(...args), closeStockOmxIntent: (...args) => provider.closeIntent(...args),
+      preflightStockOmxResume: (...args) => provider.preflightResume(...args), conversationEnvironment: () => ({ CODEX_HOME: root }),
+      admitNative: async () => ({ kind: 'omx', processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64),
+        processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString() }) };
+    await writeFile(file, JSON.stringify([source]));
+    await expect(new StructuredAgents(processes, { file }).close(agentId, { operator: true })).resolves.toBe(true);
+    expect(JSON.parse(await readFile(file, 'utf8'))).toEqual([]);
+
+    // boot also clears the retry marker without starting a successor
+    await writeFile(file, JSON.stringify([source]));
+    const agents = new StructuredAgents(processes, { file });
+    await agents.reattach();
+    const [recovered] = JSON.parse(await readFile(file, 'utf8'));
+    expect(recovered).toMatchObject({ id: agentId, lifecycle: 'exited', conversationId: threadId, processGeneration: 2 });
+    expect(recovered.stockOmxIntent).toBeUndefined();
+    expect(start).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    expect(attach).not.toHaveBeenCalled();
+    expect((await store.snapshot()).revision).toBe(retired.revision);
+
+    // only an explicit Resume reaches launch for this original history
+    const sessions = join(root, 'sessions', '2026', '12', '22');
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(sessions, `rollout-2026-12-22T00-00-00-${threadId}.jsonl`), `${JSON.stringify({ type: 'session_meta',
+      payload: { id: threadId, cwd: root, originator: 'remote-agent-console', source: 'vscode' } })}\n`);
+    agents.usePlaces(async id => id === place.id ? place : undefined);
+    await expect(agents.resume(agentId)).resolves.toBe(false);
+    expect(start).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: agentId, resume: threadId }), expect.any(Function));
 
     await store.prepareNew({ expectedRevision: retired.revision, agentId });
     await expect(provider.recoverIntent(agentId, root, fresh)).resolves.toEqual({ state: 'retryable-preparation' });
     await expect(provider.recoverIntent(agentId, root, latest)).resolves.toBeUndefined();
     await expect(provider.closeIntent(agentId, root, latest)).resolves.toBeUndefined();
     // a different uncommitted preparation cannot be discarded as retired history
+    await expect(provider.recoverIntent(agentId, root, resume)).resolves.toBeUndefined();
+    await expect(provider.closeIntent(agentId, root, resume)).resolves.toBeUndefined();
     await expect(provider.recoverIntent(agentId, root, unrelatedResume)).resolves.toBeUndefined();
     await expect(provider.closeIntent(agentId, root, unrelatedResume)).resolves.toBeUndefined();
     await expect(provider.closeIntent(agentId, root, fresh)).resolves.toEqual({ state: 'settled-preparation' });

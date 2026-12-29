@@ -191,7 +191,7 @@ def check_state(fd,allowed_stage=None,allow_journal=False,allow_lock=False):
     require(not any(name.startswith(lock+'.recovery.') for name in entries))
 
 # read bounded bytes from a same-uid regular file without following links
-def read_exact(fd,name,limit,private=False):
+def read_exact(fd,name,limit,private=False,sync=False):
     original=os.stat(name,dir_fd=fd,follow_symlinks=False)
     require(stat.S_ISREG(original.st_mode) and original.st_nlink==1 and original.st_uid==uid and 0<original.st_size<=limit)
     require(stat.S_IMODE(original.st_mode)==0o600 if private else original.st_mode&0o022==0)
@@ -204,6 +204,9 @@ def read_exact(fd,name,limit,private=False):
         current=os.fstat(h)
         require(len(raw)==original.st_size and len(raw)<=limit and same_read(original,current)
             and same_read(original,os.stat(name,dir_fd=fd,follow_symlinks=False)))
+        # a retry can confirm previously visible but unconfirmed bytes
+        if sync:
+            os.fsync(h)
         return raw,file_identity(current),str(current.st_ctime_ns)
     finally:
         os.close(h)
@@ -308,38 +311,152 @@ def sidecar(state,thread,p,last):
         os.close(owner)
         os.close(sessions)
 
-# bind the failed attempt to a prior completed pointer move under its lease
-def predecessor(state,omx,s,p):
-    candidates=[]
-    entries=[name for name in names(state) if re.fullmatch(r'\.rac-prepared-pointer-quarantine-[a-f0-9-]{36}',name)]
+# fingerprint exactly the ordered receipts in the proved prefix
+def chain_digest(receipts):
+    return hashlib.sha256(json.dumps(receipts,separators=(',',':')).encode()).hexdigest()
+
+# name only the current reservation's initial slot observation
+def origin_name(s):
+    require(re.fullmatch(r'reservation-[a-f0-9-]{36}',s['reservationId']))
+    return '.rac-prepared-pointer-origin-'+s['reservationId']+'.json'
+
+# distinguish an observed empty slot from an absent archive
+def origin_row(s,attempt,claim,empty):
+    return {'schema':'rac-stock-omx-pointer-origin/v1','root':s['rootIdentity'],'rootId':s['rootId'],
+        'reservationId':s['reservationId'],'generation':s['initialClaimGeneration'],'attemptId':attempt,'claimId':claim,'empty':empty}
+
+# bind the first claimed slot before its wrapper or any quarantine can run
+def mark_origin(root,s,empty):
+    if s['generation']!=s['initialClaimGeneration']:
+        return
+    name=origin_name(s)
+    if not absent(root,name):
+        existing=decode(read_exact(root,name,65536,True,True)[0])
+        require(type(existing.get('empty')) is bool and (empty or not existing['empty'])
+            and existing==origin_row(s,s['attemptId'],s['claimId'],existing['empty']))
+        os.fsync(root)
+        return
+    body=json.dumps(origin_row(s,s['attemptId'],s['claimId'],empty),separators=(',',':')).encode()
+    fd=os.open(name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600,dir_fd=root)
+    try:
+        require(os.write(fd,body)==len(body))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.fsync(root)
+
+# bound completed-quarantine inspection to the selected state root
+def archive_names(state):
+    entries=[name for name in names(state) if name.startswith(quarantine_prefix)]
     require(len(entries)<=64)
+    return entries
+
+# admit only an exact completed move bound to a durable claim
+def completed_archive(state,omx,s,name,claims):
+    require(re.fullmatch(r'\.rac-prepared-pointer-quarantine-[a-f0-9-]{36}',name))
+    directory=pin(name,state)
+    try:
+        raw,info,changed=read_exact(directory,'receipt.json',65536,True)
+        row=decode(raw)
+        attempt=row.get('attemptId')
+        # an archived claim can clear the slot even if it never starts
+        require(type(attempt) is str and attempt in claims)
+        claim=claims[attempt]
+        reservation=claim.get('reservationId')
+        require(row.get('schema')=='rac-stock-omx-prepared-pointer-recovery/v1'
+            and row.get('claimId')==claim['claimId'] and row.get('rootId')==s['rootId']
+            and row.get('root')==s['rootIdentity'] and row.get('state')==identity(os.fstat(state))
+            and row.get('omx')==identity(os.fstat(omx))
+            and type(reservation) is str and row.get('reservationId')==reservation
+            and type(row.get('generation')) is int and 0<row['generation']<s['generation']
+            and row['generation']==claim.get('generation')
+            and row.get('archive')==name and row.get('stagingIdentity')==identity(os.fstat(directory)))
+        current=reservation==s['reservationId']
+        # a foreign clear predates the owner that separates the two reservations
+        require(row['generation']>=s['initialClaimGeneration'] if current else row['generation']<s['initialClaimGeneration']-2)
+        archived,archived_info,_=read_exact(directory,pointer,65536,True)
+        point=row['pointer']
+        require(archived_info==point['file'] and hashlib.sha256(archived).hexdigest()==point['bytes'])
+        check_dir(directory,name,state)
+        receipt={'attemptId':attempt,'directory':name,'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest()}
+        return row,decode(archived),receipt,current
+    finally:
+        os.close(directory)
+
+# both retired preparations and committed owners retain exact clearing claims
+def archive_claims(s):
+    claims={item['attemptId']:item for item in s['archivedOwnerAttempts'] if 'claimId' in item}
+    claims.update(s['retiredPreparationClaims'])
+    return claims
+
+# historical clears cannot negate an exact first claim's empty observation
+def initially_empty(state,omx,s):
+    claims=archive_claims(s)
+    entries=archive_names(state)
     for name in entries:
-        directory=pin(name,state)
         try:
-            raw,info,changed=read_exact(directory,'receipt.json',65536,True)
-            row=decode(raw)
-            attempt=row.get('attemptId')
-            # only archived started attempts may claim a completed predecessor move
-            if type(attempt) is not str or attempt not in s['retiredPreparationClaims']:
-                continue
-            require(row.get('schema')=='rac-stock-omx-prepared-pointer-recovery/v1'
-                and row.get('claimId')==s['retiredPreparationClaims'][attempt] and row.get('rootId')==s['rootId']
-                and row.get('root')==s['rootIdentity'] and row.get('state')==identity(os.fstat(state))
-                and row.get('omx')==identity(os.fstat(omx)) and row.get('reservationId')==s['reservationId']
-                and type(row.get('generation')) is int and 0<row['generation']<s['generation']
-                and row.get('archive')==name and row.get('stagingIdentity')==identity(os.fstat(directory)))
-            archived,archived_info,_=read_exact(directory,pointer,65536,True)
-            require(archived_info==row['pointer']['file'] and hashlib.sha256(archived).hexdigest()==row['pointer']['bytes']
-                and decode(archived).get('session_id')!=p['session_id'])
-            check_dir(directory,name,state)
-            candidates.append({'attemptId':attempt,'directory':name,'file':info,'changed':changed,'bytes':hashlib.sha256(raw).hexdigest()})
-        finally:
-            os.close(directory)
-    require(len(candidates)==1)
-    return candidates[0]
+            _,_,_,current=completed_archive(state,omx,s,name,claims)
+        except (OSError,ValueError,KeyError,TypeError):
+            return False
+        # a current archive cannot prove a pristine slot
+        if current:
+            return False
+    return archive_names(state)==entries
+
+# bind the failed attempt to a prior completed pointer move under its lease
+def predecessor(root,state,omx,s,p,required):
+    candidates=[]
+    claims=archive_claims(s)
+    for name in archive_names(state):
+        row,archived_pointer,receipt,current=completed_archive(state,omx,s,name,claims)
+        # exclude historical archives only after verifying their durable claim
+        if not current:
+            continue
+        require(receipt['attemptId'] in s['retiredPreparationClaims'] and archived_pointer.get('session_id')!=p['session_id'])
+        point=row['pointer']
+        # an unreconciled archive records the earlier wrapper birth directly
+        birth=archived_pointer.get('process_identity')
+        wrapper=(archived_pointer.get('native_session_id') is None and type(archived_pointer.get('pid')) is int
+            and archived_pointer['pid']==point.get('wrapperPid') and type(birth) is dict and type(birth.get('birth')) is str
+            and birth['birth']==point.get('birth') and 'preparedAttemptId' not in point)
+        candidates.append({'generation':row['generation'],'receipt':receipt,'prior':row.get('priorAttemptId'),'point':point,'wrapper':wrapper,
+            'owner':archived_pointer.get('session_id'),'thread':archived_pointer.get('native_session_id')})
+    # generations order claims and the frozen receipt links prove one slot history
+    candidates_by_attempt={item['receipt']['attemptId'] for item in candidates}
+    if not candidates:
+        require(not required)
+        return None,None
+    require(len(candidates_by_attempt)==len(candidates))
+    candidates.sort(key=lambda item:item['generation'])
+    first=candidates[0]
+    prior=first['prior']
+    # a dependent receipt cannot begin a chain even when its remaining links are intact
+    require(type(prior) is str and prior!=s['attemptId'] and prior not in candidates_by_attempt
+        and not any(field in first['point'] for field in ('preparedAttemptId','predecessor','predecessorChain')))
+    claim=s['retiredPreparationClaims'].get(prior)
+    committed=[item for item in s['archivedOwnerAttempts'] if item['ownerId']==first['owner']]
+    # an initial clear must name the retired wrapper or the archived committed owner it displaced
+    if first['wrapper']:
+        require(claim is not None and claim['started'] and claim.get('reservationId')==s['reservationId']
+            and claim.get('generation')==s['initialClaimGeneration']
+            and decode(read_exact(root,origin_name(s),65536,True)[0])==origin_row(s,prior,claim['claimId'],True))
+    else:
+        require(first['thread']==s['threadId'] and first['point'].get('committedOwnerId')==first['owner']
+            and len(committed)==1 and committed[0].get('attemptId')==prior)
+    receipts=[first['receipt']]
+    for older,newer in zip(candidates,candidates[1:]):
+        previous=older['receipt']
+        require(older['generation']<newer['generation'] and newer['prior']==previous['attemptId']
+            and newer['point'].get('predecessor')==previous
+            and (newer['wrapper'] or newer['point'].get('preparedAttemptId')==previous['attemptId']))
+        # old reconciled receipts have the exact immediate reference and no prefix digest
+        require((not newer['wrapper'] and 'predecessorChain' not in newer['point']) or newer['point'].get('predecessorChain')==chain_digest(receipts))
+        receipts.append(newer['receipt'])
+    # freeze every link through the transaction while selecting one head for birth proof
+    return receipts[-1],chain_digest(receipts)
 
 # freeze the exact provisional or reconciled pointer
-def snapshot(state,omx,s):
+def snapshot(root,state,omx,s):
     raw,info,changed=read_exact(state,pointer,65536,True)
     p=decode(raw)
     process=p.get('process_identity')
@@ -373,11 +490,19 @@ def snapshot(state,omx,s):
         point.update({'committedOwnerId':owner,'childPid':p['pid'],'lineage':lineage,'sidecar':sidecar(state,thread,p,None)})
     else:
         point['wrapperPid']=wrapper
-        # inherit only the exact predecessor attempt that prepared this slot
+        # preserve existing slot ancestry even before the native child reconciles
+        prior,chain=predecessor(root,state,omx,s,p,reconciled)
+        if prior is not None:
+            point.update({'predecessor':prior,'predecessorChain':chain})
+        # a known reservation cannot clear a wrapper whose expected archive vanished
+        if prior is None and 'priorAttemptId' in s and not absent(root,origin_name(s)):
+            original=s['priorAttemptId']
+            claim=s['retiredPreparationClaims'].get(original)
+            require(claim is not None and claim['started'] and claim.get('reservationId')==s['reservationId']
+                and claim.get('generation')==s['initialClaimGeneration']
+                and decode(read_exact(root,origin_name(s),65536,True)[0])==origin_row(s,original,claim['claimId'],True))
         if reconciled:
-            prior=predecessor(state,omx,s,p)
-            point.update({'preparedAttemptId':prior['attemptId'],'childPid':p['pid'],'predecessor':prior,
-                'sidecar':sidecar(state,thread,p,last)})
+            point.update({'preparedAttemptId':prior['attemptId'],'childPid':p['pid'],'sidecar':sidecar(state,thread,p,last)})
     return point
 
 # use linux's no-replace flag for both directories and regular files
@@ -420,18 +545,28 @@ def main(s):
     check_claim(attempt,s)
     if absent(root,'.omx'):
         require('expected' not in s)
+        mark_origin(root,s,True)
         return {'status':'absent'}
     omx=pin('.omx',root)
     if absent(omx,'state'):
         require('expected' not in s)
+        mark_origin(root,s,True)
         return {'status':'absent'}
     state=pin('state',omx)
     check_state(state)
     if absent(state,pointer):
         require('expected' not in s)
+        # only the first claim can distinguish historical clears from a pristine current slot
+        if s['generation']==s['initialClaimGeneration']:
+            empty=initially_empty(state,omx,s)
+            check_scope(root,omx,state,attempt,s)
+            check_state(state)
+            require(absent(state,pointer))
+            mark_origin(root,s,empty)
         return {'status':'absent'}
     check_scope(root,omx,state,attempt,s)
-    before=snapshot(state,omx,s)
+    mark_origin(root,s,False)
+    before=snapshot(root,state,omx,s)
     if 'expected' not in s:
         return {'status':'found','point':before}
     require(before==s['expected'])
@@ -462,7 +597,7 @@ def main(s):
     os.fsync(state)
     check_scope(root,omx,state,attempt,s)
     check_state(state,staged,True)
-    require(snapshot(state,omx,s)==before)
+    require(snapshot(root,state,omx,s)==before)
     move_absent(staging,'barrier',state,lock)
     check_dir(barrier,lock,state)
     require(not names(barrier))
@@ -470,7 +605,7 @@ def main(s):
     # only the proven barrier allows moving this exact pointer into quarantine
     check_scope(root,omx,state,attempt,s)
     check_state(state,staged,True,True)
-    require(snapshot(state,omx,s)==before)
+    require(snapshot(root,state,omx,s)==before)
     check_dir(barrier,lock,state)
     require(not names(barrier))
     move_absent(state,pointer,staging,pointer)
@@ -524,7 +659,7 @@ print(json.dumps(result,separators=(',',':')))
 
 type FrozenPointerFile = Readonly<{ device: string; inode: string; uid: number; mode: number }>;
 type Point = Readonly<{ birth: string; bytes: string; file: FrozenPointerFile }> & (
-  | Readonly<{ wrapperPid: number; committedOwnerId?: never; preparedAttemptId?: string }>
+  | Readonly<{ wrapperPid: number; committedOwnerId?: never; preparedAttemptId?: string; predecessor?: Readonly<{ attemptId: string }> }>
   | Readonly<{ committedOwnerId: string; childPid: number; lineage: string; sidecar: Readonly<{ file: FrozenPointerFile }> }>
 );
 type Transaction = Readonly<{
@@ -701,19 +836,24 @@ export async function prepareStockOmxPointerForLaunch(selection: StockOmxPrepare
       return record;
     };
     const root = await current();
-    if (root === undefined) return false;
+    // only the durable initial claim can publish its exact slot coordinates
+    if (root === undefined || root.launchClaim?.generation !== root.generation) return false;
     const archives = root.retiredPreparations ?? [];
     // keep history traversal and forensic input bounded
     if (archives.length > maximumArchivedAttempts || root.archivedOwners.length > maximumArchivedAttempts) return false;
+    // a revoked slot clear can veto an older completed claim without proving a writer
     const input = {
       rootIdentity: root.rootIdentity, rootPath: root.rootPath, rootId: root.rootId, workspace, stateRoot,
       reservationId: root.reservationId, generation: root.generation, claimId: attempt.claimId, attemptId: attempt.attemptId,
+      initialClaimGeneration: Math.max(0, ...root.archivedOwners.map(entry => entry.recordGeneration)) + 2,
       attemptDirectory: attempt.attemptDirectory, attemptIdentity: attempt.attemptIdentity, armedIdentity: attempt.armedIdentity,
       controllerLockIdentity: attempt.controllerLockIdentity,
       threadId: root.threadId, archivedOwnerIds: root.archivedOwners.map(entry => entry.owner.ownerId),
-      retiredPreparationClaims: Object.fromEntries(archives.filter(entry => entry.basis === 'contained-exit'
-        && entry.attempt.endpoint.stateRoot === stateRoot && entry.attempt.attemptId !== attempt.attemptId)
-        .map(entry => [entry.attempt.attemptId, entry.attempt.claimId]))
+      archivedOwnerAttempts: root.archivedOwners.map(entry => ({ ownerId: entry.owner.ownerId,
+        attemptId: entry.launchAttempt?.attemptId, ...(entry.launchAttempt?.endpoint.stateRoot === stateRoot
+          ? { claimId: entry.launchAttempt.claimId, ...entry.launchClaim } : undefined) })),
+      retiredPreparationClaims: Object.fromEntries(archives.filter(entry => entry.attempt.endpoint.stateRoot === stateRoot && entry.attempt.attemptId !== attempt.attemptId)
+        .map(entry => [entry.attempt.attemptId, { claimId: entry.attempt.claimId, started: entry.basis === 'contained-exit', ...entry.launchClaim }]))
     };
     const inspected = await transaction(input, controller);
     // no-op for roots without an existing pointer
@@ -743,6 +883,8 @@ export async function prepareStockOmxPointerForLaunch(selection: StockOmxPrepare
     if (point.committedOwnerId !== undefined) previous = await committedPredecessor(root, point, workspace, attempt, bootId);
     else {
       previous = matching[0]!;
+      // an unreconciled pointer still needs the same exact prior slot claim
+      if (point.predecessor !== undefined && point.predecessor.attemptId !== previous.attemptId) return false;
       const final = await terminalPreparation(previous, bootId, uid);
       // reject changed uncommitted owner evidence
       if (!matchesArchivedPointer(final, previous, point, stateRoot, bootId, uid)) return false;

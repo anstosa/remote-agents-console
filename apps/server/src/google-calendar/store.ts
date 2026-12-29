@@ -108,7 +108,7 @@ export class ActivityStore {
   constructor(readonly path: string, private readonly now: () => number = Date.now) {}
 
   // load and validate the bounded activity document
-  async load(): Promise<void> {
+  async load(compact = true): Promise<void> {
     const source = await readPrivate(this.path, maximumActivityBytes);
     // keep a missing store empty without creating it
     if (source === undefined) return;
@@ -117,7 +117,8 @@ export class ActivityStore {
     // reject unknown versions and malformed rows
     if (!closedObject(parsed, ['version', 'activities']) || parsed.version !== 1 || !Array.isArray(parsed.activities) || parsed.activities.some(activity => !validActivity(activity)) || new Set(parsed.activities.map(activity => activity.id)).size !== parsed.activities.length) throw new Error('activity_store_invalid');
     this.document = parsed;
-    await this.compact();
+    // exact recovery does not need to compact unrelated records
+    if (compact) await this.compact();
   }
 
   // return detached activity snapshots
