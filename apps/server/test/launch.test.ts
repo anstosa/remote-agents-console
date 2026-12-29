@@ -21,7 +21,13 @@ import { hostCommand, interactiveShellBootstrap, interactiveShellPath } from '..
 import { startNamedReplacementSession, worktreeSessionName } from '../src/tmux/session-name.js';
 import { terminalColorFallbackArgv } from '../src/tmux/terminal-colors.js';
 import type { SocketRef, Worktree } from '../src/domain/models.js';
-import { testWorktree } from './helpers/config.js';
+import { testConfig, testProject, testWorktree } from './helpers/config.js';
+import { authenticatedHeaders, testAuthService } from './helpers/auth.js';
+import { buildApp } from '../src/app.js';
+import { ProcSocketFinder } from '../src/discovery/service.js';
+import { WorktreeLaunchStore } from '../src/worktrees/store.js';
+import { LaunchOptionsError, LaunchOptionsService } from '../src/launch/options.js';
+import { stated } from './helpers/agent.js';
 import { worktreePlace } from '../src/places/places.js';
 import { fileOperations, pathRefusal, sessionPolicy, type SandboxPolicy } from '../src/adapters/pi-sandbox.js';
 import { commandWindows } from '../src/watches/commands.js';
@@ -91,6 +97,117 @@ afterEach(async () => {
 });
 
 describe('LaunchService', () => {
+  // exercise browser worktree preflight and the real service's session selection together
+  it.each(['live', 'closed', 'moved', 'unrelated outage'] as const)('launches with a %s session observation while dashboard enrichment is pending', async prior => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
+    const sockets = vi.spyOn(ProcSocketFinder.prototype, 'find').mockResolvedValue([socket]);
+    const worktree = cora({ hostPath: '/host/account/repo' });
+    const sibling = stated({ id: 'prior', home: worktree.identity, placeId: worktree.id, worktreeId: worktree.id, kind: 'claude', pane: { paneId: '%1', socketFingerprint: socket.fingerprint, sessionId: 'socket:$1' } });
+    const stillLive = prior === 'live' || prior === 'unrelated outage';
+    const session = stillLive ? '$1' : '$2';
+    const replacement = stated({ id: 'new', home: worktree.identity, worktreeId: worktree.id, kind: 'claude', pane: { paneId: '%9', socketFingerprint: socket.fingerprint, sessionId: `socket:${session}` } });
+    const selector = `%9:${process.pid}:${process.pid}`;
+    const enrichment = Promise.withResolvers<void>();
+    let spawned = false;
+    run.mockImplementation(async (_binary: string, args: string[]) => {
+      // report the coordinates tmux supplies for the newly created window
+      if (args.includes('new-window')) {
+        spawned = true;
+        return { code: 0, stdout: `${selector}\t${socket.path}\n`, stderr: '' };
+      }
+      // prove the same created pane at readiness handoff
+      if (args.includes('display-message') && args.includes('%9')) return { code: 0, stdout: `${selector}\n`, stderr: '' };
+      return { code: 0, stdout: '', stderr: '' };
+    });
+    const census = () => ({ agents: spawned ? [sibling, replacement] : [sibling], generation: 1, projects: [], places: [], ...(prior === 'unrelated outage' ? { tmuxOutage: { unavailableSockets: 1 } } : {}) });
+    const app = await buildApp(testConfig({ adapters: (tmuxAgent as { adapters: ReturnType<typeof testConfig>['adapters'] }).adapters }), {
+      auth: await testAuthService(),
+      worktreeStore: new WorktreeLaunchStore({ file: join(process.env.RAC_HOST_REPOSITORY!, 'launch-profiles.json') }),
+      discovery: {
+        worktreesNow: () => [worktree], launchAgents: async () => census(),
+        // block any accidental dependency on Git, question or answer enrichment
+        dashboard: async () => { await enrichment.promise; return census(); },
+        // a disappeared or moved agent cannot supply a session to join
+        snapshotTarget: async () => prior === 'closed' ? undefined : { socket, agent: stillLive ? sibling : { ...sibling, placeId: 'other' } }
+      } as never,
+      // offer a marked shell when the candidate agent no longer owns the Place
+      tmux: {
+        listPanes: async () => [{ ...sibling.pane, sessionId: '$2', paneId: '%2', placeMark: worktree.id, role: 'shell', socket, path: worktree.hostPath, command: 'bash' }],
+        // accept metadata only for the synthetic pane returned by new-window
+        setLaunchedPaneOption: async (expected: { paneId: string }) => expected.paneId === '%9'
+      } as never
+    });
+    try {
+      const headers = await authenticatedHeaders(app);
+      const received = vi.fn();
+      const request = app.inject({ method: 'POST', url: '/api/worktrees/cora/launch', headers, payload: { kind: 'claude' } }).then(received);
+      // require the complete launch receipt before unblocking any dashboard
+      await vi.waitFor(() => expect(received).toHaveBeenCalledWith(expect.objectContaining({ statusCode: 201 })));
+      await request;
+      expect(received.mock.calls[0]![0].json()).toEqual({ agentId: replacement.id });
+      const window = run.mock.calls.find(call => (call[1] as string[]).includes('new-window'))?.[1] as string[];
+      expect(window.slice(0, 6)).toEqual(['-S', socket.path, 'new-window', '-d', '-t', session]);
+    } finally {
+      enrichment.resolve();
+      sockets.mockRestore();
+      await app.close();
+    }
+  }, 15_000);
+
+  // final option admission follows the real launch service's later session lookup
+  it.each(['scratch', 'project', 'worktree'] as const)('refuses a stale %s choice before spawning after session lookup', async target => {
+    process.env.RAC_HOST_TMUX_DIR = '/host-tmux';
+    const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
+    const sockets = vi.spyOn(ProcSocketFinder.prototype, 'find').mockResolvedValue([socket]);
+    const root = process.env.RAC_HOST_REPOSITORY!;
+    const directory = testProject({ id: 'notes', path: root, identity: root, mode: 'directory' });
+    const worktree = cora({ path: root, identity: root, hostPath: root });
+    const config = testConfig({ scratchDirectory: root, projects: [directory], agentsResumeFirstConversation: false, adapters: (tmuxAgent as { adapters: ReturnType<typeof testConfig>['adapters'] }).adapters });
+    const options = new LaunchOptionsService(config.adapters, { capabilities: async () => ({}) });
+    const inSessionLookup = Promise.withResolvers<void>();
+    const releaseLookup = Promise.withResolvers<void>();
+    let stale = false;
+    let censuses = 0;
+    const revalidate = options.revalidate.bind(options);
+    // simulate the prepared options being withdrawn after resolution begins
+    vi.spyOn(options, 'revalidate').mockImplementation(async (choice, context) => {
+      if (stale) throw new LaunchOptionsError(409, 'launch_options_stale');
+      return await revalidate(choice, context);
+    });
+    const dashboard = { agents: [], generation: 1, places: [], projects: [] };
+    const app = await buildApp(config, {
+      auth: await testAuthService(), launchOptions: options,
+      worktreeStore: new WorktreeLaunchStore({ file: join(root, 'launch-profiles.json') }),
+      discovery: {
+        worktreesNow: () => [worktree], projectsNow: () => [directory], dashboard: async () => dashboard,
+        // hold only the real LaunchService session callback after the first census
+        launchAgents: async () => {
+          // expose invalidation while resolving the destination session
+          if (++censuses === 2) { inSessionLookup.resolve(); await releaseLookup.promise; }
+          return dashboard;
+        }
+      } as never,
+      tmux: { listPanes: async () => [] } as never
+    });
+    try {
+      const headers = await authenticatedHeaders(app);
+      const url = target === 'scratch' ? '/api/agents/launch' : target === 'project' ? '/api/projects/notes/launch' : '/api/worktrees/cora/launch';
+      const pending = app.inject({ method: 'POST', url, headers, payload: { kind: 'claude' } });
+      expect(await Promise.race([inSessionLookup.promise, pending])).toBeUndefined();
+      stale = true;
+      releaseLookup.resolve();
+      const response = await pending;
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toMatchObject({ error: 'launch_options_stale' });
+      expect(run.mock.calls.some(([, args]) => args.includes('new-window') || args.includes('new-session'))).toBe(false);
+    } finally {
+      releaseLookup.resolve();
+      sockets.mockRestore();
+      await app.close();
+    }
+  }, 15_000);
+
   // retries must preserve the host environment without modifying an idle shell
   it.each(['scratch', 'worktree'] as const)('opens a fresh %s window with the host environment', async scope => {
     process.env.RAC_HOST_TMUX_DIR = '/host-tmux';

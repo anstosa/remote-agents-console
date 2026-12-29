@@ -1,6 +1,6 @@
 import type { AttentionState } from '../adapters/types.js';
 import type { Agent } from '../domain/models.js';
-import type { LaunchOutcome } from '../transports/transport.js';
+import { launchOwnerCurrent, type LaunchOutcome, type LaunchOwnership } from '../transports/transport.js';
 
 // ── Managed runs ──────────────────────────────────────────────────────────────────
 // A managed run launches a fresh Agent, delivers one prompt, watches its attention to an end
@@ -14,7 +14,7 @@ export type FreshLaunchFailure = 'launch-refused' | 'no-agent' | 'not-ready-bloc
 // distinguish retained stock recovery from a pane callers may close
 export type FreshLaunchRecovery = { status: 'failed'; reason: 'launch-refused'; detail: 'omx_stock_launch_recovery_required'; recoveryAgentId: string; agentId?: never };
 // `detail` carries a blocked readiness's reason; `agentId` survives only when the pane is left open
-export type FreshLaunchOutcome = { status: 'launched'; agentId: string } | FreshLaunchRecovery
+export type FreshLaunchOutcome = { status: 'launched'; agentId: string; ownership?: LaunchOwnership } | FreshLaunchRecovery
   | { status: 'failed'; reason: FreshLaunchFailure; detail?: string; agentId?: string; recoveryAgentId?: never };
 // The caller's steps for one fresh launch: launch the Agent through its Transport, which answers
 // with the new Agent, wait for its readiness, then `prepare` it (best-effort: name the
@@ -23,10 +23,10 @@ export type FreshLaunchOutcome = { status: 'launched'; agentId: string } | Fresh
 // not pasted after it.
 export type FreshLaunchSteps = {
   launch(): Promise<LaunchOutcome>;
-  waitForReadiness(agent: Agent): Promise<ReadinessOutcome>;
-  close(agentId: string): Promise<unknown>;
-  prepare?(agent: Agent): Promise<unknown>;
-  deliver(agent: Agent): Promise<boolean>;
+  waitForReadiness(agent: Agent, ownership?: LaunchOwnership): Promise<ReadinessOutcome>;
+  close(agentId: string, ownership?: LaunchOwnership): Promise<unknown>;
+  prepare?(agent: Agent, ownership?: LaunchOwnership): Promise<unknown>;
+  deliver(agent: Agent, ownership?: LaunchOwnership): Promise<boolean>;
 };
 
 // Launch a fresh Agent and deliver its first prompt. A blocked or slow readiness closes the
@@ -40,17 +40,27 @@ export async function launchFresh(steps: FreshLaunchSteps): Promise<FreshLaunchO
   if (!('agent' in launched) && launched.failure === 'refused' && launched.error === 'omx_stock_launch_recovery_required' && launched.agentId !== undefined) return { status: 'failed', reason: 'launch-refused', detail: launched.error, recoveryAgentId: launched.agentId };
   // a refused launch (an unconfigured or unlaunchable kind, or a busy worktree) pastes nothing
   if (!('agent' in launched)) return { status: 'failed', reason: launched.failure === 'refused' ? 'launch-refused' : 'no-agent' };
-  const { agent } = launched;
-  const readiness = await steps.waitForReadiness(agent);
+  const { agent, ownership } = launched;
+  // only the receipt's original owner may enter readiness or cleanup
+  if (ownership !== undefined && !ownership.matches(agent) || !await launchOwnerCurrent(ownership)) return { status: 'failed', reason: 'no-agent' };
+  const readiness = await steps.waitForReadiness(agent, ownership);
+  // a respawned pane is never a cleanup target
+  if (!await launchOwnerCurrent(ownership)) return { status: 'failed', reason: 'no-agent' };
   if (readiness.state !== 'ready') {
-    await steps.close(agent.id).catch(() => undefined);
+    await steps.close(agent.id, ownership).catch(() => undefined);
     return readiness.state === 'blocked' ? { status: 'failed', reason: 'not-ready-blocked', detail: readiness.reason } : { status: 'failed', reason: 'not-ready-timeout' };
   }
   // a failed naming never blocks delivery, but a rename left unsent in the composer would be
   // submitted as one command with the prompt pasted after it
-  if (await steps.prepare?.(agent).catch(() => undefined) === false) return { status: 'failed', reason: 'delivery-failed', detail: 'the agent did not accept input', agentId: agent.id };
-  if (!await steps.deliver(agent)) return { status: 'failed', reason: 'delivery-failed', agentId: agent.id };
-  return { status: 'launched', agentId: agent.id };
+  const prepared = await steps.prepare?.(agent, ownership).catch(() => undefined);
+  // never hand an unrelated process back as the launch's agent
+  if (!await launchOwnerCurrent(ownership)) return { status: 'failed', reason: 'no-agent' };
+  if (prepared === false) return { status: 'failed', reason: 'delivery-failed', detail: 'the agent did not accept input', agentId: agent.id };
+  const delivered = await steps.deliver(agent, ownership);
+  // a successor cannot inherit either the managed work or its teardown
+  if (!await launchOwnerCurrent(ownership)) return { status: 'failed', reason: 'no-agent' };
+  if (!delivered) return { status: 'failed', reason: 'delivery-failed', agentId: agent.id };
+  return { status: 'launched', agentId: agent.id, ...(ownership === undefined ? {} : { ownership }) };
 }
 
 // a managed run must report `working` within this window, or it is taken to have finished

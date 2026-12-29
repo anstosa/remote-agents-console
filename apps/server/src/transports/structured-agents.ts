@@ -22,7 +22,7 @@ import { run } from '../tmux/command.js';
 import { serverCheckout } from '../workspaces/server-checkout.js';
 import { projectIdOf } from '../workspaces/resolver.js';
 import { connectHolder, type AgentUsage, type AgentGoal, type AgentGoalUpdate, type NativeAgentCapabilities, type NativeAgentLifecycle, type NativeChildViewCandidate, type NativeCollaborationReadback, type NativeThreadRecap, type NativeThreadMemoryModeReceipt, type NativeBackgroundTerminalIdentity, type NativeBackgroundTerminalStopPreview, type NativeBackgroundTerminalStopReceipt, type NativeReadKind, type NativeReasoningSummary, type BackgroundTask, type CompactRequest, type ClientContext, type ConsoleTools, type HolderHello, type LineChannel, type PromptDisposition, type ModelInfo, type ModelSetting, type StructuredConnection, type StructuredEvent, type StructuredQuestion, type TranscriptItem, type TranscriptTool } from './structured.js';
-import { agentPanel, type InterruptOutcome, type QuestionAnswer, type TurnEvent } from './transport.js';
+import { agentPanel, launchOwnerCurrent, type InterruptOutcome, type LaunchOwnership, type QuestionAnswer, type TurnEvent } from './transport.js';
 import { validPrompt } from '../prompts/validation.js';
 import { nativeOperatorCommand, nativeServiceTierCatalog, type NativeCommandRow } from '../commands/native-actions.js';
 import { nativeSkillSelection } from './native-skill-selection.js';
@@ -3251,9 +3251,9 @@ export class StructuredAgents {
    * Deliver a prompt as a Turn: only to a live Agent that is not already working (`busy` until
    * then, as is one not live). A prompt from the queue is marked so in the transcript.
    */
-  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt, analyticsActor, preserveStaging, captureSelectionStamp, reserveGuardedHistory, releaseUnsentGuardedHistory }: { queued?: boolean; label?: PromptLabel;
+  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt, analyticsActor, preserveStaging, captureSelectionStamp, reserveGuardedHistory, releaseUnsentGuardedHistory, launchOwnership }: { queued?: boolean; label?: PromptLabel;
     activityId?: string; analyticsActor?: AnalyticsActor; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof;
-    preserveStaging?: () => void; captureSelectionStamp?: (stamp: string) => void; reserveGuardedHistory?: (text: string) => Promise<boolean>; releaseUnsentGuardedHistory?: () => Promise<boolean> } = {}): Promise<PromptDisposition | undefined> {
+    preserveStaging?: () => void; captureSelectionStamp?: (stamp: string) => void; reserveGuardedHistory?: (text: string) => Promise<boolean>; releaseUnsentGuardedHistory?: () => Promise<boolean>; launchOwnership?: LaunchOwnership } = {}): Promise<PromptDisposition | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     if (record === undefined) return undefined;
     const live = this.live.get(id);
@@ -3267,6 +3267,11 @@ export class StructuredAgents {
     const connection = live.connection;
     const deliveryGeneration = live.generation;
     const recoveredIdle = this.retainedIdleEvidence(record, live);
+    const launchSelection = launchOwnership === undefined ? undefined : this.originalDeliveryOwner(record);
+    // direct launch input requires a live original selection and no retained send
+    if (launchOwnership !== undefined && (launchOwnership.structuredGeneration !== (record.processGeneration ?? 0)
+      || launchSelection === undefined || !launchOwnership.matches(this.projectAgent(record)) || recoveredIdle !== undefined
+      || live.questions.length !== 0 || live.compacting || live.nativeHolderReconnect || live.modelGuard !== undefined || live.desiredModel !== undefined)) return 'busy';
     // a stale native idle observation cannot authorize a managed send
     if (recoveredIdle !== undefined && (!recoveredIdle.current() || live.goal?.status === 'active')) {
       this.revokeRetainedIdle(live, recoveredIdle);
@@ -3375,6 +3380,11 @@ export class StructuredAgents {
         : { clientUserMessageId: protectedPrompt.promptId, operatorPrompt: protectedPrompt };
       const analytics = this.analyticsSource === undefined || activityId === undefined || record.kind !== 'codex' || record.role === 'conductor' || this.analyticsAttempts >= 128
         ? undefined : this.analyticsTurn(record, live, connection, activityId, analyticsActor ?? 'unknown');
+      // reprove the launch after asynchronous preflight while retaining the delivery reservation
+      if (preparedForSend && launchOwnership !== undefined && (!await launchOwnerCurrent(launchOwnership)
+        || this.live.get(id) !== live || live.connection !== connection || live.generation !== deliveryGeneration
+        || record.lifecycle !== 'live' || this.originalDeliveryOwner(record) !== launchSelection
+        || live.working || live.resyncing || live.questions.length !== 0 || live.compacting)) preparedForSend = false;
       // stamp the selected owner at the native write boundary after asynchronous preflight
       const needsSelectionStamp = captureSelectionStamp !== undefined && recoveredIdle === undefined;
       const selectionStamp = needsSelectionStamp && this.live.get(id) === live && live.connection === connection
@@ -4070,11 +4080,11 @@ export class StructuredAgents {
       const sent = withAttachedFiles(prompt, staged.map(path => `@${hostWorkspace === undefined ? path : join(hostWorkspace, path)}`));
       let keepStagedInputs = false;
       let selectionStamp: string | undefined;
-      const captureSelectionStamp = options.queuedPromptId !== undefined && options.sender?.from !== undefined
+      const captureSelectionStamp = options.queuedPromptId !== undefined && (options.sender?.from !== undefined || options.launchOwnership !== undefined)
         ? (stamp: string): void => { selectionStamp = stamp; } : undefined;
       const delivery = await this.deliver(id, sent, { queued: options.waited === true, ...(options.queuedPromptId === undefined ? {} : { activityId: options.queuedPromptId }),
         ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }), analyticsActor: options.analyticsActor,
-        captureSelectionStamp, reserveGuardedHistory: options.reserveGuardedHistory, releaseUnsentGuardedHistory: options.releaseUnsentGuardedHistory,
+        captureSelectionStamp, reserveGuardedHistory: options.reserveGuardedHistory, releaseUnsentGuardedHistory: options.releaseUnsentGuardedHistory, launchOwnership: options.launchOwnership,
         // a possible native start can still be reading these staged files
         preserveStaging: () => { keepStagedInputs = true; } });
       // abandoned batches must not survive a refused delivery
@@ -4160,7 +4170,10 @@ export class StructuredAgents {
     // ordinary replacements keep the exact displayed inactive generation fenced
     closeReplacement: async (id, expected) => expected !== undefined && typeof expected.recoveryProcessKey === 'string' && await this.close(id, { replacement: expected }),
     // managed reconciliation uses only its already-held settlement
-    closeScheduledRun: async id => await this.closeScheduledRun(id)
+    closeScheduledRun: async id => await this.closeScheduledRun(id),
+    // a replaced generation cannot inherit managed launch teardown
+    closeLaunched: async (id, expectedGeneration, scheduled) => scheduled
+      ? await this.closeScheduledRun(id, expectedGeneration) : await this.close(id, { expectedGeneration })
   };
 
   // bind native controls to the selected live owner, not the changing transcript
@@ -4704,10 +4717,10 @@ export class StructuredAgents {
   }
 
   // settle a scheduled holder without admitting a new ordinary Close
-  private async closeScheduledRun(id: string): Promise<boolean> {
+  private async closeScheduledRun(id: string, expectedGeneration?: number): Promise<boolean> {
     // the same gate must own this asynchronous settlement context
     if (this.options.maintenance?.hasSettlement() !== true) return false;
-    return await this.closeRecord(id);
+    return await this.closeRecord(id, expectedGeneration === undefined ? {} : { expectedGeneration });
   }
 
   // retain revoked predecessor identity until the owning provider proves terminal state
@@ -5342,6 +5355,55 @@ export class StructuredAgents {
   async processGeneration(id: string): Promise<number | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     return record === undefined ? undefined : record.processGeneration ?? 0;
+  }
+
+  // allow a restored Run to remove only an exited record with no holder or pending allocation
+  async holderlessRunOwner(id: string, recovery: string): Promise<import('./transport.js').LaunchOwnership | undefined> {
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    // a saved Agent id never authorizes a physical holder or an unresolved startup
+    if (record === undefined) return undefined;
+    const current = () => records.includes(record) && record.lifecycle === 'exited' && record.holder === undefined
+      && record.stockOmxIntent === undefined && record.codexConductorIntent === undefined
+      && this.projectAgent(record).recoveryProcessKey === recovery;
+    // capture only the exact exited generation selected by reconciliation
+    if (!current()) return undefined;
+    return {
+      structuredGeneration: record.processGeneration ?? 0,
+      // do not reuse a stale owner after this Agent resumes
+      matches: agent => agent.id === id && agent.structured?.lifecycle === 'exited' && agent.recoveryProcessKey === recovery,
+      current: async () => current()
+    };
+  }
+
+  // retain the physical holder and selection independently of its browser recovery token
+  async launchProcessOwner(id: string, recovery: string): Promise<{
+    generation: number; current(): Promise<boolean>; exit(): Promise<'checking' | 'witnessed' | undefined>;
+  } | undefined> {
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    // a fresh launch allocates generation one, even when a successor reached the census first
+    if (record?.processGeneration !== 1 || this.projectAgent(record).recoveryProcessKey !== recovery) return undefined;
+    const original = this.originalDeliveryOwner(record);
+    // an unproved holder cannot authorize later settlement
+    if (original === undefined) return undefined;
+    const generation = record.processGeneration;
+    // the immutable holder and native generation must still belong to this launch
+    const selected = () => records.includes(record) && this.originalDeliveryOwner(record) === original;
+    return {
+      generation,
+      // ordinary managed effects require the original connected selection
+      current: async () => selected() && this.projectAgent(record).recoveryProcessKey === recovery,
+      // only the provider's witnessed exit may outlive the connection fence
+      exit: async () => {
+        const live = this.live.get(id);
+        // never wait for or settle a different process generation
+        if (!selected()) return undefined;
+        // the disconnected holder may still be undergoing an exact absence check
+        if (record.lifecycle === 'live' && live?.resyncing === true && live.connection === undefined) return 'checking';
+        return record.lifecycle === 'exited' && live?.witnessedExitOwner?.original === original ? 'witnessed' : undefined;
+      }
+    };
   }
 
   /** The durable marker for the lifecycle command that last claimed or changed this Agent. */

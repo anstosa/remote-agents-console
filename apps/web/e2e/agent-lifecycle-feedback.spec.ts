@@ -8,9 +8,12 @@ const tmuxAdapter = (capability: Record<string, unknown>) => ({ ...capability, t
 test('keeps agent on/off progress visible across lifecycle transitions', async ({ page }) => {
   let agentRunning = true;
   let agentId = 'agent-1';
+  let shutdownRefreshRequested = false;
   let finishDeactivate!: () => void;
   let finishLaunch!: () => void;
   const deactivateFinished = new Promise<void>(resolve => { finishDeactivate = resolve; });
+  // retain the previous dashboard while the shutdown receipt arrives
+  const { promise: shutdownRefreshFinished, resolve: finishShutdownRefresh } = Promise.withResolvers<void>();
   const launchFinished = new Promise<void>(resolve => { finishLaunch = resolve; });
   const adapters = {
     codex: tmuxAdapter({ launchable: true, program: '/bin/codex', stateSource: 'both', turnCapture: true, inlineQuestions: false, commands: true, sandbox: false }),
@@ -22,6 +25,11 @@ test('keeps agent on/off progress visible across lifecycle transitions', async (
     const url = new URL(request.url());
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') {
+      // stall only dashboard reads after the agent stops
+      if (!agentRunning) {
+        shutdownRefreshRequested = true;
+        await shutdownRefreshFinished;
+      }
       return route.fulfill({
         json: agentRunning
           ? { generation: agentId === 'agent-1' ? 1 : 3, adapters, agents: [{ id: agentId, sessionId: 'socket:$1', home: '/worktrees/cora', worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', kind: 'codex', launch: { kind: 'codex', origin: 'worktree' } }], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [{ id: 'delta', label: 'Delta', path: '/worktrees/delta', available: true, pinned: true, order: 1 }] }] }
@@ -75,9 +83,15 @@ test('keeps agent on/off progress visible across lifecycle transitions', async (
   await expect(pendingOff).toBeVisible();
 
   finishDeactivate();
-  const offSuccess = page.getByRole('status').filter({ hasText: 'Cora is off' });
-  await expect(offSuccess).toContainText('Launch agent whenever you want to turn it back on');
-  await expect(offSuccess.locator('.toast-timer-bar')).toHaveCount(1);
+  try {
+    // confirm the shutdown while the browser still awaits the dashboard
+    await expect.poll(() => shutdownRefreshRequested).toBe(true);
+    const offSuccess = page.getByRole('status').filter({ hasText: 'Cora is off' });
+    await expect(offSuccess).toContainText('Launch agent whenever you want to turn it back on');
+    await expect(offSuccess.locator('.toast-timer-bar')).toHaveCount(1);
+  } finally {
+    finishShutdownRefresh();
+  }
   await expect(page.getByRole('tab', { name: 'Cora — Agent closed' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'Empty workspace' })).toBeVisible();
   // the agentless Worktree view has no floating server switcher; the tab row leads with it
@@ -148,10 +162,14 @@ test('shows a timed fallback launch error after leaving its workspace', async ({
 test('clears and restarts an idle agent from the power menu', async ({ page }) => {
   let agentId = 'agent-1';
   let clearPrompt: unknown;
+  let clearAccepted = false;
+  let clearRefreshRequested = false;
   let restartRequests = 0;
   let finishClear!: () => void;
   let finishRestart!: () => void;
   const clearFinished = new Promise<void>(resolve => { finishClear = resolve; });
+  // hold prompt history while clear success appears
+  const { promise: clearRefreshFinished, resolve: finishClearRefresh } = Promise.withResolvers<void>();
   const restartFinished = new Promise<void>(resolve => { finishRestart = resolve; });
 
   await page.route('**/api/**', async route => {
@@ -162,11 +180,20 @@ test('clears and restarts an idle agent from the power menu', async ({ page }) =
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
     if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'log-ticket' } });
     if (/^\/api\/agents\/agent-[12]\/saved-prompts$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
-    if (/^\/api\/agents\/agent-[12]\/prompt-history$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
+    // keep initial prompt history independent of the clear refresh
+    if (/^\/api\/agents\/agent-[12]\/prompt-history$/u.test(url.pathname)) {
+      // stall the refresh triggered by a successful clear
+      if (clearAccepted) {
+        clearRefreshRequested = true;
+        await clearRefreshFinished;
+      }
+      return route.fulfill({ json: { prompts: [] } });
+    }
     // hold clear while its progress state is visible
     if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST') {
       clearPrompt = request.postDataJSON();
       await clearFinished;
+      clearAccepted = true;
       return route.fulfill({ status: 204 });
     }
     // hold restart while its progress state is visible
@@ -195,8 +222,15 @@ test('clears and restarts an idle agent from the power menu', async ({ page }) =
   await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
 
   finishClear();
-  await expect(page.getByRole('status').filter({ hasText: 'Cora cleared' })).toContainText('conversation is resetting');
-  await expect(page.getByRole('tab', { name: 'Cora — Prompt done' })).toBeVisible();
+  try {
+    // finish the lifecycle action while history remains pending
+    await expect.poll(() => clearRefreshRequested).toBe(true);
+    await expect(page.getByRole('status').filter({ hasText: 'Cora cleared' })).toContainText('conversation is resetting');
+    await expect(page.getByRole('tab', { name: 'Cora — Prompt done' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Agent power options' })).toBeEnabled();
+  } finally {
+    finishClearRefresh();
+  }
 
   await page.getByRole('button', { name: 'Agent power options' }).click();
   await powerMenu.getByRole('menuitem', { name: 'Restart', exact: true }).click();

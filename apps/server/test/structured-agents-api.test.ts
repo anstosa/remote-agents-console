@@ -243,6 +243,75 @@ async function consoleWith(fake: ReturnType<typeof fakeAgent>, options: { report
   return { ...started, restart, conductor };
 }
 
+// exercise native holder replacement behind the same public id
+it.each(['replacement', 'replacement during staging', 'original', 'explicitly selected'] as const)('tracks native button input for the %s holder', async target => {
+  const root = await mkdtemp(join(tmpdir(), 'rac-native-button-owner-'));
+  dirs.push(root);
+  const fake = fakeAgent({ distinctHolders: true });
+  // supply the compatibility proof required for a native relaunch
+  fake.processes.admitNative = async kind => ({
+    kind, processLaunchGeneration: 'a'.repeat(64), contextClass: 'b'.repeat(64),
+    processProofId: 'proof_123456789012345678901234', admittedAt: new Date(0).toISOString()
+  });
+  const agents = new StructuredAgents(fake.processes, { file: join(root, 'agents.json') });
+  const place = adhocScratchPlace(root);
+  agents.usePlaces(async () => place);
+  const queue = new QueuedPromptService(join(root, 'queue.json'));
+  const prompts = new PromptService({} as never, {} as never, undefined, queue, undefined, undefined, undefined, undefined, undefined, undefined, agents.turns);
+  const id = (await agents.launch(place, 'codex'))!;
+  const original = (await agents.agent(id))!;
+  const owner = (await agents.launchProcessOwner(id, original.recoveryProcessKey!))!;
+  expect(owner).toBeDefined();
+  const ownership = {
+    structuredGeneration: owner.generation,
+    matches: (candidate: typeof original) => candidate.id === id && candidate.recoveryProcessKey === original.recoveryProcessKey,
+    current: owner.current
+  };
+  const prompt = 'Review this work.';
+  // replace the holder after service admission but before provider delivery
+  const replace = async () => {
+    await expect(agents.stop(id, 'original holder exited')).resolves.toBe(true);
+    await expect(agents.resume(id)).resolves.toBe(true);
+    expect((await agents.agent(id))!.recoveryProcessKey).not.toBe(original.recoveryProcessKey);
+  };
+  if (target === 'replacement during staging') {
+    const deliver = agents.deliver.bind(agents);
+    vi.spyOn(agents, 'deliver').mockImplementationOnce(async (...args) => {
+      await replace();
+      return await deliver(...args);
+    });
+  }
+  // hold delivery while the original holder is still busy preparing
+  if (target === 'replacement' || target === 'explicitly selected') fake.emit({ type: 'turn', turn: { type: 'started' } });
+  const receipt = await prompts.submitTracked(id, prompt, [], target === 'explicitly selected' ? undefined : ownership);
+
+  // a same-id relaunch keeps ordinary queue rows
+  if (target === 'replacement' || target === 'replacement during staging') {
+    // the staging fixture already replaced the holder inside the first submit
+    if (target === 'replacement') await replace();
+    await prompts.observe((await agents.agent(id))!);
+    expect(fake.delivered).toEqual([]);
+    await expect(prompts.listQueued(id)).resolves.toEqual([]);
+    expect(receipt).toBeUndefined();
+  } else {
+    expect(receipt).toBeDefined();
+    // an explicitly selected busy holder still accepts durable queueing
+    if (target === 'explicitly selected') {
+      expect(prompts.requestStatus(receipt!.requestId)).toMatchObject({ state: 'queued', submitted: false });
+      await expect(prompts.listQueued(id)).resolves.toHaveLength(1);
+      fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Startup finished' } });
+      await prompts.observe((await agents.agent(id))!);
+    }
+    expect(fake.delivered).toEqual([prompt]);
+    expect(prompts.requestStatus(receipt!.requestId)).toMatchObject({ state: 'running', submitted: true });
+    await expect(prompts.listQueued(id)).resolves.toEqual([]);
+    fake.emit({ type: 'turn', turn: { type: 'settled', message: 'Review complete' } });
+    await prompts.observe((await agents.agent(id))!);
+    expect(prompts.requestStatus(receipt!.requestId)).toMatchObject({ state: 'complete', submitted: true });
+  }
+  await agents.saved();
+});
+
 describe('structured Agent maintenance admission', () => {
   // a queued reset uses its frozen dispatch receipt without reopening general admission
   it('drains a pre-fence /clear and follow-up while refusing immediate reset admission', async () => {
@@ -4660,25 +4729,29 @@ describe('the Conductor\'s dispatches', () => {
     const fake = fakeAgent();
     const panes: Partial<Pane>[] = [];
     const launches: unknown[][] = [];
-    let checkout = '';
-    // a Claude launch opens a pane in the Worktree, marked as the console marks it, that is ready
-    // for a prompt once it reports its session
-    vi.spyOn(LaunchService.prototype, 'launch').mockImplementation(async (...args) => { launches.push(args); panes.push({ paneId: '%9', sessionId: '$1', sessionName: 'repo', pid: 4242, path: checkout, command: 'claude', title: '', consoleManaged: true, reportedSession: '0b6c1f9a-2d3e-4f50-8a1b-2c3d4e5f6a7b', spawnedBy: args[4]!, socket: testSocket }); return true; });
+    // the synthetic pane uses the legacy launch seam because it has no physical receipt
+    const launch = {
+      launchResolutions: async () => new Map(),
+      launchAt: async (...args: Parameters<LaunchService['launchAt']>) => {
+        launches.push(args);
+        panes.push({ paneId: '%9', sessionId: '$1', sessionName: 'repo', pid: 4242, path: args[0].home, placeMark: args[0].id, command: 'claude', title: '', consoleManaged: true, reportedSession: '0b6c1f9a-2d3e-4f50-8a1b-2c3d4e5f6a7b', spawnedBy: args[5]!, socket: testSocket });
+        return true;
+      }
+    };
     vi.spyOn(TmuxAdapter.prototype, 'capture').mockResolvedValue('Ready to help.');
     // select terminal explicitly for the pane-based worker fixture
     const adapters = {
       pi: { program: '/pinned/pi', args: [], env: {}, launchable: true, allowedModels: [{ model: 'openai/gpt-5.6' }] },
       claude: { program: '/usr/local/bin/claude', args: [], env: {}, launchable: true, transport: 'tmux' as const }
     };
-    const { app, headers, call, conductor, dashboardAgent } = await conducting(fake, { conductor: { spawnKinds: ['pi', 'claude'], maxWorkers: 2 }, panes, adapters });
+    const { app, headers, call, conductor, dashboardAgent } = await conducting(fake, { conductor: { spawnKinds: ['pi', 'claude'], maxWorkers: 2 }, panes, adapters, deps: { launch } });
     const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects.find((project: { id: string }) => project.id !== 'home').worktrees[0];
-    checkout = worktree.path;
 
     expect(await call('spawn_agent', { worktree_id: worktree.id, kind: 'codex' })).toMatchObject({ ok: false, error: { code: 'invalid_request', message: expect.stringContaining('pi, claude') } });
     const spawned = await call('spawn_agent', { worktree_id: worktree.id, kind: 'claude' });
     expect(spawned).toMatchObject({ ok: true, data: { agent_id: expect.any(String) } });
     // it launches unsandboxed by the console, under the operator's own Claude configuration
-    expect(launches).toEqual([[worktree.id, 'claude', undefined, false, conductor, undefined]]);
+    expect(launches).toEqual([[expect.objectContaining({ id: worktree.id, home: worktree.path }), 'claude', undefined, false, undefined, conductor]]);
     const claude = await dashboardAgent(spawned.data.agent_id as string);
     expect(claude).toMatchObject({ kind: 'claude', transport: 'tmux', spawnedBy: conductor });
     expect(claude.sandboxed).toBeUndefined();
@@ -4935,7 +5008,12 @@ describe('the Conductor\'s Watches', () => {
 
     await pane(true, '3');
     await dashboard();
-    await vi.waitFor(async () => expect(await told()).toEqual([expect.stringContaining(`[RAC event] Watch ${id} #1 "Stack process dev in `)]));
+    const firstExit = expect.stringContaining(`[RAC event] Watch ${id} #1 "Stack process dev in `);
+    // wait for the delivered event to leave the durable queue before counting both sources
+    await vi.waitFor(async () => {
+      expect(fake.delivered).toEqual([firstExit]);
+      expect(await told()).toEqual([firstExit]);
+    });
     expect((await told())[0]).toContain('the process exited with status 3.');
     expect((await told())[0]).toContain(join(repo, '.git', 'rac', 'processes', 'dev.log'));
     await dashboard();

@@ -2,7 +2,7 @@
 process.env.TZ = 'America/Los_Angeles';
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
@@ -12,7 +12,9 @@ import { QueuedPromptService, promptScope } from '../src/prompts/queue.js';
 import type { PushMessage } from '../src/notifications.js';
 import type { Schedule, ScheduleLastRun, ScheduleTarget } from '../src/schedule/types.js';
 import type { Agent } from '../src/domain/models.js';
-import { StructuredAgents, type StructuredRecord } from '../src/transports/structured-agents.js';
+import { worktreePlace } from '../src/places/places.js';
+import { StructuredAgents, type StructuredProcesses, type StructuredRecord } from '../src/transports/structured-agents.js';
+import type { StructuredEvent } from '../src/transports/structured.js';
 import { testConfig, testProject, testWorktree } from './helpers/config.js';
 import { testSocket } from './helpers/discovery-stubs.js';
 import { appearingDiscovery, launchFake, recordingTmux, zeroPollDelay } from './helpers/run.js';
@@ -201,6 +203,20 @@ describe('scheduler tick fires Schedules unattended', () => {
     } finally { await server.close(); }
   });
 
+  // a persisted terminal id cannot authorize teardown after the server loses its launch receipt
+  it('settles a restored terminal Run without closing its unproved pane', async () => {
+    const { notes, queued, noteId } = await seedRunning({ sawWorking: true });
+    const tmux = recordingTmux();
+    const launch = { ...launchFake(), observeLaunch: vi.fn() };
+    const server = await tickApp({ notes, queued, tmux, launch, discovery: staticDiscovery({ ...codexPane, attention: 'finished' }) });
+    try {
+      await server.scheduler.tick(tickNow);
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'failed', detail: 'the original run agent could not be verified' });
+      expect(tmux.closed).toEqual([]);
+      expect(launch.observeLaunch).not.toHaveBeenCalled();
+    } finally { await server.close(); }
+  });
+
   // refusal and failure retain ownership until one exact close and terminal write succeed
   it('settles a finished pane during drain only after Close succeeds and the note is durable', async () => {
     const { root, gate, closeGate } = await drainingMaintenance();
@@ -221,7 +237,7 @@ describe('scheduler tick fires Schedules unattended', () => {
     });
     const discovery = staticDiscovery({ ...codexPane, attention: 'finished' });
     const { messages, push } = pushRecorder();
-    const server = await tickApp({ notes, queuedPrompts: queued, tmux, discovery, push, structuredAgents, maintenance: gate });
+    const server = await tickApp({ notes, queuedPrompts: queued, tmux, discovery, launch: launchFake(), push, structuredAgents, maintenance: gate });
     let finishing: Promise<'finished'> | undefined;
     try {
       // detect unexpected terminalization without waiting on the intentionally blocked write
@@ -287,6 +303,168 @@ describe('scheduler tick fires Schedules unattended', () => {
       await server.scheduler.tick(tickNow);
       expect(messages).toHaveLength(1);
     } finally { await server.close(); }
+  });
+
+  // restoring a note's Agent id cannot adopt its holder or undelivered input
+  it('leaves a restored native holder and queue intact after reattach fails', async () => {
+    const { notes, queued, noteId } = await seedRunning({ sawWorking: true });
+    const root = await mkdtemp(join(tmpdir(), 'rac-schedule-restored-holder-'));
+    dirs.push(root);
+    const gate = await MaintenanceGate.load(join(root, 'gate.json'));
+    const file = join(root, 'agents.json');
+    const holder = {
+      agentId: 'agent-1', socket: '/fixture/holder', pane: '%9', pid: 4242, startTime: '111',
+      nativeProof: { kind: 'codex' as const, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234',
+        contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString() }
+    };
+    const record: StructuredRecord = {
+      id: holder.agentId, kind: 'codex', home: worktree.path, placeId: worktree.id, sandboxed: false,
+      lifecycle: 'live', origin: 'operator', holder, launchedAt: Date.now(), processGeneration: 1, conversationId: 'restored-thread'
+    };
+    await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+    const attach = vi.fn(async () => undefined);
+    const stop = vi.fn(async () => {});
+    const holderRunning = vi.fn(async () => true);
+    const structuredAgents = new StructuredAgents({
+      attach, stop, holderRunning, start: async () => undefined, stderr: async () => undefined
+    }, { file, maintenance: gate });
+    await structuredAgents.reattach();
+    expect(attach).toHaveBeenCalledOnce();
+    expect(holderRunning).toHaveBeenCalledExactlyOnceWith(holder);
+    expect((await structuredAgents.agent(record.id))?.structured).toMatchObject({ lifecycle: 'failed', nativeHolderReconnect: true });
+    const scope = promptScope(record.id);
+    const pending = (await queued.enqueue(scope, 'restored native work stays queued', [], { home: worktree.path }))!;
+    const drain = await gate.beginDrain('restored-run-drain');
+    // obtain the real scheduled settlement context for a frozen queue
+    if (!drain.ok) throw new Error(drain.reason);
+    expect((await gate.freezeQueue(drain.epoch, 'restored-run-drain', () => [{ scope, promptId: pending.id }])).ok).toBe(true);
+    const launch = { ...launchFake(), observeLaunch: vi.fn() };
+    const discovery = staticDiscovery({ ...codexPane, id: 'other-agent', attention: 'finished' });
+    const server = await tickApp({ notes, queuedPrompts: queued, discovery, launch, structuredAgents, maintenance: gate });
+    try {
+      await server.scheduler.tick(tickNow);
+      expect(stop).not.toHaveBeenCalled();
+      expect(JSON.parse(await readFile(file, 'utf8'))).toContainEqual(expect.objectContaining({ id: record.id, holder, lifecycle: 'failed' }));
+      expect(await queued.list(scope)).toContainEqual(expect.objectContaining({ id: pending.id }));
+      expect(await notes.list('proj')).not.toContainEqual(expect.objectContaining({ text: pending.text }));
+      expect(await lastRunOf(notes, noteId)).toEqual({ at: dueInstant, status: 'failed', detail: 'the original run agent could not be verified' });
+    } finally { await server.close(); }
+  });
+
+  // drive provider-reported exits through a Run launched by the current controller
+  it.each(['original', 'unproved', 'successor', 'successor before census'] as const)('preserves exact scheduled holder ownership (%s)', async exit => {
+    const { notes, queued, noteId } = await seed({ target: { worktreeId: worktree.id } });
+    const root = await mkdtemp(join(tmpdir(), 'rac-schedule-native-'));
+    dirs.push(root);
+    const gate = await MaintenanceGate.load(join(root, 'gate.json'));
+    const stop = vi.fn(async () => {});
+    const check = Promise.withResolvers<boolean>();
+    const holderRunning = vi.fn(async () => exit === 'original' ? await check.promise : exit === 'unproved');
+    const deliver = vi.fn(async () => 'started' as const);
+    let emit: ((event: StructuredEvent) => void) | undefined;
+    let pid = 4242;
+    const processes: StructuredProcesses = {
+      // report each exact process separately while retaining the provider's Agent id
+      start: async (launch, events) => {
+        emit = events;
+        events({ type: 'report', report: { loaded: true, version: '1.0.0', nonce: launch.nonce, sandbox: { engaged: false } } });
+        return {
+          holder: { agentId: launch.id, socket: '/fixture/holder', pane: '%9', pid: pid++, startTime: '111' },
+          connection: { close: () => {}, deliver, renameConversation: async () => true } as never
+        };
+      },
+      // allow the explicit same-Agent restart through the provider's admission seam
+      admitNative: async kind => ({
+        kind, processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234',
+        contextClass: 'b'.repeat(64), admittedAt: new Date().toISOString()
+      }),
+      attach: async () => undefined, stderr: async () => undefined, holderRunning, stop
+    };
+    const structuredAgents = new StructuredAgents(processes, { file: join(root, 'agents.json'), maintenance: gate });
+    let id: string | undefined;
+    let attemptedReplacement = false;
+    const launch = {
+      ...launchFake(),
+      // launch through the real structured owner and return its new id internally
+      launch: async () => (id = await structuredAgents.launch(worktreePlace(worktree), 'codex')) !== undefined,
+      // model the receipt that LaunchService returns for the allocated native id
+      observeLaunch: async (start: () => Promise<boolean>) => ({
+        launched: await start(), receipt: { matches: (agent: Agent) => agent.id === id, current: async () => true }
+      })
+    };
+    const discovery = {
+      ...staticDiscovery(codexPane),
+      // discover real provider rows without relying on a terminal inventory
+      dashboard: async () => {
+        // replace the first holder after allocation but before publishing its first census row
+        if (exit === 'successor before census' && id !== undefined && !attemptedReplacement) {
+          attemptedReplacement = true;
+          await structuredAgents.restart(id);
+        }
+        return {
+          generation: 1, places: [], adapters: {}, projects: [],
+          agents: (await structuredAgents.agents()).map(agent => ({ ...agent, worktreeId: worktree.id }))
+        };
+      }
+    };
+    const server = await tickApp({ notes, queuedPrompts: queued, discovery, launch, structuredAgents, maintenance: gate });
+    try {
+      await server.scheduler.tick(tickNow);
+      // an ID-only launch must not send or reassign a prompt to a pre-census successor
+      if (exit === 'successor before census') {
+        expect(await structuredAgents.processGeneration(id!)).toBe(2);
+        expect(deliver).not.toHaveBeenCalled();
+        expect(await queued.list(promptScope(id!))).toEqual([]);
+        expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'failed' });
+        expect((await structuredAgents.agent(id!))?.structured?.lifecycle).toBe('live');
+        expect(stop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pid: 4242 }), expect.anything());
+        return;
+      }
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: id });
+      expect(deliver).toHaveBeenCalledOnce();
+      const original = (await structuredAgents.agent(id!))!;
+      expect(original.structured?.lifecycle).toBe('live');
+      // finish the initial turn so an explicit restart can exercise a successor under the same Agent id
+      if (exit === 'successor') {
+        emit!({ type: 'turn', turn: { type: 'settled', message: 'Done' } });
+        expect(await structuredAgents.restart(id!)).toBe(true);
+        expect(await structuredAgents.processGeneration(id!)).toBe(2);
+        stop.mockClear();
+      }
+      const scope = promptScope(id!);
+      const pending = (await queued.enqueue(scope, 'retain undelivered native Run work', [], { home: worktree.path }))!;
+      const drain = await gate.beginDrain('native-run-drain');
+      expect(drain.ok).toBe(true);
+      // freeze the unsent note before proving the selected holder's exit
+      if (!drain.ok) throw new Error(drain.reason);
+      expect((await gate.freezeQueue(drain.epoch, 'native-run-drain', () => [{ scope, promptId: pending.id }])).ok).toBe(true);
+      emit!({ type: 'exited' });
+      // a disconnected active Turn must wait for the exact absence check
+      if (exit === 'original') {
+        await vi.waitFor(() => expect(holderRunning).toHaveBeenCalledOnce());
+        await server.scheduler.tick(tickNow);
+        expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'running', agentId: id });
+        expect(stop).not.toHaveBeenCalled();
+        check.resolve(false);
+      }
+      await vi.waitFor(async () => expect((await structuredAgents.agent(id!))?.structured?.lifecycle).toBe(exit === 'unproved' ? 'failed' : 'exited'));
+      expect((await structuredAgents.agent(id!))?.recoveryProcessKey).not.toBe(original.recoveryProcessKey);
+      expect(holderRunning).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pid: exit === 'successor' ? 4243 : 4242 }));
+      await server.scheduler.tick(tickNow);
+      // only an exact witnessed close recovers the undelivered queued note
+      if (exit === 'original') {
+        expect(await lastRunOf(notes, noteId)).toEqual({ at: dueInstant, status: 'failed', detail: 'the agent exited before the run finished' });
+        expect(await structuredAgents.has(id!)).toBe(false);
+        expect(await queued.list(scope)).toEqual([]);
+        expect(await notes.list('proj')).toContainEqual(expect.objectContaining({ text: expect.stringContaining(pending.text) }));
+        expect(stop).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ pid: 4242 }), expect.anything());
+      } else {
+        expect(await lastRunOf(notes, noteId)).toEqual({ at: dueInstant, status: 'failed', detail: 'the original run agent could not be verified' });
+        expect(await structuredAgents.has(id!)).toBe(true);
+        expect(await queued.list(scope)).toContainEqual(expect.objectContaining({ id: pending.id }));
+        expect(stop).not.toHaveBeenCalled();
+      }
+    } finally { check.resolve(false); await server.close(); }
   });
 
   // a closed epoch freezes both progress writes and holder mutations

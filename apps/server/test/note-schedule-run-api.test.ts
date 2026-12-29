@@ -13,6 +13,7 @@ import { testSocket } from './helpers/discovery-stubs.js';
 import { appearingDiscovery, launchFake, recordingTmux, reuseWorld, zeroPollDelay } from './helpers/run.js';
 import { StructuredAgents } from '../src/transports/structured-agents.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
+import type { LaunchedPane } from '../src/tmux/adapter.js';
 
 const dirs: string[] = [];
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }); });
@@ -59,6 +60,58 @@ const staticDiscovery = (agent: Agent) => ({
 });
 
 describe('POST /api/worktrees/:id/notes/:noteId/schedule/run', () => {
+  // a replacement with the same pane id cannot receive a fresh managed note or its cleanup
+  it.each(['readiness', 'paste'] as const)('leaves a same-pane replacement untouched at %s', async phase => {
+    const { notes, queued, noteId } = await scheduledNote({ target: { worktreeId: worktree.id } });
+    const original: Agent = { ...codexPane, transport: 'tmux', panel: 'terminal', attention: 'finished', recoveryProcessKey: 'original-process' };
+    const replacement: Agent = { ...original, recoveryProcessKey: 'replacement-process' };
+    const pane: LaunchedPane = { socket: testSocket, paneId: '%1', server: { pid: 17, startTime: '1' }, pane: { pid: 21, startTime: '2' } };
+    let started = false;
+    let replaced = false;
+    const tmux = recordingTmux();
+    const guardedPaste = vi.fn(async (_socket: unknown, _pane: string, _buffer: string, _prompt: string, authorize?: () => Promise<boolean>, receipt?: LaunchedPane) => {
+      // swap the process after managed delivery selected the original pane
+      replaced = true;
+      expect(receipt).toEqual(pane);
+      return await authorize?.() === true;
+    });
+    const closeLaunchedPane = vi.fn(async () => true);
+    const discovery = {
+      ...staticDiscovery(original),
+      // make the launch visible before replacing it in the managed lifecycle
+      dashboard: async () => ({ generation: 1, agents: started ? [original] : [], adapters: {}, projects: [], places: [] }),
+      // expose the recognized process evidence needed to attempt guarded input
+      submissionSnapshot: () => replaced ? replacement : original,
+      // change only the process lifetime within the same physical pane
+      target: async () => {
+        if (phase === 'readiness') replaced = true;
+        return { agent: replaced ? replacement : original, socket: testSocket };
+      }
+    };
+    const launch = {
+      ...launchFake(),
+      launch: async () => { started = true; return true; },
+      observeLaunch: async (dispatch: () => Promise<boolean>) => ({ launched: await dispatch(), receipt: {
+        pane,
+        // let the app pin the recognized process in addition to these coordinates
+        matches: (candidate: Agent) => candidate.id === original.id,
+        // simulate exact pane birth changing before guarded work can occur
+        current: async () => !replaced
+      } })
+    };
+    const server = await runApp({ notes, queued, tmux: { ...tmux, pastePrompt: guardedPaste, closeLaunchedPane }, launch, discovery });
+    try {
+      const response = await server.inject(runNow(noteId));
+      expect(response.statusCode).toBe(200);
+      expect(response.json().schedule.lastRun).toMatchObject({ status: 'failed' });
+      expect(response.json().schedule.lastRun.agentId).toBeUndefined();
+      expect(guardedPaste).toHaveBeenCalledTimes(phase === 'paste' ? 1 : 0);
+      expect(tmux.submits).toBe(0);
+      expect(tmux.closed).toEqual([]);
+      expect(closeLaunchedPane).not.toHaveBeenCalled();
+    } finally { await server.close(); }
+  });
+
   // a persisted recovery identity is not a pane the next run can reset
   it('records an ambiguous OMX launch without reusing its retained identity', async () => {
     const { notes, queued, noteId, file } = await scheduledNote({ kind: 'omx', target: { worktreeId: 'wt-main' } });

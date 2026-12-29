@@ -8,7 +8,7 @@ import { validStockOmxHolderControl, type StockOmxHolderControl } from '../src/t
 import { StockOmxConversationSnapshotChanged, StockOmxConversationStore, StockOmxConversationWriteConflict, type StockOmxConversationRecord } from '../src/transports/stock-omx-conversation-store.js';
 import { inspectStockOmxLaunchAttempt, reserveStockOmxLaunchAttempt, revokeStockOmxLaunchAttempt, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from '../src/transports/stock-omx-launch-attempt.js';
 import type { StockOmxOwnerReceipt } from '../src/transports/stock-omx-owner.js';
-import { StockOmxProvider, stockOmxOwnerReceiptDigest, type StockOmxProviderDependencies } from '../src/transports/stock-omx-provider.js';
+import { StockOmxProvider, stockOmxOwnerReceiptDigest, type StockOmxOwnerLifecycle, type StockOmxProviderDependencies } from '../src/transports/stock-omx-provider.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
 import { launchTmuxAgent } from '../src/transports/tmux.js';
@@ -650,6 +650,91 @@ test('stock provider refuses an unowned Resume before creating or claiming a roo
   expect(prepareNew).not.toHaveBeenCalled();
   expect(claimPrepared).not.toHaveBeenCalled();
   expect(releaseLaunchProof).toHaveBeenCalledWith(proof);
+});
+
+// require current full trust before creating or loading the thread
+test.each([
+  { restored: false, trusted: false }, { restored: true, trusted: false },
+  { restored: false, trusted: true }, { restored: true, trusted: true }
+])('stock startup checks current hook trust before selection (restored=$restored trusted=$trusted)', async ({ restored, trusted }) => {
+  const cwd = '/fixture/workspace';
+  const hostCheckout = '/fixture/checkout';
+  const proof = { kind: 'omx' };
+  const prepared = { ...provisional('/fixture'), owner: null, phase: 'prepared', operation: restored ? 'cold-resume' : 'new', threadId: restored ? threadId : null };
+  const holder = { agentId: 'fixture-agent', socket: '/fixture/holder.sock', pane: '%fixture', host: true };
+  const hello = { holder: 1 as const, pid: owner.child.pid, startTime: owner.child.startTime, from: 0, dropped: 0 };
+  const requests: { method: string; params?: unknown }[] = [];
+  const events: StructuredEvent[] = [];
+  // stop at host capture after checking thread-scoped inventory
+  const baseline = vi.fn(async () => { throw new Error('fixture stops before owner activation'); });
+  const warning = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  // provide protocol data without starting a real process
+  const open: StockOmxOwnerLifecycle['open'] = async (_place, _id, spec) => {
+    const common = { eventName: 'sessionStart', enabled: true, handlerType: 'command', async: false, sourcePath: '/fixture/hooks.json' };
+    let hookReads = 0;
+    // keep the plugin trusted while a user hook changes after manifest collection
+    const hooks = (first: boolean) => [
+      { ...common, key: 'initializer', source: 'plugin', pluginId: 'oh-my-codex@local', command: 'fixture initializer',
+        displayOrder: 1, currentHash: `sha256:${'a'.repeat(64)}`, trustStatus: 'trusted' },
+      { ...common, key: 'stopper', source: 'sessionFlags', command: spec.stockOmx.bootstrapStopper.command,
+        displayOrder: 2, currentHash: `sha256:${'b'.repeat(64)}`, trustStatus: 'trusted', matcher: 'startup|resume|clear', timeoutSec: 10 },
+      { key: 'plugin-workflow', source: 'plugin', pluginId: 'oh-my-codex@local', eventName: 'userPromptSubmit', enabled: true,
+        currentHash: `sha256:${'c'.repeat(64)}`, trustStatus: 'trusted' },
+      { key: 'user-workflow', source: 'user', eventName: 'userPromptSubmit', enabled: true,
+        currentHash: `sha256:${(first ? 'd' : 'e').repeat(64)}`, trustStatus: first || trusted ? 'trusted' : 'untrusted' }
+    ];
+    let receive = (_line: string) => {};
+    const channel: LineChannel = {
+      close: () => {}, onClose: () => {}, onLine: listener => { receive = listener; },
+      // let genuine client validation reach the thread selection boundary
+      send(line) {
+        const { id, method, params } = JSON.parse(line);
+        // only requests receive a response
+        if (id === undefined) return;
+        requests.push({ method, params });
+        const result = method === 'initialize' ? { serverInfo: { name: 'codex', version: '0.174.0' } }
+          : method === 'experimentalFeature/list' ? { data: [{ name: 'default_mode_request_user_input', enabled: true }, { name: 'goals', enabled: false }] }
+          : method === 'hooks/list' ? { data: [{ cwd, hooks: hooks(++hookReads === 1), errors: [], warnings: [] }] }
+          : method === 'skills/list' ? { data: [{ cwd, skills: [{ name: 'oh-my-codex:deep-interview', enabled: true }] }] }
+          : method === 'thread/start' || method === 'thread/resume' ? { thread: { id: threadId, cwd, status: { type: 'idle' }, turns: [] } }
+          : {};
+        queueMicrotask(() => receive(JSON.stringify({ id, result })));
+      }
+    };
+    return { holder, connected: { channel, hello } };
+  };
+  const provider = new StockOmxProvider({
+    hostCheckout,
+    configs: { codex: { launchable: true, program: '/usr/bin/codex', args: [], env: {} }, omx: { launchable: true, program: '/usr/bin/omx', args: [], env: {} } },
+    store: { snapshot: async () => ({ revision: 0, records: restored ? [prepared] : [] }), prepareNew: async () => ({ record: prepared }), claimPrepared: async () => ({ record: prepared }) },
+    compatibility: { prepareLaunch: async () => ({ state: 'admitted', admission: {} }), consumeLaunchAdmission: async () => proof,
+      verifyLiveProof: async () => true, verifySpawnedExecutable: async () => true, verifySpawnedManifest: async () => true, releaseLaunchProof: () => {} },
+    manifest: { executableIdentities: () => ({}), fromObservation: () => ({}) },
+    evidence: { inspectStockOmxChild: async () => ({ stockOmx: { wrapperPid: wrapper.pid, wrapperStartTime: wrapper.startTime },
+      runtime: owner.child, entrypoint: { path: '/usr/bin/omx' }, nativeExecutable: { path: '/usr/bin/codex' } }),
+      stockInitializeProtocolMismatch: () => undefined, featureCapabilities: async () => ({}),
+      // emulate the hook read in the live manifest sweep
+      collectLiveStock: async (_context: unknown, _spec: unknown, _hello: unknown, _initialized: unknown, request: (method: string, params: unknown) => Promise<unknown>) => {
+        await request('hooks/list', { cwds: [cwd] });
+        return {};
+      } },
+    capture: { baseline }, lifecycle: { open }
+  } as unknown as StockOmxProviderDependencies);
+  let process: Awaited<ReturnType<StockOmxProvider['start']>>;
+  try {
+    process = await provider.start({ id: holder.agentId, kind: 'omx', place: adhocScratchPlace(cwd), sandboxed: false, nonce: 'fixture-nonce',
+      ...(restored ? { resume: threadId } : {}) }, event => events.push(event));
+    await vi.waitFor(() => expect(events).toContainEqual({ type: 'exited' }));
+    expect(requests.filter(request => request.method === 'thread/start' || request.method === 'thread/resume').map(request => request.method))
+      .toEqual(trusted ? [restored ? 'thread/resume' : 'thread/start'] : []);
+    expect(requests.filter(request => request.method === 'hooks/list' && typeof request.params === 'object' && request.params !== null && 'cwds' in request.params)).toHaveLength(2);
+    expect(baseline).toHaveBeenCalledTimes(trusted ? 1 : 0);
+    expect(requests.some(request => request.method === 'turn/start')).toBe(false);
+  } finally {
+    process?.connection.close();
+    process?.releaseAdmission?.();
+    warning.mockRestore();
+  }
 });
 
 // preflight observes the exact owner but never obtains retirement or startup authority

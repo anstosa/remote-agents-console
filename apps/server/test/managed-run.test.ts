@@ -31,6 +31,27 @@ describe('managed run fresh launch', () => {
     await expect(launchFresh(steps({ waitForReadiness: async () => ({ state: 'timed-out' }) }))).resolves.toEqual({ status: 'failed', reason: 'not-ready-timeout' });
   });
 
+  // a replacement can keep the original public agent id
+  it.each(['readiness', 'prepare'] as const)('does not deliver or close a replacement after %s', async stage => {
+    let original = true;
+    const ownership = { matches: () => original, current: async () => original };
+    const deliver = vi.fn(async () => true);
+    const close = vi.fn(async () => undefined);
+    const run = steps({
+      launch: async () => ({ agent, ownership }),
+      // respawn the pane during the readiness probe or preparation
+      waitForReadiness: async () => {
+        if (stage === 'readiness') { original = false; return { state: 'blocked', reason: 'trust prompt' }; }
+        return { state: 'ready' };
+      },
+      prepare: async () => { original = false; },
+      deliver, close
+    });
+    await expect(launchFresh(run)).resolves.toMatchObject({ status: 'failed' });
+    expect(close).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
   it('reports a refused launch, a missing Agent and a failed delivery', async () => {
     await expect(launchFresh(steps({ launch: async () => ({ failure: 'refused' }) }))).resolves.toEqual({ status: 'failed', reason: 'launch-refused' });
     await expect(launchFresh(steps({ launch: async () => ({ failure: 'timed-out' }) }))).resolves.toEqual({ status: 'failed', reason: 'no-agent' });

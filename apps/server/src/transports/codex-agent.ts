@@ -129,6 +129,7 @@ export type CodexAgentClientOptions = {
   verifyReattachedCapabilities?: (runtimeVersion: string | undefined, request: (method: string, params?: unknown) => Promise<unknown>) => Promise<Partial<CodexAgentSchema> | undefined>;
   reattachTimeoutMs?: number;
   stockOmxActivation?: StockOmxActivation;
+  reviewStockOmxStartupHooks?: (inventory: unknown) => boolean;
   qualifyStockOmxDeviceLogin?: (driver: StockOmxDeviceLoginDriver) => Promise<void>;
   qualifyStockOmxSandboxProbe?: (driver: StockOmxSandboxProbeDriver) => Promise<void>;
   qualifyStockOmxWorkflowCancel?: Readonly<{ executable: string; verifyOwner(): Promise<boolean>; qualify(driver: StockOmxWorkflowCancelDriver): Promise<void> }>;
@@ -3304,6 +3305,8 @@ export function createCodexAgentClient(options: CodexAgentClientOptions = {}): P
       ]);
       // missing or untrusted maintained runtime state blocks structured OMX
       if (!omxRuntimeReady(hooks, skills, context.cwd)) throw new Error('OMX native runtime could not be revalidated');
+      // stock startup must also review every current hook before thread selection
+      if (options.reviewStockOmxStartupHooks !== undefined && !options.reviewStockOmxStartupHooks(hooks)) throw new Error('Stock OMX startup hooks could not be reviewed');
     };
 
     // initialize a fresh child or reconcile the exact retained thread

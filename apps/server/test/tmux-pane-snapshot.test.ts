@@ -415,6 +415,34 @@ describe('shared pane snapshots', () => {
     expect(adapter.socketHealthNow().get(socket.path)).toMatchObject({ status: 'unavailable' });
   });
 
+  // a census cannot join the earlier fallback used independently by a session lookup
+  it('does not borrow pre-request rows from the real adapter fallback', async () => {
+    const commands = { listPanes: vi.fn().mockResolvedValue(undefined), retainSockets: vi.fn(), closeAll: vi.fn() };
+    const adapter = new TmuxAdapter(commands);
+    const discovery = new DiscoveryService(socketFinder([socket]), adapter, processInspector({ kind: 'claude' }));
+    const fallback = Promise.withResolvers<{ code: number; stdout: string; stderr: string }>();
+    run.mockReturnValueOnce(fallback.promise);
+    const older = adapter.listPanes(socket);
+    try {
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      // mark the first listing as incomplete without changing the adapter's recovery budget
+      await expect(discovery.launchAgents()).resolves.toMatchObject({ agents: [], tmuxOutage: { unavailableSockets: 1 } });
+      expect(run).toHaveBeenCalledOnce();
+      fallback.resolve({ code: 0, stdout: row(), stderr: '' });
+      await expect(older).resolves.toMatchObject([{ paneId: '%1' }]);
+      run.mockResolvedValueOnce({ code: 0, stdout: row().replace('%1', '%2').replace('\tprocess\t', '\t\t'), stderr: '' });
+      // the discovered non-repository pane has no Git worktree metadata
+      run.mockResolvedValue({ code: 1, stdout: '', stderr: '' });
+      // only the new complete listing can describe the current agent
+      await expect(discovery.launchAgents()).resolves.toMatchObject({ agents: [{ id: 'one:%2' }] });
+      expect(run.mock.calls.filter(([, args]) => args.includes('list-panes'))).toHaveLength(2);
+    } finally {
+      fallback.resolve({ code: 0, stdout: '', stderr: '' });
+      await older;
+      adapter.closeCommands();
+    }
+  });
+
   // a full trailing row cannot prove that no earlier panes were lost
   it('rejects a truncated listing even when the remaining rows parse', async () => {
     const adapter = new TmuxAdapter();

@@ -37,7 +37,7 @@ import { conversationEnvironment } from './adapters/conversation-environment.js'
 import { codexHome } from './adapters/codex-conversations.js';
 import { agentChoiceProblem, agentEffort, agentEfforts, agentModel } from './launch/agent-choice.js';
 import type { ConsoleTools, ModelSetting } from './transports/structured.js';
-import type { ConversationTarget, LaunchOutcome, SwitchOutcome } from './transports/transport.js';
+import type { ConversationTarget, LaunchOutcome, LaunchOwnership, SwitchOutcome } from './transports/transport.js';
 import { agentKinds, codexFamily, sameConversation, type Adapter, type AgentKind, type ConversationSummary, type PaneSnapshot, type ResetSettling } from './adapters/types.js';
 import type { MaintenanceGate } from './maintenance/gate.js';
 import { nativeActionMatches, nativeBrowserCommands, nativeCommandCatalog, nativeInitializationPrompt, nativeOperatorCommand, nativeReadCommand, nativeSkillCatalog } from './commands/native-actions.js';
@@ -59,6 +59,8 @@ import { redactIntegrationText } from './integrations/text.js';
 import { promptAttachmentBytes, promptAttachmentData, promptAttachmentName, validPrompt, validPromptAttachments } from './prompts/validation.js';
 import { QueuedPromptService, type QueuedPrompt, type QueuedPromptOrigin, type RestartHandover, type RestartTmuxReceipt } from './prompts/queue.js';
 import { LaunchService, type TmuxSession } from './launch/service.js';
+import { terminalProcessBirth } from './launch/terminal-policy.js';
+import { recoveryProcessKey } from './server-admin/recovery-proc.js';
 import { LaunchOptionsService, LaunchOptionsError, resolveAllowedLaunchModel, resolveReviewLaunchModel, type LaunchOptionsContext } from './launch/options.js';
 import type { LaunchSelectionTarget, PreparedLaunchChoice } from './launch/options-types.js';
 import { launchFresh, managedRunProgress, type FreshLaunchFailure, type FreshLaunchRecovery, type ReadinessOutcome } from './launch/managed-run.js';
@@ -312,7 +314,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     workspace: serverCheckout(),
     hostWorkspace: serverCheckoutOnHost(config.projects, process.env.RAC_HOST_REPOSITORY?.trim() || process.env.RAC_HOST_WORKSPACE)
   };
-  const auth = deps.auth ?? new AuthService(process.env.RAC_PASSWORD_HASH ?? '', process.env.RAC_SESSION_SECRET ?? ''); const control = deps.control ?? new ControlService(); const devices = deps.devices ?? new DeviceService(); const tmux = deps.tmux ?? new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = deps.worktreeStore ?? new WorktreeLaunchStore(); const openedFolders = deps.openedFolders ?? new OpenedFolderStore(); const github: GithubService = deps.github ?? new GithubService({ request: deps.githubRequest, projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow() }); const discovery = deps.discovery ?? new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const tickets = deps.tickets ?? new TicketStore(); const launch: LaunchService = deps.launch ?? new LaunchService(config, undefined, tmux, undefined, worktreeStore, () => discovery.worktreesNow(), () => paneStream.openPaneKeys(), async placeId => await placeAgentSession(placeId), undefined, async (place, kind, options) => await structuredAgents.launch(place, kind, options) !== undefined, deps.maintenance);
+  const auth = deps.auth ?? new AuthService(process.env.RAC_PASSWORD_HASH ?? '', process.env.RAC_SESSION_SECRET ?? ''); const control = deps.control ?? new ControlService(); const devices = deps.devices ?? new DeviceService(); const tmux = deps.tmux ?? new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = deps.worktreeStore ?? new WorktreeLaunchStore(); const openedFolders = deps.openedFolders ?? new OpenedFolderStore(); const github: GithubService = deps.github ?? new GithubService({ request: deps.githubRequest, projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow() }); const discovery = deps.discovery ?? new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const tickets = deps.tickets ?? new TicketStore(); const launch: LaunchService = deps.launch ?? new LaunchService(config, undefined, tmux, undefined, worktreeStore, () => discovery.worktreesNow(), () => paneStream.openPaneKeys(), async placeId => await placeAgentSession(placeId), undefined, async (place, kind, options) => await structuredAgents.launch(place, kind, options), deps.maintenance);
   // compose one browser issuer for the actual app lifetime
   const codexConductorBrowser = deps.codexConductorBrowser ?? createCodexConductorBrowserAuthority(auth, control, config.publicOrigin);
   // a precomposed provider must use the same real browser authority as this application
@@ -1035,7 +1037,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const outcome = await launchFresh({
         launch: () => launchAgent(atPlace(place.id), () => launch.launchAt(place, kind, setting, false, undefined, by)),
         waitForReadiness,
-        close: agentId => prompts.close(agentId),
+        close: closeFreshLaunch,
         // the Conductor's prompts reach it through its queue
         deliver: async () => true
       });
@@ -1865,14 +1867,15 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     launchAgent: async place => {
       // ad-hoc folders have no normal Launch choice of their own
       if (place.adhoc === true) return undefined;
-      let found: Agent | undefined;
+      let found: { agent: Agent; ownership?: LaunchOwnership } | undefined;
       const outcome = await launchFresh({
         // follow the worktree or project profile, or the configured scratch default
         launch: async () => await launchAgent(atPlace(place.id), () => launch.launchAt(place)),
-        waitForReadiness,
-        close: async agentId => await prompts.close(agentId),
+        // tracked input cannot queue behind an already working exact terminal launch
+        waitForReadiness: (agent, ownership) => waitForReadiness(agent, ownership, launchPollAttempts, ownership?.pane !== undefined),
+        close: closeFreshLaunch,
         // delivery belongs to the tracked prompt path after readiness succeeds
-        deliver: async agent => { found = agent; return true; }
+        deliver: async (agent, ownership) => { found = { agent, ...(ownership === undefined ? {} : { ownership }) }; return true; }
       });
       return outcome.status === 'launched' ? found : undefined;
     }
@@ -1931,6 +1934,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const scheduleBootAt = deps.scheduleBootAt ?? new Date();
   // serialize schedule execution and deletion around each canonical note
   const scheduleRunsInFlight = new Set<string>();
+  // keep exact launch authority with this process and the original note run
+  const scheduledLaunches = new Map<string, { at: string; agentId: string; ownership: LaunchOwnership }>();
   const noteDeletionsInFlight = new Set<string>();
   // a persisted waiting run retains its exact agent even when no reconcile is executing
   const managedScheduleActive = (note: WorktreeNote) => note.schedule?.lastRun?.status === 'running' || note.schedule?.lastRun?.status === 'needs-input';
@@ -2152,7 +2157,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     }
     // a restart inherits only a currently observed allowed conversation
     if (target.type === 'agent' && id !== undefined) {
-      const agent = (await discovery.dashboard(true)).agents.find(candidate => candidate.id === id) ?? await structuredAgents.agent(id);
+      const agent = (await readLaunchAgents(undefined, true)).agents.find(candidate => candidate.id === id) ?? await structuredAgents.agent(id);
       if (agent === undefined || agent.structured?.role === 'conductor') throw new LaunchOptionsError(404, 'launch_target_unavailable');
       const current = agent.structured?.model;
       const worktree = agent.worktreeId === undefined ? undefined : configuredWorktree(agent.worktreeId);
@@ -4215,11 +4220,13 @@ Tokens used: ${goal.tokensUsed}`;
   // has not confirmed; a rename still unconfirmed is `stuck`, its text possibly left in the composer.
   // The route keeps its own HTTP guards (question check, returned row).
   const conversationNamePresses = 3;
-  const nameAgentConversation = async (agentId: string, name: string): Promise<'named' | 'skipped' | 'stuck'> => {
+  const nameAgentConversation = async (agentId: string, name: string, ownership?: LaunchOwnership): Promise<'named' | 'skipped' | 'stuck'> => {
     const clean = name.trim().replace(/\s+/gu, ' ').slice(0, 120);
     if (clean.length === 0 || renamesInFlight.has(agentId)) return 'skipped';
     const persistence = await agentPersistence(agentId);
     if (persistence === undefined) return 'skipped';
+    // naming can only follow the launch whose transcript is being prepared
+    if (!await launchTargetCurrent(persistence.agent, ownership)) return 'stuck';
     // a structured Agent names its Conversation in place, as the rename route does
     if (persistence.agent.transport === 'structured') {
       if (await prompts.withExternalActivity(agentId, async () => await structuredAgents.rename(agentId, clean), result => result === 'ok') !== 'ok') return 'skipped';
@@ -4235,7 +4242,7 @@ Tokens used: ${goal.tokensUsed}`;
       if (conversationId === undefined) return 'skipped';
       const cwd = discovery.paneDirectory(agentId);
       for (let press = 0; press < conversationNamePresses; press += 1) {
-        const renamed = await prompts.withExternalActivity(agentId, async () => await transport.rename(agentId, clean, press > 0), result => result === 'sent');
+        const renamed = await prompts.withExternalActivity(agentId, async () => await transport.rename(agentId, clean, press > 0, ownership), result => result === 'sent');
         if (renamed === 'unavailable' || renamed === 'busy' || renamed === 'unsent') return press === 0 ? 'skipped' : 'stuck';
         if (renamed === 'stuck') return 'stuck';
         for (let attempt = 0; attempt < conversationNamePollAttempts; attempt += 1) {
@@ -4257,53 +4264,147 @@ Tokens used: ${goal.tokensUsed}`;
   // prompt that completes without work, or a shell-mode one, reports nothing to confirm.
   const promptStartAttempts = 40;
   const promptStartPressEvery = 8;
-  const submitConfirmed = async (agentId: string, text: string, attachments: PromptAttachment[] = []): Promise<boolean> => {
-    if (!await prompts.submit(agentId, text, attachments)) return false;
+  const submitConfirmed = async (agentId: string, text: string, attachments: PromptAttachment[] = [], ownership?: LaunchOwnership): Promise<boolean> => {
+    const sent = ownership === undefined ? await prompts.submit(agentId, text, attachments) : await prompts.submitLaunched(agentId, text, attachments, ownership);
+    // a changed launch owner cannot enter readiness polling or receive retries
+    if (!sent) return false;
     // a structured Agent's Transport confirms what it delivered; nothing is pasted to press again
     if (await structuredAgents.has(agentId)) return true;
     const first = await discovery.target(agentId);
-    if (first === undefined) return false;
+    if (first === undefined || !await launchTargetCurrent(first.agent, ownership)) return false;
     const submission = adapterFor(first.agent.kind)?.submission;
     const shellMode = attachments.length === 0 && text.startsWith('!');
     if (submission === undefined || shellMode || (attachments.length === 0 && submission.completesWithoutWork?.(text) === true)) return true;
     for (let attempt = 1; attempt <= promptStartAttempts; attempt += 1) {
       await launchPollDelay();
       const target = await discovery.target(agentId, true);
-      if (target === undefined) return false;
+      if (target === undefined || !await launchTargetCurrent(target.agent, ownership)) return false;
       if (agentAttentionState(target.agent) !== 'finished') return true;
       if (attempt % promptStartPressEvery !== 0 || attempt === promptStartAttempts) continue;
-      await transport.resubmit(target, text);
+      await transport.resubmit(target, text, ownership);
     }
     return false;
   };
   // wait for slow agent startup, shared with the Run primitive (launch/wait.ts)
   const waitForAgent = createAgentWaiter(discovery, launchPollDelay);
+  // exact readiness can be established by one independently healthy pane or holder
+  const waitForExactAgent: typeof waitForAgent = (before, matches) => waitForAgent(before, matches, true);
+  // compare the observed agent and the source retained by the launch
+  const launchTargetCurrent = async (agent: Agent, ownership?: LaunchOwnership): Promise<boolean> =>
+    ownership === undefined || ownership.matches(agent) && await ownership.current().catch(() => false);
+  // cleanup may follow the exact launch only, with the ordinary path for legacy providers
+  function closeFreshLaunch(agentId: string, ownership?: LaunchOwnership): Promise<boolean> {
+    // an allocated structured id without a provider generation cannot authorize a stop
+    if (ownership !== undefined && ownership.pane === undefined && ownership.structuredGeneration === undefined) return Promise.resolve(false);
+    return ownership === undefined ? prompts.close(agentId) : prompts.closeLaunched(agentId, ownership);
+  }
+  // read the same fresh inventory used to identify a launched agent
+  const readLaunchAgents = (questionFor?: string, forceFallback = false) => discovery.launchAgents?.(questionFor) ?? discovery.dashboard(forceFallback, true);
   // an unavailable scan is inconclusive while protecting an exact scratch handoff
   const waitForScratchStartup = createAgentWaiter({
-    dashboard: async () => await discovery.dashboard().catch(() => ({ agents: [] }))
+    dashboard: async () => await readLaunchAgents().catch(() => ({ agents: [] }))
   }, launchPollDelay);
-  // launch an Agent and answer with it: `start` opens it (a pane, or a structured Agent's holder),
-  // and the new Agent is the first one that `matches` among those not running before
-  const launchAgent = async (matches: (agent: Agent) => boolean, start: () => Promise<boolean>): Promise<LaunchOutcome> =>
-    await launchTmuxAgent(waitForAgent, new Set((await discovery.dashboard()).agents.map(agent => agent.id)), matches, start);
+  // attribute a launch by receipt or by a complete census for services without receipt support
+  const launchObserved = async (initial: Awaited<ReturnType<typeof readLaunchAgents>>, matches: (agent: Agent) => boolean, start: () => Promise<boolean>, authorize?: () => Promise<void>): Promise<LaunchOutcome> => {
+    const exact = typeof launch.observeLaunch === 'function';
+    // a partial baseline cannot exclude existing agents from a legacy launch census
+    if (!exact && initial.tmuxOutage !== undefined) return { failure: 'refused', error: 'Agent discovery is temporarily unavailable. Try again after tmux reconnects.' };
+    const before = new Set([...initial.agents, ...(initial.tmuxLastKnownAgents ?? [])].map(agent => agent.id));
+    let receipt: LaunchOwnership | undefined;
+    let missingReceipt = false;
+    const outcome = await launchTmuxAgent(exact ? waitForExactAgent : waitForAgent, before, candidate => matches(candidate) && (!exact || receipt?.matches(candidate) === true), async () => {
+      // the real launch service binds the pane or holder it started
+      if (!exact) return await start();
+      const observed = await launch.observeLaunch(start, authorize);
+      receipt = observed.receipt;
+      missingReceipt = observed.unverified === true || observed.launched && receipt === undefined;
+      return observed.launched && receipt !== undefined;
+    });
+    // report a started session without inviting another launch before it is checked
+    if (missingReceipt) return { failure: 'refused', error: 'The session started, but its agent could not be verified. Check the workspace before trying again.' };
+    // recheck pane birth after discovery before the receipt can direct work or cleanup
+    if ('agent' in outcome && receipt !== undefined) {
+      // a lost process cannot receive retry or cleanup authority from the same pane id
+      if (!await launchTargetCurrent(outcome.agent, receipt)) return { failure: 'refused', error: 'The launched agent changed before it became ready.' };
+      const source = receipt;
+      const expectedProcess = outcome.agent.recoveryProcessKey;
+      const structuredOwner = source.pane === undefined && expectedProcess !== undefined
+        ? await structuredAgents.launchProcessOwner?.(outcome.agent.id, expectedProcess) : undefined;
+      // a native id cannot establish launch authority without its first physical generation
+      if (source.pane === undefined && structuredOwner === undefined) return { failure: 'refused', error: 'The launched agent changed before it became ready.' };
+      const recognizedPid = source.pane === undefined ? undefined : discovery.agentProcessId?.(outcome.agent.id);
+      const kind = outcome.agent.kind;
+      return { agent: outcome.agent, ownership: {
+        ...source,
+        ...(structuredOwner === undefined ? {} : { structuredGeneration: structuredOwner.generation, structuredExit: structuredOwner.exit }),
+        // preserve the recognized process identity as well as the owning pane
+        matches: candidate => source.matches(candidate) && (source.pane === undefined || expectedProcess !== undefined) && (expectedProcess === undefined || candidate.recoveryProcessKey === expectedProcess),
+        // verify the recognized native child again at each guarded action
+        current: async () => {
+          if (!await source.current()) return false;
+          // a structured receipt also binds this provider's current process selection
+          if (structuredOwner !== undefined) return await structuredOwner.current();
+          if (typeof discovery.agentProcessId !== 'function') return true;
+          if (recognizedPid === undefined || expectedProcess === undefined) return false;
+          const birth = await terminalProcessBirth(recognizedPid);
+          return birth !== undefined && recoveryProcessKey(kind, birth.pid, birth.startTime) === expectedProcess;
+        }
+      } };
+    }
+    return outcome;
+  };
+  // take the census before revalidating and dispatching a manual choice
+  const launchAgent = async (matches: (agent: Agent) => boolean, start: () => Promise<boolean>, manual?: PreparedManual): Promise<LaunchOutcome> =>
+    await launchObserved(await readLaunchAgents(), matches, async () => {
+      // launch options can change while the census is running
+      if (manual !== undefined) await confirmManual(manual);
+      return await start();
+    }, manual === undefined ? undefined : () => confirmManual(manual));
+  // a still-unplaced agent rooted in this checkout makes absence unprovable
+  const unplacedWorktreeAgent = (agent: Agent, worktree: Worktree): boolean =>
+    agent.worktreeId === undefined && !isUpdateAdvisorLabel(agent.displayLabel) && worktreeMatchesWorkspace(worktree, agent.home);
   // the pane snapshot an Adapter's `newConversation` rules read, from one discovered agent
   // (Scheduled prompts) — the single builder the readiness poll and the reset settle loop share
   const runSnapshot = (agent: Agent): PaneSnapshot => ({ title: agent.title, attention: agentAttentionState(agent), ...(agent.conversationId === undefined ? {} : { conversationId: agent.conversationId }) });
+  // an owned native launch waits for its original holder instead of queuing by Agent id
+  const waitForStructuredReadiness = async (id: string, ownership: LaunchOwnership, attempts: number): Promise<ReadinessOutcome> => {
+    // a provider generation is required for direct delivery
+    if (ownership.structuredGeneration === undefined) return { state: 'blocked', reason: 'the launched agent could not be verified' };
+    // give the exact holder time to report idle
+    for (let attempt = 0; attempt < attempts; attempt += 1) {
+      const agent = await structuredAgents.agent(id);
+      const state = agent?.structured;
+      // an exited or replaced process cannot accept input for this launch
+      if (agent === undefined || state === undefined || state.lifecycle === 'failed' || state.lifecycle === 'exited'
+        || !await launchTargetCurrent(agent, ownership)) return { state: 'blocked', reason: 'the launched agent closed or changed before it was ready' };
+      const attention = agentAttentionState(agent);
+      // automatic input does not answer the holder's questions
+      if (attention === 'question') return { state: 'blocked', reason: 'the launched agent is waiting for input' };
+      // startup and replay must both finish before direct delivery
+      if (state.lifecycle === 'live' && !state.resyncing && !state.preparing && !state.nativeHolderReconnect && attention === 'finished') return { state: 'ready' };
+      // keep the normal launch-ready deadline
+      if (attempt + 1 < attempts) await launchPollDelay();
+    }
+    return { state: 'timed-out' };
+  };
   // wait for a freshly launched pane to become ready for its first prompt, reading the
   // launching Adapter's `ready` rule over the pane's snapshot and capture (Scheduled
   // prompts). A kind without a new-conversation capability takes its first prompt at once.
-  const waitForReadiness = async (agent: Agent, attempts = launchPollAttempts): Promise<ReadinessOutcome> => {
-    // a structured Agent has no pane to read, and its Transport holds a prompt until it is live
-    if (agent.transport === 'structured') return { state: 'ready' };
+  const waitForReadiness = async (agent: Agent, ownership?: LaunchOwnership, attempts = launchPollAttempts, requireIdle = false): Promise<ReadinessOutcome> => {
+    // the legacy transport can queue by id only when no exact launch receipt is involved
+    if (agent.transport === 'structured') return ownership === undefined ? { state: 'ready' } : await waitForStructuredReadiness(agent.id, ownership, attempts);
     const ready = adapterFor(agent.kind)?.newConversation?.ready;
     for (let attempt = 0; attempt < attempts; attempt += 1) {
       // force a fresh read each poll so the reported id/title/attention (and a vanished pane)
       // reflect this instant, not the ~2s background snapshot — mirrors the prompt service
       const target = await discovery.target(agent.id, true);
       // a pane that vanished before it settled is a launch that did not survive
-      if (target === undefined) return { state: 'blocked', reason: 'the agent closed before it was ready' };
+      if (target === undefined || !await launchTargetCurrent(target.agent, ownership)) return { state: 'blocked', reason: 'the launched agent closed or changed before it was ready' };
+      const attention = agentAttentionState(target.agent);
+      // automatic tracked input does not answer a startup question
+      if (requireIdle && attention === 'question') return { state: 'blocked', reason: 'the launched agent is waiting for input' };
       // a visible terminal must first bind its managed input lifetime before screen readiness counts
-      if (target.agent.manualInputOnly === true) {
+      if (target.agent.manualInputOnly === true || requireIdle && attention !== 'finished') {
         // bounded launch polling does not resolve or answer an operator question
         if (attempt + 1 < attempts) await launchPollDelay();
         continue;
@@ -4344,22 +4445,23 @@ Tokens used: ${goal.tokensUsed}`;
         if (disabled === undefined) { console.warn(`[review] ${worktree.identity}: could not disable ${kind} MCP servers; the run is not launched`); return false; }
         return await launch.launchReviewRun(worktreeId, kind, { ...review, extraArgs: [...review.extraArgs, ...disabled] });
       }),
-      waitForReadiness: agent => waitForReadiness(agent),
-      name: async (agentId, name) => await nameAgentConversation(agentId, name) !== 'stuck',
+      // invoke readiness only once the runner actually starts a review
+      waitForReadiness: (agent, ownership) => waitForReadiness(agent, ownership),
+      name: async (agentId, name, ownership) => await nameAgentConversation(agentId, name, ownership) !== 'stuck',
       beginTurn: (agent, maxBytes) => beginReplyTurn(discovery, agent, maxBytes),
       latestReply: (agent, maxBytes) => latestReply(discovery, agent, maxBytes),
       // only a Code review leaves a recovery; an orphaned tour is handed back
       recover: async recovery => await codeReviews.recover(recovery),
-      submit: (agentId, text) => submitConfirmed(agentId, text),
+      submit: (agentId, text, ownership) => submitConfirmed(agentId, text, [], ownership),
       // the reported id, else the Adapter's own discovery (Codex reports none)
       conversationId: agentId => discovery.conversationId(agentId),
       // the cached discovery snapshot (rescanned once over 2 s old, which the dashboard poll keeps it
       // under); an Agent missing from it is confirmed gone by a forced scan inside `target`
       attention: async agentId => { await discovery.refresh(); const target = await discovery.target(agentId); return target === undefined ? undefined : agentAttentionState(target.agent); },
-      close: agentId => prompts.close(agentId),
-      release: agentId => transport.unmarkReviewRun(agentId),
+      close: closeFreshLaunch,
+      release: (agentId, ownership) => transport.unmarkReviewRun(agentId, ownership),
       delay: async () => await new Promise(resolve => setTimeout(resolve, 1_000))
-    }, { promptDirectory: join(`/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, 'review-runs') });
+    }, { promptDirectory: join(`/tmp/remote-agent-console-${process.getuid?.() ?? 0}`, 'review-runs'), ...(typeof launch.observeLaunch === 'function' ? { requireLaunchOwnership: true as const } : {}) });
   }
   // ── The Run primitive (Scheduled prompts) ─────────────────────────────────────────
   // One server operation performs every Run — Run now on a Schedule, Launch and run on an idle
@@ -4369,7 +4471,7 @@ Tokens used: ${goal.tokensUsed}`;
   // caller owns recording `lastRun` and mapping the outcome to HTTP — this returns what happened.
   type RunFailureReason = 'launch-refused' | 'no-agent' | 'not-ready-blocked' | 'not-ready-timeout' | 'delivery-failed' | 'reset-lost';
   type RunOutcome =
-    | { status: 'launched'; agentId: string }
+    | { status: 'launched'; agentId: string; ownership?: LaunchOwnership }
     | { status: 'skipped'; detail: string; agentId?: string }
     | FreshLaunchRecovery
     | { status: 'failed'; detail: string; reason: RunFailureReason; agentId?: string; recoveryAgentId?: never };
@@ -4476,11 +4578,11 @@ Tokens used: ${goal.tokensUsed}`;
     const outcome = await launchFresh({
       launch: plan.launch,
       waitForReadiness,
-      close: agentId => prompts.close(agentId),
+      close: closeFreshLaunch,
       // an unattended (managed) Run names its fresh conversation before delivering, so the pane the
       // reconciler later closes is still findable by name in the Named list
-      ...(name === undefined ? {} : { prepare: async (agent: Agent) => await nameAgentConversation(agent.id, name) !== 'stuck' }),
-      deliver: agent => submitConfirmed(agent.id, text, attachments)
+      ...(name === undefined ? {} : { prepare: async (agent: Agent, ownership?: LaunchOwnership) => await nameAgentConversation(agent.id, name, ownership) !== 'stuck' }),
+      deliver: (agent, ownership) => submitConfirmed(agent.id, text, attachments, ownership)
     });
     // preserve the tagged outcome before applying ordinary launch failure copy
     if (outcome.status === 'launched' || outcome.recoveryAgentId !== undefined) return outcome;
@@ -4630,6 +4732,7 @@ Tokens used: ${goal.tokensUsed}`;
       // a persisted managed run owns its note until completion or explicit closure
       if (schedule.lastRun?.status === 'running' || schedule.lastRun?.status === 'needs-input') return 'in-flight';
       let lastRun: ScheduleLastRun;
+      let launchOwner: LaunchOwnership | undefined;
       try {
         // a Schedule's model is checked against the Allowed models at Run time, as they can change
         const chosen = requestedModel(schedule, schedule.kind);
@@ -4650,6 +4753,8 @@ Tokens used: ${goal.tokensUsed}`;
         if (outcome.status === 'failed' && outcome.recoveryAgentId !== undefined) {
           lastRun = { at, status: 'failed', detail: outcome.detail, recoveryAgentId: outcome.recoveryAgentId };
         } else {
+          // retain ownership only for a managed launch that will need later reconciliation
+          if (unattended && outcome.status === 'launched') launchOwner = outcome.ownership;
           lastRun = unattended && outcome.status === 'launched'
             ? { at, status: 'running', startedAt: new Date().toISOString(), sawWorking: false, ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) }
             : { at, status: outcome.status, ...(outcome.status === 'launched' || outcome.status === 'delivered' ? {} : { detail: outcome.detail }), ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) };
@@ -4662,6 +4767,8 @@ Tokens used: ${goal.tokensUsed}`;
       const updated = await notes.recordLastRun(canonicalSaveKey, noteId, lastRun);
       // the Schedule may have been removed mid-run; the outcome is then dropped, notification and all
       if (updated === undefined) return 'gone';
+      // associate the private receipt with only this successfully recorded run
+      if (launchOwner !== undefined && lastRun.agentId !== undefined) scheduledLaunches.set(flightKey, { at: lastRun.at, agentId: lastRun.agentId, ownership: launchOwner });
       publishSharedNoteRevision(updated);
       // a launched/running/completed Run stays quiet; the reconciler notifies the terminal outcome
       notifyScheduleRun(schedule, noteId, note.title, lastRun);
@@ -4692,9 +4799,34 @@ Tokens used: ${goal.tokensUsed}`;
       const schedule = note?.schedule;
       const lastRun = schedule?.lastRun;
       // unanswered managed runs remain attached and are reconciled instead of relaunched
-      if (note === undefined || schedule === undefined || (lastRun?.status !== 'running' && lastRun?.status !== 'needs-input')) return;
+      if (note === undefined || schedule === undefined || (lastRun?.status !== 'running' && lastRun?.status !== 'needs-input')) {
+        scheduledLaunches.delete(flightKey);
+        return;
+      }
       const agentId = lastRun.agentId;
       const target = agentId === undefined ? undefined : await discovery.target(agentId, true) ?? await structuredAgents.agent(agentId).then(agent => agent === undefined ? undefined : { agent });
+      const savedOwner = scheduledLaunches.get(flightKey);
+      const ownership = savedOwner?.at === lastRun.at && savedOwner.agentId === agentId ? savedOwner.ownership : undefined;
+      const observeExit = ownership?.structuredExit;
+      const exit = await observeExit?.();
+      // let the provider finish checking whether its disconnected holder exited
+      if (exit === 'checking') return;
+      let closeOwnership = ownership;
+      // a witnessed exit invalidates the browser token but keeps this Run's original holder
+      if (agentId !== undefined && exit === 'witnessed' && observeExit !== undefined) {
+        // a row sampled before the probe settled will be refreshed on the next tick
+        if (target?.agent.structured?.lifecycle !== 'exited') return;
+        const recovery = target.agent.recoveryProcessKey;
+        closeOwnership = {
+          ...ownership,
+          // only the observed dead record may use the retirement proof
+          matches: candidate => candidate.id === agentId && candidate.structured?.lifecycle === 'exited' && candidate.recoveryProcessKey === recovery,
+          current: async () => await observeExit() === 'witnessed'
+        };
+      // a restored Run may clean up a holderless exited record, with a generation fence
+      } else if (ownership === undefined && target?.agent.structured?.lifecycle === 'exited' && target.agent.recoveryProcessKey !== undefined) {
+        closeOwnership = await structuredAgents.holderlessRunOwner(target.agent.id, target.agent.recoveryProcessKey);
+      }
       const started = Date.parse(lastRun.startedAt ?? lastRun.at);
       const elapsed = Number.isNaN(started) ? 0 : Date.now() - started;
       let terminal: ScheduleLastRun | undefined;
@@ -4704,6 +4836,11 @@ Tokens used: ${goal.tokensUsed}`;
       if (agentId === undefined || target === undefined) {
         // the managed pane is gone — a manual stop, a crash, or a restart that outlived it
         terminal = { at: lastRun.at, status: 'failed', detail: 'the agent was closed before the run finished' };
+      // require the Run's authority over a transport before stopping it or recovering its queue
+      } else if (!await launchTargetCurrent(target.agent, closeOwnership)
+        || target.agent.transport === 'structured' && closeOwnership?.structuredGeneration === undefined
+        || target.agent.pane !== undefined && ownership?.pane === undefined && typeof launch.observeLaunch === 'function') {
+        terminal = { at: lastRun.at, status: 'failed', detail: 'the original run agent could not be verified' };
       } else if (withoutProcess(target.agent)) {
         // a structured Agent whose process is gone is closed with its Run
         terminal = { at: lastRun.at, status: 'failed', detail: 'the agent exited before the run finished' }; closeId = agentId;
@@ -4724,13 +4861,17 @@ Tokens used: ${goal.tokensUsed}`;
       }
       // retain the active marker until the exact holder was actually closed
       if (closeId !== undefined) {
-        const closed = await (maintenance === undefined ? prompts.close(closeId) : prompts.closeScheduledRun(closeId)).catch(() => false);
+        const closed = await (closeOwnership === undefined
+          ? maintenance === undefined ? prompts.close(closeId) : prompts.closeScheduledRun(closeId)
+          : prompts.closeLaunched(closeId, closeOwnership, maintenance !== undefined)).catch(() => false);
         // a retry must keep the same scheduled owner visible
         if (!closed) return;
       }
       const record = terminal ?? progressed;
       if (record === undefined) return;
       const updated = await notes.recordLastRun(canonicalSaveKey, noteId, record);
+      // a settled run no longer owns a pane
+      if (terminal !== undefined) scheduledLaunches.delete(flightKey);
       // stop when the schedule changed during reconciliation
       if (updated === undefined) return;
       publishSharedNoteRevision(updated);
@@ -4816,20 +4957,20 @@ Tokens used: ${goal.tokensUsed}`;
       updateAdvisors.set(targetSha, existingId);
       return existingId;
     }
-    const before = new Set(dashboard.agents.map(agent => agent.id));
     // launch inside the fixed host checkout
-    const launched = await launchTmuxAgent(waitForAgent, before, candidate => candidate.displayLabel === updateAdvisorPendingLabel(targetSha), () => launch.launchUpdateAdvisor(advisor.repository, targetSha));
+    const launched = await launchAgent(candidate => candidate.displayLabel === updateAdvisorPendingLabel(targetSha), () => launch.launchUpdateAdvisor(advisor.repository, targetSha));
     // stop after a failed launch or discovery handoff
     if (!('agent' in launched)) return undefined;
     const agentId = launched.agent.id;
+    const ownership = launched.ownership;
     // close an unprompted scratch pane
-    if (!await prompts.submitUpdateAdvisor(agentId, targetSha, advisor.prompt)) {
-      await prompts.close(agentId).catch(() => false);
+    if (!await (ownership === undefined ? prompts.submitUpdateAdvisor(agentId, targetSha, advisor.prompt) : prompts.submitUpdateAdvisor(agentId, targetSha, advisor.prompt, ownership))) {
+      await closeFreshLaunch(agentId, ownership).catch(() => false);
       return undefined;
     }
     // trust recovered panes only after the initial prompt is scheduled
-    if (!await prompts.markUpdateAdvisorReady(agentId, targetSha)) {
-      await prompts.close(agentId).catch(() => false);
+    if (!await (ownership === undefined ? prompts.markUpdateAdvisorReady(agentId, targetSha) : prompts.markUpdateAdvisorReady(agentId, targetSha, ownership))) {
+      await closeFreshLaunch(agentId, ownership).catch(() => false);
       return undefined;
     }
     updateAdvisors.set(targetSha, agentId);
@@ -4923,12 +5064,14 @@ Tokens used: ${goal.tokensUsed}`;
     if (releaseRestart === undefined) return { status: 'skipped', worktreeId: expectedWorktreeId ?? 'unknown', reason: 'not-idle', error: 'The worktree is no longer idle.' };
     let releaseAccountRestart: (() => void) | undefined;
     try {
-      const current = await discovery.dashboard(true);
+      const current = await readLaunchAgents(id, true);
       const observed = current.agents.find(agent => agent.id === id);
       const worktree = observed === undefined ? undefined : configuredWorktreeForWorkspace(discovery.worktreesNow(), observed.home);
       const worktreeId = worktree?.id ?? expectedWorktreeId ?? 'unknown';
       // require the original configured target
       if (observed === undefined || worktree === undefined || (expectedWorktreeId !== undefined && worktree.id !== expectedWorktreeId)) return { status: 'skipped', worktreeId, reason: 'unavailable', error: 'The worktree agent is no longer open.' };
+      // a switch cannot close the source when sibling discovery is incomplete
+      if (threadId !== undefined && (current.tmuxOutage !== undefined || current.agents.some(agent => agent.id !== id && (!isReviewRun(agent) && (agent.worktreeId === worktree.id || unplacedWorktreeAgent(agent, worktree)))))) return { status: 'skipped', worktreeId, reason: 'not-idle', error: 'The worktree agent is no longer the only open agent.' };
       // reject working and question states
       if (agentAttentionState(observed) !== 'finished') return { status: 'skipped', worktreeId, reason: 'not-idle', error: 'Only idle configured agents can restart.' };
       // revalidate state before closing
@@ -5003,7 +5146,7 @@ Tokens used: ${goal.tokensUsed}`;
       // wait only for the launch-owned identity or its actionable startup failure
       const matchesReplacement = (agent: Agent): boolean => agent.id === replacement.id && inWorktree(worktree.id)(agent)
         && (readyRestartDestination(agent) || agent.structured?.lifecycle === 'failed');
-      const launched = await launchTmuxAgent(waitForAgent, replacement.before, matchesReplacement, () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept, replacement.bind)
+      const launched = await launchTmuxAgent(waitForExactAgent, replacement.before, matchesReplacement, () => resumeThread !== undefined ? launch.resumeConversation(worktree.id, resumeThread, resumeKind, manual.choice, kept, replacement.bind)
         : hasSiblings || !sameKind || unwritten || observed.transport === 'structured' && codexFamily(kind) ? launch.launch(worktree.id, kind, manual.choice.model, manualSandbox(manual.choice), undefined, manual.choice, replacement.bind) : launch.resume(worktree.id, kind, manual.choice, kept, replacement.bind));
       // require the resumed agent to start, and retain recovery controls after a timeout
       if (!('agent' in launched)) {
@@ -5015,7 +5158,9 @@ Tokens used: ${goal.tokensUsed}`;
       // a reused terminal pane cannot receive work reserved for the original launch
       if (!await replacement.current()) return { status: 'failed', worktreeId, reason: 'launch-failed', error: restartLaunchError };
       const transferred = await prompts.handOver(id, launched.agent.id).catch(() => false);
-      await dashboardUpdates.refresh().catch(() => undefined);
+      const refresh = dashboardUpdates.refresh().catch(() => undefined);
+      // a completed conversation switch can return while its dashboard publishes
+      if (threadId === undefined || !transferred) await refresh;
       // preserve the replacement identity while reporting an unfinished queue transfer
       if (!transferred) return { status: 'failed', worktreeId, reason: 'launch-failed', agentId: launched.agent.id, handoverPending: true, error: restartTransferError };
       return { status: 'restarted', worktreeId, agentId: launched.agent.id };
@@ -5151,7 +5296,7 @@ Tokens used: ${goal.tokensUsed}`;
         const timeout = setTimeout(finish, launchReadyTimeoutSeconds * 1_000);
         timeout.unref();
         // wait for the exact replacement rather than a sibling in the same place
-        void waitForScratchStartup(new Set(), candidate => candidate.id === agentId && candidate.kind === agent.kind && candidate.recoveryProcessKey !== undefined && candidate.recoveryProcessKey !== agent.recoveryProcessKey)
+        void waitForScratchStartup(new Set(), candidate => candidate.id === agentId && candidate.kind === agent.kind && candidate.recoveryProcessKey !== undefined && candidate.recoveryProcessKey !== agent.recoveryProcessKey, true)
           .then(finish).catch(() => undefined);
       }
       // return the exact receipt without waiting for the first dashboard listing
@@ -5404,7 +5549,9 @@ Tokens used: ${goal.tokensUsed}`;
     // reject ambiguous roots before a direct request can trigger a destructive handoff
     if ((await conversationWorktreeScope()).get(homeDirectory) !== worktree.id) return reply.code(409).send({ error: 'This conversation has no unique worktree to resume into.' });
     const chosenAt = prompts.mutationGeneration();
-    const current = await discovery.dashboard(true);
+    const current = await readLaunchAgents(undefined, true);
+    // incomplete or unclaimed observations cannot establish the only worktree agent
+    if (current.tmuxOutage !== undefined || current.agents.some(agent => !isReviewRun(agent) && unplacedWorktreeAgent(agent, worktree))) return reply.code(409).send({ error: 'The worktree agents could not be verified. Try again after discovery refreshes.' });
     const open = worktreeAgents(current.agents, worktree.id);
     // retained native records use their actual provider even when future launches use terminal
     const retainedNative = open.length === 1 && open[0]?.kind === resumeKind && open[0].transport === 'structured' && (!withoutProcess(open[0]) || open[0].structured?.lifecycle === 'exited');
@@ -5422,14 +5569,19 @@ Tokens used: ${goal.tokensUsed}`;
     if (structuredReplacement && process.env.RAC_HOST_TMUX_DIR !== undefined && worktreeHostRoot(worktree) !== worktree.identity) return reply.code(409).send({ error: 'launch_target_unavailable' });
     // preserve Pi and Claude's existing model preparation while proving native Codex-family admission
     const replacementChoice = structuredReplacement && codexFamily(resumeKind) ? await prepareManual({ type: 'worktree', id: worktree.id }, { kind: resumeKind }) : undefined;
-    // new stock OMX writers must own the selected conversation before any failed record closes
-    if (replacementChoice !== undefined) { await requireNativeLaunchReady(replacementChoice); await requireStockResumeReady(resumeKind, conversationId, activeAgent); }
+    // revalidate replacement admission and stock ownership before closing a failed record
+    if (replacementChoice !== undefined) {
+      await confirmManual(replacementChoice);
+      await requireNativeLaunchReady(replacementChoice);
+      await requireStockResumeReady(resumeKind, conversationId, activeAgent);
+    }
     // an Exited structured Agent of the row's kind resumes onto the Conversation, keeping its id
     // and queue; one of another kind, or one that failed, is closed and replaced
     if (activeAgent !== undefined && withoutProcess(activeAgent)) {
       if (activeAgent.kind === resumeKind && activeAgent.structured?.lifecycle === 'exited') {
         if (!await prompts.withExternalActivity(activeAgent.id, async () => await structuredAgents.resume(activeAgent!.id, conversationId), result => result === true)) return reply.code(409).send({ error: 'Could not resume the conversation.', agentId: activeAgent.id });
-        await dashboardUpdates.refresh().catch(() => undefined);
+        // publish the resumed agent independently of the receipt
+        void dashboardUpdates.refresh().catch(() => undefined);
         return reply.code(201).send({ agentId: activeAgent.id });
       }
       const source = activeAgent;
@@ -5452,7 +5604,8 @@ Tokens used: ${goal.tokensUsed}`;
       const switched = await prompts.withExternalActivity(activeAgent.id, async () => await structuredAgents.switchConversation(activeAgent.id, conversationId), result => result === 'ok', false, { refused: 'busy' });
       if (switched === 'unavailable') return reply.code(404).send({ error: 'The worktree agent is no longer open.' });
       if (switched !== 'ok') return reply.code(409).send({ error: switched === 'busy' ? 'The agent is working. Switch once its turn ends.' : 'The agent refused the switch.' });
-      await dashboardUpdates.refresh().catch(() => undefined);
+      // publish the new selection independently of the receipt
+      void dashboardUpdates.refresh().catch(() => undefined);
       return reply.code(201).send({ agentId: activeAgent.id });
     }
     // a pane Agent switches through its Transport: an idle restart resuming through the row's own Adapter
@@ -5462,9 +5615,12 @@ Tokens used: ${goal.tokensUsed}`;
       // distinguish stale targets and slow restarts from active work
       return reply.code(result.status === 'unavailable' ? 404 : result.status === 'timed-out' ? 504 : 409).send({ error: result.error, ...(result.agentId === undefined ? {} : { agentId: result.agentId }) });
     }
-    const before = new Set(current.agents.map(agent => agent.id));
     // launch an inactive worktree directly into the Conversation, through its own Adapter
-    const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktree.id), () => launch.resumeConversation(worktree.id, conversationId, resumeKind, replacementChoice?.choice));
+    const launched = await launchObserved(current, inWorktree(worktree.id), async () => {
+      // revalidate native launch policy after any source handoff
+      if (replacementChoice !== undefined) await confirmManual(replacementChoice);
+      return await launch.resumeConversation(worktree.id, conversationId, resumeKind, replacementChoice?.choice);
+    }, replacementChoice === undefined ? undefined : () => confirmManual(replacementChoice));
     if (!('agent' in launched)) {
       // never replay the switch if the request already closed its source
       if (launched.failure === 'refused') {
@@ -5474,7 +5630,8 @@ Tokens used: ${goal.tokensUsed}`;
       // surface slow or failed resume handoffs
       return reply.code(504).send({ error: `The conversation started, but the agent did not become ready within ${launchReadyTimeoutSeconds} seconds.` });
     }
-    await dashboardUpdates.refresh().catch(() => undefined);
+    // publish the launched agent independently of the receipt
+    void dashboardUpdates.refresh().catch(() => undefined);
     return reply.code(201).send({ agentId: launched.agent.id });
   });
   // the operator removes a Watch an Agent set
@@ -5522,7 +5679,10 @@ Tokens used: ${goal.tokensUsed}`;
     const { choice, context } = manual;
     const { kind } = choice;
     // use the prepared model and security for a new conversation
-    const fresh = () => launch.launch(worktreeId, kind, choice.model, manualSandbox(choice), undefined, choice);
+    const fresh = async () => {
+      await confirmManual(manual);
+      return await launch.launch(worktreeId, kind, choice.model, manualSandbox(choice), undefined, choice);
+    };
     // a sibling can already be writing the latest conversation
     if (!config.agentsResumeFirstConversation || !firstAgent) return await fresh();
     const worktree = configuredWorktree(worktreeId);
@@ -5532,7 +5692,10 @@ Tokens used: ${goal.tokensUsed}`;
     // terminal continuation never borrows native stock OMX ownership admission
     const stockOmx = structured && kind === 'omx' ? nativeCodexRuntime?.stockOmx : undefined;
     // most structured adapters handle an empty history in their native continuation flow
-    if (structured && stockOmx === undefined) return await launch.resume(worktreeId, kind, choice);
+    if (structured && stockOmx === undefined) {
+      await confirmManual(manual);
+      return await launch.resume(worktreeId, kind, choice);
+    }
     // avoid a terminal continue with no history and never offer stock OMX a plain Codex rollout
     const env = structured
       ? structuredAgents.conversationEnvironment(kind)
@@ -5550,6 +5713,7 @@ Tokens used: ${goal.tokensUsed}`;
         throw error;
       }
     }
+    await confirmManual(manual);
     return await launch.resumeConversation(worktreeId, latest, kind, choice);
   };
   const manualWorktreeLaunches = new Set<string>();
@@ -5562,15 +5726,14 @@ Tokens used: ${goal.tokensUsed}`;
     manualWorktreeLaunches.add(worktreeId);
     try {
       const manual = await prepareManual({ type: 'worktree', id: worktreeId }, body(request));
-      await confirmManual(manual);
       // refresh discovery before choosing whether the latest conversation is safe to resume
-      const dashboard = await discovery.dashboard(true, true);
+      const dashboard = await readLaunchAgents(undefined, true);
       const current = [...dashboard.agents, ...(dashboard.tmuxLastKnownAgents ?? [])];
-      const before = new Set(current.map(agent => agent.id));
+      const worktree = configuredWorktree(worktreeId);
       // an unavailable socket or occupied checkout cannot prove that resume is safe
-      const firstAgent = dashboard.tmuxOutage === undefined && !current.some(agent => agent.worktreeId === worktreeId);
+      const firstAgent = dashboard.tmuxOutage === undefined && worktree !== undefined && !current.some(agent => agent.worktreeId === worktreeId || unplacedWorktreeAgent(agent, worktree));
       // observe the new agent through the same handoff for both launch modes
-      const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => startManualWorktreeAgent(worktreeId, manual, firstAgent));
+      const launched = await launchObserved(dashboard, inWorktree(worktreeId), () => startManualWorktreeAgent(worktreeId, manual, firstAgent), () => confirmManual(manual));
       // report only the new agent observed during this request
       if ('agent' in launched) return reply.code(201).send({ agentId: launched.agent.id });
       // retain an exact failed agent for recovery
@@ -5628,10 +5791,8 @@ Tokens used: ${goal.tokensUsed}`;
     // only an available non-git directory Project launches in place, joining its Place
     const place = await launch.directoryPlace(projectId);
     if (place === undefined) return reply.code(404).send({ error: 'project unavailable' });
-    const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
-    // require a successful launch handoff (refuses an unconfigured or unlaunchable kind)
-    await confirmManual(manual);
-    const launched = await launchTmuxAgent(waitForAgent, before, atPlace(place.id), () => launch.launchProjectDirectory(projectId, manual.choice.kind, manual.choice.model, manualSandbox(manual.choice), manual.choice));
+    // revalidate the selected launch after the census
+    const launched = await launchAgent(atPlace(place.id), () => launch.launchProjectDirectory(projectId, manual.choice.kind, manual.choice.model, manualSandbox(manual.choice), manual.choice), manual);
     if ('agent' in launched) return reply.code(201).send({ agentId: launched.agent.id });
     if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not start the project agent.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
     // report a true timeout
@@ -5729,8 +5890,7 @@ Tokens used: ${goal.tokensUsed}`;
               exact = await prepareManual({ type: 'worktree', id: worktreeId }, selection);
               await confirmManual(exact);
             }
-            const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
-            const launched = await launchTmuxAgent(waitForAgent, before, inWorktree(worktreeId), () => exact === undefined ? launch.launch(worktreeId) : launch.launch(worktreeId, exact.choice.kind, exact.choice.model, manualSandbox(exact.choice), undefined, exact.choice));
+            const launched = await launchAgent(inWorktree(worktreeId), () => exact === undefined ? launch.launch(worktreeId) : launch.launch(worktreeId, exact.choice.kind, exact.choice.model, manualSandbox(exact.choice), undefined, exact.choice), exact);
             // report only a resolved agent
             if ('agent' in launched) agentId = launched.agent.id;
             else if (launched.failure === 'refused' || input.bounded) {
@@ -5897,13 +6057,20 @@ Tokens used: ${goal.tokensUsed}`;
   });
   // the session + socket of a Place's live Agent, so a new Console shell or Agent opens beside it
   // (an Agent adopted into the operator's own session lives wherever, so it is resolved from
-  // discovery, never by session name). The scan is forced: a restart closes its Agent and
-  // relaunches inside the dashboard cache window, and a cached Agent's session may be gone.
+  // discovery, never by session name). A restart can remove its session inside the cache window.
   const placeAgentSession = async (placeId: string): Promise<TmuxSession | undefined> => {
-    const agent = (await discovery.dashboard(true)).agents.find(candidate => candidate.placeId === placeId && candidate.pane !== undefined);
-    if (agent === undefined) return undefined;
-    const target = await discovery.target(agent.id);
-    return target === undefined ? undefined : { socket: target.socket, session: paneTmuxSession(target.agent.pane) };
+    const observed = await readLaunchAgents(undefined, true);
+    // each candidate came from a healthy socket even during a partial outage
+    for (const agent of observed.agents) {
+      // join only a live terminal in the requested Place
+      if (agent.placeId !== placeId || agent.pane === undefined || agent.stale === true) continue;
+      const target = typeof discovery.snapshotTarget === 'function' ? await discovery.snapshotTarget(agent.id) : await discovery.target(agent.id);
+      // reject the selected target if another scan observed a different pane or Place
+      if (target?.agent.placeId !== placeId || target.agent.pane.sessionId !== agent.pane.sessionId || target.agent.pane.paneId !== agent.pane.paneId
+        || target.agent.recoveryProcessKey !== agent.recoveryProcessKey || target.socket.fingerprint !== agent.pane.socketFingerprint) continue;
+      return { socket: target.socket, session: paneTmuxSession(target.agent.pane) };
+    }
+    return undefined;
   };
   // shape one Worktree pane for the wire: its id, session, role/name markers (a Stack
   // process's pane is named for its process) and the busy flag for a Console shell, and
@@ -6237,10 +6404,8 @@ Tokens used: ${goal.tokensUsed}`;
   app.post('/api/agents/launch', async (request, reply) => {
     controlled(request, true);
     const manual = await prepareManual({ type: 'scratch' }, body(request));
-    const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
     const scratch = await launch.scratchPlace();
-    await confirmManual(manual);
-    const launched = await launchTmuxAgent(waitForAgent, before, atPlace(scratch.id), () => launch.launchHome(manual.choice.kind, manual.choice.model, manualSandbox(manual.choice), manual.choice));
+    const launched = await launchAgent(atPlace(scratch.id), () => launch.launchHome(manual.choice.kind, manual.choice.model, manualSandbox(manual.choice), manual.choice), manual);
     if ('agent' in launched) return reply.code(201).send({ agentId: launched.agent.id });
     if (launched.failure === 'refused') return reply.code(409).send({ error: launched.error ?? 'Could not start a new agent session.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) });
     // report a true timeout
@@ -6266,17 +6431,18 @@ Tokens used: ${goal.tokensUsed}`;
     const place = await discovery.openFolder(folder.path);
     if (place === undefined) return reply.code(409).send({ error: 'That folder could not be opened.' });
     let opened: { agentId?: string; paneId?: string; needsOperator?: string };
+    // match only agents that were absent immediately before launch
     if (action === 'agent') {
-      const before = new Set((await discovery.dashboard()).agents.map(agent => agent.id));
-      const launched = await launchTmuxAgent(waitForAgent, before, atPlace(place.id), async () => {
+      const launched = await launchAgent(atPlace(place.id), async () => {
+        // record recent folders only when the requested launch succeeds
         if (!await launch.launchAt(place, manual!.choice.kind, manual!.choice.model, manualSandbox(manual!.choice), manual!.choice)) return false;
         await openedFolders.record(folder.path).catch(() => undefined);
         return true;
-      });
+      }, manual);
       if (!('agent' in launched)) return launched.failure === 'refused' ? reply.code(409).send({ error: launched.error ?? 'Could not start an agent in that folder.', ...(launched.agentId === undefined ? {} : { agentId: launched.agentId }) }) : reply.code(504).send({ error: `The session started, but the agent did not become ready within ${launchReadyTimeoutSeconds} seconds.` });
       const agent = launched.agent;
       // a short look for a blocking first screen; an agent still starting is left to start
-      const readiness = await waitForReadiness(agent, openFolderReadinessAttempts);
+      const readiness = await waitForReadiness(agent, launched.ownership, openFolderReadinessAttempts);
       if (readiness.state === 'blocked' && await discovery.target(agent.id, true) === undefined) return reply.code(409).send({ error: 'The agent closed as it started.' });
       opened = { agentId: agent.id, ...(readiness.state === 'blocked' ? { needsOperator: readiness.reason } : {}) };
     } else if (action === 'terminal') {
@@ -6548,13 +6714,13 @@ Tokens used: ${goal.tokensUsed}`;
         const choice = manual.choice;
         let outcome: LaunchOutcome | undefined;
         // match the exact target through the existing launch-observation primitive
-        if (manual.target.type === 'worktree') outcome = await launchAgent(inWorktree(manual.target.id), () => launch.launch(manual.target.type === 'worktree' ? manual.target.id : '', choice.kind, choice.model, manualSandbox(choice), undefined, choice));
+        if (manual.target.type === 'worktree') outcome = await launchAgent(inWorktree(manual.target.id), () => launch.launch(manual.target.type === 'worktree' ? manual.target.id : '', choice.kind, choice.model, manualSandbox(choice), undefined, choice), manual);
         else if (manual.target.type === 'scratch') {
           const place = await launch.scratchPlace();
-          outcome = await launchAgent(atPlace(place.id), () => launch.launchHome(choice.kind, choice.model, manualSandbox(choice), choice));
+          outcome = await launchAgent(atPlace(place.id), () => launch.launchHome(choice.kind, choice.model, manualSandbox(choice), choice), manual);
         } else if (manual.target.type === 'folder') {
           const place = placeForRoot(configuredPlaces(discovery.worktreesNow(), discovery.projectsNow(), config.scratchDirectory ?? nativeHome()), manual.target.path);
-          outcome = await launchAgent(atPlace(place.id), () => launch.launchAt(place, choice.kind, choice.model, manualSandbox(choice), choice));
+          outcome = await launchAgent(atPlace(place.id), () => launch.launchAt(place, choice.kind, choice.model, manualSandbox(choice), choice), manual);
         }
         // a failed or unobservable launch never fabricates a new Agent identity
         return outcome !== undefined && 'agent' in outcome ? outcome.agent : undefined;

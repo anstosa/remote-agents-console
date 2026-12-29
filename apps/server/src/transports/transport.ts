@@ -1,6 +1,7 @@
 import type { AgentKind } from '../adapters/types.js';
 import type { TerminalPreview } from '../adapters/terminal-preview.js';
-import type { Agent } from '../domain/models.js';
+import type { Agent, SocketRef } from '../domain/models.js';
+import type { TerminalBirth } from '../launch/terminal-policy.js';
 
 /**
  * The seam between the console and an Agent (ADR 0015). An Agent carries a Transport beside its
@@ -29,8 +30,18 @@ export type QuestionAnswer = number | string | { dismiss: true };
  */
 export type Gate = 'none' | 'anchored' | 'pending' | 'expired' | 'foreign';
 export type InterruptOutcome = 'ok' | 'unavailable' | 'not-working';
+// keep the exact launched process separate from its public agent id
+export type LaunchOwnership = {
+  matches(agent: Agent): boolean;
+  current(): Promise<boolean>;
+  pane?: { socket: SocketRef; paneId: string; server: TerminalBirth; pane: TerminalBirth };
+  structuredGeneration?: number;
+  structuredExit?(): Promise<'checking' | 'witnessed' | undefined>;
+};
+// an unproved owner cannot authorize a later action
+export const launchOwnerCurrent = async (ownership?: LaunchOwnership): Promise<boolean> => ownership === undefined || await ownership.current().catch(() => false);
 /** A launch's new Agent, or why there is none: its start was refused, or no Agent appeared in time. */
-export type LaunchOutcome = { agent: Agent } | { failure: 'refused' | 'timed-out'; agentId?: string; error?: string };
+export type LaunchOutcome = { agent: Agent; ownership?: LaunchOwnership } | { failure: 'refused' | 'timed-out'; agentId?: string; error?: string };
 /** `unsent` reached nothing; `stuck` may have left the name unsubmitted in the composer. */
 export type RenameOutcome = 'sent' | 'unavailable' | 'busy' | 'unsent' | 'stuck';
 /**

@@ -5,7 +5,7 @@ import type { AttentionState } from '../adapters/types.js';
 import type { Agent } from '../domain/models.js';
 import { launchFresh, managedRunProgress, managedRunStartWindowMs, type ReadinessOutcome } from '../launch/managed-run.js';
 import type { ReviewRunLaunch } from '../launch/service.js';
-import type { LaunchOutcome } from '../transports/transport.js';
+import { launchOwnerCurrent, type LaunchOutcome, type LaunchOwnership } from '../transports/transport.js';
 import { MAX_REVIEW_GENERATED_BYTES } from '../review-tour/contracts.js';
 import { conversationKey, isReviewAgentKind, reviewRunsFor, validConversationId, type ReviewAgentKind } from './kinds.js';
 import { reviewReplacedFlags } from './launch-args.js';
@@ -19,20 +19,20 @@ export type InteractiveReviewHost = {
   capability(kind: ReviewAgentKind): Promise<ReviewRunCapability>;
   // launch the run's Agent through its Transport, which answers with the Agent once it runs
   launch(worktreeId: string, kind: ReviewAgentKind, launch: ReviewRunLaunch): Promise<LaunchOutcome>;
-  waitForReadiness(agent: Agent): Promise<ReadinessOutcome>;
+  waitForReadiness(agent: Agent, ownership?: LaunchOwnership): Promise<ReadinessOutcome>;
   // resolves `false` when the rename may be left unsent in the composer, so no prompt is pasted after it
-  name(agentId: string, name: string): Promise<unknown>;
+  name(agentId: string, name: string, ownership?: LaunchOwnership): Promise<unknown>;
   beginTurn(agent: Pick<Agent, 'id' | 'kind'>, maxBytes: number): Promise<() => Promise<string | undefined>>;
   // the final message of the Agent's latest turn, for an orphaned run that has no pre-prompt snapshot
   latestReply(agent: Agent, maxBytes: number): Promise<string | undefined>;
   // how to finish an orphaned run from the `recovery` its request carried; undefined when it cannot be
   recover(recovery: unknown, agentId: string): Promise<OrphanRecovery | undefined>;
-  submit(agentId: string, text: string): Promise<boolean>;
+  submit(agentId: string, text: string, ownership?: LaunchOwnership): Promise<boolean>;
   // the conversation the Agent reports (Claude's conversation id, Codex's thread id), once it has one
   conversationId(agentId: string): Promise<string | undefined>;
   attention(agentId: string): Promise<AttentionState | undefined>;
-  close(agentId: string): Promise<unknown>;
-  release(agentId: string): Promise<unknown>;
+  close(agentId: string, ownership?: LaunchOwnership): Promise<unknown>;
+  release(agentId: string, ownership?: LaunchOwnership): Promise<unknown>;
   delay(): Promise<void>;
 };
 // how an orphaned run's reply is checked and kept, with the conversation the pane reports; `save`
@@ -45,11 +45,11 @@ type KeptRecord = { kind: ReviewAgentKind; worktreeId: string; conversation?: st
 // Agent for follow-ups, what it is kept for.
 type RecoveryRecord = { deliveredAt: number; deadline: number; maxBytes: number; recovery?: object; kept?: KeptRecord };
 // an Agent kept for follow-up turns: closed after `keptIdleMs` without one, or once `closing` when a turn is in flight
-type KeptAgent = { agentId: string; runId: string; record: KeptRecord & { conversation: string }; busy: boolean; closing?: true; idle?: NodeJS.Timeout };
+type KeptAgent = { agentId: string; runId: string; record: KeptRecord & { conversation: string }; ownership?: LaunchOwnership; busy: boolean; closing?: true; idle?: NodeJS.Timeout };
 
 // `promptDirectory` holds the instructions of a run too long to paste (it must be readable by
 // the Agent, outside the Worktree); `startWindowMs`, `keptIdleMs` and `now` are test seams
-export type InteractiveReviewOptions = { promptDirectory: string; startWindowMs?: number; keptIdleMs?: number; now?: () => number };
+export type InteractiveReviewOptions = { promptDirectory: string; requireLaunchOwnership?: boolean; startWindowMs?: number; keptIdleMs?: number; now?: () => number };
 
 // the longest prompt pasted into the composer; the console refuses prompts over 32,000 characters
 const maxPastedPrompt = 30_000;
@@ -134,6 +134,7 @@ export class InteractiveReviewRunner implements ReviewRunner {
   // the ids of the runs in flight or kept here, and the Agents an orphan sweep is finishing or handing back
   private readonly live = new Set<string>();
   private readonly releasing = new Set<string>();
+  private unprovedOrphans = new Set<string>();
   // the Agents kept for follow-up turns, by kind and conversation
   private readonly kept = new Map<string, KeptAgent>();
 
@@ -150,6 +151,14 @@ export class InteractiveReviewRunner implements ReviewRunner {
   // since the operator may be mid-answer in it.
   async releaseOrphans(agents: readonly Agent[]): Promise<void> {
     const orphans = agents.filter(candidate => candidate.reviewRun !== undefined && !this.live.has(candidate.reviewRun) && !this.releasing.has(candidate.id));
+    // a persisted review marker cannot prove that a pane survived the controller restart
+    if (this.options.requireLaunchOwnership === true) {
+      const unproved = new Set(orphans.map(agent => agent.reviewRun!));
+      // report unavailable recovery once per newly observed set of orphaned runs
+      if ([...unproved].some(run => !this.unprovedOrphans.has(run))) console.warn('[review] Automatic recovery unavailable for an unverified pane. Start a new review to retry.');
+      this.unprovedOrphans = unproved;
+      return;
+    }
     await Promise.all(orphans.map(async orphan => {
       this.releasing.add(orphan.id);
       try { await this.settleOrphan(orphan, orphan.reviewRun!); } catch { /* the next sweep retries */ } finally { this.releasing.delete(orphan.id); }
@@ -205,6 +214,11 @@ export class InteractiveReviewRunner implements ReviewRunner {
       kept.busy = true;
       if (kept.idle !== undefined) clearTimeout(kept.idle);
       const attention = await this.host.attention(kept.agentId);
+      // an id reused by another process cannot restart or take over the kept turn
+      if (!await launchOwnerCurrent(kept.ownership)) {
+        await this.dropKept(kept, false);
+        throw new ReviewRunError('generation_failed', true);
+      }
       if (attention === 'finished') return await this.runKept(kept, request, signal);
       if (attention !== undefined) {
         // the operator is using the pane; a prompt pasted now would land in their turn
@@ -239,41 +253,59 @@ export class InteractiveReviewRunner implements ReviewRunner {
     const settings = { ...(request.model === undefined ? {} : { model: request.model }), ...(request.effort === undefined ? {} : { effort: request.effort }) };
     const { interactive } = reviewRunsFor(request.kind);
     let agent: Agent | undefined;
+    let ownership: LaunchOwnership | undefined;
     let read: (() => Promise<string | undefined>) | undefined;
     let outcome: TurnOutcome = 'closed';
     // in flight from before its pane can exist, so an orphan sweep never takes it
     this.live.add(runId);
     try {
       const launched = await launchFresh({
-        launch: () => this.host.launch(request.worktreeId, request.kind, { runId, label: request.label, extraArgs: interactive.args({ ...settings, readDirectory: this.options.promptDirectory }), replacedFlags: reviewReplacedFlags(interactive, settings), ...(request.resume === undefined ? {} : { conversationId: request.resume }) }),
-        waitForReadiness: candidate => this.host.waitForReadiness(candidate),
-        close: id => this.host.close(id),
+        // only an exact process receipt can own a managed review
+        launch: async () => {
+          const result = await this.host.launch(request.worktreeId, request.kind, { runId, label: request.label, extraArgs: interactive.args({ ...settings, readDirectory: this.options.promptDirectory }), replacedFlags: reviewReplacedFlags(interactive, settings), ...(request.resume === undefined ? {} : { conversationId: request.resume }) });
+          return this.options.requireLaunchOwnership === true && 'agent' in result && result.ownership === undefined ? { failure: 'refused' } : result;
+        },
+        // pass ownership through readiness and any failed startup cleanup
+        waitForReadiness: (candidate, receipt) => this.host.waitForReadiness(candidate, receipt),
+        close: (id, receipt) => this.closePane(id, receipt),
         // report the Agent, then name a new conversation with the run (best-effort); a resumed one keeps its name
-        prepare: async candidate => { agent = candidate; request.onStarted?.({ agentId: candidate.id }); return request.resume === undefined ? await this.host.name(candidate.id, request.label) : true; },
-        deliver: async candidate => { agent = candidate; read = await this.host.beginTurn(candidate, maxBytes); await this.keepRecovery(runId, request, maxBytes); return await this.host.submit(candidate.id, text); }
+        prepare: async (candidate, receipt) => {
+          agent = candidate;
+          ownership = receipt;
+          request.onStarted?.({ agentId: candidate.id });
+          return request.resume === undefined ? await this.host.name(candidate.id, request.label, receipt) : true;
+        },
+        // bind the send after asynchronous transcript and recovery work
+        deliver: async (candidate, receipt) => {
+          read = await this.host.beginTurn(candidate, maxBytes);
+          await this.keepRecovery(runId, request, maxBytes);
+          return await launchOwnerCurrent(receipt) && await this.host.submit(candidate.id, text, receipt);
+        }
       });
       if (launched.status === 'failed') {
         // a ready pane the prompt never reached is of no use to the operator
-        if (launched.agentId !== undefined) await this.closePane(launched.agentId);
+        if (launched.agentId !== undefined) await this.closePane(launched.agentId, ownership);
         throw new ReviewRunError(signal.aborted ? 'cancelled' : 'generation_failed', true);
       }
       const ran = agent!;
-      if (signal.aborted) { await this.closePane(ran.id); throw new ReviewRunError('cancelled', true); }
-      const turn = await this.seeTurn(ran, read!, request, signal, maxBytes);
+      if (signal.aborted) { await this.closePane(ran.id, ownership); throw new ReviewRunError('cancelled', true); }
+      const turn = await this.seeTurn(ran, read!, request, signal, maxBytes, ownership);
       outcome = turn.outcome;
       if (!turn.ok) throw new ReviewRunError(turn.code, true);
       const conversation = request.resume ?? await this.host.conversationId(ran.id).catch(() => undefined);
+      // losing the original owner cannot publish a kept replacement conversation
+      if (!await launchOwnerCurrent(ownership)) throw new ReviewRunError('generation_failed', true);
       if (request.followUps === true && conversation !== undefined) {
         const record = { kind: request.kind, worktreeId: request.worktreeId, conversation };
-        this.keep({ agentId: ran.id, runId, record, busy: false });
+        this.keep({ agentId: ran.id, runId, record, busy: false, ...(ownership === undefined ? {} : { ownership }) });
         outcome = 'kept';
         await this.writeRecord(runId, { deliveredAt: this.now(), deadline: this.now(), maxBytes, kept: record });
-      } else await this.closePane(ran.id);
+      } else await this.closePane(ran.id, ownership);
       return { value: turn.value, ...(conversation === undefined ? {} : { conversation }) };
     } catch (error) {
       if (error instanceof ReviewRunError) throw error;
       // an unexpected failure closes the pane it opened
-      if (agent !== undefined) await this.closePane(agent.id);
+      if (agent !== undefined) await this.closePane(agent.id, ownership);
       throw new ReviewRunError(signal.aborted ? 'cancelled' : 'generation_failed', true);
     } finally {
       if (outcome !== 'kept') { this.live.delete(runId); await this.forget(runId); }
@@ -296,8 +328,9 @@ export class InteractiveReviewRunner implements ReviewRunner {
       file = prompt.file;
       request.onStarted?.({ agentId: kept.agentId });
       const read = await this.host.beginTurn(agent, maxBytes);
-      if (!await this.host.submit(kept.agentId, prompt.text)) throw new ReviewRunError('generation_failed', true);
-      const turn = await this.seeTurn(agent, read, request, signal, maxBytes);
+      // a follow-up cannot inherit a replaced pane's public id
+      if (!await launchOwnerCurrent(kept.ownership) || !await this.host.submit(kept.agentId, prompt.text, kept.ownership)) throw new ReviewRunError('generation_failed', true);
+      const turn = await this.seeTurn(agent, read, request, signal, maxBytes, kept.ownership);
       outcome = turn.outcome;
       if (!turn.ok) throw new ReviewRunError(turn.code, true);
       outcome = kept.closing === true ? 'closed' : 'kept';
@@ -315,24 +348,36 @@ export class InteractiveReviewRunner implements ReviewRunner {
   // Watch one delivered turn to its reply. A failed JSON validation gets one correction prompt in the
   // same conversation; a timeout or a second failure hands the pane to the operator (`released`).
   // Cancellation closes the pane; a reply leaves it open for the caller to close or keep.
-  private async seeTurn(agent: Pick<Agent, 'id' | 'kind'>, firstRead: () => Promise<string | undefined>, request: ReviewRunRequest, signal: AbortSignal, maxBytes: number): Promise<{ ok: true; value: unknown; outcome: 'open' } | { ok: false; code: 'generation_failed' | 'timed_out' | 'malformed_result' | 'cancelled'; outcome: TurnOutcome }> {
+  private async seeTurn(agent: Pick<Agent, 'id' | 'kind'>, firstRead: () => Promise<string | undefined>, request: ReviewRunRequest, signal: AbortSignal, maxBytes: number, ownership?: LaunchOwnership): Promise<{ ok: true; value: unknown; outcome: 'open' } | { ok: false; code: 'generation_failed' | 'timed_out' | 'malformed_result' | 'cancelled'; outcome: TurnOutcome }> {
     let read = firstRead;
-    const giveUp = async (code: 'timed_out' | 'malformed_result') => { await this.host.release(agent.id).catch(() => undefined); return { ok: false as const, code, outcome: 'released' as const }; };
-    const cancel = async () => { await this.closePane(agent.id); return { ok: false as const, code: 'cancelled' as const, outcome: 'closed' as const }; };
+    // use the same failure when observation disproves the original owner
+    const vanished = { ok: false, code: 'generation_failed', outcome: 'closed' } as const;
+    // give back only a pane still owned by the run
+    const giveUp = async (code: 'timed_out' | 'malformed_result') => {
+      if (!await launchOwnerCurrent(ownership)) return vanished;
+      await this.host.release(agent.id, ownership).catch(() => undefined);
+      return { ok: false as const, code, outcome: 'released' as const };
+    };
+    // cancellation shares the same protected close as normal teardown
+    const cancel = async () => { await this.closePane(agent.id, ownership); return { ok: false as const, code: 'cancelled' as const, outcome: 'closed' as const }; };
     // the timeout runs from delivery; the launch has its own bounded waits
     const deadline = this.now() + request.timeoutMs;
     for (let corrected = false; ; corrected = true) {
-      const end = await this.watch(agent.id, signal, deadline, this.now(), request.onAttention);
-      if (end === 'vanished') return { ok: false, code: 'generation_failed', outcome: 'closed' };
+      const end = await this.watch(agent.id, signal, deadline, this.now(), request.onAttention, ownership);
+      if (end === 'vanished') return vanished;
       if (end === 'timed-out') return await giveUp('timed_out');
       if (end === 'cancelled') return await cancel();
       const reply = readReply(await this.harvest(read, signal), maxBytes, request.reply);
       if (signal.aborted) return await cancel();
+      // stale output cannot validate a reply or authorize correction input
+      if (!await launchOwnerCurrent(ownership)) return vanished;
       if (reply.ok) return { ok: true, value: reply.value, outcome: 'open' };
       // one correction prompt in the same conversation for JSON, then the pane is the operator's
       if (corrected || request.reply.kind === 'text') return await giveUp('malformed_result');
       read = await this.host.beginTurn(agent, maxBytes);
-      if (!await this.host.submit(agent.id, correctionPrompt(reply.error))) return await giveUp('malformed_result');
+      // transcript work can outlast the process whose reply it captured
+      if (!await launchOwnerCurrent(ownership)) return vanished;
+      if (!await this.host.submit(agent.id, correctionPrompt(reply.error), ownership)) return await giveUp('malformed_result');
     }
   }
 
@@ -350,24 +395,27 @@ export class InteractiveReviewRunner implements ReviewRunner {
     if (kept.idle !== undefined) clearTimeout(kept.idle);
     const key = conversationKey(kept.record.kind, kept.record.conversation);
     if (this.kept.get(key) === kept) this.kept.delete(key);
-    if (close) await this.closePane(kept.agentId);
+    if (close) await this.closePane(kept.agentId, kept.ownership);
     this.live.delete(kept.runId);
     await this.forget(kept.runId);
   }
 
-  private async closePane(agentId: string): Promise<void> { await this.host.close(agentId).catch(() => undefined); }
+  // retain the receipt even if the host checks again at the final mutation
+  private async closePane(agentId: string, ownership?: LaunchOwnership): Promise<void> {
+    if (await launchOwnerCurrent(ownership)) await this.host.close(agentId, ownership).catch(() => undefined);
+  }
 
   // Watch the Agent's attention until its turn finishes, it goes, the deadline passes or the run is
   // cancelled. A question keeps the run waiting (the operator answers in the pane) and is reported.
   // `started` is when the turn's prompt went in, which the start window runs from.
-  private async watch(agentId: string, signal: AbortSignal, deadline: number, started: number, onAttention?: (needsInput: boolean) => void): Promise<WatchEnd> {
+  private async watch(agentId: string, signal: AbortSignal, deadline: number, started: number, onAttention?: (needsInput: boolean) => void, ownership?: LaunchOwnership): Promise<WatchEnd> {
     let sawWorking = false;
     let needsInput = false;
     for (;;) {
       if (signal.aborted) return 'cancelled';
       if (this.now() >= deadline) return 'timed-out';
       const attention = await this.host.attention(agentId);
-      if (attention === undefined) return 'vanished';
+      if (attention === undefined || !await launchOwnerCurrent(ownership)) return 'vanished';
       const progress = managedRunProgress(attention, sawWorking, this.now() - started, this.startWindowMs);
       // report each change of waiting on the operator
       if ((progress === 'question') !== needsInput) { needsInput = !needsInput; onAttention?.(needsInput); }

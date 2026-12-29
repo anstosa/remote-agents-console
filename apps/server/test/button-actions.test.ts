@@ -10,7 +10,9 @@ import { ButtonActionError, ButtonActionService, buttonActionDraftInputSchema, b
 import { defaultButtons, type ButtonSlot, type ButtonSlots, type ConfiguredButton } from '../src/config/buttons.js';
 import type { Agent } from '../src/domain/models.js';
 import type { Place } from '../src/places/places.js';
-import type { PromptRequestStatus } from '../src/prompts/service.js';
+import { PromptService, type PromptRequestStatus } from '../src/prompts/service.js';
+import { QueuedPromptService } from '../src/prompts/queue.js';
+import type { LaunchOwnership } from '../src/transports/transport.js';
 
 // run guarded drafts in an isolated real Bash child
 const execFileAsync = promisify(execFile);
@@ -56,7 +58,7 @@ async function flush(): Promise<void> {
 }
 
 // create a service with inspectable engine fakes
-function serviceFixture(options: { catalog?: ConfiguredButtonCatalog; agents?: Agent[]; request?: PromptRequestStatus; now?: () => number; launchAgent?: () => Promise<Agent | undefined> } = {}) {
+function serviceFixture(options: { catalog?: ConfiguredButtonCatalog; agents?: Agent[]; request?: PromptRequestStatus; now?: () => number; launchAgent?: () => Promise<{ agent: Agent; ownership?: LaunchOwnership } | undefined> } = {}) {
   const buttons = options.catalog ?? catalog();
   const request = options.request ?? { id: 'prompt-request', agentId: 'agent-1', state: 'queued', submitted: false };
   const submitTracked = vi.fn(async () => ({ requestId: request.id }));
@@ -193,7 +195,7 @@ describe('button action service', () => {
   it('launches only when needed and coalesces concurrent draft and action requests', async () => {
     let resolveLaunch!: (value: Agent) => void;
     const launch = new Promise<Agent>(resolve => { resolveLaunch = resolve; });
-    const fixture = serviceFixture({ agents: [], launchAgent: async () => await launch });
+    const fixture = serviceFixture({ agents: [], launchAgent: async () => ({ agent: await launch }) });
 
     const draft = fixture.service.draft('session', draftInput(fixture.buttons, 'Other'));
     const operation = await fixture.service.start('session', input(fixture.buttons));
@@ -214,7 +216,7 @@ describe('button action service', () => {
     const missing = serviceFixture({ agents: [], launchAgent: async () => undefined });
     await expectActionError(missing.service.draft('session', draftInput(missing.buttons)), 'agent_launch_failed');
 
-    const mismatched = serviceFixture({ agents: [], launchAgent: async () => agent('codex', 'foreign', 'other:/workspace') });
+    const mismatched = serviceFixture({ agents: [], launchAgent: async () => ({ agent: agent('codex', 'foreign', 'other:/workspace') }) });
     await expectActionError(mismatched.service.draft('session', draftInput(mismatched.buttons)), 'agent_launch_mismatch');
 
     const unsupported = serviceFixture({ agents: [agent('terminal' as Agent['kind'])] });
@@ -441,7 +443,7 @@ describe('button action service', () => {
   it('shares one Place launch across concurrent distinct prompt buttons', async () => {
     let resolveLaunch!: (value: Agent) => void;
     const launch = new Promise<Agent>(resolve => { resolveLaunch = resolve; });
-    const fixture = serviceFixture({ agents: [], launchAgent: async () => await launch });
+    const fixture = serviceFixture({ agents: [], launchAgent: async () => ({ agent: await launch }) });
 
     const first = await fixture.service.start('session', input(fixture.buttons, 'Ask'));
     const second = await fixture.service.start('session', input(fixture.buttons, 'Other', 'leftNav', { requestId: 'request_other' }));
@@ -454,9 +456,47 @@ describe('button action service', () => {
     expect(fixture.submitTracked).toHaveBeenCalledTimes(2);
   });
 
+  // a launch-first button tracks the exact terminal that received its prompt
+  it.each([true, false])('binds launch-first prompt delivery to the owned pane (replaced=%s)', async replaced => {
+    const directory = await mkdtemp(join(tmpdir(), 'rac-launch-button-'));
+    const socket = { fingerprint: 'socket', path: '/tmp/fixture-socket', device: 1, inode: 1 };
+    const original: Agent = { id: 'socket:%1', kind: 'claude', transport: 'tmux', panel: 'terminal', attention: 'finished', home: directory, title: 'Ready',
+      placeId: place.id, recoveryProcessKey: 'original', pane: { paneId: '%1', socketFingerprint: 'socket', sessionId: 'socket:$1' } };
+    let live = original;
+    const pane = { socket, paneId: '%1', server: { pid: 10, startTime: '10' }, pane: { pid: 11, startTime: '11' } };
+    const ownership: LaunchOwnership = { matches: candidate => candidate.recoveryProcessKey === original.recoveryProcessKey,
+      current: async () => live === original, pane };
+    const written = vi.fn();
+    const tmux = {
+      // respawn only after the button has resolved its launch receipt
+      pastePrompt: async (_socket: unknown, _pane: string, _buffer: string, text: string, authorize?: () => Promise<boolean>) => {
+        if (replaced) live = { ...original, recoveryProcessKey: 'replacement' };
+        if (authorize !== undefined && !await authorize()) return false;
+        written(text, live.recoveryProcessKey);
+        return true;
+      },
+      // record the terminal that actually received the submit key
+      sendKeys: async () => { written('submit', live.recoveryProcessKey); return true; }
+    };
+    const queue = new QueuedPromptService(join(directory, 'queue.json'));
+    const prompts = new PromptService({ target: async () => ({ agent: live, socket }), worktreesNow: () => [] } as never, tmux as never, undefined, queue);
+    const fixture = serviceFixture({ agents: [], launchAgent: async () => ({ agent: original, ownership }) });
+    const service = new ButtonActionService(fixture.buttons, { ...fixture.dependencies, prompts });
+    try {
+      const operation = await service.start('session', input(fixture.buttons));
+      const expected = replaced ? { state: 'failed', error: 'prompt_submission_failed' } : { state: 'complete', phase: 'submitted' };
+      await vi.waitFor(async () => expect(await service.status('session', operation.id)).toMatchObject(expected));
+      expect(written.mock.calls).toEqual(replaced ? [] : [['ask exactly', 'original'], ['submit', 'original']]);
+      await expect(prompts.listQueued(original.id)).resolves.toEqual([]);
+    } finally {
+      service.close();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   // reject launch results that point at another Place
   it('fails a mismatched Place launch before prompt submission', async () => {
-    const fixture = serviceFixture({ agents: [], launchAgent: async () => agent('codex', 'foreign-agent', 'other:/workspace') });
+    const fixture = serviceFixture({ agents: [], launchAgent: async () => ({ agent: agent('codex', 'foreign-agent', 'other:/workspace') }) });
     const operation = await fixture.service.start('session', input(fixture.buttons));
     await flush();
 
@@ -497,7 +537,7 @@ describe('button action service', () => {
   it('does not submit after an in-flight launch outlives shutdown', async () => {
     let resolveLaunch!: (value: Agent) => void;
     const launch = new Promise<Agent>(resolve => { resolveLaunch = resolve; });
-    const fixture = serviceFixture({ agents: [], launchAgent: () => launch });
+    const fixture = serviceFixture({ agents: [], launchAgent: async () => ({ agent: await launch }) });
     const operation = await fixture.service.start('session', input(fixture.buttons));
     await flush();
     expect(fixture.launchAgent).toHaveBeenCalledTimes(1);
