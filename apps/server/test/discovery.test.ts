@@ -314,7 +314,7 @@ describe('DiscoveryService dashboard', () => {
       const listPaneInventory = vi.fn().mockResolvedValue({ status: 'unavailable' });
       const service = new DiscoveryService(new ProcSocketFinder(), { listPaneInventory } as never, processInspector());
       expect((await service.dashboard()).tmuxOutage?.unavailableSockets).toBe(1);
-      expect(listPaneInventory).toHaveBeenCalledWith(expect.objectContaining({ path }));
+      expect(listPaneInventory).toHaveBeenCalledWith(expect.objectContaining({ path }), false);
       expect(createConnection).not.toHaveBeenCalled();
     } finally {
       vi.unstubAllEnvs();

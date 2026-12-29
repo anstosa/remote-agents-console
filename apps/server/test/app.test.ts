@@ -1046,19 +1046,33 @@ describe('agent launches', () => {
     const scratchDirectory = '/home/ubuntu';
     const launchConfig = { ...config, scratchDirectory, adapters: { claude: { ...launchAdapters.claude, transport: 'structured' as const } } };
     const sibling = stated({ id: 'existing-sibling', home: scratchDirectory, placeId: `scratch:${scratchDirectory}`, title: 'Ready' });
-    // publish both launched native agents after the competing launch starts
-    const created = ['first-owned', 'second-owned'].map(id => ({ id, home: scratchDirectory, placeId: sibling.placeId, title: 'Ready', kind: 'claude', transport: 'structured', panel: 'transcript', structured: { lifecycle: 'live', revision: 1 } }));
-    let started = 0;
+    const created: string[] = [];
+    const structuredAgents = new StructuredAgents({
+      // let the real provider adopt a distinct first-generation holder for each request
+      start: async ({ id, nonce }, emit) => {
+        emit({ type: 'report', report: { loaded: true, version: '1.0.0', nonce, sandbox: { engaged: false } } });
+        return {
+          holder: { agentId: id, socket: '/fixture/holder', pane: `%${created.length + 1}`, pid: 4242 + created.length, startTime: '111' },
+          connection: { close: () => {} } as never
+        };
+      },
+      attach: async () => undefined, stderr: async () => undefined, stop: async () => {}
+    }, { file: join(queueDirectory!, 'structured-agents.json') });
     const firstWaiting = Promise.withResolvers<void>();
     const releaseFirst = Promise.withResolvers<void>();
-    const launch = new LaunchService(launchConfig, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, async () => created[started++]?.id);
+    const launch = new LaunchService(launchConfig, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, async (place, kind, options) => {
+      const id = await structuredAgents.launch(place, kind, options);
+      // track the provider's allocation order independently of request completion
+      if (id !== undefined) created.push(id);
+      return id;
+    });
     const dashboard = { generation: 1, agents: [], projects: [], places: [] };
     const app = await buildApp(launchConfig, {
-      auth: await testAuthService(), launch,
+      auth: await testAuthService(), launch, structuredAgents,
       discovery: {
         worktreesNow: () => [], dashboard: async () => dashboard,
-        // omit the existing sibling from the partial observation until tmux recovers
-        launchAgents: async () => ({ agents: started < 2 ? [] : [sibling, ...created], tmuxOutage: { unavailableSockets: 1 } })
+        // reveal both provider rows and the sibling while another tmux socket remains unavailable
+        launchAgents: async () => ({ agents: created.length < 2 ? [] : [sibling, ...await structuredAgents.agents()], tmuxOutage: { unavailableSockets: 1 } })
       } as never,
       // let the second launch finish while the first waiter is paused
       launchPollDelay: async () => { firstWaiting.resolve(); await releaseFirst.promise; }
@@ -1068,12 +1082,13 @@ describe('agent launches', () => {
       const first = app.inject(request);
       expect(await Promise.race([firstWaiting.promise, first])).toBeUndefined();
       const second = await app.inject(request);
+      expect(new Set(created).size).toBe(2);
       expect(second.statusCode).toBe(201);
-      expect(second.json()).toEqual({ agentId: 'second-owned' });
+      expect(second.json()).toEqual({ agentId: created[1] });
       releaseFirst.resolve();
       const firstResult = await first;
       expect(firstResult.statusCode).toBe(201);
-      expect(firstResult.json()).toEqual({ agentId: 'first-owned' });
+      expect(firstResult.json()).toEqual({ agentId: created[0] });
     } finally {
       releaseFirst.resolve();
       await app.close();
