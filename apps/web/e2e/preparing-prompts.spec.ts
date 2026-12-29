@@ -12,8 +12,8 @@ const mountPreparingPrompts = async (page: Page, mode: 'startup' | 'worktree' | 
   const scratchMode = mode === 'scratch';
   const label = scratchMode ? scratch.label : worktree.label;
   // keep the agent labels distinct for recovery navigation
-  const agent = (id: string, displayLabel = label) => ({
-    id, displayLabel, sessionId: `socket:$${id}`, title: 'Ready', kind: 'codex', attention: 'finished',
+  const agent = (id: string, displayLabel = label, handoverPending?: boolean) => ({
+    id, displayLabel, sessionId: `socket:$${id}`, title: 'Ready', kind: 'codex', attention: 'finished', handoverPending,
     ...(scratchMode ? { placeId: scratch.id, home: scratch.home } : { worktreeId: worktree.id, home: worktree.path, worktreeLabel: label, worktreeOrder: 0, launch: worktree.launch })
   });
   let agents = mode === 'startup' ? [] : [agent('source'), agent('sibling', 'Sibling')];
@@ -22,7 +22,7 @@ const mountPreparingPrompts = async (page: Page, mode: 'startup' | 'worktree' | 
   const sent: Array<{ path: string; body: { prompt: string; attachments: Array<{ name: string; data: string }> } }> = [];
   const accepted = new Map<string, Array<{ id: string; text: string; createdAt: string }>>();
   const restartStarted = Promise.withResolvers<void>();
-  const restartReceipt = Promise.withResolvers<'failed' | 'placed'>();
+  const restartReceipt = Promise.withResolvers<'failed' | 'placed' | 'transferring'>();
   const launchStarted = Promise.withResolvers<void>();
   const launchReceipt = Promise.withResolvers<void>();
   const launchPath = scratchMode ? '/api/agents/launch' : `/api/worktrees/${worktree.id}/launch`;
@@ -42,9 +42,12 @@ const mountPreparingPrompts = async (page: Page, mode: 'startup' | 'worktree' | 
     // keep the source pending until the fixture determines its outcome
     if (path === '/api/agents/source/restart' && request.method() === 'POST') {
       restartStarted.resolve();
-      return await restartReceipt.promise === 'failed'
-        ? route.fulfill({ status: 409, json: { error: 'The test agent could not restart.' } })
-        : route.fulfill({ status: 201, json: { agentId: replacementId } });
+      const result = await restartReceipt.promise;
+      // return the exact replacement with the same pending disposition on both routes
+      if (result === 'transferring') return route.fulfill({ status: scratchMode ? 503 : 409,
+        json: { agentId: replacementId, handoverPending: true, error: 'The replacement started, but queued work has not finished transferring.' } });
+      if (result === 'failed') return route.fulfill({ status: 409, json: { error: 'The test agent could not restart.' } });
+      return route.fulfill({ status: 201, json: { agentId: replacementId } });
     }
     // a new launch returns exactly one replacement identity
     if (path === launchPath && request.method() === 'POST') {
@@ -201,6 +204,46 @@ for (const mode of ['worktree', 'scratch'] as const) {
       { path: `/api/agents/${harness.replacementId}/prompt`, body: { prompt: 'First waiting prompt', attachments: [{ name: 'queued.txt', data: Buffer.from('queued bytes').toString('base64') }] } },
       { path: `/api/agents/${harness.replacementId}/prompt`, body: { prompt: 'Second waiting prompt', attachments: [] } }
     ]);
+  });
+}
+
+// keep browser drafts tied to the exact replacement until its transfer is durable
+for (const mode of ['worktree', 'scratch'] as const) {
+  test(`holds ${mode} restart drafts until the reported replacement finishes its handover`, async ({ page }) => {
+    const harness = await mountPreparingPrompts(page, mode);
+    const sibling = harness.agent('sibling', 'Sibling', false);
+    await restart(page);
+    await harness.restartStarted.promise;
+    await attach(page, 'held.txt', 'held bytes');
+    await queue(page, 'Send only after transfer');
+    await draft(page).fill('Source draft');
+    await harness.refresh([sibling], true);
+    harness.restartReceipt.resolve('transferring');
+    await expect(page.getByRole('alert').filter({ hasText: 'queued work still transferring' })).toBeVisible();
+    await expect(draft(page)).toHaveAttribute('data-prompt-id', 'source');
+    await expect(draft(page)).toHaveValue('Source draft');
+
+    // seeing the exact replacement confirms launch, while a missing transfer state keeps the draft held
+    const replacement = harness.agent(harness.replacementId, 'Replacement');
+    await harness.refresh([sibling, replacement], true);
+    await expect(draft(page)).toHaveAttribute('data-prompt-id', harness.replacementId);
+    await expect(draft(page)).toHaveValue('');
+    await page.evaluate(() => { location.hash = '#agent=sibling'; });
+    await expect(draft(page)).toHaveAttribute('data-prompt-id', sibling.id);
+    await draft(page).fill('Sibling draft');
+    await harness.refresh([sibling, { ...replacement, handoverPending: true }], true);
+    await expect(draft(page)).toHaveValue('Sibling draft');
+    expect(harness.sent).toEqual([]);
+
+    // a transfer state change alone releases exactly one prepared send and preserves sibling selection
+    await harness.refresh([sibling, { ...replacement, handoverPending: false }], true);
+    await expect(draft(page)).toHaveAttribute('data-prompt-id', sibling.id);
+    await expect(draft(page)).toHaveValue('Sibling draft');
+    await expect.poll(() => harness.sent).toEqual([{ path: `/api/agents/${harness.replacementId}/prompt`,
+      body: { prompt: 'Send only after transfer', attachments: [{ name: 'held.txt', data: Buffer.from('held bytes').toString('base64') }] } }]);
+    await page.evaluate(agentId => { location.hash = `#agent=${agentId}`; }, harness.replacementId);
+    await expect(draft(page)).toHaveAttribute('data-prompt-id', harness.replacementId);
+    await expect(draft(page)).toHaveValue('Source draft');
   });
 }
 

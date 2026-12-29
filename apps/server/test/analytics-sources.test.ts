@@ -11,6 +11,7 @@ import { PromptService, type UndeliveredDrain } from '../src/prompts/service.js'
 import type { TmuxAdapter } from '../src/tmux/adapter.js';
 import { analyticsStamp, NativeAnalyticsAttempt, type AnalyticsSourceEvent } from '../src/analytics/sources.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
+import { Dispatches } from '../src/conductor/dispatches.js';
 import { promptScope, QueuedPromptService } from '../src/prompts/queue.js';
 import { createCodexAgentClient } from '../src/transports/codex-agent.js';
 import { StructuredAgents, type StructuredProcesses } from '../src/transports/structured-agents.js';
@@ -166,8 +167,19 @@ async function fixture(kind: 'codex' | 'pi', exactCodex = true, selectedThread =
 
 // rebuild the production queue coordinator without substituting the delivery owner
 function promptsFor(f: Awaited<ReturnType<typeof fixture>>, queue: QueuedPromptService, drain?: UndeliveredDrain): PromptService {
+  const history = new PromptHistoryService(join(f.root, 'owned-history.json'));
   const prompts = new PromptService({} as DiscoveryService, {} as TmuxAdapter,
-    undefined, queue, drain, undefined, undefined, undefined, undefined, undefined, f.agents.turns);
+    history, queue, drain, undefined, undefined, undefined, undefined, undefined, f.agents.turns);
+  // retain the real delegated admission across coordinator and queue reloads
+  const dispatches = new Dispatches({
+    file: join(f.root, 'owned-dispatches.json'),
+    submit: async () => undefined,
+    queued: id => queue.list(promptScope(id)),
+    hasQueuedPrompt: id => queue.hasQueuedPrompt(id),
+    history: (id, entry, prompt) => history.findDispatchEntry(promptScope(id), entry, prompt, true),
+    inFlight: id => prompts.inFlight(id)?.promptId
+  });
+  prompts.useDispatches(dispatches);
   // collect committed queue boundaries alongside the live transport's evidence
   prompts.useAnalyticsSource(event => { f.events.push(event); }, () => f.worktree.id);
   return prompts;

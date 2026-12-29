@@ -21,7 +21,7 @@ export type DashboardPayload = Omit<Dashboard, 'agents' | 'projects' | 'places'>
   // `scratchLaunch` is the configured Scratch resolution and the fallback for unplaced agents.
   // completionId stays stable from pending detection through unread publication
   // `watches`: the Watches the Agent set (ADR 0019)
-  agents: Array<Agent & { analyticsScopeId?: string; unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; queuedPromptCount: number; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
+  agents: Array<Agent & { analyticsScopeId?: string; unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; queuedPromptCount: number; handoverPending?: boolean; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
   // a non-git `directory` Project carries its own resolved Launch profile so the web renders
   // a Project-level Launch button (it has no Worktrees to launch through); omitted otherwise
   projects: Array<Omit<DashboardProject, 'worktrees'> & { worktrees: PayloadWorktree[]; launch?: LaunchResolution }>;

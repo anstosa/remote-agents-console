@@ -483,13 +483,18 @@ test('stock OMX persists the pre-spawn attempt and reopens only after its exact 
     const attempt = await reserveStockOmxLaunchAttempt(attempts, { agentId: 'agent-1', holderDirectory: holders, stateRoot: join(prepared.record.rootPath, '.omx', 'state') });
     const claimed = await store.claimPrepared({ reservationId: prepared.record.reservationId, expectedGeneration: 1, expectedRevision: 1, claimId: attempt.claimId, attempt });
     expect(claimed.record.launchAttempt).toEqual(attempt);
+    const coordinates = { reservationId: prepared.record.reservationId, generation: 2 };
+    expect(claimed.record.launchClaim).toEqual(coordinates);
     const replacement = await StockOmxConversationStore.open(base);
+    expect((await replacement.snapshot()).records[0]?.launchClaim).toEqual(coordinates);
     await expect(replacement.settlePreparedAttempt({ reservationId: claimed.record.reservationId, expectedGeneration: 2, expectedRevision: 2, claimId: attempt.claimId, observed: { attempt, gate: 'armed' } })).rejects.toThrow('retirement is unresolved');
     const observed = await revokeStockOmxLaunchAttempt(attempt);
     const retired = await replacement.settlePreparedAttempt({ reservationId: claimed.record.reservationId, expectedGeneration: 2, expectedRevision: 2, claimId: attempt.claimId, observed });
     expect(retired.record.claimedBy).toBeUndefined();
     expect(retired.record.launchAttempt).toBeUndefined();
-    expect(retired.record.retiredPreparations).toEqual([{ attempt, basis: 'revoked-before-start' }]);
+    expect(retired.record.launchClaim).toBeUndefined();
+    const reopened = await StockOmxConversationStore.open(base);
+    expect((await reopened.snapshot()).records[0]?.retiredPreparations).toEqual([{ attempt, basis: 'revoked-before-start', launchClaim: coordinates }]);
     const fresh = await reserveStockOmxLaunchAttempt(attempts, { agentId: 'agent-2', holderDirectory: holders, stateRoot: join(prepared.record.rootPath, '.omx', 'state') });
     await expect(replacement.claimPrepared({ reservationId: retired.record.reservationId, expectedGeneration: 3, expectedRevision: 3, claimId: fresh.claimId, attempt: fresh })).resolves.toMatchObject({ record: { launchAttempt: fresh, claimedBy: fresh.claimId } });
   } finally {
@@ -581,6 +586,8 @@ async function recoveredFork(phase: 'unissued' | 'unknown' | 'result'): Promise<
       reservationId: armed.record.reservationId, claimId: attempt.claimId,
       expectedGeneration: armed.record.generation, expectedRevision: armed.revision, observed,
     });
+    expect(settled.record.retiredPreparations).toEqual([{ attempt, basis: 'contained-exit',
+      launchClaim: { reservationId: prepared.record.reservationId, generation: claimed.record.generation } }]);
     let retained = settled.record;
     // a recovered contained result must keep its immutable lineage through a later cold Resume reservation
     if (phase === 'result') {

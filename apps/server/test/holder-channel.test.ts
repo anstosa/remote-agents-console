@@ -98,6 +98,47 @@ describe('holder channel', () => {
     expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 
+  // the real socket holds a large replay until verified subscription
+  it('backpressures stock replay after hello and delivers every frame in order', async () => {
+    const frames = Array.from({ length: 8_192 }, (_, index) => `${index}:${'x'.repeat(384)}`);
+    let markDrained!: () => void;
+    const peerDrained = new Promise<void>(resolve => { markDrained = resolve; });
+    const path = await serve(socket => {
+      // send the hello and replay together without waiting for application proof
+      socket.once('data', () => socket.write(`${hello}${frames.join('\n')}\n`, markDrained));
+    });
+    const connected = await connectHolder(path, { from: 3, attempts: 1, pauseUntilSubscribed: true });
+    expect(connected?.hello).toMatchObject({ pid: 42, startTime: '99', from: 3 });
+    await expect(Promise.race([peerDrained, delay(40, 'backpressured')])).resolves.toBe('backpressured');
+    const received: string[] = [];
+    const complete = new Promise<void>(resolve => connected!.channel.onLine(line => {
+      received.push(line);
+      // observe the final frame through the actual paused socket
+      if (received.length === frames.length) resolve();
+    }));
+    await expect(Promise.race([complete, delay(1000, 'stalled')])).resolves.toBeUndefined();
+    expect(received).toEqual(frames);
+    await peerDrained;
+    connected!.channel.close();
+  });
+
+  // a failed proof must release the paused holder without consuming its replay
+  it.each(['close', 'abort'] as const)('releases unsubscribed stock replay on %s', async scenario => {
+    const controller = new AbortController();
+    const path = await serve(socket => {
+      // keep data queued behind the validated hello
+      socket.once('data', () => socket.write(`${hello}withheld\n`));
+    });
+    const connected = await connectHolder(path, { attempts: 1, signal: controller.signal, pauseUntilSubscribed: true });
+    expect(connected).toBeDefined();
+    const closed = new Promise<void>(resolve => connected!.channel.onClose(resolve));
+    // terminate the candidate without installing a line subscriber
+    if (scenario === 'abort') controller.abort();
+    else connected!.channel.close();
+    await expect(Promise.race([closed, delay(400, 'stalled')])).resolves.toBeUndefined();
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
   // a later frame cannot redeem a malformed hello in the same read
   it('refuses the whole socket on an invalid first frame', async () => {
     // send a valid-looking hello only after the invalid frame

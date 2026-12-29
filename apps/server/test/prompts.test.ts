@@ -3,12 +3,16 @@ import { execFileSync } from 'node:child_process';
 import { readFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { maxPromptAttachmentBytes, PromptService, type UndeliveredDrain } from '../src/prompts/service.js';
+import { isDeepStrictEqual } from 'node:util';
+import { maxPromptAttachmentBytes, PromptService, type RestartTmuxReceipt, type UndeliveredDrain } from '../src/prompts/service.js';
 import { promptAttachmentData, promptAttachmentName, validPromptAttachments } from '../src/prompts/validation.js';
 import { codexAdapter } from '../src/adapters/codex.js';
 import { inlineQuestionId } from '../src/adapters/inline-questions.js';
-import { QueuedPromptService, type QueuedPrompt } from '../src/prompts/queue.js';
+import { promptScope, QueuedPromptService, type QueuedPrompt } from '../src/prompts/queue.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
+import { PromptOperationLedger } from '../src/prompts/operations.js';
+import { IntegrationPolicyService } from '../src/integrations/policy/service.js';
+import { restartTerminalAgentId } from '../src/launch/terminal-policy.js';
 import { stated } from './helpers/agent.js';
 import { testWorktree } from './helpers/config.js';
 const socket={fingerprint:'socket',path:'/tmp/sock',device:1,inode:1}; const agent=stated({id:'socket:%1',pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' },home:'/tmp',title:''});
@@ -426,20 +430,38 @@ describe('per-Agent prompt scope', () => {
     }
   });
 
+  // transfer work only to the replacement's bound pane lifetime
   it('hands a restarted Agent\'s queue and history to its replacement', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'rac-hand-over-'));
     const queue = new QueuedPromptService(join(directory, 'queue.json'));
     const history = new PromptHistoryService(join(directory, 'history.json'));
-    const service = new PromptService({ worktreesNow: () => [worktree], target: async () => undefined } as never, {} as never, history, queue);
+    const receipt = { socket: socket.fingerprint, paneId: '%2', generation: 'fixture-restart-pane-002', server: { pid: 12, startTime: '1000' }, pane: { pid: 24, startTime: '2000' } };
+    const replacement = { ...agent, id: restartTerminalAgentId(receipt.socket, receipt.paneId, receipt.generation, receipt.pane), pane: { ...agent.pane!, paneId: receipt.paneId } };
+    let discovered = agent;
+    // expose only the currently selected test holder
+    const discovery = { worktreesNow: () => [worktree], target: async (id: string) => id === discovered.id ? { agent: discovered, socket } : undefined };
+    // certify only the live replacement bound by this fixture's launch
+    const verifyRestartDestination = vi.fn(async (candidate: RestartTmuxReceipt) => discovered.id === replacement.id && isDeepStrictEqual(candidate, receipt));
+    const service = new PromptService(discovery as never, {} as never, history, queue, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { operations: new PromptOperationLedger(join(directory, 'operations.json')), policy: new IntegrationPolicyService(join(directory, 'policy.json')), verifyRestartDestination });
+    let releaseRestart: (() => void) | undefined;
     try {
-      await queue.enqueue('agent:socket:%1', 'Queued during restart');
-      await history.record('agent:socket:%1', 'Before restart');
-      await service.handOver('socket:%1', 'socket:%2');
-      await expect(queue.list('agent:socket:%2')).resolves.toMatchObject([{ text: 'Queued during restart' }]);
-      await expect(queue.list('agent:socket:%1')).resolves.toEqual([]);
-      await expect(history.list('agent:socket:%2')).resolves.toMatchObject([{ text: 'Before restart' }]);
-      await expect(history.list('agent:socket:%1')).resolves.toEqual([]);
+      await queue.enqueue(promptScope(agent.id), 'Queued during restart');
+      await history.record(promptScope(agent.id), 'Before restart');
+      releaseRestart = await service.acquireRestartLock(agent.id);
+      expect(releaseRestart).toBeDefined();
+      const intent = await service.prepareRestartHandover(agent.id);
+      expect(intent).toBeDefined();
+      discovered = replacement;
+      await expect(service.bindRestartHandover(intent!, replacement.id, receipt)).resolves.toBe(true);
+      await expect(service.handOver(agent.id, replacement.id)).resolves.toBe(true);
+      expect(verifyRestartDestination).toHaveBeenCalledWith(receipt);
+      await expect(queue.list(promptScope(replacement.id))).resolves.toMatchObject([{ text: 'Queued during restart' }]);
+      await expect(queue.list(promptScope(agent.id))).resolves.toEqual([]);
+      await expect(history.list(promptScope(replacement.id))).resolves.toMatchObject([{ text: 'Before restart' }]);
+      await expect(history.list(promptScope(agent.id))).resolves.toEqual([]);
     } finally {
+      releaseRestart?.();
       await rm(directory, { recursive: true, force: true });
     }
   });

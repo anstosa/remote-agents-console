@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
 import { DeviceService } from '../src/auth/devices.js';
 import { LaunchOptionsService } from '../src/launch/options.js';
+import type { LaunchService } from '../src/launch/service.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
@@ -33,9 +34,17 @@ async function restartFixture(root: string, { kind, worktree, conversation, term
   const source = { ...stated({ id: 'source', home: worktree.identity, worktreeId: worktree.id, title: 'Ready', transport: 'tmux' as const, recoveryProcessKey: 'source-birth', ...(conversation === undefined ? {} : { conversationId: conversation }), pane: { paneId: '%1', sessionId: 'fixture-socket:$1', socketFingerprint: socket.fingerprint } }), kind };
   let replaced = false;
   const replacement = { ...source, id: 'replacement', pane: { ...source.pane, paneId: '%2' } };
-  // expose a replacement only after the normal launch callback runs
-  const start = async () => { events.push('resume'); replaced = true; return true; };
-  const launch = { canResumeConversation: () => true, resume: vi.fn(start), resumeConversation: vi.fn(start), launch: vi.fn(start) };
+  // publish the exact replacement only after it is bound
+  const start = async (bind: Parameters<LaunchService['resume']>[4]) => {
+    events.push('resume');
+    replaced = await bind?.(replacement.id) === true;
+    return replaced;
+  };
+  const launch = { canResumeConversation: () => true,
+    resume: vi.fn(async (...[, , , , bind]: Parameters<LaunchService['resume']>) => await start(bind)),
+    resumeConversation: vi.fn(async (...[, , , , , bind]: Parameters<LaunchService['resumeConversation']>) => await start(bind)),
+    launch: vi.fn(async (...[, , , , , , bind]: Parameters<LaunchService['launch']>) => await start(bind))
+  };
   // record every destructive callback instead of contacting the host
   const close = vi.fn(async () => { events.push('close'); return true; });
   // retain the provider callback used by the real structured preflight
@@ -105,7 +114,7 @@ describe('agent interface restart preflight', () => {
       expect(launch.resume).not.toHaveBeenCalled();
       expect(launch.launch).not.toHaveBeenCalled();
       // confirm the exact thread on admission and the refusal on a missing owner
-      if (owned) expect(launch.resumeConversation).toHaveBeenCalledExactlyOnceWith(worktree.id, conversationId, 'omx', expect.anything(), undefined);
+      if (owned) expect(launch.resumeConversation).toHaveBeenCalledExactlyOnceWith(worktree.id, conversationId, 'omx', expect.anything(), undefined, expect.any(Function));
       else expect(response.json()).toMatchObject({ error: 'omx_stock_resume_unowned' });
     } finally { await rm(root, { recursive: true, force: true }); }
   });

@@ -123,6 +123,109 @@ describe('structured Codex reply suggestions', () => {
     expect(inspect).toHaveBeenCalledExactlyOnceWith('codex', childProcess, process.env, thread, 'structured');
   });
 
+  // retained suggestions require the exact live response item on both surfaces
+  it('requires a fresh prompt and the same completed item in the live view and rollout', async () => {
+    const f = await fixture('omx', true);
+    const scope = { kind: 'codex' as const, program: '/native/codex', home: f.home, configDir: join(f.home, '.codex'), process: { pid: child.pid, startTime: child.startTime }, fingerprint: 'exact-route' };
+    const inspect = vi.spyOn(nativeScope, 'nativeReplyScope').mockResolvedValue(scope);
+    const fresh = { ...snapshot, messages: [
+      { id: '4:prompt-b', role: 'user' as const, text: 'Fresh prompt' },
+      { id: '5:answer-b', role: 'assistant' as const, text: answer }
+    ] };
+    const read = vi.spyOn(conversations, 'codexStructuredReplyConversation').mockResolvedValue(fresh);
+    f.emit({ type: 'history', conversationId: thread, nativeDisplayOnly: true, previewAnswer: 'An earlier answer', items: [
+      { id: 'earlier-answer', kind: 'message', role: 'assistant', text: 'An earlier answer' },
+      { id: 'partial', kind: 'message', role: 'assistant', text: answer }
+    ] });
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(false);
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+
+    f.emit({ type: 'turn', nativeTurnId: 'goal', turn: { type: 'started' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'goal', item: { id: 'goal-answer', kind: 'message', role: 'assistant', text: answer } });
+    f.emit({ type: 'turn', nativeTurnId: 'goal', turn: { type: 'settled', message: answer }, previewAnswer: answer, previewAnswerItemId: 'goal-answer' });
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(false);
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    expect(inspect).not.toHaveBeenCalled();
+
+    // a preview-only terminal cannot authenticate matching rollout commentary
+    read.mockResolvedValue({ ...fresh, messages: [
+      { id: '2:prompt-commentary', role: 'user', text: 'Commentary prompt' },
+      { id: '3:commentary-answer', role: 'assistant', text: answer }
+    ] });
+    f.emit({ type: 'turn', nativeTurnId: 'commentary', turn: { type: 'started' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'commentary', item: { id: 'prompt-commentary', kind: 'message', role: 'user', text: 'Commentary prompt' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'commentary', item: { id: 'commentary-answer', kind: 'message', role: 'assistant', text: answer } });
+    f.emit({ type: 'turn', nativeTurnId: 'commentary', turn: { type: 'settled', message: answer }, previewAnswer: answer });
+    expect(await f.agents.turns.previewAnswer?.(f.id)).toBe(answer);
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(false);
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+
+    read.mockResolvedValue(fresh);
+    f.emit({ type: 'turn', nativeTurnId: 'B', turn: { type: 'started' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'B', item: { id: 'prompt-b', kind: 'message', role: 'user', text: 'Fresh prompt' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'B', item: { id: 'answer-b', kind: 'message', role: 'assistant', text: answer } });
+    f.emit({ type: 'turn', nativeTurnId: 'B', turn: { type: 'settled', message: answer }, previewAnswer: answer, previewAnswerItemId: 'answer-b' });
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(true);
+    expect(await f.agents.replySuggestionSource(f.id)).toMatchObject({ nativeScope: scope, messages: fresh.messages });
+
+    // identical rollout text cannot substitute for the exact native answer id
+    read.mockResolvedValueOnce({ ...fresh, messages: [fresh.messages[0]!, { id: '5:other', role: 'assistant', text: answer }] });
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+
+    const rollout = Promise.withResolvers<typeof fresh>();
+    read.mockClear();
+    read.mockImplementationOnce(() => rollout.promise);
+    const pending = f.agents.replySuggestionSource(f.id);
+    try {
+      await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+      f.emit({ type: 'transcript', nativeTurnId: 'B', item: { id: 'different-b', kind: 'message', role: 'assistant', text: answer } });
+      expect(f.agents.hasMessageResponse(f.id, thread)).toBe(false);
+    } finally {
+      rollout.resolve(fresh);
+    }
+    expect(await pending).toBeUndefined();
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    expect(read).toHaveBeenCalledOnce();
+  });
+
+  // only a new terminal can restore revoked final response eligibility
+  it.each(['private revocation', 'changed item text'] as const)('preserves preview and drops reply suggestions after %s', async change => {
+    const f = await fixture('omx', true);
+    const scope = { kind: 'codex' as const, program: '/native/codex', home: f.home, configDir: join(f.home, '.codex'), process: { pid: child.pid, startTime: child.startTime }, fingerprint: 'exact-route' };
+    vi.spyOn(nativeScope, 'nativeReplyScope').mockResolvedValue(scope);
+    const read = vi.spyOn(conversations, 'codexStructuredReplyConversation');
+    f.emit({ type: 'history', conversationId: thread, nativeDisplayOnly: true, items: [] });
+    // publish an exact prompt and its proved final item
+    const finish = (turnId: string) => {
+      const itemId = `answer-${turnId}`;
+      read.mockResolvedValue({ ...snapshot, messages: [{ id: `5:${itemId}`, role: 'assistant', text: answer }] });
+      f.emit({ type: 'turn', nativeTurnId: turnId, turn: { type: 'started' } });
+      f.emit({ type: 'transcript', nativeTurnId: turnId, item: { id: `prompt-${turnId}`, kind: 'message', role: 'user', text: 'Fresh prompt' } });
+      f.emit({ type: 'transcript', nativeTurnId: turnId, item: { id: itemId, kind: 'message', role: 'assistant', text: answer } });
+      f.emit({ type: 'turn', nativeTurnId: turnId, turn: { type: 'settled', message: answer }, previewAnswer: answer, previewAnswerItemId: itemId });
+    };
+    finish('B');
+    f.emit({ type: 'native-response-unavailable', conversationId: thread, turnId: 'A', itemId: 'answer-B' });
+    f.emit({ type: 'native-response-unavailable', conversationId: thread, turnId: 'B', itemId: 'answer-A' });
+    f.emit({ type: 'native-response-unavailable', conversationId: 'other-thread', turnId: 'B', itemId: 'answer-B' });
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(true);
+    expect(await f.agents.replySuggestionSource(f.id)).toMatchObject({ nativeScope: scope });
+
+    // filtered replacements revoke finality even without a transcript update
+    if (change === 'private revocation') f.emit({ type: 'native-response-unavailable', conversationId: thread, turnId: 'B', itemId: 'answer-B' });
+    else f.emit({ type: 'transcript', nativeTurnId: 'B', item: { id: 'answer-B', kind: 'message', role: 'assistant', text: 'Changed answer' } });
+    f.emit({ type: 'transcript', nativeTurnId: 'B', item: { id: 'answer-B', kind: 'message', role: 'assistant', text: answer } });
+    expect(await f.agents.turns.previewAnswer?.(f.id)).toBe(answer);
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(false);
+    expect(await f.agents.replySuggestionSource(f.id)).toBeUndefined();
+    expect(read).toHaveBeenCalledOnce();
+
+    finish('C');
+    expect(f.agents.hasMessageResponse(f.id, thread)).toBe(true);
+    expect(await f.agents.replySuggestionSource(f.id)).toMatchObject({ nativeScope: scope });
+  });
+
   // reject a source read that races another native turn
   it('fences an idle-away-idle transition during a private route read', async () => {
     const f = await fixture('omx');
@@ -162,7 +265,7 @@ describe('structured Codex reply suggestions', () => {
     const input = { pid: 4321, conversationId: thread, cwd, configDir: home };
     expect(await conversations.codexStructuredReplyConversation(input)).toBeUndefined();
     await symlink(file, join(fd, '8'));
-    expect(await conversations.codexStructuredReplyConversation(input)).toMatchObject({ model: settings.model, effort: settings.effort, provider: 'openai', messages: [{ role: 'assistant', text: answer }] });
+    expect(await conversations.codexStructuredReplyConversation(input)).toMatchObject({ model: settings.model, effort: settings.effort, provider: 'openai', messages: [{ id: '2:a', role: 'assistant', text: answer }] });
     const other = join(root, 'other-profile');
     await mkdir(other);
     expect(await conversations.codexStructuredReplyConversation({ ...input, configDir: other })).toBeUndefined();
@@ -171,7 +274,7 @@ describe('structured Codex reply suggestions', () => {
 
 describe('native managed Calendar correlation', () => {
   // reserve the durable request id before exposing a turn to the native protocol
-  it('requires exact echoed client identity and turn before publishing lifecycle', async () => {
+  it.each(['finished', 'unavailable'] as const)('requires exact echoed client identity and turn for %s lifecycle', async terminal => {
     const f = await fixture('omx');
     const observe = vi.fn(async (_event: import('../src/google-calendar/lifecycle.js').StructuredCalendarLifecycleEvent) => {});
     const invalidate = vi.fn(async () => {});
@@ -181,9 +284,22 @@ describe('native managed Calendar correlation', () => {
     expect(stored).toMatchObject({ activityId: 'activity-one', conversationId: thread, processGeneration: 1 });
     expect(f.connection.deliver).toHaveBeenCalledWith('Run the task', { clientUserMessageId: stored.clientUserMessageId });
     const at = Date.now();
+    // an orphan terminal cannot retire an activity before its own turn binds
+    f.emit({ type: 'native-lifecycle-unavailable', conversationId: thread, turnId: 'wrong-turn', reason: 'retained-terminal-without-question-proof' });
+    // older replayed terminals also leave an unbound reservation available
+    f.emit({ type: 'native-lifecycle-unavailable', conversationId: thread, turnId: 'older-turn', reason: 'reattach-terminal-without-timestamp' });
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: thread, turnId: 'wrong-turn', clientUserMessageId: 'wrong-client', at } });
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: thread, turnId: 'wrong-turn', outcome: 'done', at } });
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'started', conversationId: thread, turnId: 'actual-turn', clientUserMessageId: stored.clientUserMessageId, at } });
+    // an exact unavailable terminal can arrive before the queued start binds
+    if (terminal === 'unavailable') {
+      f.emit({ type: 'native-lifecycle-unavailable', conversationId: thread, turnId: 'actual-turn', reason: 'retained-terminal-without-question-proof' });
+      f.emit({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: thread, turnId: 'actual-turn', outcome: 'done', at } });
+      await vi.waitFor(async () => expect(JSON.parse(await readFile(join(f.home, 'agents.json'), 'utf8'))[0].calendarActivity).toBeUndefined());
+      expect(invalidate).toHaveBeenCalledExactlyOnceWith('activity-one', 'missing_lifecycle_evidence');
+      expect(observe.mock.calls.map(([event]) => event)).toEqual([expect.objectContaining({ activityId: 'activity-one', type: 'started', turnId: 'actual-turn' })]);
+      return;
+    }
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'question-opened', conversationId: thread, turnId: 'actual-turn', requestId: 'req', itemId: 'item', at } });
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'question-resolved', conversationId: thread, turnId: 'actual-turn', requestId: 'req', itemId: 'item', at } });
     f.emit({ type: 'native-lifecycle', lifecycle: { type: 'settled', conversationId: thread, turnId: 'actual-turn', outcome: 'done', at } });

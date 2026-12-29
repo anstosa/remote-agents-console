@@ -250,8 +250,10 @@ describe('davo remote bridge', () => {
     expect(relayedAnswers).toEqual([]);
     // persist and expose one exact remote pending question
     if (current.dispatch.state !== 'published') throw new Error('expected final published prompt');
+    const operation = (await destinationLedger.lookupByPrompt(current.dispatch.promptId))!;
+    await destinationLedger.recordLifecycle(operation.promptId, { state: 'delivered' }, operation);
     pendingQuestion = { id: 'question-1', text: 'Choose exactly one.', choices: ['yes', 'no'] };
-    await destination.recordLifecycle({ requestId: current.id, operationId: current.dispatch.operationId, promptId: current.dispatch.promptId, state: 'question', question: { questionId: pendingQuestion.id, question: pendingQuestion.text, agentProcessGeneration: current.instanceQualifiedTarget.processGeneration, answerShape: 'single-choice', choices: pendingQuestion.choices } });
+    await destination.recordLifecycle({ requestId: current.id, operationId: current.dispatch.operationId, promptId: current.dispatch.promptId, operationExpiresAt: operation.expiresAt, state: 'question', question: { questionId: pendingQuestion.id, question: pendingQuestion.text, agentProcessGeneration: current.instanceQualifiedTarget.processGeneration, answerShape: 'single-choice', choices: pendingQuestion.choices } });
     const remoteQuestion = await origin.lifecycle(current);
     expect(remoteQuestion).toMatchObject({ state: 'question', question: { questionId: 'question-1', choices: ['yes', 'no'] } });
     await originStore.transact(state => {
@@ -297,7 +299,12 @@ describe('davo remote bridge', () => {
     expect(answerOperations.find(operation => operation.state === 'unknown')).toBeDefined();
     // persist and recover one exact lifecycle after the origin bridge restarts
     const completion = { requestId: current.id, promptId: current.dispatch.promptId, outcome: 'complete' as const, criteria: [{ id: 'criterion-1', status: 'satisfied' as const, evidence: 'done' }], checks: [{ name: 'tests', status: 'passed' as const, evidence: 'pass' }], remaining: [] };
-    await destination.recordLifecycle({ requestId: current.id, operationId: current.dispatch.operationId, promptId: current.dispatch.promptId, state: 'completed', safeExcerpt: 'done', completionEnvelope: completion });
+    await destinationLedger.recordLifecycle(operation.promptId, { state: 'ended', outcome: 'completed' }, operation);
+    const terminal = { requestId: current.id, operationId: current.dispatch.operationId, promptId: current.dispatch.promptId, state: 'completed' as const, safeExcerpt: 'done', completionEnvelope: completion };
+    // the current grant cannot publish an original callback from a different deadline
+    await destination.recordLifecycle({ ...terminal, operationExpiresAt: '2000-01-01T00:00:00.000Z' });
+    await expect(origin.lifecycle(current)).resolves.toMatchObject({ state: 'question' });
+    await destination.recordLifecycle({ ...terminal, operationExpiresAt: operation.expiresAt });
     origin = createDavoRemoteBridge({ store: originStore, prompts: originPrompts, operations: originLedger, instanceId: originId, peers: [destinationId], secret, audit, epoch: 'origin-epoch-2', resolveLocal: emptyLocal, readLocal: emptyLocal, canWrite: originCanWrite, fetch: routedFetch as typeof fetch });
     handlers.set(originId, envelope => origin.handle(envelope as never));
     // a retained grant cannot outlive the origin's local named permission

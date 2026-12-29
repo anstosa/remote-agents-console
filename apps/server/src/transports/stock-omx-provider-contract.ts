@@ -50,6 +50,9 @@ export type StockOmxStartupRecovery = Readonly<{
   state: 'retryable-preparation';
 }>;
 
+// these startup outcomes leave no native owner controlled by Close
+export type StockOmxStartupCloseResult = Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' | 'retired-owner' }>;
+
 export type StockOmxStartupIntent = Readonly<{
   schema: 'rac-stock-omx-startup-intent/v1';
   operation: 'new' | 'resume' | 'pending-latest';
@@ -73,13 +76,13 @@ export interface StockOmxRuntimeProvider {
   preflightResume(conversation: string, source?: HolderRef): Promise<void>;
   release(proof: NativeQuestionProcessCompatibility): void;
   start(launch: StructuredLaunch, emit: (event: StructuredEvent) => void): Promise<StructuredProcess | undefined>;
-  attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal; guardedColdResume?: true }): Promise<StructuredProcess | undefined>;
   ready(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxHolderControl | undefined>;
   /** observe the exact committed child without attaching another controller */
   replySourceProcess?(holder: HolderRef, conversation: string, workspace: string): Promise<StockOmxOwnerReceipt['child'] | undefined>;
   recover(holder: HolderRef, workspace: string): Promise<StockOmxStartupRecovery | undefined>;
   recoverIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined>;
-  closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' }> | undefined>;
+  closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupCloseResult | undefined>;
   stop(holder: HolderRef, workspace: string): Promise<void>;
   fork(holder: HolderRef, boundary: StockOmxForkBoundary, place: Place): Promise<string | undefined>;
 }

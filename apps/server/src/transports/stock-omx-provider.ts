@@ -25,7 +25,7 @@ import type { StockOmxSandboxProbeDriver } from './stock-omx-sandbox-probe.js';
 import type { StockOmxWorkflowCancelDriver } from './stock-omx-workflow-cancel.js';
 import type { StockOmxHostCapture } from './stock-omx-host-capture.js';
 import { StockOmxConversationSnapshotChanged, StockOmxConversationWriteConflict, type StockOmxConversationRecord, type StockOmxConversationStore, type StockOmxRetirementProof } from './stock-omx-conversation-store.js';
-import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxLaunchChoice, type StockOmxRuntimeProvider, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
+import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxLaunchChoice, type StockOmxRuntimeProvider, type StockOmxStartupCloseResult, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
 import { NativeStructuredLaunchError } from './native-launch-error.js';
 import { stockOmxActiveReceiptBinding, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from './stock-omx-launch-attempt.js';
 import type { StockOmxLifecycleObservation } from './stock-omx-observation.js';
@@ -114,6 +114,19 @@ function hasStartupAgentEvidence(record: StockOmxConversationRecord, agentId: st
   const exactResume = intent.operation === 'resume' && record.threadId === intent.conversation;
   return (exactResume || record.phase !== 'committed' || record.retirement == null)
     && (record.preparedAgentId === agentId || record.launchAttempt?.agentId === agentId);
+}
+
+// recognize only an already retired owner from the validated store snapshot
+function retiredResume(records: readonly StockOmxConversationRecord[], agentId: string, intent: StockOmxStartupIntent): Extract<StockOmxStartupRecovery, { state: 'retired-owner' }> | undefined {
+  const conversation = intent.conversation;
+  // an unresolved or fresh launch cannot borrow history
+  if (intent.operation !== 'resume' || conversation === undefined) return undefined;
+  const [root, competing] = records.filter(record => hasStartupAgentEvidence(record, agentId, intent));
+  // any other unresolved launch or second mapping makes this intent ambiguous
+  if (root === undefined || competing !== undefined || root.threadId !== conversation || root.phase !== 'committed'
+      || root.owner === null || root.retirement == null || root.launchAttempt !== undefined && root.launchAttempt.agentId !== agentId
+      || records.some(record => record !== root && record.threadId === conversation)) return undefined;
+  return { state: 'retired-owner', conversation };
 }
 
 // bind one retained RAC holder to the same durable contained launch selected by the root
@@ -344,6 +357,9 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     if (this.deps.qualifyWorkflowCancel !== undefined) return undefined;
     const adapter = structuredAdapterFor('omx');
     if (adapter === undefined || launch.kind !== 'omx' || launch.sandboxed || launch.role !== undefined) return undefined;
+    // quiet recovery requires a saved conversation and an ordinary owner
+    if (launch.guardedColdResume === true && (launch.resume === undefined || this.deps.qualifyDeviceLogin !== undefined
+        || this.deps.qualifySandboxProbe !== undefined)) return undefined;
     // the disposable login injection is unavailable outside the independently contained path
     if (this.deps.qualifyDeviceLogin !== undefined && this.deps.containedLaunches !== true) throw new NativeStructuredLaunchError('native_admission_refused');
     // the disposable sandbox probe is a fresh contained no-model owner, never an auth or resume path
@@ -483,12 +499,26 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
           prepare: async (thread, restored, request) => {
             if (activation === undefined) throw new Error('Stock OMX activation inventory is unavailable');
             return await activation.prepare(thread, restored, request);
-          }, prove: async (receipt, request) => activation !== undefined && await activation.prove(receipt, request), reattach: async () => false,
+          },
+          // pass the optional unloaded-session proof through to persistence
+          prove: async (receipt, request, beforePersist) => activation !== undefined && await activation.prove(receipt, request, beforePersist),
+          // recheck the exact owner after restoring regular native settings
+          reattach: async thread => {
+            const owner = committedOwner;
+            // a replaced or retired owner cannot restore goal execution
+            if (owner === undefined || owner.threadId !== thread) return false;
+            const current = (await this.deps.store.snapshot()).records.find(record => record.reservationId === prepared.reservationId);
+            return current?.phase === 'committed' && current.generation === prepared.generation + 1 && current.retirement === null
+              && isDeepStrictEqual(current.owner, owner) && isDeepStrictEqual(current.rootIdentity, prepared.rootIdentity)
+              && await this.deps.compatibility.verifyLiveProof(proof)
+              && await this.deps.capture.reattach({ receipt: owner, stateRoot: spec.stockOmx.stateRoot, workspace: context.cwd, uid: owner.wrapper.uid });
+          }
         } });
       const installationRoots = observedInstallationRoots('omx', child.entrypoint.path, child.nativeExecutable.path);
       const process = clientOver({ ...adapter, client }, { ...stagedHolder, ...(installationRoots === undefined ? {} : { installationRoots }) }, connected, emit,
         { cwd: launch.place.home, ...(spec.model === undefined ? {} : { model: spec.model }), nativeCodex: { kind: 'omx', nonce: launch.nonce,
-          ...(launch.resume === undefined ? {} : { resume: launch.resume }), ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
+          ...(launch.resume === undefined ? {} : { resume: launch.resume }), ...(launch.guardedColdResume === true ? { quietRecovery: true } : {}),
+          ...(spec.sandbox === undefined ? {} : { sandbox: spec.sandbox }), ...(spec.approvalPolicy === undefined ? {} : { approvalPolicy: spec.approvalPolicy }) } });
       adopted = true;
       return { ...process, toolingVersion: () => toolingVersion, releaseAdmission: () => this.release(proof) };
     } finally {
@@ -603,7 +633,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     });
   }
 
-  // recover only a store-owned pre-holder preparation selected by this RAC launch intent
+  // recover a preparation or an already retired owner selected by this startup intent
   async recoverIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined> {
     // scope recovery to a supported intent and an absolute workspace
     if (!workspace.startsWith('/') || intent.schema !== 'rac-stock-omx-startup-intent/v1') return undefined;
@@ -623,7 +653,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       if (selected !== undefined && !isDeepStrictEqual(prepared, selected)) return undefined;
       // latest cannot have a preparation until its intent is resolved
       if (owned.length === 0) return records.some(record => hasStartupAgentEvidence(record, agentId, intent))
-        ? undefined : { state: 'no-effect' };
+        ? retiredResume(records, agentId, intent) : { state: 'no-effect' };
       // duplicate roots never grant retirement authority
       if (prepared === undefined) return undefined;
       // reuse only an unclaimed New or a Resume with its archived exact attempt
@@ -636,8 +666,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     });
   }
 
-  // close only a startup with no effect or one exact preparation proven safe to retain or abandon
-  async closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' }> | undefined> {
+  // close only an intent whose provider proves there is no native writer to stop
+  async closeIntent(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupCloseResult | undefined> {
     if (!workspace.startsWith('/') || intent.schema !== 'rac-stock-omx-startup-intent/v1') return undefined;
     let snapshot = await this.deps.store.snapshot();
     // abandoned New allocations are terminal but never mask another unresolved root
@@ -649,8 +679,8 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       intent.operation === 'new' && record.operation === 'new' && record.threadId === null && record.preparedAgentId === agentId
       || intent.operation === 'resume' && record.operation === 'cold-resume' && record.threadId === intent.conversation
     ));
-    // without an exact preparation no effect requires absence of unresolved evidence
-    if (candidates.length === 0) return agentEvidence ? undefined : { state: 'no-effect' };
+    // distinguish an exact retirement from a startup that never had an effect
+    if (candidates.length === 0) return agentEvidence ? retiredResume(snapshot.records, agentId, intent) : { state: 'no-effect' };
     if (candidates.length !== 1) return undefined;
     let prepared = candidates[0]!;
     // an unclaimed cold Resume remains available for a later explicit Resume without RAC adopting it
@@ -736,11 +766,13 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   }
 
   // same-holder reattachment retains the original native request connection and answer journal
-  async attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal }): Promise<StructuredProcess | undefined> {
+  async attach(holder: HolderRef, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; signal?: AbortSignal; guardedColdResume?: true }): Promise<StructuredProcess | undefined> {
     // expired attempts cannot open another controller or start native reconciliation
     if (at.signal?.aborted === true) return undefined;
     // a no-model diagnostic holder cannot acquire operator authority via reattachment
     if (this.deps.qualifySandboxProbe !== undefined) return undefined;
+    // diagnostic reattachment cannot claim quiet recovery authority
+    if (at.guardedColdResume === true && (this.deps.qualifyDeviceLogin !== undefined || this.deps.qualifyWorkflowCancel !== undefined)) return undefined;
     // the retained cancellation fixture must remain contained and separately authenticated
     if (this.deps.qualifyWorkflowCancel !== undefined && (this.deps.containedLaunches !== true || this.deps.qualifyDeviceLogin !== undefined)) return undefined;
     const adapter = structuredAdapterFor('omx');
@@ -783,7 +815,10 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       prepare: async () => { throw new Error('Stock OMX reattach cannot initialize another owner'); }, prove: async () => false,
       reattach: async thread => thread === conversation && await verify(),
     }, verifyReattachedCapabilities: (version, request) => this.deps.evidence.featureCapabilities(version === undefined ? {} : { version }, at.cwd, request) });
-    return clientOver({ ...adapter, client }, holder, connected, emit, { cwd: at.cwd, attached: { dropped: connected.hello.dropped, conversation }, nativeCodex: { kind: 'omx', resume: conversation, ...(at.version === undefined ? {} : { runtimeVersion: at.version }) } });
+    return clientOver({ ...adapter, client }, holder, connected, emit, { cwd: at.cwd, attached: { dropped: connected.hello.dropped, conversation }, nativeCodex: {
+      kind: 'omx', resume: conversation, ...(at.version === undefined ? {} : { runtimeVersion: at.version }),
+      ...(at.guardedColdResume === true ? { quietRecovery: true } : {})
+    } });
   }
 
   // retain the committed lineage for cold Resume; exact holder closure is delegated only to its host owner

@@ -1069,6 +1069,8 @@ async function readHistory(stateRoot: string, uid: number): Promise<readonly Sto
   }
   const selected = entries.filter(name => historyNamePattern.test(name)).sort();
   const events: StockOmxHistoryEvent[] = [];
+  // reject invalid utf-8 and preserve any bom for json validation
+  const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   let total = 0;
   // consume only exact daily log names
   for (const name of selected) {
@@ -1080,9 +1082,25 @@ async function readHistory(stateRoot: string, uid: number): Promise<readonly Sto
     total += evidence.raw.byteLength;
     // aggregate ceiling across all files
     if (total > maxEvidenceBytes) throw new Error('stock OMX lifecycle evidence exceeded its bound');
-    const lines = evidence.raw.toString('utf8').split('\n').filter(Boolean);
+    let lines: string[];
+    try {
+      lines = decoder.decode(evidence.raw).split('\n');
+    } catch {
+      throw new Error('stock OMX lifecycle evidence is not JSONL');
+    }
     // parse every complete json line
-    for (const line of lines) {
+    for (const [index, raw] of lines.entries()) {
+      // preserve the existing handling of empty lines
+      if (raw === '') continue;
+      let line = raw;
+      // a crash can zero-fill the next record before later appends
+      if (raw.startsWith('\0') && index > 0 && lines[index - 1] !== '') {
+        line = raw.replace(/^\0+/u, '');
+        // only the final zero-filled suffix can stand without a record
+        if (line === '' && index === lines.length - 1) continue;
+        // appended records must still begin and end at their normal boundaries
+        if (!line.startsWith('{') || index === lines.length - 1) throw new Error('stock OMX lifecycle evidence is not JSONL');
+      }
       let value: unknown;
       try {
         value = JSON.parse(line);
@@ -1509,6 +1527,42 @@ function sameRetainedProcess(
     && retained.bootId === observed.bootId && retained.uid === observed.uid;
 }
 
+// keep the original activation pair and recognize later reconciliations of the same owner
+function retainedHistoryReconciliationIndex(
+  events: readonly StockOmxHistoryEvent[],
+  receipt: StockOmxOwnerReceipt,
+  startedAt: string,
+  wrapperPid: number,
+  childPid: number
+): number | undefined {
+  const { startIndex, reconciledIndex } = receipt.history;
+  const start = events[startIndex];
+  const original = events[reconciledIndex];
+  // the persisted indices must still identify the exact wrapper start and native reconciliation
+  if (start?.event !== 'session_start' || start.session_id !== receipt.ownerId
+      || start.pid !== wrapperPid || start.timestamp !== startedAt
+      || original?.event !== 'session_start_reconciled' || original.session_id !== receipt.ownerId
+      || original.native_session_id !== receipt.threadId || original.pid !== childPid) return undefined;
+  let latestIndex = reconciledIndex;
+  let latestTimestamp = original.timestamp;
+  // subsequent stock session starts may reconcile the existing owner without creating another owner
+  for (const [index, event] of events.entries()) {
+    // archived events from another wrapper may refer to the same native thread
+    if (event.session_id !== receipt.ownerId || index === startIndex || index === reconciledIndex) continue;
+    // a second wrapper start cannot belong to this activation
+    if (event.event === 'session_start') return undefined;
+    // other hook events do not change the owner
+    if (event.event !== 'session_start_reconciled') continue;
+    // reject a displaced activation, a conflicting thread or pid, and a replayed reconciliation
+    if (index < reconciledIndex || event.native_session_id !== receipt.threadId || event.pid !== childPid
+        || !validNativeStartedAt(latestTimestamp) || !validNativeStartedAt(event.timestamp)
+        || event.timestamp <= latestTimestamp) return undefined;
+    latestIndex = index;
+    latestTimestamp = event.timestamp;
+  }
+  return latestIndex;
+}
+
 // refuse retained-owner evidence with one stable diagnostic code
 function retainedRefusal(code: string): StockOmxRetainedOwnerVerification {
   return { ok: false, code };
@@ -1607,21 +1661,8 @@ export function verifyStockOmxRetainedOwnerEvidence(
   if (sidecarMask !== 0) return retainedRefusal(`retained_native_sidecar_mask_${sidecarMask.toString(16)}`);
   // persisted lifecycle indices must still select the canonical ordered start and reconciliation
   if (history.reconciledIndex >= observed.history.length) return retainedRefusal('retained_history_index_invalid');
-  const start = observed.history[history.startIndex]!;
-  const reconciled = observed.history[history.reconciledIndex]!;
-  const startMatches = observed.history.map((event, index) => ({ event, index })).filter(row =>
-    row.event.event === 'session_start' && row.event.session_id === receipt.ownerId
-    && row.event.pid === wrapperPid && row.event.timestamp === pointer.started_at);
-  const reconciledMatches = observed.history.map((event, index) => ({ event, index })).filter(row =>
-    row.event.event === 'session_start_reconciled' && row.event.session_id === receipt.ownerId
-    && row.event.native_session_id === receipt.threadId && row.event.pid === childPid);
   // foreign or shifted lifecycle events cannot reattach a retained owner
-  if (start.event !== 'session_start' || start.session_id !== receipt.ownerId
-      || start.pid !== wrapperPid || start.timestamp !== pointer.started_at
-      || reconciled.event !== 'session_start_reconciled' || reconciled.session_id !== receipt.ownerId
-      || reconciled.native_session_id !== receipt.threadId || reconciled.pid !== childPid
-      || startMatches.length !== 1 || startMatches[0]!.index !== history.startIndex
-      || reconciledMatches.length !== 1 || reconciledMatches[0]!.index !== history.reconciledIndex) {
+  if (retainedHistoryReconciliationIndex(observed.history, receipt, pointer.started_at, wrapperPid, childPid) === undefined) {
     return retainedRefusal('retained_history_mismatch');
   }
   return { ok: true, receipt: structuredClone(receipt) };
@@ -1701,7 +1742,8 @@ function finalizedHistoryIdentity(
   observed: StockOmxExitedOwnerObservation,
   receipt: StockOmxOwnerReceipt,
   startedAt: string,
-  childPid: number
+  childPid: number,
+  lastReconciliationIndex: number
 ): StockOmxFileIdentity | undefined {
   const { finalizationBefore: before, finalizationAfter: after, historyBefore } = observed;
   const path = join(dirname(expected.stateRoot), 'logs', 'session-history.jsonl');
@@ -1715,12 +1757,12 @@ function finalizedHistoryIdentity(
   const endedAt = end?.timestamp;
   const terminalTime = Date.parse(endedAt ?? '');
   const startTime = Date.parse(startedAt);
-  // the unique end must follow the exact indexed activation
-  if (ownerEvents.filter(event => event.event === 'session_start').length !== 1
-      || ownerEvents.filter(event => event.event === 'session_start_reconciled').length !== 1
-      || end === undefined || ends.length !== 1 || end.native_session_id !== receipt.threadId
-      || historyBefore.indexOf(end) <= receipt.history.reconciledIndex
+  const lastReconciliationTime = Date.parse(historyBefore[lastReconciliationIndex]?.timestamp ?? '');
+  // the unique end must follow the last exact reconciliation
+  if (end === undefined || ends.length !== 1 || end.native_session_id !== receipt.threadId
+      || historyBefore.indexOf(end) <= lastReconciliationIndex
       || !Number.isFinite(startTime) || !Number.isFinite(terminalTime) || terminalTime < startTime
+      || Number.isFinite(lastReconciliationTime) && terminalTime < lastReconciliationTime
       || receipt.nativeStartedAt !== undefined && terminalTime < Date.parse(receipt.nativeStartedAt)) return undefined;
   let matches = 0;
   // validate each complete row and count only this owner
@@ -1818,21 +1860,10 @@ export function verifyStockOmxExitedOwnerEvidence(
       || receipt.history.reconciledIndex >= observed.historyBefore.length) {
     return exitedRefusal('exit_history_changed');
   }
-  const start = observed.historyBefore[receipt.history.startIndex]!;
-  const reconciled = observed.historyBefore[receipt.history.reconciledIndex]!;
-  const starts = observed.historyBefore.map((event, index) => ({ event, index })).filter(row =>
-    row.event.event === 'session_start' && row.event.session_id === receipt.ownerId
-    && row.event.pid === wrapperPid && row.event.timestamp === startedAt);
-  const reconciledEvents = observed.historyBefore.map((event, index) => ({ event, index })).filter(row =>
-    row.event.event === 'session_start_reconciled' && row.event.session_id === receipt.ownerId
-    && row.event.native_session_id === receipt.threadId && row.event.pid === childPid);
-  // indexed lifecycle events must still be the unique original activation pair
-  if (start.event !== 'session_start' || start.session_id !== receipt.ownerId
-      || start.pid !== wrapperPid || start.timestamp !== startedAt
-      || reconciled.event !== 'session_start_reconciled' || reconciled.session_id !== receipt.ownerId
-      || reconciled.native_session_id !== receipt.threadId || reconciled.pid !== childPid
-      || starts.length !== 1 || starts[0]!.index !== receipt.history.startIndex
-      || reconciledEvents.length !== 1 || reconciledEvents[0]!.index !== receipt.history.reconciledIndex) {
+  const lastReconciliationIndex = startedAt === undefined ? undefined
+    : retainedHistoryReconciliationIndex(observed.historyBefore, receipt, startedAt, wrapperPid, childPid);
+  // the exact indexed activation pair remains required after the owner exits
+  if (lastReconciliationIndex === undefined) {
     return exitedRefusal('exit_history_mismatch');
   }
   const wrapperExit = verifiedExitState(receipt.wrapper, observed.wrapper);
@@ -1853,7 +1884,7 @@ export function verifyStockOmxExitedOwnerEvidence(
     return exitedRefusal('exit_containment_terminal_mismatch');
   }
   const finalizedHistory = pointerBefore === null && startedAt !== undefined && containedTerminal
-    ? finalizedHistoryIdentity(expected, observed, receipt, startedAt, childPid) : undefined;
+    ? finalizedHistoryIdentity(expected, observed, receipt, startedAt, childPid, lastReconciliationIndex) : undefined;
   // a removed pointer requires independent finalization and contained terminal evidence
   if (pointerBefore === null && finalizedHistory === undefined) return exitedRefusal('exit_finalization_unproved');
   // any surviving same-session birth or census ambiguity leaves a possible writer

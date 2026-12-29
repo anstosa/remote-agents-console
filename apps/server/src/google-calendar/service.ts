@@ -1,7 +1,7 @@
 import { cancelGoogleResponse } from './bounded-response.js';
 import { createHash } from 'node:crypto';
 import { rm } from 'node:fs/promises';
-import { emptyCalendarCaptureFailures, type CalendarAdmission, type CalendarCaptureFailures, type CalendarCaptureSink, type CalendarSignal, type CalendarSummary, type GoogleCalendarConfig } from './contracts.js';
+import { emptyCalendarCaptureFailures, type CalendarAdmission, type CalendarAdmissionOwner, type CalendarAdmissionPointer, type CalendarCaptureFailures, type CalendarCaptureSink, type CalendarSignal, type CalendarSummary, type GoogleCalendarConfig } from './contracts.js';
 import { createGoogleCalendar, deliverGoogleEvent } from './google-api.js';
 import { exchangeAuthorizationCode, OAuthTransactions, refreshAuthorization, validateIdToken, type OAuthConfiguration } from './oauth.js';
 import type { CalendarActivity, GoogleAuthState, TokenKey } from './provider-types.js';
@@ -28,6 +28,23 @@ export type CallbackAuthority = {
 };
 
 export type OperationAuthority = Omit<CallbackAuthority, 'code' | 'state'>;
+
+// settle an exact local admission without scheduling provider work
+export async function suppressRetainedActivity(store: ActivityStore, input: CalendarAdmissionPointer & CalendarAdmissionOwner, now: () => number): Promise<boolean> {
+  const existing = store.get(input.id);
+  // a readable store without the activity has no outstanding delivery
+  if (existing === undefined) return true;
+  const matches = (activity: CalendarActivity): boolean => activity.submittedAt === input.submittedAt && activity.agentId === input.agentId && activity.kind === input.kind;
+  if (!matches(existing)) return false;
+  const settled = await store.update(input.id, activity => {
+    // preserve finalized intervals and suppress only the exact open admission
+    if (!matches(activity) || activity.status !== 'admitted') return;
+    activity.status = 'suppressed';
+    activity.reason = 'capture_disabled';
+    activity.completedAt = now();
+  });
+  return settled !== undefined && matches(settled) && settled.status !== 'admitted';
+}
 
 type ConnectionSnapshot = { generation: number; auth?: GoogleAuthState; tombstone?: GoogleAuthState };
 type AuthorizedSnapshot = { generation: number; auth: GoogleAuthState };
@@ -174,6 +191,54 @@ export class ActiveGoogleCalendarService implements GoogleCalendarService {
     try {
       await this.activities.update(input.id, activity => this.applySignal(activity, input));
       this.scheduleDispatch();
+    } catch (error) {
+      this.lastError = 'capture_store_unavailable';
+      throw error;
+    }
+  }
+
+  // confirm the exact finished instant or the already selected first-question boundary
+  async confirmFinished(input: { id: string; at: string; questionAt?: string }): Promise<boolean> {
+    const at = validInstant(input.at);
+    const questionAt = validInstant(input.questionAt);
+    // malformed dates cannot attest Calendar ownership
+    if (at === undefined) return false;
+    try {
+      const activity = await this.activities.update(input.id, current => this.applySignal(current, { id: input.id, type: 'finished', at }));
+      this.scheduleDispatch();
+      return activity !== undefined && (activity.finishedAt === at || questionAt !== undefined && activity.questionAt === questionAt
+        && activity.policy.endMoment === 'first_question_or_finished' && activity.status !== 'admitted');
+    } catch (error) {
+      this.lastError = 'capture_store_unavailable';
+      throw error;
+    }
+  }
+
+  // resolve a legacy correlation against its immutable admission
+  async retainedAdmission(input: CalendarAdmissionPointer): Promise<CalendarAdmissionOwner | undefined> {
+    const activity = this.activities.get(input.id);
+    return activity?.submittedAt === input.submittedAt ? { agentId: activity.agentId, kind: activity.kind } : undefined;
+  }
+
+  // resume a local suppression begun while capture was disabled
+  async suppressRetained(input: CalendarAdmissionPointer & CalendarAdmissionOwner): Promise<boolean> {
+    return await suppressRetainedActivity(this.activities, input, this.options.now);
+  }
+
+  // preserve missing capture without estimating an interval or queuing an event
+  async confirmUnavailable(input: Pick<CalendarAdmission, 'id' | 'agentId' | 'kind'>): Promise<boolean> {
+    const matches = (activity: CalendarActivity): boolean => activity.agentId === input.agentId && activity.kind === input.kind;
+    try {
+      const activity = await this.activities.update(input.id, current => {
+        if (!matches(current) || current.status !== 'admitted' || current.finishedAt !== undefined) return;
+        current.status = 'awaiting_evidence';
+        current.reason = 'missing_lifecycle_evidence';
+        current.completedAt = this.options.now();
+      });
+      return activity !== undefined && matches(activity) && (activity.status === 'awaiting_evidence' && activity.reason === 'missing_lifecycle_evidence'
+        && activity.eventId === undefined && activity.endAt === undefined && activity.finishedAt === undefined
+        || activity.eventId !== undefined && activity.estimatedInterval !== true && activity.endAt === activity.questionAt
+          && activity.policy.endMoment === 'first_question_or_finished');
     } catch (error) {
       this.lastError = 'capture_store_unavailable';
       throw error;

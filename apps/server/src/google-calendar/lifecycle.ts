@@ -3,11 +3,12 @@ import { normalizeCalendarLabels } from './agent-labels.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { open, readFile, stat, unlink } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { ManagedPromptLifecycleV1, CompletionBaseline } from '../adapters/types.js';
 import { queueReadyPrompt } from '../adapters/codex-turns.js';
 import { readBounded, writePrivate } from '../settings/files.js';
 import { run, tmuxBinary } from '../tmux/command.js';
-import type { CalendarCaptureSink, CalendarLabels } from './contracts.js';
+import type { CalendarAdmissionOwner, CalendarAdmissionPointer, CalendarCaptureSink, CalendarLabels } from './contracts.js';
 
 type PromptLifecycleAdmission = { id: string; agentId: string; kind: string; submittedAt: string; transport?: 'tmux' | 'structured' };
 type PromptLifecycleIntent = PromptLifecycleAdmission & {
@@ -38,14 +39,26 @@ export type StructuredCalendarLifecycleEvent = StructuredLifecycleIdentity & (
   | { type: 'question-opened' | 'question-resolved'; requestId: string | number; itemId: string }
   | { type: 'settled'; outcome: 'done' | 'cancelled' | 'failed' }
 );
+export type StructuredCalendarTerminalEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'settled' }>;
+export type StructuredCalendarStartEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'started' }>;
+export type StructuredCalendarQuestionEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'question-opened' | 'question-resolved' }>;
+export type StructuredCalendarUnavailableEvent = Omit<StructuredLifecycleIdentity, 'at'>;
 
 export type PromptCalendarLifecycle = {
   admit(input: PromptLifecycleAdmission): Promise<void>;
   beforeSend(input: PromptLifecycleIntent): Promise<{ arm?: string }>;
   observe(id: string, capability: ManagedPromptLifecycleV1 | undefined): Promise<void>;
   observeStructured(input: StructuredCalendarLifecycleEvent): Promise<void>;
+  confirmStructuredStart?(input: StructuredCalendarStartEvent): Promise<boolean>;
+  confirmStructuredQuestion?(input: StructuredCalendarQuestionEvent): Promise<boolean>;
+  confirmStructuredTerminal?(input: StructuredCalendarTerminalEvent): Promise<boolean>;
+  releaseStructuredTerminal?(input: StructuredCalendarTerminalEvent): Promise<void>;
+  confirmStructuredUnavailable?(input: StructuredCalendarUnavailableEvent, released?: true, retryOnly?: true): Promise<boolean>;
+  ownsStructuredActivity?(activityId: string, agentId: string): Promise<boolean>;
   pending(): Promise<Array<{ id: string; agentId: string; kind: string }>>;
-  handOver(fromAgentId: string, toAgentId: string): Promise<void>;
+  // allow older lifecycle adapters to omit recovery proof
+  proveNoPendingWork?(agentId: string, unattempted?: ReadonlySet<string>): Promise<(() => boolean) | undefined>;
+  handOver(fromAgentId: string, toAgentId: string, promptIds?: readonly string[]): Promise<void>;
   missing(id: string): Promise<void>;
   invalid(id: string, reason: string): Promise<void>;
 };
@@ -54,6 +67,7 @@ type ClaudeLifecycleContract = { cliVersion: string; payloadContract: string };
 type GoogleCalendarLifecycleOptions = {
   sink: CalendarCaptureSink;
   labels(agentId: string): Promise<CalendarLabels>;
+  captureDisabled?: boolean;
   claudeCompatibility?: () => ClaudeLifecycleContract | undefined;
   claudeSpoolFile?: string;
   file?: string;
@@ -123,17 +137,36 @@ const refineTmuxCorrelation = (row: z.infer<ReturnType<typeof z.object<typeof st
 };
 const storedCorrelation = z.object(storedTmuxCorrelationFields).strict().superRefine(refineTmuxCorrelation);
 const storedTmuxCorrelation = z.object({ transport: z.literal('tmux'), ...storedTmuxCorrelationFields }).strict().superRefine(refineTmuxCorrelation);
+const storedStructuredIdentity = {
+  activityId: storedText(256), agentId: storedText(256), kind: z.enum(['codex', 'omx']), processProofId: storedProcessProofId,
+  holderPid: storedOrdinal.positive(), holderStartTime: storedProcessStart, processGeneration: storedOrdinal,
+  conversationId: storedText(256), turnId: storedText(256)
+};
+const storedStructuredUnavailable = z.object(storedStructuredIdentity).strict();
+const storedStructuredAdmission = z.object({ agentId: storedText(256), kind: z.enum(['codex', 'omx']) }).strict();
 const storedStructuredCorrelation = z.object({
   transport: z.literal('structured'),
   ...storedCommonCorrelation,
   kind: z.enum(['codex', 'omx']),
   processProofId: storedProcessProofId.optional(), holderPid: storedOrdinal.positive().optional(), holderStartTime: storedProcessStart.optional(), processGeneration: storedOrdinal.optional(),
   conversationId: storedText(256).optional(), turnId: storedText(256).optional(),
-  requestId: storedProtocolId.optional(), itemId: storedText(256).optional(), questionResolvedAt: storedTime.optional(), outcome: z.enum(['done', 'cancelled', 'failed']).optional()
+  requestId: storedProtocolId.optional(), itemId: storedText(256).optional(), questionResolvedAt: storedTime.optional(), outcome: z.enum(['done', 'cancelled', 'failed']).optional(),
+  captureUnavailable: storedStructuredUnavailable.optional(),
+  admittedAs: storedStructuredAdmission.optional(),
+  suppressCapture: z.literal(true).optional(),
+  terminalConfirmation: z.literal(true).optional()
 }).strict().superRefine((row, context) => {
   // reject partial structured identities without native start evidence
   const reject = () => context.addIssue({ code: z.ZodIssueCode.custom, message: 'invalid_lifecycle_record' });
   const identity = [row.processProofId, row.holderPid, row.holderStartTime, row.processGeneration, row.conversationId, row.turnId];
+  // confirm absence without blessing a native timestamp or changing the exact admitted identity
+  const unavailable = row.captureUnavailable;
+  if (unavailable !== undefined && (row.finishedAt !== undefined || row.invalidReason !== undefined
+    || unavailable.activityId !== row.id || unavailable.agentId !== row.agentId || unavailable.kind !== row.kind
+    || row.sentAt !== undefined && !isDeepStrictEqual(identity, [unavailable.processProofId, unavailable.holderPid, unavailable.holderStartTime,
+      unavailable.processGeneration, unavailable.conversationId, unavailable.turnId]))) reject();
+  // preserve strict timestamped evidence until both owners acknowledge it
+  if (row.terminalConfirmation === true && (unavailable !== undefined || row.finishedAt === undefined || row.invalidReason !== undefined)) reject();
   // admission-only rows contain no invented process or turn identity
   if (row.sentAt === undefined) {
     // keep every later phase absent until an exact start arrives
@@ -146,13 +179,15 @@ const storedStructuredCorrelation = z.object({
   if ((row.requestId === undefined) !== (row.itemId === undefined) || row.questionAt !== undefined && row.requestId === undefined || row.questionResolvedAt !== undefined && (row.questionAt === undefined || row.requestId === undefined)) reject();
   // terminal evidence always belongs to a started exact turn
   if ((row.finishedAt === undefined) !== (row.outcome === undefined)) reject();
+  // a strict terminal receipt requires a fully acknowledged start and finish
+  if (row.terminal === true && unavailable === undefined && (row.finishedAt === undefined || !row.startSignalled && row.suppressCapture !== true || row.invalidReason !== undefined)) reject();
+  // local suppression always has exact terminal or unavailable evidence
+  if (row.suppressCapture === true && row.terminalConfirmation !== true && unavailable === undefined) reject();
   // persisted acknowledgements must retain their exact evidence
   if (row.receiptSignalled && !row.receiptObserved || row.startSignalled && !row.receiptSignalled || row.questionSignalled && (row.questionAt === undefined || !row.startSignalled) || row.finishedAt !== undefined && row.startedAt === undefined) reject();
 });
 const storedStructuredEventFields = {
-  activityId: storedText(256), agentId: storedText(256), kind: z.enum(['codex', 'omx']), processProofId: storedProcessProofId,
-  holderPid: storedOrdinal.positive(), holderStartTime: storedProcessStart, processGeneration: storedOrdinal,
-  conversationId: storedText(256), turnId: storedText(256), at: storedTime
+  ...storedStructuredIdentity, at: storedTime
 };
 const storedStructuredEvent = z.discriminatedUnion('type', [
   z.object({ ...storedStructuredEventFields, type: z.literal('started') }).strict(),
@@ -164,6 +199,15 @@ type LegacyCorrelationRecord = z.infer<typeof storedCorrelation>;
 type TmuxCorrelationRecord = z.infer<typeof storedTmuxCorrelation>;
 type StructuredCorrelationRecord = z.infer<typeof storedStructuredCorrelation>;
 type CorrelationRecord = TmuxCorrelationRecord | StructuredCorrelationRecord;
+
+// match native evidence to the exact admitted and started turn
+const matchesStructuredTurn = (record: CorrelationRecord | undefined, event: StructuredCalendarLifecycleEvent): record is StructuredCorrelationRecord => record?.transport === 'structured'
+  && record.admitted && record.invalidReason === undefined && record.captureUnavailable === undefined && record.agentId === event.agentId && record.kind === event.kind && record.processProofId === event.processProofId
+  && record.holderPid === event.holderPid && record.holderStartTime === event.holderStartTime && record.processGeneration === event.processGeneration
+  && record.conversationId === event.conversationId && record.turnId === event.turnId && record.startedAt !== undefined;
+// preserve the timestamp and result of an already observed terminal
+const matchesStructuredTerminal = (record: CorrelationRecord | undefined, event: StructuredCalendarTerminalEvent): record is StructuredCorrelationRecord => matchesStructuredTurn(record, event)
+  && (record.finishedAt === undefined || record.finishedAt === event.at && record.outcome === event.outcome);
 // reject duplicate ownership before constructing a map
 const uniqueRecords = (document: { records: Array<{ id: string }> }): boolean => new Set(document.records.map(record => record.id)).size === document.records.length;
 const storedLifecycleV1 = z.object({ version: z.literal(1), records: z.array(storedCorrelation).max(10_000) }).strict().refine(uniqueRecords);
@@ -216,7 +260,9 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       if (existing !== undefined) {
         providerAdmitted = existing.admitted;
         // transfer only an undispatched record of the same transport family
-        if (existing.sentAt === undefined && !existing.terminal && existing.transport === transport && (existing.agentId !== admission.agentId || existing.kind !== admission.kind)) {
+        if (existing.sentAt === undefined && !existing.terminal && existing.transport === transport
+          && !(existing.transport === 'structured' && existing.captureUnavailable !== undefined)
+          && (existing.agentId !== admission.agentId || existing.kind !== admission.kind)) {
           records.set(admission.id, { ...existing, agentId: admission.agentId, kind: admission.kind } as CorrelationRecord);
           await this.persist(records);
         }
@@ -229,7 +275,8 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       // suppressions never occupy correlation storage
       if (!admitted) return;
       providerAdmitted = true;
-      records.set(admission.id, { ...admission, transport, labels, admitted: true } as CorrelationRecord);
+      records.set(admission.id, { ...admission, transport, labels, admitted: true,
+        ...(transport === 'structured' ? { admittedAs: { agentId: admission.agentId, kind: admission.kind } } : {}) } as CorrelationRecord);
       await this.persist(records);
       });
     } catch (error) {
@@ -278,7 +325,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
     await this.serialize(async records => {
       const current = records.get(id);
       // missing capabilities are explicit and never approximated from polling
-      if (current === undefined || !current.admitted || current.terminal) return;
+      if (current === undefined || !current.admitted || current.terminal || current.transport === 'structured' && current.captureUnavailable !== undefined) return;
       if (current.invalidReason !== undefined) {
         await this.fail(records, current, current.invalidReason);
         return;
@@ -348,7 +395,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       const event = parsed.data;
       const current = records.get(event.activityId);
       // replay after provider acknowledgement is inert
-      if (current === undefined || !current.admitted || current.terminal) return;
+      if (current === undefined || !current.admitted || current.terminal || current.transport === 'structured' && current.captureUnavailable !== undefined) return;
       // retry a previously persisted failure before accepting new evidence
       if (current.invalidReason !== undefined) {
         await this.fail(records, current, current.invalidReason);
@@ -431,30 +478,215 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // list dispatched durable correlations independently of process-local prompt phases
   async pending(): Promise<Array<{ id: string; agentId: string; kind: string }>> {
-    return await this.serialize(async records => [...records.values()]
+    // wait for prior writes without invalidating idle evidence
+    return await this.mutation.then(async () => [...(await this.load()).values()]
       .filter(record => record.admitted && !record.terminal && (record.sentAt !== undefined || record.invalidReason !== undefined))
       .map(record => ({ id: record.id, agentId: record.agentId, kind: record.kind }))).catch(() => []);
   }
 
-  // transfer only work that has not acquired a native dispatch generation
-  async handOver(fromAgentId: string, toAgentId: string): Promise<void> {
+  // distinguish intentional suppression from an unavailable admission lookup
+  async ownsStructuredActivity(activityId: string, agentId: string): Promise<boolean> {
+    return await this.serialize(async records => {
+      const record = records.get(activityId);
+      return record?.transport === 'structured' && record.agentId === agentId && record.admitted && !record.terminal
+        && record.invalidReason === undefined && record.captureUnavailable === undefined && record.terminalConfirmation === undefined;
+    });
+  }
+
+  // replay the original start before attempting the matching guarded terminal
+  async confirmStructuredStart(input: StructuredCalendarStartEvent): Promise<boolean> {
+    const parsed = storedStructuredEvent.safeParse(input);
+    // malformed evidence cannot authorize or invalidate a capture
+    if (!parsed.success || parsed.data.type !== 'started') return false;
+    const event = parsed.data;
+    return await this.serialize(async records => {
+      const current = records.get(event.activityId);
+      // preserve unrelated or unavailable ownership
+      if (current?.transport !== 'structured' || !current.admitted || current.agentId !== event.agentId
+        || current.invalidReason !== undefined || current.captureUnavailable !== undefined) return false;
+      const binding = current.sentAt === undefined;
+      const localOnly = this.options.captureDisabled || current.suppressCapture;
+      // bind the native kind at dispatch after a pre-dispatch handover
+      if (binding) {
+        Object.assign(current, { kind: event.kind, processProofId: event.processProofId, holderPid: event.holderPid, holderStartTime: event.holderStartTime,
+          processGeneration: event.processGeneration, conversationId: event.conversationId, turnId: event.turnId,
+          sentAt: event.at, startedAt: event.at, receiptObserved: true });
+      // once bound, only the exact native start can replay
+      } else if (!matchesStructuredTurn(current, event) || current.sentAt !== event.at || current.startedAt !== event.at) return false;
+      // publish new evidence and confirm its durability when capture stays local
+      if (binding || localOnly) await this.persist(records);
+      // a retried start must never deliver or prune a saved terminal receipt
+      if (localOnly) return true;
+      await this.deliverStart(records, current);
+      // a visible row from a previous failed directory sync still needs durable confirmation
+      if (current.startSignalled !== true) return false;
+      await this.persist(records);
+      return true;
+    }).catch(() => false);
+  }
+
+  // retain the exact first question without invalidating an unavailable start
+  async confirmStructuredQuestion(input: StructuredCalendarQuestionEvent): Promise<boolean> {
+    const parsed = storedStructuredEvent.safeParse(input);
+    // reject evidence outside the guarded question contract
+    if (!parsed.success || parsed.data.type !== 'question-opened' && parsed.data.type !== 'question-resolved') return false;
+    const event = parsed.data;
+    return await this.serialize(async records => {
+      const current = records.get(event.activityId);
+      // only a confirmed start can own question evidence
+      if (!matchesStructuredTurn(current, event) || !this.options.captureDisabled && current.suppressCapture !== true && current.startSignalled !== true) return false;
+      // record the first question once and require the same coordinates on replay
+      if (event.type === 'question-opened' && current.questionAt === undefined && current.finishedAt === undefined) {
+        Object.assign(current, { requestId: event.requestId, itemId: event.itemId, questionAt: event.at });
+      }
+      // unrelated questions cannot mutate this activity
+      if (current.requestId !== event.requestId || current.itemId !== event.itemId || current.questionAt === undefined) return false;
+      // bind the matching resolution before accepting later terminal evidence
+      if (event.type === 'question-resolved' && current.finishedAt === undefined) current.questionResolvedAt ??= event.at;
+      // do not change recorded evidence, including after terminal replay
+      if ((event.type === 'question-opened' ? current.questionAt : current.questionResolvedAt) !== event.at) return false;
+      await this.persist(records);
+      // disabled capture retains ordering locally without signalling the provider
+      if (this.options.captureDisabled || current.suppressCapture) return true;
+      await this.deliverQuestion(records, current);
+      return current.questionSignalled === true;
+    }).catch(() => false);
+  }
+
+  // keep an exact terminal receipt until the native owner durably releases its correlation
+  async confirmStructuredTerminal(input: StructuredCalendarTerminalEvent): Promise<boolean> {
+    const parsed = storedStructuredEvent.safeParse(input);
+    // malformed or mismatched evidence cannot invalidate a guarded activity
+    if (!parsed.success || parsed.data.type !== 'settled') return false;
+    const event = parsed.data;
+    return await this.serialize(async records => {
+      const current = records.get(event.activityId);
+      // do not infer acknowledged completion from a missing row
+      if (!matchesStructuredTerminal(current, event)) return false;
+      // after reload the exact terminal can be acknowledged without repeating the sink call
+      if (current.terminal === true) {
+        await this.persist(records);
+        return true;
+      }
+      current.finishedAt = event.at;
+      current.outcome = event.outcome;
+      current.terminalConfirmation = true;
+      await this.persist(records);
+      return await this.deliver(records, current, true);
+    }).catch(() => false);
+  }
+
+  // remove a terminal receipt only after the original holder has durably released it
+  async releaseStructuredTerminal(input: StructuredCalendarTerminalEvent): Promise<void> {
     await this.serialize(async records => {
+      const current = records.get(input.activityId);
+      // ignore stale or incomplete release attempts
+      if (!matchesStructuredTerminal(current, input) || current.terminal !== true) return;
+      records.delete(input.activityId);
+      await this.persist(records);
+    }).catch(() => undefined);
+  }
+
+  // retire only an exact old capture whose end timestamp cannot be proved
+  async confirmStructuredUnavailable(input: StructuredCalendarUnavailableEvent, released?: true, retryOnly?: true): Promise<boolean> {
+    const parsed = storedStructuredUnavailable.safeParse(input);
+    if (!parsed.success) return false;
+    const event = parsed.data;
+    return await this.serialize(async records => {
+      const current = records.get(event.activityId);
+      // a sink activity alone cannot prove the original process and turn identity
+      if (current === undefined) return false;
+      if (current.transport !== 'structured' || !current.admitted || current.agentId !== event.agentId
+        || current.sentAt !== undefined && (current.kind !== event.kind || current.processProofId !== event.processProofId || current.holderPid !== event.holderPid
+          || current.holderStartTime !== event.holderStartTime || current.processGeneration !== event.processGeneration
+          || current.conversationId !== event.conversationId || current.turnId !== event.turnId)
+        || current.captureUnavailable !== undefined && !isDeepStrictEqual(current.captureUnavailable, event)) return false;
+      // retries can resume only an exact transition already begun
+      if (retryOnly === true && current.captureUnavailable === undefined && current.terminalConfirmation !== true) return false;
+      // delete the tombstone only after the native owner durably releases its copy
+      if (released === true) {
+        if (!current.terminal || current.kind !== event.kind) return false;
+        records.delete(event.activityId);
+        await this.persist(records);
+        return true;
+      }
+      if (current.terminal) {
+        if (current.kind !== event.kind) return false;
+        // confirm the tombstone before letting its native owner retire
+        await this.persist(records);
+        return true;
+      }
+      // keep and deliver existing native finish evidence with its original timestamp
+      if (current.finishedAt !== undefined) {
+        current.terminalConfirmation = true;
+        delete current.invalidReason;
+        await this.persist(records);
+        return await this.deliver(records, current, true);
+      }
+      const owner = await this.admissionOwner(current);
+      // a transferred admission can bind its native kind before any start was recorded
+      if (owner === undefined || current.kind !== event.kind && owner.agentId === current.agentId) return false;
+      // bind the exact native owner before the sink can publish unavailable evidence
+      if (current.captureUnavailable === undefined) {
+        current.kind = event.kind;
+        current.captureUnavailable = event;
+        delete current.invalidReason;
+      }
+      // retain the disabled disposition through a later configuration change
+      if (this.options.captureDisabled) current.suppressCapture = true;
+      // revalidate durable ownership before acknowledging a readable marker
+      await this.persist(records);
+      const confirmed = current.suppressCapture
+        ? await this.options.sink.suppressRetained?.({ id: current.id, submittedAt: current.submittedAt, ...owner })
+        : await this.options.sink.confirmUnavailable?.({ id: current.id, ...owner });
+      if (confirmed !== true) return false;
+      current.terminal = true;
+      await this.persist(records);
+      return true;
+    }).catch(() => false);
+  }
+
+  // distinguish unreadable storage from a scope with no admitted activity
+  async proveNoPendingWork(agentId: string, unattempted?: ReadonlySet<string>): Promise<(() => boolean) | undefined> {
+    const boundary = this.mutation;
+    await boundary;
+    const records = await this.readDisk();
+    // count unfinished activity in both the durable and process-owned snapshots
+    const hasPending = (source: Map<string, CorrelationRecord>) => [...source.values()].some(record => record.agentId === agentId && record.admitted && !record.terminal
+      && !(unattempted?.has(record.id) && record.sentAt === undefined && record.invalidReason === undefined
+        && (record.transport !== 'structured' || record.captureUnavailable === undefined && record.terminalConfirmation !== true)));
+    // only proved unsent admissions can coexist with an idle owner
+    if (hasPending(records) || this.records !== undefined && hasPending(this.records) || this.mutation !== boundary) return undefined;
+    return () => this.mutation === boundary;
+  }
+
+  // transfer only work that has not acquired a native dispatch generation
+  async handOver(fromAgentId: string, toAgentId: string, promptIds?: readonly string[]): Promise<void> {
+    const exact = promptIds === undefined ? undefined : new Set(promptIds);
+    // callers without a transfer receipt retain best-effort behavior
+    const moved = this.serialize(async records => {
       let changed = false;
+      let destinationRetained = false;
       // retain active correlations on their old exact process
       for (const [id, record] of records) {
-        if (record.agentId !== fromAgentId || record.sentAt !== undefined || record.terminal) continue;
+        if (exact !== undefined && !exact.has(id)) continue;
+        // a replay must durably acknowledge an already visible transfer
+        if (exact !== undefined && record.agentId === toAgentId) destinationRetained = true;
+        if (record.agentId !== fromAgentId || record.sentAt !== undefined || record.terminal || record.transport === 'structured' && record.captureUnavailable !== undefined) continue;
         records.set(id, { ...record, agentId: toAgentId } as CorrelationRecord);
         changed = true;
       }
-      if (changed) await this.persist(records);
-    }).catch(() => undefined);
+      if (changed || destinationRetained) await this.persist(records);
+    });
+    if (exact === undefined) await moved.catch(() => undefined);
+    else await moved;
   }
 
   // record one absent owner without guessing a stop instant
   async missing(id: string): Promise<void> {
     await this.serialize(async records => {
       const current = records.get(id);
-      if (current !== undefined && !current.terminal) await this.markMissing(records, current);
+      if (current !== undefined && !current.terminal && !(current.transport === 'structured' && (current.captureUnavailable !== undefined || current.terminalConfirmation === true))) await this.markMissing(records, current);
     }).catch(() => undefined);
   }
 
@@ -462,7 +694,7 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
   async invalid(id: string, reason: string): Promise<void> {
     await this.serialize(async records => {
       const current = records.get(id);
-      if (current !== undefined && !current.terminal) await this.fail(records, current, reason);
+      if (current !== undefined && !current.terminal && !(current.transport === 'structured' && (current.captureUnavailable !== undefined || current.terminalConfirmation === true))) await this.fail(records, current, reason);
     }).catch(() => undefined);
   }
 
@@ -479,18 +711,25 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
 
   // load one bounded versioned document
   private async load(): Promise<Map<string, CorrelationRecord>> {
+    // reuse an already published snapshot
     if (this.records !== undefined) return this.records;
+    const records = await this.readDisk();
+    return this.records ??= records;
+  }
+
+  // validate the durable file without publishing a snapshot
+  private async readDisk(): Promise<Map<string, CorrelationRecord>> {
     try {
       const raw = await readBounded(this.file, true, true, maximumLifecycleBytes);
-      if (raw === undefined) return this.records = new Map();
+      // treat a missing file as an unused lifecycle store
+      if (raw === undefined) return new Map();
       // validate the entire document before allowing any correlation or evidence lookup
       const parsed = storedLifecycle.parse(JSON.parse(raw));
       // keep v1 bytes authoritative until a later successful serialized mutation
       const records: CorrelationRecord[] = parsed.version === 1
         ? parsed.records.map((record: LegacyCorrelationRecord) => ({ ...record, transport: 'tmux' as const }))
         : parsed.records;
-      const loaded = new Map(records.map(record => [record.id, record]));
-      return this.records = loaded;
+      return new Map(records.map(record => [record.id, record]));
     } catch (error) {
       throw error instanceof CaptureStoreError ? error : new CaptureStoreError('capture_store_unavailable', { cause: error });
     }
@@ -527,8 +766,8 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
     await this.persist(records);
   }
 
-  // advance provider state only after each durable sink acknowledgement
-  private async deliver(records: Map<string, CorrelationRecord>, current: CorrelationRecord): Promise<void> {
+  // advance only the sent and started receipts before later activity phases
+  private async deliverStart(records: Map<string, CorrelationRecord>, current: CorrelationRecord): Promise<void> {
     if (current.receiptObserved && !current.receiptSignalled) {
       await this.options.sink.signal({ id: current.id, type: 'sent', at: current.sentAt });
       current.receiptSignalled = true;
@@ -542,19 +781,63 @@ export class GoogleCalendarLifecycle implements PromptCalendarLifecycle {
       current.startSignalled = true;
       await this.persist(records);
     }
+  }
+
+  // publish the first question before a terminal can be acknowledged
+  private async deliverQuestion(records: Map<string, CorrelationRecord>, current: CorrelationRecord): Promise<void> {
     // a recorded question cannot outrun the durable start acknowledgement
     if (current.startSignalled && current.questionAt !== undefined && !current.questionSignalled) {
       await this.options.sink.signal({ id: current.id, type: 'question', at: current.questionAt });
       current.questionSignalled = true;
       await this.persist(records);
     }
+  }
+
+  // recover the original identity of a preexisting lifecycle row from the sink
+  private async admissionOwner(current: StructuredCorrelationRecord): Promise<CalendarAdmissionOwner | undefined> {
+    if (current.admittedAs !== undefined) return current.admittedAs;
+    const pointer: CalendarAdmissionPointer = { id: current.id, submittedAt: current.submittedAt };
+    const owner = this.options.sink.retainedAdmission === undefined ? { agentId: current.agentId, kind: current.kind }
+      : await this.options.sink.retainedAdmission(pointer);
+    const parsed = storedStructuredAdmission.safeParse(owner);
+    if (!parsed.success) return undefined;
+    current.admittedAs = parsed.data;
+    return current.admittedAs;
+  }
+
+  // advance provider state only after each durable sink acknowledgement
+  private async deliver(records: Map<string, CorrelationRecord>, current: CorrelationRecord, confirmTerminal = false): Promise<boolean> {
+    // disabled recovery closes exact retained evidence without queuing an event
+    if (current.transport === 'structured' && current.terminalConfirmation === true && (this.options.captureDisabled || current.suppressCapture)) {
+      const owner = await this.admissionOwner(current);
+      if (owner === undefined) return false;
+      current.suppressCapture = true;
+      await this.persist(records);
+      if (await this.options.sink.suppressRetained?.({ id: current.id, submittedAt: current.submittedAt, ...owner }) !== true) return false;
+      current.terminal = true;
+      await this.persist(records);
+      return true;
+    }
+    await this.deliverStart(records, current);
+    await this.deliverQuestion(records, current);
     if (current.finishedAt !== undefined && !current.terminal) {
+      // strict callers retain exact sink and lifecycle evidence for restart retry
+      if (confirmTerminal || current.transport === 'structured' && current.terminalConfirmation === true) {
+        const confirmed = await this.options.sink.confirmFinished?.({ id: current.id, at: current.finishedAt,
+          ...(current.questionAt === undefined ? {} : { questionAt: current.questionAt }) });
+        // a missing capability or failed sink cannot acknowledge this terminal
+        if (confirmed !== true) return false;
+        current.terminal = true;
+        await this.persist(records);
+        return true;
+      }
       await this.options.sink.signal({ id: current.id, type: 'finished', at: current.finishedAt });
       await this.compactClaudeSpool(current);
       // acknowledged terminal captures no longer occupy correlation storage
       records.delete(current.id);
       await this.persist(records);
     }
+    return false;
   }
 
   // invalidate one provider capture after local correlation storage fails

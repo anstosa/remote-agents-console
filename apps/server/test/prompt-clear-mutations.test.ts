@@ -149,7 +149,8 @@ async function restarting() {
   const releaseRestart = await f.prompts.acquireRestartLock(f.agent.id);
   expect(releaseRestart).toBeDefined();
   await expect(f.prompts.submitClear(f.agent.id)).resolves.toBe(true);
-  return { ...f, releaseRestart: releaseRestart! };
+  const reset = (await f.queue.list(promptScope(f.agent.id)))![0]!;
+  return { ...f, reset, releaseRestart: releaseRestart! };
 }
 
 // a successful transfer cannot strand later accepted work on its retired source
@@ -167,7 +168,7 @@ it.each(['ordinary prose', '/clear'])('refuses %s admission after a restart hand
   } finally { proceed.release(); await handover; f.releaseRestart(); }
   expect(await f.queue.list(promptScope(f.agent.id))).toEqual([]);
   expect(await f.queue.list(promptScope('other'))).toMatchObject([{ text: '/clear' }]);
-  expect(f.calendar.handOver).toHaveBeenCalledExactlyOnceWith(f.agent.id, 'other');
+  expect(f.calendar.handOver).toHaveBeenCalledExactlyOnceWith(f.agent.id, 'other', expect.arrayContaining([f.reset.id]));
   await f.prompts.observe({ ...f.agent, id: 'other' });
   expect(f.deliver.mock.calls.map(call => call[1])).toEqual(['/clear']);
 });
@@ -191,7 +192,7 @@ it('waits for a restart admission already persisting its Calendar entry before h
   expect(await f.queue.list(promptScope(f.agent.id))).toEqual([]);
   expect(await f.queue.list(promptScope('other'))).toMatchObject([{ text: '/clear' }, { text: 'Before handover' }]);
   expect(f.calendar.admit).toHaveBeenCalledTimes(1);
-  expect(f.calendar.handOver).toHaveBeenCalledExactlyOnceWith(f.agent.id, 'other');
+  expect(f.calendar.handOver).toHaveBeenCalledExactlyOnceWith(f.agent.id, 'other', expect.arrayContaining([f.reset.id]));
   await f.prompts.observe({ ...f.agent, id: 'other' });
   await f.prompts.observe({ ...f.agent, id: 'other' });
   expect(f.deliver.mock.calls.map(call => call[1])).toEqual(['/clear', 'Before handover']);

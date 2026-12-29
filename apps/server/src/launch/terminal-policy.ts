@@ -1,4 +1,5 @@
 import { open, readFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
@@ -7,6 +8,7 @@ import { parseProcStat, sameLiveProcStat } from '../domain/proc-stat.js';
 
 export const terminalGenerationOption = '@rac_terminal_generation';
 export const terminalPolicyOption = '@rac_terminal_input';
+export const restartReleaseOption = '@rac_restart_release';
 export const terminalLaunchVariable = 'RAC_TERMINAL_LAUNCH_GENERATION';
 
 const generationPattern = /^[A-Za-z0-9_-]{24}$/u;
@@ -27,6 +29,17 @@ const receiptSchema = z.object({
 }).strict();
 export type TerminalInputReceipt = z.infer<typeof receiptSchema>;
 export type TerminalBirth = z.infer<typeof birth>;
+
+// keep the queue scope opaque and unique to the admitted pane lifetime
+export function restartTerminalAgentId(socket: string, pane: string, generation: string, process: TerminalBirth): string {
+  const suffix = createHash('sha256').update(`${generation}:${process.pid}:${process.startTime}`).digest('base64url').slice(0, 24);
+  return terminalAgentId(socket, pane, suffix);
+}
+
+// publish the exact pane birth alongside the released startup nonce
+export function terminalRestartRelease(generation: string, pane: TerminalBirth): string {
+  return `${generation}:${pane.pid}:${pane.startTime}`;
+}
 
 // retain one private record in the dedicated tmux pane option
 export function encodeTerminalReceipt(receipt: TerminalInputReceipt): string {

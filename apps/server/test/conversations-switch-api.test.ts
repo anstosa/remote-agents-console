@@ -9,6 +9,9 @@ import { stated } from './helpers/agent.js';
 import { testConfig, testWorktree } from './helpers/config.js';
 import type { AgentKind } from '../src/adapters/types.js';
 import { DiscoveryService } from '../src/discovery/service.js';
+import type { LaunchService } from '../src/launch/service.js';
+import { PromptHistoryService } from '../src/prompt-history/service.js';
+import { QueuedPromptService } from '../src/prompts/queue.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
@@ -213,10 +216,10 @@ describe('conversations switch API', () => {
       conversations: conversationsIn([{ kind: 'claude', id: conversationId, name: 'alpha', lastActiveAt: 100, directory: '/host/cora' }]),
       dashboard: async () => ({ generation: resumed ? 2 : 1, places: [], adapters: {}, agents: [resumed ? replacement : firstAgent], projects: [] }),
     };
-    const launch = { canResumeConversation: () => true, resumeConversation: async (worktreeId: string, id: string, kind?: AgentKind) => { events.push(`resume:${worktreeId}:${id}:${kind}`); resumed = true; return true; } };
-    // expose an empty queue and no pending reset
-    const queuedPrompts = { list: async () => [], resets: { get: async () => undefined } };
-    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 52).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: queuedPrompts as never, tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined });
+    // bind the exact replacement before publishing discovery
+    const launch = { canResumeConversation: () => true, resumeConversation: async (...[worktreeId, id, kind, , , bind]: Parameters<LaunchService['resumeConversation']>) => { events.push(`resume:${worktreeId}:${id}:${kind}`); resumed = await bind?.(replacement.id) === true; return resumed; } };
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-restart-'));
+    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 52).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: new QueuedPromptService(join(root, 'queue.json')), promptHistory: new PromptHistoryService(join(root, 'history.json')), tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined });
     try {
       const headers = await authenticatedHeaders(app);
       const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } });
@@ -225,6 +228,7 @@ describe('conversations switch API', () => {
       expect(events).toEqual([`close:${firstAgent.id}`, `resume:${cora.id}:${conversationId}:claude`]);
     } finally {
       await app.close();
+      await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
 
@@ -242,9 +246,10 @@ describe('conversations switch API', () => {
       conversations: conversationsIn([{ kind: 'claude', id: conversationId, name: 'alpha', lastActiveAt: 100, directory: '/host/cora' }]),
       dashboard: async () => ({ generation: resumed ? 2 : 1, places: [], adapters: {}, agents: [reviewer, resumed ? replacement : firstAgent], projects: [] }),
     };
-    const launch = { canResumeConversation: () => true, resumeConversation: async (worktreeId: string, id: string, kind?: AgentKind) => { events.push(`resume:${worktreeId}:${id}:${kind}`); resumed = true; return true; } };
-    const queuedPrompts = { list: async () => [], resets: { get: async () => undefined } };
-    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 54).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: queuedPrompts as never, tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined });
+    // bind only the replacement created for the requested conversation
+    const launch = { canResumeConversation: () => true, resumeConversation: async (...[worktreeId, id, kind, , , bind]: Parameters<LaunchService['resumeConversation']>) => { events.push(`resume:${worktreeId}:${id}:${kind}`); resumed = await bind?.(replacement.id) === true; return resumed; } };
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-review-restart-'));
+    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 54).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: new QueuedPromptService(join(root, 'queue.json')), promptHistory: new PromptHistoryService(join(root, 'history.json')), tmux: { close: async () => { events.push(`close:${firstAgent.id}`); return true; } } as never, launchPollDelay: async () => undefined });
     try {
       const headers = await authenticatedHeaders(app);
       const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } });
@@ -253,6 +258,7 @@ describe('conversations switch API', () => {
       expect(events).toEqual([`close:${firstAgent.id}`, `resume:${cora.id}:${conversationId}:claude`]);
     } finally {
       await app.close();
+      await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
 
@@ -294,11 +300,11 @@ describe('conversations switch API', () => {
       dashboard: async () => ({ generation: 1, places: [], adapters: {}, agents: [working], projects: [] }),
     };
     const launch = { canResumeConversation: () => true, resumeConversation: async () => { resumed = true; return true; } };
-    // expose an empty queue and no pending reset
-    const queuedPrompts = { list: async () => [], resets: { get: async () => undefined } };
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-working-'));
+    const queuedPrompts = new QueuedPromptService(join(root, 'queue.json'));
     // the immediate poll delay makes a regressed working-gate fail fast (close+resume+poll)
     // rather than hang, and lets this assert the specific not-idle reason
-    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 54).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts: queuedPrompts as never, tmux: { close: async () => true } as never, launchPollDelay: async () => undefined });
+    const app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), { auth: new AuthService(hash, Buffer.alloc(32, 54).toString('base64url')), discovery: discovery as never, launch: launch as never, queuedPrompts, promptHistory: new PromptHistoryService(join(root, 'history.json')), tmux: { close: async () => true } as never, launchPollDelay: async () => undefined });
     try {
       const headers = await authenticatedHeaders(app);
       const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } });
@@ -307,6 +313,7 @@ describe('conversations switch API', () => {
       expect(resumed).toBe(false);
     } finally {
       await app.close();
+      await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
 

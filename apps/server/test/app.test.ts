@@ -18,6 +18,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { QueuedPromptService } from '../src/prompts/queue.js';
+import type { LaunchService } from '../src/launch/service.js';
 import { PromptService } from '../src/prompts/service.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { WorktreeNoteService } from '../src/notes/service.js';
@@ -46,10 +47,11 @@ it('does not miss an abort that lands before drain waiting registers', async () 
 });
 
 let queueDirectory: string | undefined;
-// keep default queues independent of persisted developer prompts
+// keep default queue and history files private to this test
 beforeEach(async () => {
   queueDirectory = await mkdtemp(join(tmpdir(), 'rac-app-queue-'));
   vi.stubEnv('RAC_QUEUED_PROMPTS_FILE', join(queueDirectory, 'queued.json'));
+  vi.stubEnv('RAC_PROMPT_HISTORY_FILE', join(queueDirectory, 'history.json'));
 });
 // restore overrides and remove only this test's queue
 afterEach(async () => {
@@ -1525,7 +1527,7 @@ describe('configured worktree deactivation', () => {
       launch: async () => false,
       launchHome: async () => false,
       // record the host alias handoff
-      resume: async (id: string) => { events.push(`resume:${id}`); resumed = true; return true; }
+      resume: async (...[id, , , , bind]: Parameters<LaunchService['resume']>) => { events.push(`resume:${id}`); resumed = await bind?.(secondAgent.id) === true; return resumed; }
     };
     let ready = false;
     const nativeCodexRuntime = nativeReadinessFixture(async kind => ready ? { state: 'ready', kind, generationId: 'gen_fixture', proofId: 'proof_fixture', contextId: 'ctx_fixture', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'unavailable', reason: 'compatibility_probe_unavailable' });
@@ -1635,9 +1637,12 @@ describe('configured worktree deactivation', () => {
       launchHome: async () => false,
       isLaunchableKind: () => true,
       canResumeConversation: () => true,
-      resume: async (id: string) => { events.push(`resume:${id}`); resumed = true; return true; },
-      resumeConversation: async (id: string, threadId: string, kind?: string) => { events.push(`resume:${id}:${threadId}:${kind}`); resumed = true; return true; },
-      launch: async (id: string, kind?: string) => { events.push(`fresh:${id}:${kind}`); resumed = true; return true; }
+      // publish only the launch-owned replacement
+      resume: async (...[id, , , , bind]: Parameters<LaunchService['resume']>) => { events.push(`resume:${id}`); resumed = await bind?.(replacement.id) === true; return resumed; },
+      // preserve exact resume semantics under the same binding
+      resumeConversation: async (...[id, threadId, kind, , , bind]: Parameters<LaunchService['resumeConversation']>) => { events.push(`resume:${id}:${threadId}:${kind}`); resumed = await bind?.(replacement.id) === true; return resumed; },
+      // switching kinds allocates the replacement through a fresh launch
+      launch: async (...[id, kind, , , , , bind]: Parameters<LaunchService['launch']>) => { events.push(`fresh:${id}:${kind}`); resumed = await bind?.(replacement.id) === true; return resumed; }
     };
     // exact structured resume requires an actual current-account rollout
     const store = join(directory, 'sessions', '2026', '12', '05');
@@ -1691,6 +1696,8 @@ describe('configured worktree deactivation', () => {
     let replacedDuringLookup = false;
     let processKey = first.recoveryProcessKey;
     let sourceClosed = false;
+    const replacement = stated({ id: 'structured-replacement', home, placeId: place.id, title: 'Ready', transport: 'structured' as const, structured: { lifecycle: 'live' as const, revision: 1 } });
+    let replacementStarted = false;
     let allow = false;
     let pause = false;
     let markChecking!: () => void;
@@ -1704,7 +1711,7 @@ describe('configured worktree deactivation', () => {
       return id === first.id ? reported : undefined;
     });
     const discovery = {
-      worktreesNow: () => [], dashboard: async () => ({ generation: sourceClosed ? 2 : 1, places: [place], agents: sourceClosed ? [sibling] : [first, sibling], projects: [] }),
+      worktreesNow: () => [], dashboard: async () => ({ generation: sourceClosed ? 2 : 1, places: [place], agents: replacementStarted ? [sibling, replacement] : sourceClosed ? [sibling] : [first, sibling], projects: [] }),
       place: async () => place,
       target: async (id: string) => id === first.id && !sourceClosed ? { agent: { ...first, recoveryProcessKey: processKey }, socket } : undefined,
       restartPane: () => pane,
@@ -1726,7 +1733,11 @@ describe('configured worktree deactivation', () => {
       return allow ? { state: 'ready', kind, contextId: 'ctx_test', generationId: 'gen_test', proofId: 'proof_test', provedAt: '2026-12-05T00:00:00.000Z' } : { state: 'unavailable', reason: 'compatibility_probe_unavailable' };
     });
     const app = await buildApp({ ...config, adapters: scratchAdapters }, { auth: await testAuthService(), accounts: accounts as never, discovery: discovery as never, launch: { resumeScratch } as never, tmux: { closePaneForRestart } as never, nativeCodexRuntime });
-    const launchStructured = vi.spyOn(app.structuredAgents, 'launch').mockResolvedValue('structured-replacement');
+    // report the exact holder only after its launch binds
+    const launchStructured = vi.spyOn(app.structuredAgents, 'launch').mockImplementation(async (_place, _kind, options) => {
+      replacementStarted = await options?.bindRestartAgent?.(replacement.id) === true;
+      return replacementStarted ? replacement.id : undefined;
+    });
     try {
       const headers = await authenticatedHeaders(app);
       // a retired scratch agent forwards its native launch selection unchanged

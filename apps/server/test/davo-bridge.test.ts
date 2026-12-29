@@ -58,6 +58,7 @@ describe('Davo integration bridge', () => {
     const context = await fixture();
     const secret = 'sk-proj-bridgecredential123456';
     context.evaluator.evaluate.mockResolvedValueOnce({ ok: true, generation: context.store.currentGeneration!, value: { recommendation: 'candidate_done', unmetCriterionIds: [], contradictions: [], safeSummary: `Finished with Bearer ${secret}` } });
+    const observe = vi.spyOn(context.prompts, 'observePromptLifecycle');
     const first = context.bridge();
     const snapshot = await context.runtime.conversation();
     const voice = { voiceSessionId: 'voice_123456789012345678901234', generation: snapshot.generation };
@@ -84,6 +85,17 @@ describe('Davo integration bridge', () => {
     expect(context.delivered).toHaveLength(1);
     const request = (await context.store.read()).requests[0];
     expect(request.state).toBe('awaiting-agent');
+    const operation = (await context.operations.lookup(request.dispatch.operationId))!;
+    // a delayed callback sees a newer ended operation with the same public tuple
+    const lookup = vi.spyOn(context.prompts, 'lookupOperation').mockResolvedValueOnce({ ...operation,
+      lifecycle: { state: 'ended', outcome: 'completed', exactTerminal: true, updatedAt: operation.updatedAt } });
+    await observe.mock.calls[0]?.[0].ended?.({ agentId: operation.agentId, promptId: operation.promptId, operationKey: operation.operationKey,
+      davoRequestId: operation.davoRequestId, operationExpiresAt: '2000-01-01T00:00:00Z', outcome: 'completed', answer: 'Old terminal result' });
+    expect(lookup).toHaveBeenCalledWith(operation.operationKey);
+    lookup.mockRestore();
+    expect((await context.store.read()).requests[0].state).toBe('awaiting-agent');
+    expect(context.evaluator.evaluate).not.toHaveBeenCalled();
+    observe.mockRestore();
     context.agent.attention = 'working';
     context.setEvent({ type: 'started', mark: {} });
     await context.prompts.observe(context.agent);

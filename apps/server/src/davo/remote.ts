@@ -1074,7 +1074,12 @@ export class DavoRemoteContinuation {
     await this.store.transact(state => {
       const grant = findGrant(state, body.grantId);
       // require exact current immutable grant identity
-      if (grant === undefined || grant.destinationEpoch !== this.currentEpoch() || grant.immutableGrantDigest !== body.immutableGrantDigest || grant.originInstanceId !== body.originInstanceId || grant.destinationInstanceId !== body.destinationInstanceId || this.now().getTime() >= Date.parse(grant.expiresAt)) throw new Error('invalid davo lifecycle body');
+      if (grant === undefined || grant.state !== 'active' || grant.destinationEpoch !== this.currentEpoch() || grant.immutableGrantDigest !== body.immutableGrantDigest
+        || grant.originInstanceId !== body.originInstanceId || grant.destinationInstanceId !== body.destinationInstanceId || grant.expiresAt !== body.grantExpiresAt
+        || this.now().getTime() >= Date.parse(grant.expiresAt)) throw new Error('invalid davo lifecycle body');
+      // the original deadline must still belong to this grant's exact published prompt
+      if (!grant.operationReceiptBodies.some(({ body: published }) => published.kind === 'prompt-operation-receipt' && published.result === 'published'
+        && published.grantExpiresAt === body.grantExpiresAt && published.operationId === body.operationId && published.promptId === body.promptId)) throw new Error('invalid davo lifecycle publication');
       const existing = grant.lifecycleReceiptBodies.find(receipt => receipt.body.kind === 'lifecycle-receipt' && receipt.body.eventId === body.eventId);
       // reconcile exact event retries
       if (existing !== undefined) {

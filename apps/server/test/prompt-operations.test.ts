@@ -75,6 +75,63 @@ const promptFixture = async (clock: () => Date = () => new Date('2030-01-01T12:0
 };
 
 describe('PromptOperationLedger', () => {
+  // a matching stable prompt id cannot stamp an operation owned by another agent
+  it('rejects a guarded receipt for a different operation owner', async () => {
+    const { ledger } = await promptFixture();
+    const operation = operationIdentity();
+    await ledger.prepare(operation);
+    const delivery = { state: 'delivered' as const, historyEntryId: promptId, exactTerminal: true as const };
+    await expect(ledger.recordLifecycle(promptId, delivery, { ...operation, agentId: 'socket:%2' })).resolves.toBeUndefined();
+    await expect(ledger.lookup(operation.operationKey)).resolves.not.toHaveProperty('lifecycle');
+    await expect(ledger.recordLifecycle(promptId, delivery, operation)).resolves.toMatchObject({ lifecycle: delivery });
+  });
+
+  // a cached original operation cannot overwrite a same-tuple durable successor
+  it('checks the terminal deadline inside the serialized receipt write', async () => {
+    const { directory, ledger } = await promptFixture();
+    const original = operationIdentity();
+    await ledger.prepare(original);
+    await ledger.recordLifecycle(promptId, { state: 'delivered', historyEntryId: promptId, exactTerminal: true }, original);
+    const file = join(directory, 'operations.json');
+    const replacement = new PromptOperationLedger(file, { clock: () => new Date('2030-01-05T12:00:00.000Z') });
+    const successor = { ...original, expiresAt: '2030-01-06T12:00:00.000Z' };
+    await expect(replacement.prepare(successor)).resolves.toMatchObject({ kind: 'prepared' });
+    const saved = await readFile(file);
+    const terminal = { state: 'ended' as const, outcome: 'completed' as const };
+    await expect(ledger.recordLifecycle(promptId, terminal, original)).resolves.toBeUndefined();
+    await expect(readFile(file)).resolves.toEqual(saved);
+    await expect(replacement.recordLifecycle(promptId, terminal, successor)).resolves.toMatchObject({ expiresAt: successor.expiresAt, lifecycle: terminal });
+  });
+
+  // preserve idle evidence while a sibling's state is read
+  it('keeps an empty proof current through ledger reads', async () => {
+    const { ledger } = await promptFixture();
+    const sibling = 'socket:%2';
+    const operation = operationIdentity({ agentId: sibling });
+    await ledger.watchActivity(agentId, operation.expiresAt);
+    await ledger.watchActivity(sibling, operation.expiresAt);
+    await ledger.prepare(operation);
+    await ledger.transition(operation.operationKey, ['prepared'], 'published', 0);
+
+    // run the same sibling reads during and after the proof
+    const readSibling = () => Promise.all([
+      ledger.activitySnapshot(sibling),
+      ledger.latestPublished(sibling),
+      ledger.lookup(operation.operationKey),
+      ledger.lookupByPrompt(operation.promptId)
+    ]);
+    const [proof, [snapshot, ...results]] = await Promise.all([ledger.proveNoPendingWork(agentId), readSibling()]);
+    expect(snapshot).toMatchObject({ epoch: 0, pending: false });
+    expect(results).toMatchObject(Array(3).fill({ operationKey: operation.operationKey, state: 'published' }));
+    expect(proof?.()).toBe(true);
+    await readSibling();
+    expect(proof?.()).toBe(true);
+
+    await ledger.beginExternalActivity(agentId);
+    expect(proof?.()).toBe(false);
+    await expect(ledger.proveNoPendingWork(agentId)).resolves.toBeUndefined();
+  });
+
   // correct stale temporary permissions before replacing the private ledger
   it('privatizes an existing permissive next inode', async () => {
     const fixture = await promptFixture();
@@ -309,7 +366,7 @@ describe('PromptService operation publication', () => {
     fixture.setTurnEvent({ type: 'settled', message: 'fresh answer' });
     await restarted.observe(fixture.agent as never);
     await expect(restarted.lookupOperation(fresh.operationKey)).resolves.toMatchObject({ lifecycle: { state: 'ended', outcome: 'completed' } });
-    expect(ended).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledOnce());
     expect(fixture.delivered).toEqual(['old work', 'fresh work']);
   });
 
@@ -436,8 +493,12 @@ describe('PromptService operation publication', () => {
     fixture.agent.attention = 'finished';
     fixture.setNativeMark({ rolloutBaseline: { rollout: 'rollout-own', ordinal: 2 } });
     fixture.setTurnEvent({ type: 'settled', message: 'owned answer' });
+    const ended = vi.fn();
+    fixture.service.observePromptLifecycle({ ended });
     await fixture.service.observe(fixture.agent as never);
     await expect(fixture.service.activitySnapshot(agentId)).resolves.toMatchObject({ epoch: 3, pending: false });
+    // wait for the detached terminal write before fixture cleanup
+    await vi.waitFor(() => expect(ended).toHaveBeenCalledWith(expect.objectContaining({ promptId: next.promptId, outcome: 'completed' })));
   });
 
   it('persists a preexisting-turn baseline across restart without adopting its completion as new activity', async () => {
@@ -559,7 +620,7 @@ describe('PromptService operation publication', () => {
 
   it('reuses one activity stamp for a nested handover', async () => {
     const fixture = await promptFixture();
-    const replacementId = 'socket:%2';
+    const replacementId = 'structured-replacement';
     await fixture.service.watchActivity(agentId, operationIdentity().expiresAt);
     await fixture.queue.enqueue(promptScope(agentId), 'move me', [], { home: fixture.directory });
 

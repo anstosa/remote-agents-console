@@ -32,7 +32,7 @@ const maxActivationEvents = 256;
 // the host proof callback owns exact reviewed inventory/birth/lineage and durable persistence
 export type StockOmxActivation = Readonly<{
   prepare(threadId: string, restored: boolean, request: (method: string, params?: unknown) => Promise<unknown>): Promise<readonly StockOmxActivationHook[]>;
-  prove(receipt: StockOmxActivationReceipt, request: (method: string, params?: unknown) => Promise<unknown>): Promise<boolean>;
+  prove(receipt: StockOmxActivationReceipt, request: (method: string, params?: unknown) => Promise<unknown>, beforePersist?: () => Promise<void>): Promise<boolean>;
   reattach(threadId: string): Promise<boolean>;
 }>;
 
@@ -251,7 +251,8 @@ export function bindStockOmxOwnerActivation(options: Readonly<{
         throw error;
       }
     },
-    async prove(activation, request) {
+    // prove the stopped activation before publishing its owner
+    async prove(activation, request, beforePersist) {
       let stage = 'guard';
       try {
         // never replace or synthesize the pre-turn observation after the native effect
@@ -262,15 +263,26 @@ export function bindStockOmxOwnerActivation(options: Readonly<{
         stage = 'observation';
         const host = await options.observation(baseline, activation.threadId);
         stage = 'verify';
-        const verified = verifyStockOmxOwnerEvidence({
+        const expected = {
           ownerId: baseline.before.value.session_id, threadId: activation.threadId, turnId: activation.turnId,
           workspace: options.cwd, stateRoot: options.stateRoot, uid: baseline.uid, wrapper: baseline.wrapper,
           child: baseline.child, ...(baseline.containment === undefined ? {} : { containment: baseline.containment }),
-          historyBaseline: stockOmxHistoryBaseline(baseline),
-        }, { ...host, activation });
+          historyBaseline: stockOmxHistoryBaseline(baseline)
+        };
+        const verified = verifyStockOmxOwnerEvidence(expected, { ...host, activation });
+        // an incomplete owner cannot authorize teardown
         if (!verified.ok) {
           console.warn('[native stock OMX owner] prove_verify');
           return false;
+        }
+        // discard temporary session settings before committing the owner
+        if (beforePersist !== undefined) {
+          stage = 'before_persist';
+          await beforePersist();
+          const current = await options.observation(baseline, activation.threadId);
+          const retained = verifyStockOmxOwnerEvidence(expected, { ...current, activation });
+          // recheck exact owner evidence after the native unload
+          if (!retained.ok || canonical(retained.receipt) !== canonical(verified.receipt)) return false;
         }
         stage = 'persist';
         // persist exact native evidence before publishing the normal ready report

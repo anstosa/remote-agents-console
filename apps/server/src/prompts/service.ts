@@ -6,21 +6,24 @@ import type { DiscoveryService } from '../discovery/service.js';
 import { TmuxAdapter } from '../tmux/adapter.js';
 import { adapterFor } from '../adapters/registry.js';
 import type { AgentKind } from '../adapters/types.js';
-import type { PromptCalendarLifecycle, StructuredCalendarLifecycleEvent } from '../google-calendar/lifecycle.js';
+import type { PromptCalendarLifecycle, StructuredCalendarLifecycleEvent, StructuredCalendarQuestionEvent, StructuredCalendarStartEvent, StructuredCalendarTerminalEvent, StructuredCalendarUnavailableEvent } from '../google-calendar/lifecycle.js';
+import type { IntegrationPolicyService } from '../integrations/policy/service.js';
 import type { Agent } from '../domain/models.js';
 import type { PromptHistoryService } from '../prompt-history/service.js';
 import { agentAttentionState, type AgentAttentionState } from '../notifications.js';
-import { isAnalyticsPrompt, promptScope, QueuedPromptService, senderOf, type PromptSender, type QueuedPrompt, type QueuedPromptOrigin, type QueuedPromptSummary, type StablePromptIdentity } from './queue.js';
-import { PromptOperationLedger, type AgentActivitySnapshot, type PromptOperationIdentity, type PromptOperationRecord } from './operations.js';
+import { isAnalyticsPrompt, promptScope, QueuedPromptService, senderOf, type PromptSender, type QueuedPrompt, type QueuedPromptOrigin, type QueuedPromptSummary, type QueueHandover, type RestartHandover, type RestartTmuxReceipt, type StablePromptIdentity } from './queue.js';
+import { PromptOperationLedger, sameOperationReceipt, type AgentActivitySnapshot, type PromptOperationIdentity, type PromptOperationReceiptIdentity, type PromptOperationRecord } from './operations.js';
 import { validPrompt, type PromptAttachment } from './validation.js';
 import { updateAdvisorPendingLabel } from '../update-advisor.js';
 import { isFullGitSha } from '../git/revision.js';
+import { restartTerminalAgentId } from '../launch/terminal-policy.js';
 import { answerCaptureGraceMs, reportsOwnState, TmuxTransport, type AdapterView, type Delivery, type DeliveryOptions, type FailedDraft, type RecoveredAnswer, type RestartPaneTarget, type SendIntent, type TmuxTurnEvent, type TurnMark, type TurnWatch } from '../transports/tmux.js';
 import { structuredTurnMarkPrefix } from '../transports/structured-agents.js';
-import type { PromptHistoryEntry } from '../prompt-history/service.js';
-import type { AgentTransport, Gate, InterruptOutcome, QuestionAnswer } from '../transports/transport.js';
+import type { NativePromptOutcome, PromptHistoryEntry } from '../prompt-history/service.js';
+import type { AgentTransport, Gate, InterruptOutcome, QuestionAnswer, TurnEvent } from '../transports/transport.js';
 export { maxPromptAttachmentBytes, promptAttachmentBytes, validPromptAttachments, type PromptAttachment } from './validation.js';
 export { promptScope } from './queue.js';
+export type { RestartHandover, RestartTmuxReceipt } from './queue.js';
 import type { AttachmentStagingWorkspace } from './attachments.js';
 import type { MaintenanceGate, MaintenanceGateLease } from '../maintenance/gate.js';
 import type { CodexConductorBrowserPromptOrigin, CodexConductorQueuedPromptProof } from '../transports/codex-conductor-prompt-provenance.js';
@@ -42,9 +45,10 @@ const trackedRequestTerminalTtlMs = 60 * 60 * 1_000;
 const maxTrackedTerminalRequests = 1_000;
 const maxPendingTerminalOperations = 4_096;
 type PromptCompletion = 'completed' | 'failed' | 'pending';
+type OwnedTurn = Exclude<TurnEvent, { type: 'started' | 'exited' }>;
 export type PromptRequestStatus = { id: string; agentId: string; state: 'queued' | 'running' | 'complete' | 'failed' | 'interrupted'; submitted: boolean; error?: string };
-type PendingTerminalOperation = Pick<PromptOperationIdentity, 'operationKey' | 'promptId' | 'agentId' | 'davoRequestId' | 'expiresAt'> & { outcome: PromptOutcome };
-type StoredPromptRequest = PromptRequestStatus & { terminalAt?: number; promptFingerprint: string; terminalOperation?: Omit<PendingTerminalOperation, 'outcome'> };
+type PendingTerminalOperation = PromptOperationReceiptIdentity & { outcome: PromptOutcome };
+type StoredPromptRequest = PromptRequestStatus & { terminalAt?: number; promptFingerprint: string; exactTerminal?: true; terminalOperation?: Omit<PendingTerminalOperation, 'outcome'> };
 /**
  * What the queue policy asks of an Agent's Transport: deliver a prompt and report its Turn, plus
  * the tmux steps around them (reset gates, marks for adopted work, restart answer recovery, a
@@ -64,23 +68,50 @@ export interface TurnTransport extends Pick<AgentTransport, 'answer' | 'interrup
   /** Redirect the working Agent at once, where its Transport can steer. */
   steer?(agentId: string, prompt: string, mayDispatch?: () => boolean): Promise<'sent' | 'unsupported' | 'refused'>;
 }
-type TurnDelivery = Delivery | { status: 'busy' };
+type TurnDelivery = Exclude<Delivery, { status: 'submitted' }> | { status: 'busy' }
+  | Extract<Delivery, { status: 'submitted' }> & { selectionStamp?: string };
 // how a prompt is delivered (`waited`: it waited in the queue behind earlier work)
 type TurnDeliveryOptions = Omit<DeliveryOptions, 'discovered'> & { discovered?: { agent: Agent }; waited?: true; sender?: PromptSender; identity?: StablePromptIdentity;
-  operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease; operatorPrompt?: CodexConductorQueuedPromptProof; analyticsActor?: AnalyticsActor };
+  operatorAction?: QueuedPrompt['operatorAction']; maintenanceDispatch?: MaintenanceGateLease; operatorPrompt?: CodexConductorQueuedPromptProof; analyticsActor?: AnalyticsActor;
+  reserveGuardedHistory?(sentText: string): Promise<boolean>; releaseUnsentGuardedHistory?(): Promise<boolean> };
 // exact source identity for an idle structured replacement, independent of operator reconnect
 export type StructuredRestartTarget = { recoveryProcessKey: string; conversationId?: string; lifecycle: 'live' | 'failed' | 'exited' };
+type PromptCloseOptions = { recoveryProcessKey?: string; replacement?: StructuredRestartTarget; restartHandover?: RestartHandover };
 /** The structured Agents' Transport, which says which Agents are its own. */
 export type StructuredTurnTransport = TurnTransport & {
   owns(agentId: string): Promise<boolean>;
   closeScheduledRun(agentId: string): Promise<boolean>;
+  // reconcile a retained idle holder only while its exact prompt scope remains unowned
+  reconcileUnownedIdle?(agentId: string, proveEmpty: (processGeneration: number) => Promise<(() => boolean) | undefined>): Promise<boolean>;
+  // retain ambiguous native ownership through queue mutations and restart
+  guardedAttempt?(agentId: string, promptId?: string): Promise<boolean>;
+  // exclude native send admission through a replacement's activity write and effect
+  reserveOwnerReplacement?(agentId: string): Promise<(() => void) | undefined>;
+  // retire native ownership only after the exact queue row was durably consumed
+  acknowledgeConsumed?(agentId: string, promptId: string): Promise<boolean>;
+  // recover one exact adopted send without repeating native input
+  acceptedGuardedPrompt?(agentId: string): Promise<{ promptId: string; text: string } | undefined>;
+  // retry application cleanup only for a durable provider proof of no input
+  restoreUnsentGuardedPrompt?(agentId: string, restore: (promptId: string) => Promise<boolean>): Promise<boolean>;
+  // observe terminal evidence tied to this exact managed prompt
+  ownedTerminal?(agentId: string, promptId: string): Promise<OwnedTurn | undefined>;
+  // pin ordinary structured delivery to its original process across verified reconnects
+  originalDeliveryOwner?(agentId: string): Promise<string | undefined>;
+  // read the current durable selection independently of the controller session
+  deliverySelectionStamp?(agentId: string): Promise<string | undefined>;
+  attestTerminalOwner?(agentId: string, owner: string, type: 'exited' | 'closed'): Promise<boolean>;
+  // find and retire one owner-terminal receipt independently of queue consumption
+  pendingOwnedTerminal?(agentId: string): Promise<string | undefined>;
+  acknowledgeOwnedTerminal?(agentId: string, promptId: string): Promise<boolean>;
   // operator shutdown must retain its disconnected-holder precondition
   closeOperator?(agentId: string, recoveryProcessKey?: string): Promise<boolean>;
   // replacement settlement binds an ordinary failed or exited record, not reconnect shutdown
   closeReplacement?(agentId: string, expected: StructuredRestartTarget): Promise<boolean>;
 };
+type PromptRecoveryStores = { operations: PromptOperationLedger; calendar?: PromptCalendarLifecycle; policy: Pick<IntegrationPolicyService, 'proveNoLifecycleClaim'>; verifyRestartDestination?: (receipt: RestartTmuxReceipt) => Promise<boolean> };
 type PromptSettlement = boolean | 'scheduled-run';
-type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string };
+type PromptHistoryOwner = Pick<PromptHistoryEntry, 'id' | 'promptId' | 'structuredOwner' | 'selectionStamp'>;
+type PromptPhase = TurnMark & { state: 'awaiting-start' | 'working' | 'awaiting-answer' | 'halted'; changedAt: number; requestId?: string; historyEntryId?: string; historyPrompt?: string; adoptedHistory?: PromptHistoryOwner; failedDraft?: FailedDraft; sender?: PromptSender; operationKey?: string; davoRequestId?: string; exactTerminal?: true; structuredOwner?: string; terminalOperation?: PromptOperationReceiptIdentity };
 type SubmitRequestResult = { accepted: boolean; requestId?: string; promptId?: string; handled?: true; failure?: 'target-missing' | 'queue-rejected' | 'queue-conflict' | 'invalid' };
 /**
  * How a queued prompt's Turn, or the prompt itself, ended: its Turn completed, failed, was
@@ -96,11 +127,16 @@ export type PromptOutcome = 'completed' | 'failed' | 'interrupted' | 'exited' | 
  */
 export interface PromptDispatchHooks {
   admits(agentId: string, prompt: QueuedPrompt): boolean;
-  queued(agentId: string, promptId: string, sender: PromptSender): Promise<void>;
-  delivered(agentId: string, promptId: string, sender: PromptSender, entryId: string | undefined): Promise<void>;
-  ended(promptId: string, outcome: PromptOutcome, answer?: string): void;
+  confirmQueuedDelivery?(agentId: string, prompt: QueuedPrompt, guarded: () => Promise<boolean>): Promise<boolean>;
+  // retain incoming dispatch ownership during idle recovery
+  proveNoIncomingDispatch?(agentId: string, unattempted?: readonly Pick<QueuedPrompt, 'id' | 'from'>[]): Promise<(() => boolean) | undefined>;
+  historyRecovery?(agentId: string, entry: Pick<PromptHistoryEntry, 'id' | 'promptId'>): Promise<'ordinary' | 'exact' | 'foreign'>;
+  queued(agentId: string, promptId: string, sender: PromptSender, beforePublication?: true): Promise<void>;
+  delivered(agentId: string, promptId: string, sender: PromptSender, entryId: string | undefined, requireOutcome?: true): Promise<void>;
+  ended(promptId: string, outcome: PromptOutcome, answer?: string, exactOwner?: string): void;
   /** An Agent restarted as another, whose queue it carries on. */
-  handedOver(fromAgentId: string, toAgentId: string): Promise<void>;
+  handedOver(fromAgentId: string, toAgentId: string, promptIds?: readonly string[]): Promise<void>;
+  handoverDispatchIds?(fromAgentId: string): Promise<readonly string[]>;
 }
 
 export type PromptLifecycleEvent = {
@@ -111,10 +147,12 @@ export type PromptLifecycleEvent = {
   davoRequestId?: string;
 };
 
+type PromptOperationEndedEvent = PromptLifecycleEvent & { operationKey: string; davoRequestId: string; operationExpiresAt: string; outcome: PromptOutcome; answer?: string };
+
 export interface PromptLifecycleObserver {
   queued?(event: PromptLifecycleEvent): void | Promise<void>;
   delivered?(event: PromptLifecycleEvent & { historyEntryId?: string }): void | Promise<void>;
-  ended?(event: Omit<PromptLifecycleEvent, 'agentId' | 'sender'> & { agentId?: string; sender?: PromptSender; outcome: PromptOutcome; answer?: string }): void | Promise<void>;
+  ended?(event: Omit<PromptLifecycleEvent, 'agentId' | 'sender'> & { agentId?: string; sender?: PromptSender; outcome: PromptOutcome; answer?: string; operationExpiresAt?: string }): void | Promise<void>;
   handedOver?(event: { fromAgentId: string; toAgentId: string }): void | Promise<void>;
 }
 
@@ -156,6 +194,7 @@ export class PromptService {
   private readonly phases = new Map<string, PromptPhase>();
   private readonly trackedRequests = new Map<string, StoredPromptRequest>();
   private readonly dispatching = new Set<string>();
+  private readonly replacingOwners = new Set<string>();
   private readonly handingOver = new Set<string>();
   private readonly handoverVersions = new Map<string, symbol>();
   private readonly queueAdmissions = new Map<string, Set<Promise<void>>>();
@@ -180,11 +219,14 @@ export class PromptService {
   private readonly activitySerializers = new Map<string, Promise<void>>();
   private readonly notifiedTerminalOperations = new Set<string>();
   private readonly pendingTerminalOperations = new Map<string, PendingTerminalOperation>();
+  private readonly pendingHistoryReleases = new Map<string, { entryId: string; promptId: string }>();
   private readonly externalActivityEffects = new AsyncLocalStorage<ReadonlySet<string>>();
   private readonly maintenanceTransportScope = new AsyncLocalStorage<{ agentId: string; active: boolean }>();
   private readonly davoOwnedTurns = new Map<string, { operationKey: string; promptId: string }>();
   // who sent the latest prompt each Agent's Turn started from, when not the operator
   private readonly senders = new Map<string, PromptSender>();
+  // recovered text can suppress a push without granting ownership of a turn
+  private readonly recoveredQuiet = new Map<string, { sender: PromptSender; current: () => boolean }>();
   private analyticsObserver?: AnalyticsSourceObserver;
   private analyticsWorktree?: (placeId: string) => string | undefined;
 
@@ -220,7 +262,7 @@ export class PromptService {
   // bind queue delivery and optional shared host staging
   // the Transport is built from the delivery arguments unless one is given, whose input
   // reservations must then be this service's
-  constructor(discovery: DiscoveryService, tmux: TmuxAdapter, private readonly history?: PromptHistoryService, private readonly queued?: QueuedPromptService, private readonly drainUndelivered?: UndeliveredDrain, private readonly resolveAdapter: (kind: AgentKind) => AdapterView | undefined = adapterFor, teardownFor: (kind: AgentKind) => string | undefined = () => undefined, attachmentStaging?: AttachmentStagingWorkspace, private readonly calendar?: PromptCalendarLifecycle, transport?: TmuxTransport, private readonly structured?: StructuredTurnTransport, private readonly maintenance?: MaintenanceGate) {
+  constructor(discovery: DiscoveryService, tmux: TmuxAdapter, private readonly history?: PromptHistoryService, private readonly queued?: QueuedPromptService, private readonly drainUndelivered?: UndeliveredDrain, private readonly resolveAdapter: (kind: AgentKind) => AdapterView | undefined = adapterFor, teardownFor: (kind: AgentKind) => string | undefined = () => undefined, attachmentStaging?: AttachmentStagingWorkspace, private readonly calendar?: PromptCalendarLifecycle, transport?: TmuxTransport, private readonly structured?: StructuredTurnTransport, private readonly maintenance?: MaintenanceGate, private readonly recovery?: PromptRecoveryStores) {
     const hooks = { begin: (agentId: string) => this.beginAgentMutation(agentId), version: (agentId: string) => this.mutationVersion(agentId), busy: (agentId: string) => this.mutating(agentId), restored: (scope: string, deliveredPromptId?: string) => this.resetRestored(scope, deliveredPromptId) };
     this.transport = transport ?? new TmuxTransport(discovery, tmux, hooks, queued?.resets, resolveAdapter, teardownFor, attachmentStaging);
   }
@@ -317,26 +359,35 @@ export class PromptService {
   }
 
   // persist an external mutation before running its byte-preserving effect
-  async withExternalActivity<T>(agentId: string, effect: () => T | Promise<T>, accepted?: (result: T) => boolean, settlement = false): Promise<T> {
+  async withExternalActivity<T>(agentId: string, effect: () => T | Promise<T>, accepted?: (result: T) => boolean, settlement = false, replacement?: { refused: T }): Promise<T> {
     return await this.withMaintenanceLease(() => { throw new Error('maintenance_in_progress'); }, async () => {
       // recover durable tracking before any external effect
       if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
       // nested effects reuse only their actual asynchronous caller's stamp
       if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
       return await this.serializeActivity(agentId, async () => {
-        await this.operations?.beginExternalActivity(agentId);
-        return await this.externalActivityEffects.run(new Set([...(this.externalActivityEffects.getStore() ?? []), agentId]), async () => {
-          const result = await effect();
-          // clear only a caller-proven successful non-turn mutation
-          if (accepted?.(result) === true) {
-            this.clearDavoOwnership(agentId);
-            await this.operations?.confirmExternalActivity(agentId);
-          } else if (result === true) {
-            // exact pane delivery is an intervening manual input
-            this.clearDavoOwnership(agentId);
-          }
-          return result;
-        });
+        const owner = new Set([...(this.externalActivityEffects.getStore() ?? []), agentId]);
+        const release = replacement === undefined ? undefined : await this.reserveOwnerReplacement(agentId);
+        // a competing send cannot spend the replacement's activity epoch
+        if (replacement !== undefined && release === undefined) return replacement.refused;
+        try {
+          // a guarded resume can reconcile ownership without stamping new activity
+          if (replacement === undefined && await this.guardedAttempt(agentId)) return await this.externalActivityEffects.run(owner, effect);
+          await this.operations?.beginExternalActivity(agentId);
+          return await this.externalActivityEffects.run(owner, async () => {
+            const result = await effect();
+            // clear only a caller-proven successful non-turn mutation
+            if (accepted?.(result) === true) {
+              if (replacement !== undefined) this.recoveredQuiet.delete(agentId);
+              this.clearDavoOwnership(agentId);
+              await this.operations?.confirmExternalActivity(agentId);
+            } else if (result === true) {
+              // exact pane delivery is an intervening manual input
+              this.clearDavoOwnership(agentId);
+            }
+            return result;
+          });
+        } finally { release?.(); }
       });
     }, settlement);
   }
@@ -417,7 +468,7 @@ export class PromptService {
           await operations.abandonPublicationActivity(input.agentId, input.operationKey, input.expectedActivityEpoch);
           return { kind: 'rejected', reason: 'lease_rejected' };
         }
-        const identity: StablePromptIdentity = { id: input.promptId, operationKey: input.operationKey, davoRequestId: input.davoRequestId };
+        const identity: StablePromptIdentity = { id: publishing.promptId, operationKey: publishing.operationKey, davoRequestId: publishing.davoRequestId, operationExpiresAt: publishing.expiresAt };
         let submitted: Awaited<ReturnType<PromptService['submitRequest']>>;
         try {
           submitted = await this.submitRequest(input.agentId, input.text, input.attachments ?? [], undefined, true, { label: 'davo' }, identity, input);
@@ -459,9 +510,10 @@ export class PromptService {
     }
     const scope = promptScope(operation.agentId);
     const queued = await this.queued?.findExact(scope, operation.operationKey, operation.promptId);
-    const history = queued === undefined ? await this.history?.findExact(scope, operation.operationKey, operation.promptId) : undefined;
+    const queueMatches = queued !== undefined && (queued.operationExpiresAt === undefined || queued.operationExpiresAt === operation.expiresAt);
+    const history = queueMatches ? undefined : await this.operationHistory(operation);
     // exact durable evidence proves the original publication only
-    if (queued !== undefined || history !== undefined) {
+    if (queueMatches || history !== undefined) {
       const published = await operations.transition(operation.operationKey, ['publishing', 'unknown'], 'published', operation.publicationActivityEpoch);
       if (published !== undefined) {
         await operations.confirmPublicationActivity(operation.agentId, operation.operationKey);
@@ -493,21 +545,26 @@ export class PromptService {
   }
 
   // stamp and serialize one ordinary prompt source against Davo continuation
-  private async runPromptSource<T>(agentId: string, effect: () => T | Promise<T>, accepted: (result: T) => boolean, refused: T, preserveDavo = false, settlement: PromptSettlement = false): Promise<T> {
+  private async runPromptSource<T>(agentId: string, effect: () => T | Promise<T>, accepted: (result: T) => boolean, refused: T, preserveDavo = false, settlement: PromptSettlement = false, replacesOwner = false, transfer = false): Promise<T> {
     return await this.withMaintenanceLease(() => refused, async () => {
       // an outer lifecycle serializer already owns this exact asynchronous effect
       if (this.externalActivityEffects.getStore()?.has(agentId)) return await effect();
       // leave untracked agents outside durable activity state
       if (await this.operations?.activitySnapshot(agentId) === undefined) return await effect();
-      const stamped = await this.serializeActivity(agentId, async () => await this.operations?.beginExternalActivity(agentId));
-      const result = await effect();
-      // retain failed or ambiguous attempts as pending divergence
-      if (stamped !== undefined && accepted(result)) {
-        // clear only an actually accepted unrelated source
-        if (!preserveDavo) this.clearDavoOwnership(agentId);
-        await this.serializeActivity(agentId, async () => { await this.operations?.confirmExternalActivity(agentId); });
-      }
-      return result;
+      const release = replacesOwner ? await this.reserveOwnerReplacement(agentId, transfer) : undefined;
+      // leave the existing frontier unchanged when native ownership is still held
+      if (replacesOwner && release === undefined) return refused;
+      try {
+        const stamp = await this.serializeActivity(agentId, async () => await this.operations?.beginExternalActivity(agentId));
+        const result = await effect();
+        // retain failed or ambiguous attempts as pending divergence
+        if (stamp !== undefined && accepted(result)) {
+          // clear only an actually accepted unrelated source
+          if (!preserveDavo) this.clearDavoOwnership(agentId);
+          await this.serializeActivity(agentId, async () => { await this.operations?.confirmExternalActivity(agentId); });
+        }
+        return result;
+      } finally { release?.(); }
     }, settlement);
   }
 
@@ -537,10 +594,10 @@ export class PromptService {
   }
 
   // verify one restarted busy turn against operation and native frontiers
-  private async recoverDavoOwnership(agent: Pick<Agent, 'id' | 'attention'>, entry: PromptHistoryEntry, mark: TurnMark): Promise<boolean> {
+  private async recoverDavoOwnership(agent: Pick<Agent, 'id' | 'attention'>, entry: PromptHistoryEntry, mark: TurnMark): Promise<PromptOperationRecord | undefined> {
     const operations = this.operations;
     // require complete stable Davo history identity
-    if (operations === undefined || entry.operationKey === undefined || entry.davoRequestId === undefined) return false;
+    if (operations === undefined || entry.operationKey === undefined || entry.davoRequestId === undefined) return undefined;
     const operationKey = entry.operationKey;
     const davoRequestId = entry.davoRequestId;
     return await this.serializeActivity(agent.id, async () => {
@@ -548,7 +605,7 @@ export class PromptService {
       if (uncertainStructuredMark(mark)) {
         await operations.observeExternalTurn(agent.id, turnObservationKey(agentAttentionState(agent), mark), true, true);
         this.clearDavoOwnership(agent.id);
-        return false;
+        return undefined;
       }
       const operation = await operations.lookup(operationKey);
       const latest = await operations.latestPublished(agent.id);
@@ -556,7 +613,7 @@ export class PromptService {
       // bind only the exact latest published prompt at its publication frontier
       if (operation?.state !== 'published' || operation.promptId !== entry.id || operation.davoRequestId !== davoRequestId || operation.agentId !== agent.id || latest?.promptId !== entry.id || before === undefined || before.pending || operation.publicationActivityEpoch !== before.epoch) {
         this.clearDavoOwnership(agent.id);
-        return false;
+        return undefined;
       }
       const after = await operations.observeExternalTurn(agent.id, turnObservationKey(agentAttentionState(agent), mark), true);
       const exact = after !== undefined && after.epoch === before.epoch && after.pending === before.pending;
@@ -565,7 +622,7 @@ export class PromptService {
         this.davoOwnedTurns.set(agent.id, { operationKey: operation.operationKey, promptId: operation.promptId });
         this.senders.set(agent.id, senderOf(entry));
       } else this.clearDavoOwnership(agent.id);
-      return exact;
+      return exact ? operation : undefined;
     });
   }
 
@@ -575,7 +632,13 @@ export class PromptService {
    * the Conductor dispatched to the operator's own Agent still pushes.
    */
   quiet(agent: Pick<Agent, 'id' | 'spawnedBy'>): boolean {
-    const sender = this.senders.get(agent.id);
+    let hint = this.recoveredQuiet.get(agent.id);
+    // native work may advance without an observed working state
+    if (hint?.current?.() === false) {
+      this.recoveredQuiet.delete(agent.id);
+      hint = undefined;
+    }
+    const sender = this.senders.get(agent.id) ?? hint?.sender;
     return this.davoOwned(agent.id) || sender?.label !== undefined || sender?.from !== undefined && sender.from === agent.spawnedBy;
   }
 
@@ -644,7 +707,7 @@ export class PromptService {
     this.pruneTrackedRequests();
     const request = this.trackedRequests.get(requestId);
     if (request === undefined) return undefined;
-    const { terminalAt: _terminalAt, promptFingerprint: _promptFingerprint, terminalOperation: _terminalOperation, ...status } = request;
+    const { terminalAt: _terminalAt, promptFingerprint: _promptFingerprint, terminalOperation: _terminalOperation, exactTerminal: _exactTerminal, ...status } = request;
     return status;
   }
 
@@ -676,15 +739,21 @@ export class PromptService {
     let queueFailure: SubmitRequestResult['failure'];
     // queue the prompt durably, admitting it to the Calendar and tracking it before anything can dispatch it
     const enqueue = async (queued: QueuedPromptService): Promise<QueuedPromptSummary | undefined> => await this.withQueueAdmission(scope, handoverVersion, undefined, async () => {
+      // preserve the selected destination throughout a pending transfer
+      if (await queued.pendingHandover(scope).catch(() => true)) return undefined;
       const stable = identity === undefined ? undefined : await queued.putIfAbsent(scope, prompt, attachments, origin, identity);
       if (stable?.kind === 'conflict') queueFailure = 'queue-conflict';
       else if (stable !== undefined && stable.kind !== 'inserted' && stable.kind !== 'existing') queueFailure = 'queue-rejected';
-      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction, browserOrigin, analyticsActor) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
+      // persist sender authority before exposing delegated work to observations
+      const beforePublish = sender.from === undefined ? undefined : async (row: QueuedPrompt): Promise<boolean> => {
+        if (this.dispatchHooks === undefined) return false;
+        return await this.dispatchHooks.queued(agentId, row.id, senderOf(sender), true).then(() => true, () => false);
+      };
+      const added = stable === undefined ? await queued.enqueue(scope, prompt, attachments, origin, sender, operatorAction, browserOrigin, analyticsActor,
+        { unattempted: true, ...(beforePublish === undefined ? {} : { beforePublish }) }) : stable.kind === 'inserted' || stable.kind === 'existing' ? stable.prompt : undefined;
       if (added === undefined) return undefined;
       // deduplicate stable admissions before emitting another wall-clock receipt
       if (ordinaryPrompt && stable?.kind !== 'existing') this.observeAnalyticsPrompt('prompt-accepted', first.agent, added.id, analyticsActor, true);
-      // a record that cannot be kept loses only the report: the prompt is queued
-      if (sender.from !== undefined) await this.dispatchHooks?.queued(agentId, added.id, senderOf(sender)).catch(error => { console.error('[prompts] a dispatch could not be recorded:', error); });
       await this.notifyQueued(agentId, added, senderOf(sender));
       // conversation resets do not create model execution intervals
       if (operatorAction === undefined) await this.admitCalendar(transport, added.id, agentId, first.agent.kind, added.createdAt, prompt, attachments);
@@ -747,28 +816,53 @@ export class PromptService {
   }
 
   // mark only the exact request whose submit receipt was confirmed
-  private markTrackedRequestSubmitted(requestId: string | undefined): void {
+  private markTrackedRequestSubmitted(requestId: string | undefined, exactTerminal = false): void {
     if (requestId === undefined) return;
     const current = this.trackedRequests.get(requestId);
     if (current === undefined || current.terminalAt !== undefined) return;
-    this.trackedRequests.set(requestId, { ...current, state: 'running', submitted: true });
+    this.trackedRequests.set(requestId, { ...current, state: 'running', submitted: true, ...(exactTerminal ? { exactTerminal: true } : {}) });
   }
 
   // settle one exact request once and retain a bounded terminal snapshot
   // (a queued prompt's dispatch hears every end, tracked or not, but an edit, which ends nothing)
-  private settleTrackedRequest(requestId: string | undefined, state: 'complete' | 'failed' | 'interrupted', error?: string, answer?: string): void {
+  private settleTrackedRequest(requestId: string | undefined, state: 'complete' | 'failed' | 'interrupted', error?: string, answer?: string, exactOwner?: string, guardedReceipt?: PromptHistoryEntry): void {
     if (requestId === undefined) return;
     const current = this.trackedRequests.get(requestId);
+    // guarded requests belong to their original native terminal even after handover
+    if (current?.exactTerminal === true && exactOwner !== current.agentId) return;
+    const authority = guardedReceipt === undefined ? current?.terminalOperation : this.guardedOperation(exactOwner, guardedReceipt);
+    // local request ownership must still match the exact native turn
+    if (guardedReceipt !== undefined && !this.guardedRequestCurrent(requestId, exactOwner, guardedReceipt)) return;
     if (error !== 'queue_updated') {
       const outcome = outcomeOf(state, error);
-      this.rememberTerminalOperation(current?.terminalOperation, outcome);
-      this.dispatchHooks?.ended(requestId, outcome, answer);
-      void this.notifyEnded(requestId, outcome, answer);
+      this.rememberTerminalOperation(authority, outcome);
+      this.dispatchHooks?.ended(requestId, outcome, answer, exactOwner);
+      // a guarded terminal without its original epoch cannot borrow automation authority
+      if (guardedReceipt === undefined || authority !== undefined) void this.notifyEnded(requestId, outcome, answer, exactOwner, authority);
     }
     if (current === undefined || current.terminalAt !== undefined) return;
     const next: StoredPromptRequest = { ...current, state, ...(error === undefined ? {} : { error }), terminalAt: Date.now() };
     this.trackedRequests.set(requestId, next);
     this.pruneTrackedRequests();
+  }
+
+  // derive guarded automation authority from the immutable pre-wire history
+  private guardedOperation(agentId: string | undefined, receipt: PromptHistoryEntry): PromptOperationReceiptIdentity | undefined {
+    // a missing historical epoch carries no automation authority
+    if (agentId === undefined || receipt.exactTerminal !== true || receipt.promptId === undefined || receipt.operationKey === undefined
+      || receipt.davoRequestId === undefined || receipt.operationExpiresAt === undefined) return undefined;
+    return { agentId, promptId: receipt.promptId, operationKey: receipt.operationKey, davoRequestId: receipt.davoRequestId, expiresAt: receipt.operationExpiresAt };
+  }
+
+  // a second enqueue with the same id cannot inherit its predecessor's turn
+  private guardedRequestCurrent(promptId: string, agentId: string | undefined, receipt: PromptHistoryEntry): boolean {
+    const current = this.trackedRequests.get(promptId);
+    // a reopened controller can recover native history without a tracked request
+    if (current === undefined) return true;
+    const authority = this.guardedOperation(agentId, receipt);
+    return current.exactTerminal === true && current.agentId === agentId
+      && (authority === undefined ? receipt.operationKey === undefined && current.terminalOperation === undefined
+        : current.terminalOperation !== undefined && sameOperationReceipt(current.terminalOperation, authority));
   }
 
   // report a durable queue row without letting observers affect delivery
@@ -779,29 +873,44 @@ export class PromptService {
   }
 
   // report exact delivery and stable history identity
-  private async notifyDelivered(agentId: string, promptId: string, sender: PromptSender, historyEntryId: string | undefined, identity: StablePromptIdentity | undefined): Promise<void> {
+  private async notifyDelivered(agentId: string, promptId: string, sender: PromptSender, historyEntryId: string | undefined, identity: StablePromptIdentity | undefined, requireReceipt = false): Promise<boolean> {
     const event: PromptLifecycleEvent & { historyEntryId?: string } = { agentId, promptId, sender, ...(historyEntryId === undefined ? {} : { historyEntryId }), ...(identity === undefined ? {} : { operationKey: identity.operationKey, davoRequestId: identity.davoRequestId }) };
-    await this.operations?.recordLifecycle(promptId, { state: 'delivered', ...(historyEntryId === undefined ? {} : { historyEntryId }) }).catch(() => undefined);
+    const expected = requireReceipt && identity !== undefined ? { agentId, operationKey: identity.operationKey, davoRequestId: identity.davoRequestId } : undefined;
+    const operations = this.operations ?? (expected === undefined ? undefined : this.recovery?.operations);
+    const receipt = await operations?.recordLifecycle(promptId, { state: 'delivered', ...(historyEntryId === undefined ? {} : { historyEntryId }),
+      ...(requireReceipt ? { exactTerminal: true } : {}) }, expected).catch(() => undefined);
+    // a guarded stable operation needs its own durable delivery or terminal receipt
+    if (requireReceipt && identity !== undefined && (receipt?.operationKey !== identity.operationKey || receipt.agentId !== agentId || receipt.davoRequestId !== identity.davoRequestId
+      || receipt.lifecycle?.state !== 'ended' && (receipt.lifecycle?.state !== 'delivered' || receipt.lifecycle.exactTerminal !== true))) return false;
     await this.notifyLifecycle('delivered', event);
+    return true;
   }
 
   // report one terminal lifecycle without retaining answer content in operations
-  private async notifyEnded(promptId: string, outcome: PromptOutcome, answer?: string): Promise<void> {
-    const operationKey = this.trackedRequests.get(promptId)?.terminalOperation?.operationKey;
-    const pending = operationKey === undefined ? undefined : this.pendingTerminalOperations.get(operationKey);
+  private async notifyEnded(promptId: string, outcome: PromptOutcome, answer?: string, exactOwner?: string, tracked?: PromptOperationReceiptIdentity): Promise<void> {
     const operation = await this.operations?.lookupByPrompt(promptId).catch(() => undefined);
-    const agentId = operation?.agentId ?? pending?.agentId;
+    const agentId = tracked?.agentId ?? operation?.agentId;
     // retry only under the exact target serializer
     if (agentId === undefined) return;
     const recorded = await this.serializeActivity(agentId, async () => {
       const current = await this.operations?.lookupByPrompt(promptId).catch(() => undefined);
-      // leave the bounded retry pending while storage is unavailable
-      if (current === undefined) return undefined;
-      const reconciled = await this.reconcileOperation(current);
-      return await this.persistTerminalOperation(reconciled, outcome);
+      // an old callback cannot acquire the replacement deadline from the ledger
+      if (current === undefined || current.agentId !== agentId || tracked !== undefined && !sameOperationReceipt(tracked, current)) return undefined;
+      // without the original tracked receipt, require a matching persisted outcome
+      if (tracked === undefined || current.lifecycle?.exactTerminal === true) {
+        const history = await this.operationHistory(current);
+        const savedOutcome = history?.nativeOutcome ?? (history?.exactTerminal === true || history?.answer === undefined ? undefined : 'completed');
+        // a guarded terminal must carry its saved native outcome even across phase loss
+        if (savedOutcome !== outcome || current.lifecycle?.exactTerminal === true && history?.nativeOutcome !== outcome
+          || exactOwner !== undefined && exactOwner !== agentId) return undefined;
+        const committed = await this.persistTerminalOperation(current, outcome);
+        return committed === undefined ? undefined : { committed, answer: history?.answer };
+      }
+      const committed = await this.persistTerminalOperation(await this.reconcileOperation(current), outcome, tracked);
+      return committed === undefined ? undefined : { committed, answer };
     });
     // observers run outside the target serializer they may reenter
-    if (recorded !== undefined) await this.notifyTerminalOperation(recorded, outcome, answer);
+    if (recorded !== undefined) await this.notifyTerminalOperation(recorded.committed, outcome, recorded.answer);
   }
 
   // retain one immutable terminal receipt without answer content
@@ -829,49 +938,62 @@ export class PromptService {
   }
 
   // persist one exact terminal receipt before observer recovery
-  private async persistTerminalOperation(operation: PromptOperationRecord, outcome: PromptOutcome): Promise<PromptOperationRecord> {
+  private async persistTerminalOperation(operation: PromptOperationRecord, outcome: PromptOutcome, authority: PromptOperationReceiptIdentity = operation): Promise<PromptOperationRecord | undefined> {
     const operations = this.operations;
-    // preserve prior durable terminal authority
-    if (operations === undefined || operation.lifecycle?.state === 'ended') {
-      if (operation.lifecycle?.state === 'ended') this.pendingTerminalOperations.delete(operation.operationKey);
-      return operation;
-    }
+    // require the original immutable terminal authority
+    if (operations === undefined || !sameOperationReceipt(authority, operation)) return undefined;
     const pending = this.pendingTerminalOperations.get(operation.operationKey);
     // reject mismatched process-local retry identity
-    if (pending !== undefined && (pending.promptId !== operation.promptId || pending.agentId !== operation.agentId || pending.davoRequestId !== operation.davoRequestId || pending.outcome !== outcome)) return operation;
-    const recorded = await operations.recordLifecycle(operation.promptId, { state: 'ended', outcome }).catch(() => undefined);
+    if (pending !== undefined && (!sameOperationReceipt(pending, authority) || pending.outcome !== outcome)) return undefined;
+    const recorded = await operations.recordLifecycle(operation.promptId, { state: 'ended', outcome }, authority).catch(() => undefined);
     // require the exact durable terminal receipt
-    if (recorded?.operationKey !== operation.operationKey || recorded.promptId !== operation.promptId || recorded.agentId !== operation.agentId || recorded.davoRequestId !== operation.davoRequestId || recorded.lifecycle?.state !== 'ended') return operation;
-    this.pendingTerminalOperations.delete(operation.operationKey);
+    if (recorded === undefined || !sameOperationReceipt(recorded, authority) || recorded.lifecycle?.state !== 'ended' || recorded.lifecycle.outcome !== outcome) return undefined;
+    // remove only the pending receipt we just confirmed
+    if (this.pendingTerminalOperations.get(operation.operationKey) === pending) this.pendingTerminalOperations.delete(operation.operationKey);
     return recorded;
   }
 
   // emit one callback only after exact durable terminal persistence
   private async notifyTerminalOperation(operation: PromptOperationRecord, outcome: PromptOutcome, answer?: string): Promise<void> {
+    const key = JSON.stringify([operation.operationKey, operation.expiresAt]);
     // reject nonterminal, racing, or duplicate callbacks
-    if (operation.lifecycle?.state !== 'ended' || operation.lifecycle.outcome !== outcome || this.notifiedTerminalOperations.has(operation.operationKey)) return;
-    this.notifiedTerminalOperations.add(operation.operationKey);
+    if (this.notifiedTerminalOperations.has(key)) return;
+    const recoveredAnswer = answer ?? (await this.operationHistory(operation))?.answer;
+    const current = await this.operations?.lookupReceipt(operation).catch(() => undefined);
+    // a callback cannot outlive its confirmed terminal authority
+    if (current?.lifecycle?.state !== 'ended' || current.lifecycle.outcome !== outcome || this.notifiedTerminalOperations.has(key)) return;
+    this.notifiedTerminalOperations.add(key);
     // bound process-local observer deduplication by the durable operation cap
     if (this.notifiedTerminalOperations.size > maxPendingTerminalOperations) this.notifiedTerminalOperations.delete(this.notifiedTerminalOperations.values().next().value!);
-    const history = answer === undefined ? await this.history?.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId).catch(() => undefined) : undefined;
-    const recoveredAnswer = answer ?? history?.answer;
-    await this.notifyLifecycle('ended', { promptId: operation.promptId, outcome, ...(recoveredAnswer === undefined ? {} : { answer: recoveredAnswer }), operationKey: operation.operationKey, davoRequestId: operation.davoRequestId, agentId: operation.agentId, sender: { label: 'davo' } });
+    const event: PromptOperationEndedEvent = { promptId: operation.promptId, outcome, ...(recoveredAnswer === undefined ? {} : { answer: recoveredAnswer }), operationKey: operation.operationKey, davoRequestId: operation.davoRequestId, agentId: operation.agentId, operationExpiresAt: operation.expiresAt, sender: { label: 'davo' } };
+    await this.notifyLifecycle('ended', event);
+  }
+
+  // guarded history can only attest the deadline recorded before native input
+  private async operationHistory(operation: PromptOperationRecord): Promise<PromptHistoryEntry | undefined> {
+    const history = await this.history?.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId).catch(() => undefined);
+    // legacy ordinary history keeps its existing correlation, but guarded history needs its original deadline
+    if (history?.operationKey !== operation.operationKey || history.davoRequestId !== operation.davoRequestId || history.id !== operation.promptId
+      || (history.exactTerminal === true || operation.lifecycle?.exactTerminal === true) && history.operationExpiresAt !== operation.expiresAt) return undefined;
+    return history;
   }
 
   // reconcile exact pending or completed history without prompt replay
   private async reconcileTerminalOperation(operation: PromptOperationRecord): Promise<PromptOperationRecord> {
     // terminal operations need no reconstruction
     if (operation.lifecycle?.state === 'ended') {
-      this.pendingTerminalOperations.delete(operation.operationKey);
+      const pending = this.pendingTerminalOperations.get(operation.operationKey);
+      // a replacement terminal cannot retire the original retry
+      if (pending !== undefined && sameOperationReceipt(pending, operation)) this.pendingTerminalOperations.delete(operation.operationKey);
       return operation;
     }
     const pending = this.pendingTerminalOperations.get(operation.operationKey);
     // preserve the original in-process outcome
-    if (pending !== undefined) return await this.persistTerminalOperation(operation, pending.outcome);
-    const history = await this.history?.findExact(promptScope(operation.agentId), operation.operationKey, operation.promptId).catch(() => undefined);
-    // only an exact correlated durable answer proves completion after restart
-    if (history?.operationKey !== operation.operationKey || history.davoRequestId !== operation.davoRequestId || history.id !== operation.promptId || history.answer === undefined) return operation;
-    return await this.persistTerminalOperation(operation, 'completed');
+    if (pending !== undefined) return await this.persistTerminalOperation(operation, pending.outcome, pending) ?? operation;
+    const history = await this.operationHistory(operation);
+    // only an exact correlated durable result can settle recovered work
+    const outcome = history?.nativeOutcome ?? (history?.exactTerminal === true || history?.answer === undefined ? undefined : 'completed');
+    return outcome === undefined ? operation : await this.persistTerminalOperation(operation, outcome) ?? operation;
   }
 
   // mark exact idle restart evidence interrupted instead of inventing completion
@@ -886,9 +1008,11 @@ export class PromptService {
       const repaired = await this.reconcileTerminalOperation(operation);
       // a recovered answer already proved completion
       if (repaired.lifecycle?.state === 'ended') return;
-      const history = await this.history?.findExact(scope, operation.operationKey, operation.promptId).catch(() => undefined);
+      // a guarded delivery waits for its exact outcome across controller restart
+      if (operation.lifecycle?.exactTerminal === true || await this.guardedAttempt(agentId, operation.promptId)) return;
+      const history = await this.operationHistory(operation);
       // require exact delivered identity before declaring restart interruption
-      if (history?.operationKey !== operation.operationKey || history.davoRequestId !== operation.davoRequestId || history.id !== operation.promptId) return;
+      if (history === undefined || history.exactTerminal === true) return;
       // recheck ownership after durable history reads
       if (this.phases.has(scope)) return;
       await this.persistTerminalOperation(operation, 'interrupted');
@@ -937,8 +1061,35 @@ export class PromptService {
   }
 
   // forward one validated native event without coupling protocol delivery to Calendar storage
-  async observeStructuredCalendar(event: StructuredCalendarLifecycleEvent): Promise<void> {
+  async observeStructuredCalendar(event: StructuredCalendarLifecycleEvent, confirmTerminal?: true): Promise<boolean | void> {
+    // a guarded terminal reports success only from the lifecycle owner
+    if (confirmTerminal === true) return event.type === 'settled' && await (this.calendar ?? this.recovery?.calendar)?.confirmStructuredTerminal?.(event).catch(() => false) === true;
     await this.calendar?.observeStructured(event).catch(() => undefined);
+  }
+
+  // check exact admission before the native owner reserves a guarded activity
+  async ownsStructuredCalendarActivity(activityId: string, agentId: string): Promise<boolean> {
+    return await this.calendar?.ownsStructuredActivity?.(activityId, agentId) === true;
+  }
+
+  // drop the acknowledged terminal receipt after the native owner commits its release
+  async releaseStructuredCalendarTerminal(event: StructuredCalendarTerminalEvent): Promise<void> {
+    await (this.calendar ?? this.recovery?.calendar)?.releaseStructuredTerminal?.(event).catch(() => undefined);
+  }
+
+  // confirm or release the exact unavailable capture without fabricating a finish signal
+  async confirmStructuredCalendarUnavailable(event: StructuredCalendarUnavailableEvent, released?: true, retryOnly?: true): Promise<boolean> {
+    return await (this.calendar ?? this.recovery?.calendar)?.confirmStructuredUnavailable?.(event, released, retryOnly).catch(() => false) === true;
+  }
+
+  // acknowledge exact guarded start evidence before Calendar terminal replay
+  async confirmStructuredCalendarStart(event: StructuredCalendarStartEvent): Promise<boolean> {
+    return await (this.calendar ?? this.recovery?.calendar)?.confirmStructuredStart?.(event).catch(() => false) === true;
+  }
+
+  // preserve native question evidence until its exact durable acknowledgment
+  async confirmStructuredCalendarQuestion(event: StructuredCalendarQuestionEvent): Promise<boolean> {
+    return await (this.calendar ?? this.recovery?.calendar)?.confirmStructuredQuestion?.(event).catch(() => false) === true;
   }
 
   // invalidate only the native activity whose exact delivery correlation was lost
@@ -984,7 +1135,7 @@ export class PromptService {
     // reject overlapping input and lifecycle work
     const gate = await transport.gate(agentId);
     // reserve a live owner's reset even when a sibling shares the queue scope
-    if (this.restartLocks.has(scope) || this.lockedAgentIds.has(agentId) || this.phases.has(scope) || gate === 'pending' || gate === 'foreign' || this.mutating(agentId)
+    if (await this.queued?.pendingHandover(scope).catch(() => true) || this.restartLocks.has(scope) || this.lockedAgentIds.has(agentId) || this.phases.has(scope) || gate === 'pending' || gate === 'foreign' || this.mutating(agentId)
       || (expectedMutationVersion !== undefined && this.mutationVersion(agentId) !== expectedMutationVersion)
       || (expectedMutationGeneration !== undefined && this.mutationGeneration() !== expectedMutationGeneration)) return undefined;
     const releaseUpdate = this.updateGate?.enter(agentId);
@@ -1066,12 +1217,16 @@ export class PromptService {
   }
 
   // share dispatch reservations with edits and transfers until their effects finish
-  private async withQueueClaim<T>(scopes: readonly string[], refused: T, operation: () => Promise<T>): Promise<T> {
+  private async withQueueClaim<T>(scopes: readonly string[], refused: T, operation: () => Promise<T>, transfer = false): Promise<T> {
     // competing mutations cannot change a snapshot already selected for dispatch
     if (scopes.some(scope => this.dispatching.has(scope))) return refused;
     // reserve both sides before a handover can await storage
     for (const scope of scopes) this.dispatching.add(scope);
-    try { return await operation(); }
+    try {
+      // only the selected transfer can act while its durable receipt remains pending
+      if (!transfer && (await Promise.all(scopes.map(scope => this.queued?.pendingHandover(scope).catch(() => true)))).some(Boolean)) return refused;
+      return await operation();
+    }
     finally {
       // release only the scopes this synchronous claim acquired
       for (const scope of scopes) this.dispatching.delete(scope);
@@ -1083,9 +1238,39 @@ export class PromptService {
     return target === undefined || this.queued === undefined ? undefined : await this.queued.list(promptScope(agentId));
   }
 
+  // consult the durable structured owner even while the agent is disconnected
+  private async guardedAttempt(agentId: string, promptId?: string): Promise<boolean> {
+    return await this.structured?.guardedAttempt?.(agentId, promptId).catch(() => true) ?? false;
+  }
+
+  // claim replacement before the durable activity stamp runs
+  private async reserveOwnerReplacement(agentId: string, transfer = false): Promise<(() => void) | undefined> {
+    const reserve = this.structured?.reserveOwnerReplacement;
+    // retain ordinary behavior on transports without native send guards
+    const scope = promptScope(agentId);
+    // a different lifecycle mutation cannot take over a reserved scope
+    if (!transfer && await this.queued?.pendingHandover(scope).catch(() => true)) return undefined;
+    const release = reserve === undefined ? await this.guardedAttempt(agentId) ? undefined : () => undefined
+      : await reserve(agentId).catch(() => undefined);
+    // avoid starting a replacement while the queue already owns delivery or transfer
+    if (release === undefined) return undefined;
+    if (this.dispatching.has(scope) || this.replacingOwners.has(scope)) { release(); return undefined; }
+    this.replacingOwners.add(scope);
+    return () => { this.replacingOwners.delete(scope); release(); };
+  }
+
+  // prefer the provider's durable process identity over a connection-scoped dashboard key
+  private async originalStructuredOwner(transport: StructuredTurnTransport, agentId: string): Promise<string | undefined> {
+    // compatibility transports can expose only their existing recovery key
+    if (transport.originalDeliveryOwner === undefined) return (await transport.target(agentId))?.agent.recoveryProcessKey;
+    return await transport.originalDeliveryOwner(agentId);
+  }
+
   // queue edits conflict with an in-flight delivery rather than changing its claimed row
   async updateQueued(agentId: string, promptId: string, text: string): Promise<QueuedPromptSummary | undefined> {
     return await this.withMaintenanceLease(() => undefined, async () => await this.withQueueClaim([promptScope(agentId)], undefined, async () => {
+      // an attempted delivery retains the exact original prompt bytes
+      if (await this.guardedAttempt(agentId, promptId)) return undefined;
       const target = await this.target(agentId);
       if (target === undefined || this.queued === undefined) return undefined;
       const prompt = await this.queued.update(promptScope(agentId), promptId, text);
@@ -1102,6 +1287,8 @@ export class PromptService {
   // consume one queued prompt only after its external save succeeds
   async consumeQueuedOnSuccess(agentId: string, promptId: string, use: (queued: QueuedPrompt) => Promise<boolean>): Promise<'missing' | 'failed' | 'consumed'> {
     return await this.withMaintenanceLease(() => 'failed' as const, async () => await this.withQueueClaim([promptScope(agentId)], 'failed' as const, async () => {
+      // a possibly delivered prompt cannot become an undelivered Note
+      if (await this.guardedAttempt(agentId, promptId)) return 'failed';
       const scope = promptScope(agentId);
       let saved: QueuedPrompt | undefined;
       // retain the exact row consumed by the durable save
@@ -1131,6 +1318,8 @@ export class PromptService {
   // remove a queued prompt; `withdrawn` when its own sender took it back, which it need not hear of
   async removeQueued(agentId: string, promptId: string, withdrawn = false): Promise<boolean> {
     return await this.withMaintenanceLease(() => false, async () => await this.withQueueClaim([promptScope(agentId)], false, async () => {
+      // leave delivery and all linked outcomes with the native owner
+      if (await this.guardedAttempt(agentId, promptId)) return false;
       const target = await this.target(agentId);
       const scope = promptScope(agentId);
       const removed = target === undefined ? undefined : await this.queued?.remove(scope, promptId);
@@ -1145,16 +1334,52 @@ export class PromptService {
   }
 
   // advance managed prompt completion over the Transport's Turn feed
-  async observe(agent: Pick<Agent, 'id' | 'displayLabel' | 'home' | 'attention' | 'kind'>): Promise<void> {
+  async observe(agent: Pick<Agent, 'id' | 'displayLabel' | 'home' | 'attention' | 'kind' | 'transport' | 'structured' | 'stale' | 'manualInputOnly'>): Promise<void> {
     // settle existing observed work, but never run observation across a closed epoch
     return await this.withMaintenanceLease(() => undefined, async () => {
       const scope = promptScope(agent.id);
       const transport = await this.transportFor(agent.id);
       const gate = await transport.gate(agent.id);
       // pause observation during restart handoffs and in-flight delivery
-      if (this.restartLocks.has(scope) || this.dispatching.has(scope) || this.cancelling.has(scope)) return;
+      if (this.restartLocks.has(scope) || this.dispatching.has(scope) || this.replacingOwners.has(scope) || this.cancelling.has(scope)) return;
       // duplicate agents cannot settle, expire, or dispatch another pane's reset
       if (gate === 'foreign') return;
+      // resume an interrupted transfer before observing work on either endpoint
+      const handover = await this.queued?.pendingHandover(scope).catch(() => false as const);
+      if (handover === false) return;
+      if (handover !== undefined) {
+        // the active restart owns transfer until it releases its source lock
+        if (handover.restartToken !== undefined && this.restartLocks.has(handover.from)) return;
+        // after ownership moves, cleanup can safely retry without a native owner
+        if (handover.to !== undefined && handover.finishing === true && handover.completed !== true) {
+          await this.resumeHandoverCleanup(handover);
+          return;
+        }
+        // pre-receipt terminal restarts cannot safely adopt work from a reusable pane id
+        if (agent.transport === 'tmux' && handover.restartToken !== undefined && handover.tmux === undefined) return;
+        // a reserved replacement must become a live managed agent before taking ownership
+        if (handover.restartToken !== undefined && (agent.stale || agent.manualInputOnly === true || agent.transport === 'structured'
+          && (agent.structured?.lifecycle !== 'live' || agent.structured.preparing || agent.structured.resyncing))) return;
+        // only the original bound destination can resume the transfer
+        if (handover.to === scope) await this.handOver(handover.from.slice(promptScope('').length), agent.id).catch(() => false);
+        return;
+      }
+      // a controller can restart after queue commit and before native acknowledgment
+      if (transport === this.structured) {
+        // the provider can adopt an accepted prompt after the initial write failed
+        const confirmed = await this.withQueueClaim([scope], false, async () => {
+          // finish the previous exact release even after answer reconciliation already ran
+          if (!await this.retryHistoryRelease(scope)) return false;
+          await this.structured?.restoreUnsentGuardedPrompt?.(agent.id, id => this.restoreUnsentHistory(scope, id)).catch(() => false);
+          return await this.finishGuardedSend(this.structured!, agent.id, scope);
+        });
+        if (!confirmed) return;
+        await this.acknowledgeDurableConsumption(this.structured, agent.id, scope);
+      }
+      const restartPhase = this.phases.get(scope);
+      // anonymous queue observation cannot own or suppress exact restart recovery
+      if (transport === this.structured && restartPhase?.requestId === undefined && restartPhase?.historyEntryId === undefined
+        && await this.recoverOwnedTerminal(this.structured, agent.id, scope) && this.phases.get(scope) === restartPhase) this.phases.delete(scope);
       // an Adapter without Turn capture cannot read an answer back: complete on
       // working -> finished, store the prompt alone, and skip the grace/halt path
       const adapter = this.resolveAdapter(agent.kind);
@@ -1170,6 +1395,24 @@ export class PromptService {
       }
       // a tmux Adapter without Turn capture; a structured Transport reports its Turns itself
       if (transport === this.transport && adapter !== undefined && adapter.turns === undefined) return this.observeTurnless(transport, agent, scope, reportsOwnState(adapter));
+      // check retained idle evidence before processing stale working attention
+      if (transport === this.structured && this.structured.reconcileUnownedIdle !== undefined) {
+        const phase = this.phases.get(scope);
+        let emptyCurrent: (() => boolean) | undefined;
+        const recovered = await this.structured.reconcileUnownedIdle(agent.id, async processGeneration => {
+          emptyCurrent = await this.proveEmptyScope(agent.id, scope, processGeneration, phase);
+          return emptyCurrent;
+        });
+        // let the next observation read fresh attention after the recovery write
+        if (recovered) {
+          // clear old observation bookkeeping only while no newer work owns the scope
+          if (emptyCurrent?.() === true) {
+            this.phases.delete(scope);
+            this.resetDelivered(scope);
+          }
+          return;
+        }
+      }
       const busy = agentAttentionState(agent) !== 'finished';
       const phase = this.phases.get(scope);
       // retry failed queue transfers without dispatching
@@ -1182,8 +1425,10 @@ export class PromptService {
       }
       // wait through active agent work
       if (busy) {
+        this.recoveredQuiet.delete(agent.id);
         // recover one submitted prompt after a server restart
-        const restartedEntry = phase === undefined && !this.observedWorking.has(scope) ? await this.latestUnanswered(scope) : undefined;
+        const unanswered = phase === undefined && !this.observedWorking.has(scope) ? await this.latestUnanswered(scope) : undefined;
+        const restartedEntry = unanswered !== undefined && await this.canAdoptHistory(transport, agent.id, unanswered) ? unanswered : undefined;
         // work seen: restart recovery starts over once it finishes
         this.observedWorking.add(scope);
         this.reconciled.delete(scope);
@@ -1199,11 +1444,13 @@ export class PromptService {
         // inspect queued or restart-orphaned work
         if (phase === undefined && ((waiting?.length ?? 0) > 0 || restartedEntry !== undefined || await this.operations?.activitySnapshot(agent.id) !== undefined)) {
           const mark = await transport.mark(agent);
-          const davoRecovered = restartedEntry?.operationKey === undefined ? false : await this.recoverDavoOwnership(agent, restartedEntry, mark);
+          const davoRecovered = restartedEntry?.operationKey === undefined ? undefined : await this.recoverDavoOwnership(agent, restartedEntry, mark);
           // keep rollout answer recovery separate from sender ownership
           const recoveringEntry = restartedEntry?.operationKey !== undefined ? davoRecovered ? restartedEntry : undefined : mark.rolloutBaseline === undefined ? undefined : restartedEntry;
+          // a concurrent delivery or handover owns the current scope
+          if (this.phases.get(scope) !== phase || this.dispatching.has(scope) || this.replacingOwners.has(scope)) return;
           // retain terminal reconciliation when rollout tracking is unavailable
-          if ((waiting?.length ?? 0) > 0 || recoveringEntry !== undefined) this.phases.set(scope, { state: 'working', changedAt: Date.now(), ...(recoveringEntry === undefined ? {} : { historyEntryId: recoveringEntry.id, historyPrompt: recoveringEntry.text, ...(recoveringEntry.operationKey === undefined || recoveringEntry.davoRequestId === undefined ? {} : { requestId: recoveringEntry.id, sender: senderOf(recoveringEntry), operationKey: recoveringEntry.operationKey, davoRequestId: recoveringEntry.davoRequestId }) }), ...mark });
+          if ((waiting?.length ?? 0) > 0 || recoveringEntry !== undefined) this.phases.set(scope, { state: 'working', changedAt: Date.now(), ...(recoveringEntry === undefined ? {} : { historyEntryId: recoveringEntry.id, historyPrompt: recoveringEntry.text, adoptedHistory: recoveringEntry, ...(recoveringEntry.operationKey === undefined || recoveringEntry.davoRequestId === undefined ? {} : { requestId: recoveringEntry.id, sender: senderOf(recoveringEntry), operationKey: recoveringEntry.operationKey, davoRequestId: recoveringEntry.davoRequestId }) }), ...(davoRecovered?.lifecycle?.exactTerminal === true ? { exactTerminal: true } : {}), ...mark });
           // correlated restart recovery and managed queued work keep their own baseline
           if (recoveringEntry?.operationKey !== undefined) await this.baselineTransportObservation(transport, agent, true, mark, true);
           else if (restartedEntry?.operationKey === undefined) await this.observeTransportActivity(transport, agent, true, mark);
@@ -1212,16 +1459,73 @@ export class PromptService {
       }
       // finish tracked work before releasing its queue
       if (phase !== undefined) {
-        const event = await transport.observe(agent, phase);
+        const native = transport === this.structured && phase.requestId !== undefined
+          ? await this.structured.ownedTerminal?.(agent.id, phase.requestId) : undefined;
+        let exact = native;
+        let guardedReceipt: PromptHistoryEntry | undefined;
+        let durableOwned = false;
+        // guarded phases settle only after committing the prompt's exact terminal receipt
+        if (phase.exactTerminal === true) {
+          exact = undefined;
+          // only the exact saved history row can discharge the protected phase
+          if (transport === this.structured && phase.requestId !== undefined && phase.historyEntryId !== undefined) {
+            const receipt = await this.history?.findDispatchEntry(scope, phase.historyEntryId, phase.requestId).catch(() => undefined);
+            const terminal = receipt === undefined ? undefined : await this.recordOwnedTerminal(this.structured, agent.id, scope, receipt, native);
+            guardedReceipt = terminal;
+            const authority = terminal === undefined ? undefined : this.guardedOperation(agent.id, terminal);
+            // the active phase may only settle with its original history epoch
+            if (phase.terminalOperation !== undefined && (authority === undefined || !sameOperationReceipt(phase.terminalOperation, authority))) return;
+            exact = terminal === undefined ? undefined : this.ownedTurn(terminal);
+            durableOwned = exact !== undefined;
+          }
+        }
+        // guarded work waits for its exact native terminal despite idle or grace expiry
+        if (phase.exactTerminal === true && exact === undefined) return;
+        const event = exact ?? await transport.observe(agent, phase);
+        // a phase replaced while reading native evidence is no longer ours to settle
+        if (this.phases.get(scope) !== phase) return;
+        // a stale native failure must not drain a successor's waiting queue
+        if (guardedReceipt !== undefined && phase.requestId !== undefined && !this.guardedRequestCurrent(phase.requestId, agent.id, guardedReceipt)) {
+          this.phases.delete(scope);
+          return;
+        }
         // the Agent's process exited under the Turn: it failed, and the queue waits for a resume
         if (event?.type === 'exited') {
-          this.settleTrackedRequest(phase.requestId, 'failed', 'agent_exited');
+          const original = phase.structuredOwner !== undefined && transport === this.structured
+            && await this.structured.attestTerminalOwner?.(agent.id, phase.structuredOwner, 'exited') === true;
+          // an exited replacement cannot settle the original structured dispatch
+          if (this.phases.get(scope) !== phase || !original && phase.sender?.from !== undefined
+            && (transport === this.structured || phase.structuredOwner !== undefined)) return;
+          this.settleTrackedRequest(phase.requestId, 'failed', 'agent_exited', undefined, original ? agent.id : undefined);
           this.phases.delete(scope);
           await this.baselineTransportObservation(transport, agent, false);
           return;
         }
-        const completion: PromptCompletion = event === undefined || event.type === 'started' ? 'pending' : event.type === 'settled' ? await this.persistAnswer(scope, phase.historyEntryId, event.message) : 'failed';
-        const answer = event?.type === 'settled' ? event.message : undefined;
+        let terminalOwner = exact === undefined ? undefined : agent.id;
+        // attribute an ordinary structured terminal only to the still-selected original delivery owner
+        if (terminalOwner === undefined && phase.structuredOwner !== undefined && transport === this.structured
+          && (event?.type === 'settled' || event?.type === 'failed' || event?.type === 'aborted')) {
+          const current = await this.originalStructuredOwner(this.structured, agent.id);
+          // a handover or process replacement cannot authorize the old dispatch's result
+          if (this.phases.get(scope) !== phase) return;
+          if (current === phase.structuredOwner) terminalOwner = agent.id;
+        }
+        // a replacement's observed terminal must never write to the original dispatch history
+        if ((transport === this.structured || phase.structuredOwner !== undefined) && phase.sender?.from !== undefined && terminalOwner === undefined
+          && (event?.type === 'settled' || event?.type === 'failed' || event?.type === 'aborted')) return;
+        // revalidate adopted history before any text can become its durable answer
+        if (event?.type === 'settled' && !durableOwned && phase.adoptedHistory !== undefined) {
+          const eligible = await this.canAdoptHistory(transport, agent.id, phase.adoptedHistory);
+          // leave a changed scope to its current observer
+          if (this.phases.get(scope) !== phase || this.replacingOwners.has(scope)) return;
+          // retire only the abandoned observation when its history requires other evidence
+          if (!eligible) { this.phases.delete(scope); return; }
+        }
+        const completion: PromptCompletion = event === undefined || event.type === 'started' ? 'pending'
+          : event.type === 'settled' ? durableOwned ? 'completed' : await this.persistAnswer(scope, phase.historyEntryId, event.message) : 'failed';
+        const answer = event?.type === 'settled' && event.message !== '' ? event.message : undefined;
+        // wait for durable persistence of a proven answer or a structured dispatch's real terminal
+        if (completion === 'pending' && (exact !== undefined || transport === this.structured && phase.sender?.from !== undefined)) return;
         // allow terminal output to finish rendering
         if (completion === 'pending' && phase.state === 'working') {
           this.phases.set(scope, { ...phase, state: 'awaiting-answer', changedAt: Date.now() });
@@ -1249,7 +1553,9 @@ export class PromptService {
         }
         // save the queue after failed, cancelled, or unrecordable work
         if (completion !== 'completed') {
-          this.settleTrackedRequest(phase.requestId, 'failed', 'prompt_failed');
+          // only a vetted native terminal can attest an exact failure or interruption
+          if (event?.type === 'aborted' && terminalOwner !== undefined) this.settleTrackedRequest(phase.requestId, 'interrupted', 'prompt_interrupted', undefined, terminalOwner, guardedReceipt);
+          else this.settleTrackedRequest(phase.requestId, 'failed', 'prompt_failed', undefined, event?.type === 'failed' ? terminalOwner : undefined, guardedReceipt);
           this.phases.set(scope, { ...phase, state: 'halted', changedAt: Date.now() });
           await this.baselineTransportObservation(transport, agent, false);
           // clear the halt after every queued prompt is durable
@@ -1262,7 +1568,7 @@ export class PromptService {
           if (!await this.reconcile(transport, agent.id, scope)) return;
         }
         // release completed prompts
-        this.settleTrackedRequest(phase.requestId, 'complete', undefined, answer);
+        this.settleTrackedRequest(phase.requestId, 'complete', undefined, answer, event?.type === 'settled' ? terminalOwner : undefined, guardedReceipt);
         this.phases.delete(scope);
         await this.baselineTransportObservation(transport, agent, false);
       }
@@ -1277,9 +1583,77 @@ export class PromptService {
     }, true);
   }
 
+  // prove that no app-managed work owns the retained agent's prompt scope
+  private async proveEmptyScope(agentId: string, scope: string, processGeneration: number, phase: PromptPhase | undefined): Promise<(() => boolean) | undefined> {
+    // a queue-only working projection does not own a submitted turn
+    if (phase !== undefined && (phase.state !== 'working' || phase.requestId !== undefined || phase.historyEntryId !== undefined
+      || phase.historyPrompt !== undefined || phase.adoptedHistory !== undefined || phase.failedDraft !== undefined || phase.sender !== undefined || phase.operationKey !== undefined
+      || phase.davoRequestId !== undefined || phase.exactTerminal !== undefined || phase.structuredOwner !== undefined)) return undefined;
+    const operations = this.operations ?? this.recovery?.operations;
+    const calendar = this.calendar ?? this.recovery?.calendar;
+    const dispatches = this.dispatchHooks;
+    const policy = this.recovery?.policy;
+    // require all configured store owners to support a strict read
+    if (typeof this.queued?.proveUnattempted !== 'function' || typeof this.history?.proveSettled !== 'function'
+      || typeof operations?.proveNoPendingWork !== 'function'
+      || typeof dispatches?.proveNoIncomingDispatch !== 'function' || typeof policy?.proveNoLifecycleClaim !== 'function'
+      || calendar !== undefined && typeof calendar.proveNoPendingWork !== 'function') return undefined;
+    const version = this.mutationVersion(agentId);
+    const handover = this.handoverVersions.get(scope);
+    const sender = this.senders.get(agentId);
+    let unattempted: ReadonlySet<string> | undefined;
+    // recheck reservations and ownership after every asynchronous proof step
+    const isUnowned = () => this.mutationVersion(agentId) === version
+      && this.handoverVersions.get(scope) === handover
+      && (this.operations ?? this.recovery?.operations) === operations
+      && this.dispatchHooks === dispatches
+      && this.phases.get(scope) === phase
+      && !this.dispatching.has(scope)
+      && !this.replacingOwners.has(scope)
+      && !this.handingOver.has(scope)
+      && !this.queueAdmissions.has(scope)
+      && !this.restartLocks.has(scope)
+      && !this.lockedAgentIds.has(agentId)
+      && !this.cancelling.has(scope)
+      && !this.ownedTurnMutations.has(agentId)
+      && !this.mutating(agentId)
+      && !this.activitySerializers.has(agentId)
+      && !this.davoOwnedTurns.has(agentId)
+      && this.senders.get(agentId) === sender
+      && ![...this.trackedRequests.values()].some(request => request.agentId === agentId
+        && (request.state === 'running' || request.state === 'queued' && unattempted?.has(request.id) === false))
+      && ![...this.pendingTerminalOperations.values()].some(operation => operation.agentId === agentId);
+    // do not start a durable proof over a competing owner
+    if (!isUnowned()) return undefined;
+    const queue = await this.queued.proveUnattempted(scope).catch(() => undefined);
+    // only currently unsent exact rows may explain another store's pre-admission receipt
+    if (queue === undefined || !queue.current()) return undefined;
+    unattempted = new Set(queue.rows.map(row => row.id));
+    // only an absent calendar owner makes its proof unnecessary
+    const proofs = await Promise.all([
+      queue.current,
+      this.history.proveSettled(scope),
+      operations.proveNoPendingWork(agentId),
+      dispatches.proveNoIncomingDispatch(agentId, queue.rows),
+      policy.proveNoLifecycleClaim(agentId, processGeneration),
+      calendar === undefined ? () => true : calendar.proveNoPendingWork?.(agentId, unattempted)
+    ]).catch(() => undefined);
+    // refuse missing results, including failed strict reads
+    if (proofs === undefined) return undefined;
+    // require the complete proof to stay current until the transport commits
+    const current = () => isUnowned() && proofs.every(proof => proof?.() === true);
+    return current() ? current : undefined;
+  }
+
   // Recover an answer the Agent finished while the console was down, retrying through the grace
   // window while the pane renders; true once recovery is done and queued work may go out.
   private async reconcile(transport: TurnTransport, agentId: string, scope: string): Promise<boolean> {
+    // a crash after native acknowledgment may leave a protected terminal pin
+    if (transport === this.structured && typeof this.history?.unreleasedTerminal === 'function') {
+      const retained = await this.history.unreleasedTerminal(scope).catch(() => false as const);
+      if (retained === false || retained !== undefined
+        && await this.recordOwnedTerminal(this.structured, agentId, scope, retained, undefined, true) === undefined) return false;
+    }
     const result = await this.recoverAnswer(transport, agentId, scope);
     // wait briefly for terminal rendering or storage recovery
     if (result === 'pending') {
@@ -1303,30 +1677,127 @@ export class PromptService {
     if (this.history === undefined || typeof this.history.list !== 'function') return 'settled';
     let entries: Awaited<ReturnType<PromptHistoryService['list']>>;
     // contain history read failures
-    try { entries = await this.history.list(scope); }
+    try { entries = await this.history.list(scope, true); }
     catch { entries = undefined; }
     // retry failed history reads
     if (entries === undefined) return 'pending';
+    const latest = entries.find(candidate => candidate.answer === undefined && candidate.nativeOutcome === undefined);
     // stop when no response needs recovery
-    if (!entries.some(candidate => candidate.answer === undefined)) return 'settled';
-    const recovered = await transport.recoverAnswer(agentId, entries, this.observedWorking.has(scope));
+    if (latest === undefined) return 'settled';
+    // guarded history cannot acquire a durable answer from matching text or a different turn
+    if (latest.exactTerminal === true) {
+      if (transport !== this.structured || latest.promptId === undefined) return 'pending';
+      const exact = await this.structured.ownedTerminal?.(agentId, latest.promptId);
+      const receipt = await this.recordOwnedTerminal(this.structured, agentId, scope, latest, exact);
+      return receipt === undefined ? 'pending' : 'recorded';
+    }
+    const eligible = [];
+    // apply the dispatch contract before exposing history to transport recovery
+    for (const candidate of entries) {
+      // guarded receipts are handled through their native prompt id above
+      if (candidate.exactTerminal === true) continue;
+      // a replacement cannot recover another owner's output by matching prompt text
+      if (!await this.canAdoptHistory(transport, agentId, candidate)) continue;
+      eligible.push(candidate);
+    }
+    const recovered = await transport.recoverAnswer(agentId, eligible, this.observedWorking.has(scope));
     if (typeof recovered === 'string') return recovered;
     // exact non-Davo prompt identity may restore ownership only before newer work starts
-    const recoveredEntry = entries.find(candidate => candidate.id === recovered.entryId);
-    if (recovered.correlation === 'exact'
-      && recoveredEntry !== undefined
-      && recoveredEntry.operationKey === undefined
+    const recoveredEntry = eligible.find(candidate => candidate.id === recovered.entryId);
+    // a result outside the verified owner scope cannot become a durable answer
+    if (recoveredEntry === undefined || !await this.canAdoptHistory(transport, agentId, recoveredEntry)) return 'pending';
+    if (recoveredEntry.operationKey === undefined
       && senderUnowned
       && !this.senders.has(agentId)
       && this.mutationVersion(agentId) === mutationVersion
       && !this.mutating(agentId)
-      && this.phases.get(scope) === recoveryPhase) this.senders.set(agentId, senderOf(recoveredEntry));
+      && this.phases.get(scope) === recoveryPhase) {
+      const sender = senderOf(recoveredEntry);
+      // only independently correlated recovery can restore sender authority
+      if (recovered.correlation === 'exact') this.senders.set(agentId, sender);
+      // keep heuristic classification attached only to the recovered turn
+      else if (recovered.quietCurrent !== undefined && (sender.from !== undefined || sender.label !== undefined)) this.recoveredQuiet.set(agentId, { sender, current: recovered.quietCurrent });
+    }
     const recorded = await this.history.recordAnswer(scope, recovered.entryId, recovered.text).catch(() => undefined);
     return recorded === undefined ? 'pending' : 'recorded';
   }
 
+  // keep exact-outcome dispatch history outside a replacement's answer capture
+  private async canAdoptHistory(transport: TurnTransport, agentId: string, entry: PromptHistoryOwner): Promise<boolean> {
+    // a known different or unavailable selection cannot adopt a stamped delivery
+    if (entry.selectionStamp !== undefined && (entry.selectionStamp === null || transport !== this.structured
+      || await this.structured.deliverySelectionStamp?.(agentId).catch(() => undefined) !== entry.selectionStamp)) return false;
+    const recovery = await this.dispatchHooks?.historyRecovery?.(agentId, entry).catch(() => 'foreign' as const);
+    // preserve ordinary unmoved recovery and entries without a matching dispatch
+    if (recovery === undefined || recovery === 'ordinary') return true;
+    return recovery === 'exact' && entry.structuredOwner !== undefined && transport === this.structured
+      && await this.originalStructuredOwner(this.structured, agentId) === entry.structuredOwner;
+  }
+
+  // reconstruct only the terminal shape named by a durable exact history receipt
+  private ownedTurn(receipt: PromptHistoryEntry): OwnedTurn | undefined {
+    // preserve success even when the native turn had no visible answer
+    if (receipt.nativeOutcome === 'completed') return { type: 'settled', message: receipt.answer ?? '' };
+    if (receipt.nativeOutcome === 'failed') return { type: 'failed' };
+    if (receipt.nativeOutcome === 'interrupted') return { type: 'aborted' };
+    return undefined;
+  }
+
+  // publish the exact history result before allowing the provider to release its receipt
+  private async recordOwnedTerminal(transport: StructuredTurnTransport, agentId: string, scope: string, receipt: PromptHistoryEntry, native?: OwnedTurn, requireRelease = false): Promise<PromptHistoryEntry | undefined> {
+    const promptId = receipt.promptId;
+    // neither an unbound row nor unconfirmed legacy text can acknowledge the native owner
+    if (receipt.exactTerminal !== true || promptId === undefined) return undefined;
+    // only the original epoch's unresolved dequeue can hold its native terminal
+    const operation = this.guardedOperation(agentId, receipt);
+    if (await this.queued?.terminalDequeuePending(scope, promptId, operation).catch(() => true)) return undefined;
+    const outcome: NativePromptOutcome | undefined = native === undefined ? receipt.nativeOutcome
+      : native.type === 'settled' ? 'completed' : native.type === 'aborted' ? 'interrupted' : 'failed';
+    // absent evidence remains pending when reopening a holder
+    if (outcome === undefined) return undefined;
+    const bounded = native?.type === 'settled' ? native.message.slice(0, 64_000).replace(/\0/gu, '\uFFFD') : '';
+    const answer = native === undefined ? receipt.answer : bounded.trim().length === 0 ? undefined : bounded;
+    // a post-rename failure can leave readable bytes without a confirmed directory sync
+    const confirmed = await this.history?.recordOwnedTerminal(scope, receipt.id, promptId, outcome, answer).catch(() => undefined);
+    // retain the provider receipt until the serialized history write confirms durability
+    if (confirmed === undefined) return undefined;
+    // retain the protected history row until the provider confirms release
+    const acknowledged = await transport.acknowledgeOwnedTerminal?.(agentId, promptId).catch(() => false) === true;
+    // retain the exact acknowledged release while the history write is unavailable
+    if (acknowledged) this.pendingHistoryReleases.set(scope, { entryId: receipt.id, promptId });
+    const released = acknowledged && await this.retryHistoryRelease(scope);
+    // retention cleanup retries independently of reporting the durable terminal
+    if (requireRelease && !released) return undefined;
+    return confirmed;
+  }
+
+  // retry a confirmed native release without requiring the provider to remember the old turn
+  private async retryHistoryRelease(scope: string): Promise<boolean> {
+    const pending = this.pendingHistoryReleases.get(scope);
+    // an empty scope has no release to retry
+    if (pending === undefined) return true;
+    if (await this.history?.releaseOwned(scope, pending.entryId, pending.promptId).then(() => true, () => false) !== true) return false;
+    // a concurrent recovery may have reserved a different exact result
+    if (this.pendingHistoryReleases.get(scope) !== pending) return false;
+    this.pendingHistoryReleases.delete(scope);
+    return true;
+  }
+
+  // recover an exact outstanding result without relying on the displayed history page
+  private async recoverOwnedTerminal(transport: StructuredTurnTransport, agentId: string, scope: string): Promise<boolean> {
+    const promptId = await transport.pendingOwnedTerminal?.(agentId).catch(() => undefined);
+    // ordinary sessions have no outstanding guarded receipt
+    if (promptId === undefined) return false;
+    const receipt = await this.history?.findOwnedEntry(scope, promptId).catch(() => undefined);
+    // a durable result cannot attest a missing history owner
+    if (receipt === undefined) return false;
+    const exact = receipt.nativeOutcome === undefined ? await transport.ownedTerminal?.(agentId, promptId).catch(() => undefined) : undefined;
+    return await this.recordOwnedTerminal(transport, agentId, scope, receipt, exact) !== undefined;
+  }
+
   // a new Conversation started on the Agent: its earlier answers need no recovery
   private resetDelivered(scope: string): void {
+    this.recoveredQuiet.delete(scope.slice(promptScope('').length));
     this.reconciled.add(scope);
     this.observedWorking.delete(scope);
     this.reconciliationPendingSince.delete(scope);
@@ -1400,6 +1871,8 @@ export class PromptService {
     return await this.withMaintenanceLease(() => undefined, async () => {
       if (this.queued === undefined || Date.now() - this.sweptAt < departedSweepMs) return;
       this.sweptAt = Date.now();
+      // a moved journal can finish source cleanup even after the destination exits
+      for (const receipt of await this.queued.pendingHandoverCompletions().catch(() => [])) await this.resumeHandoverCleanup(receipt);
       const live = new Set(liveAgentIds.map(promptScope));
       const stored = new Set([...await this.queued.scopes(), ...await this.history?.scopes() ?? []]);
       for (const scope of this.departedSince.keys()) if (live.has(scope) || !stored.has(scope)) this.departedSince.delete(scope);
@@ -1423,51 +1896,160 @@ export class PromptService {
     });
   }
 
-  // a restarted Agent carries on in its replacement pane: queued prompts and history follow it.
-  // Call while the restart lock still holds the departing Agent's scope.
-  async handOver(fromAgentId: string, toAgentId: string): Promise<void> {
-    await this.runPromptSource(fromAgentId, async () => await this.handOverNow(fromAgentId, toAgentId), moved => moved, false);
+  // save source work before an exact restart is allowed to close its agent
+  async prepareRestartHandover(agentId: string): Promise<RestartHandover | undefined> {
+    const from = promptScope(agentId);
+    const queue = this.queued;
+    // the restart route must already own this source
+    if (queue === undefined || !this.restartLocks.has(from)) return undefined;
+    return await this.withQueueClaim([from], undefined, async () => {
+      this.handingOver.add(from);
+      this.handoverVersions.set(from, Symbol('restart handover'));
+      const intent = { from, restartToken: randomBytes(18).toString('base64url') };
+      try {
+        await Promise.all(this.queueAdmissions.get(from) ?? []);
+        // never reserve a source whose protected send or terminal cleanup still owns it
+        if (await this.guardedAttempt(agentId) || !await this.retryHistoryRelease(from)) return undefined;
+        const historyIds = await this.history?.handoverIds(from) ?? [];
+        const dispatchIds = await this.dispatchHooks?.handoverDispatchIds?.(agentId) ?? [];
+        return await queue.reserveRestartHandover(intent, historyIds, dispatchIds) ? intent : undefined;
+      } catch {
+        // a failed initial publication never grants a source close
+        await queue.cancelRestartHandover(intent).catch(() => undefined);
+        return undefined;
+      } finally { this.handingOver.delete(from); }
+    }, true);
   }
 
-  // move one exact agent scope after its durable activity stamp
-  private async handOverNow(fromAgentId: string, toAgentId: string): Promise<boolean> {
+  // the launch boundary owns the only authority to name a replacement
+  async bindRestartHandover(intent: RestartHandover, toAgentId: string, tmux?: RestartTmuxReceipt): Promise<boolean> {
+    const to = promptScope(toAgentId);
+    return await this.withQueueClaim([intent.from, to], false,
+      async () => await this.queued?.bindRestartHandover(intent, to, tmux).catch(() => false) === true, true);
+  }
+
+  // release the reservation when the route has proved the source never closed
+  async cancelRestartHandover(intent: RestartHandover): Promise<void> {
+    await this.queued?.cancelRestartHandover(intent);
+  }
+
+  // dashboard state identifies only exact endpoints of outstanding transfers
+  async pendingRestartHandovers(): Promise<readonly string[]> {
+    return (await this.queued?.pendingHandoverScopes() ?? []).filter(scope => scope.startsWith(promptScope(''))).map(scope => scope.slice(promptScope('').length));
+  }
+
+  // a restarted Agent carries on in its replacement pane: queued prompts and history follow it.
+  // Call while the restart lock still holds the departing Agent's scope.
+  async handOver(fromAgentId: string, toAgentId: string): Promise<boolean> {
+    // reserve both native and queue sides before stamping the source
+    if (fromAgentId === toAgentId) return true;
     const from = promptScope(fromAgentId);
     const to = promptScope(toAgentId);
-    return await this.withQueueClaim([from, to], false, async () => {
-      this.handingOver.add(from);
-      this.handingOver.add(to);
-      const version = Symbol('queue handover');
-      this.handoverVersions.set(from, version);
-      this.handoverVersions.set(to, version);
+    const releaseSource = await this.reserveOwnerReplacement(fromAgentId, true);
+    // leave the previous owner unchanged if either admission is busy
+    if (releaseSource === undefined) return false;
+    try {
+      const releaseDestination = await this.reserveOwnerReplacement(toAgentId, true);
+      // the source claim is released on every destination refusal
+      if (releaseDestination === undefined) return false;
       try {
-        // finish already accepted queue and Calendar writes before moving their ownership
-        await Promise.all([...(this.queueAdmissions.get(from) ?? []), ...(this.queueAdmissions.get(to) ?? [])]);
-        // prompts that cannot move stay with the departed scope and drain into Notes
-        if (this.queued !== undefined && !await this.queued.moveScope(from, to)) return false;
-        await this.calendar?.handOver(fromAgentId, toAgentId).catch(() => undefined);
-        await this.dispatchHooks?.handedOver(fromAgentId, toAgentId).catch(() => undefined);
-        await this.notifyLifecycle('handedOver', { fromAgentId, toAgentId });
-        // only queued requests have exact transfer identity during a restart handoff
-        for (const [requestId, request] of this.trackedRequests) {
-          if (request.agentId !== fromAgentId || request.terminalAt !== undefined) continue;
-          if (request.submitted) this.settleTrackedRequest(requestId, 'interrupted', 'agent_handover');
-          else this.trackedRequests.set(requestId, { ...request, agentId: toAgentId });
+        return await this.withQueueClaim([from, to], false, async () => await this.runPromptSource(fromAgentId,
+          () => this.handOverNow(fromAgentId, toAgentId, from, to), moved => moved, false), true);
+      } finally { releaseDestination(); }
+    } finally { releaseSource(); }
+  }
+
+  // move the two reserved scopes after the source activity stamp
+  private async handOverNow(fromAgentId: string, toAgentId: string, from: string, to: string): Promise<boolean> {
+    this.handingOver.add(from);
+    this.handingOver.add(to);
+    const version = Symbol('queue handover');
+    this.handoverVersions.set(from, version);
+    this.handoverVersions.set(to, version);
+    try {
+      // finish already accepted queue and Calendar writes before moving their ownership
+      await Promise.all([...(this.queueAdmissions.get(from) ?? []), ...(this.queueAdmissions.get(to) ?? [])]);
+      // an attempted prompt and its receipts still belong to the original holder
+      if (await this.guardedAttempt(fromAgentId)) return false;
+      // freeze the exact source and destination before the first owner moves
+      let receipt: QueueHandover | undefined;
+      if (this.queued !== undefined) {
+        const pending = await this.queued.pendingHandover(from);
+        // even cleanup cannot release a journal addressed to a reusable pane
+        if (!this.exactHandoverScope(to, pending?.tmux)) return false;
+        // no reusable pane identity may address a new ownership transfer
+        if (pending?.finishing !== true) {
+          const tmux = pending?.tmux;
+          if (tmux !== undefined && (to !== pending?.to || await this.recovery?.verifyRestartDestination?.(tmux).catch(() => false) !== true)) return false;
         }
-        await this.history?.moveScope(from, to);
-        await this.forget(from);
-        return true;
-      } finally {
-        this.handingOver.delete(from);
-        this.handingOver.delete(to);
+        const historyIds = pending?.historyIds ?? await this.history?.handoverIds(from) ?? [];
+        const dispatchIds = pending?.dispatchIds ?? await this.dispatchHooks?.handoverDispatchIds?.(fromAgentId) ?? [];
+        receipt = await this.queued.prepareHandover(from, to, historyIds, dispatchIds);
+        if (receipt === undefined) return false;
+        // preparation awaits storage, so recheck the original birth before moving work
+        if (receipt.finishing !== true && receipt.tmux !== undefined
+          && await this.recovery?.verifyRestartDestination?.(receipt.tmux).catch(() => false) !== true) return false;
       }
-    });
+      // finish owner moves once before publishing the durable completion phase
+      if (receipt?.finishing !== true) {
+        // prompts that cannot move stay with the departed scope and drain into Notes
+        if (receipt !== undefined && !await this.queued!.moveScope(from, to, receipt)) return false;
+        // publish the dispatch target durably before history is visible on the replacement
+        await this.dispatchHooks?.handedOver(fromAgentId, toAgentId, receipt?.dispatchIds);
+        // an existing transfer keeps its local Calendar owner when capture is disabled
+        const calendar = this.calendar ?? (receipt === undefined ? undefined : this.recovery?.calendar);
+        await calendar?.handOver(fromAgentId, toAgentId, receipt?.promptIds);
+        await this.history?.moveScope(from, to, receipt?.historyIds);
+      }
+      await this.completeHandover(fromAgentId, toAgentId, from, receipt);
+      return true;
+    } finally {
+      this.handingOver.delete(from);
+      this.handingOver.delete(to);
+    }
+  }
+
+  // terminal ownership always uses the immutable launch-derived scope
+  private exactHandoverScope(to: string, tmux?: RestartTmuxReceipt): boolean {
+    return tmux === undefined ? !/^agent:[A-Za-z0-9_-]+:%\d+(?::[A-Za-z0-9_-]+)?$/u.test(to)
+      : to === promptScope(restartTerminalAgentId(tmux.socket, tmux.paneId, tmux.generation, tmux.pane));
+  }
+
+  // retry only durable owner moves and leave unfinished transfers with their launch
+  private async resumeHandoverCleanup(receipt: QueueHandover): Promise<void> {
+    // avoid racing a route that still owns the source reservation
+    if (this.restartLocks.has(receipt.from) || !this.exactHandoverScope(receipt.to, receipt.tmux)) return;
+    await this.withQueueClaim([receipt.from, receipt.to], undefined, async () => {
+      const current = await this.queued?.pendingHandover(receipt.from);
+      // no native destination authority is needed after all work moved
+      if (current?.to !== receipt.to || current.from !== receipt.from || current.finishing !== true || current.completed === true) return;
+      const prefix = promptScope('').length;
+      await this.completeHandover(current.from.slice(prefix), current.to.slice(prefix), current.from, current);
+    }, true).catch(() => undefined);
+  }
+
+  // keep the journal pending through source cleanup and final publication
+  private async completeHandover(fromAgentId: string, toAgentId: string, from: string, receipt?: QueueHandover): Promise<void> {
+    const finish = receipt === undefined ? undefined : await this.queued!.finishHandover(receipt);
+    // only queued requests have exact transfer identity during a restart handoff
+    for (const [requestId, request] of this.trackedRequests) {
+      if (request.agentId !== fromAgentId || request.terminalAt !== undefined) continue;
+      if (request.submitted) this.settleTrackedRequest(requestId, 'interrupted', 'agent_handover');
+      else this.trackedRequests.set(requestId, { ...request, agentId: toAgentId });
+    }
+    await this.forget(from);
+    await finish?.();
+    await this.notifyLifecycle('handedOver', { fromAgentId, toAgentId });
   }
 
   private async forget(scope: string): Promise<void> {
     this.departedSince.delete(scope);
     this.davoOwnedTurns.delete(scope.slice(promptScope('').length));
     this.senders.delete(scope.slice(promptScope('').length));
-    this.settleTrackedRequest(this.phases.get(scope)?.requestId, 'interrupted', 'agent_departed');
+    this.recoveredQuiet.delete(scope.slice(promptScope('').length));
+    const phase = this.phases.get(scope);
+    // departure cannot settle a retained native turn without its exact terminal
+    if (phase?.exactTerminal !== true) this.settleTrackedRequest(phase?.requestId, 'interrupted', 'agent_departed');
     this.phases.delete(scope);
     for (const state of [this.reconciled, this.observedWorking, this.reconciliationPendingSince]) state.delete(scope);
     await this.transport.forget(scope);
@@ -1479,6 +2061,10 @@ export class PromptService {
       if (this.dispatching.has(scope) || this.queued === undefined || this.drainUndelivered === undefined) return false;
       this.dispatching.add(scope);
       try {
+        // ordinary departure cannot scavenge a pending transfer's rows
+        if (await this.queued.pendingHandover(scope)) return false;
+        // leave an ambiguous native attempt and its linked history in its original scope
+        if (scope.startsWith(promptScope('')) && await this.guardedAttempt(scope.slice(promptScope('').length))) return false;
         // preserve every prompt until its Note is durable
         while (true) {
           const prompt = await this.queued.next(scope);
@@ -1500,13 +2086,99 @@ export class PromptService {
     }, settlement);
   }
 
+  // retry only the exact committed dequeue and keep its preimage until native retirement
+  private async acknowledgeDurableConsumption(transport: StructuredTurnTransport, agentId: string, scope: string): Promise<void> {
+    // both sides must support exact receipt acknowledgment
+    if (transport.acknowledgeConsumed === undefined || transport.guardedAttempt === undefined || this.queued === undefined) return;
+    const promptId = await this.queued.committedConsumption(scope).catch(() => undefined);
+    // an absent or unconfirmed commit cannot acknowledge a native owner
+    if (promptId === undefined) return;
+    const acknowledged = await transport.acknowledgeConsumed(agentId, promptId).catch(() => false);
+    // a failed acknowledgment cannot release the recovery bytes
+    if (!acknowledged) return;
+    const owner = await Promise.all([transport.owns(agentId), transport.guardedAttempt(agentId, promptId)]).catch(() => undefined);
+    // acknowledgment can precede adoption, which still owns the guarded attempt
+    if (owner?.[0] === true && owner[1] === false) await this.queued.retireConsumption(scope, promptId).catch(() => undefined);
+  }
+
+  // finish only the rollback of a provider-proved no-wire attempt
+  private async restoreUnsentHistory(scope: string, promptId: string): Promise<boolean> {
+    try {
+      await this.history?.releaseReserved(scope, promptId);
+      return this.queued === undefined || await this.queued.setUnattempted(scope, promptId, true);
+    } catch {
+      return false;
+    }
+  }
+
+  // complete the accepted send's missing receipts without delivering its input again
+  private async finishGuardedSend(transport: StructuredTurnTransport, agentId: string, scope: string, expectedId?: string): Promise<boolean> {
+    const queued = this.queued;
+    // deployments without durable queue storage have no retained dequeue to resume
+    if (queued === undefined || transport.acceptedGuardedPrompt === undefined) return expectedId === undefined;
+    try {
+      const accepted = await transport.acceptedGuardedPrompt(agentId);
+      // a response without exact durable echo adoption cannot consume the row
+      if (accepted === undefined) return expectedId === undefined;
+      if (expectedId !== undefined && expectedId !== accepted.promptId) return false;
+      const prompt = await queued.findQueued(scope, accepted.promptId);
+      // the provider acknowledgment is retried separately for committed queue writes
+      if (prompt === undefined) return true;
+      const sender = senderOf(prompt);
+      const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined
+        : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
+      const prior = await this.history?.findGuardedEntry(scope, prompt.id);
+      // an adopted echo cannot dequeue a newly admitted operation epoch
+      if (prompt.operationExpiresAt !== undefined && prompt.operationExpiresAt !== prior?.operationExpiresAt) return false;
+      const phase = this.phases.get(scope);
+      // an accepted echo cannot overwrite a different delivery
+      if (phase?.requestId !== undefined && phase.requestId !== prompt.id) return false;
+      const owner = prior === undefined ? phase?.structuredOwner : prior.structuredOwner;
+      const entry = await this.history?.record(scope, accepted.text, sender, identity, prompt.id, true, owner, undefined, false, prior?.operationExpiresAt);
+      // fsync exact history and delegated ownership before consuming anything
+      if (entry?.promptId !== prompt.id || entry.exactTerminal !== true || sender.from !== undefined && this.dispatchHooks === undefined) return false;
+      let operation: 'recorded' | 'expired' = 'recorded';
+      // durable classification cannot fall through to a live receipt for a different deadline
+      if (identity !== undefined) {
+        if (entry.operationExpiresAt === undefined) return false;
+        const confirmed = await (this.operations ?? this.recovery?.operations)?.confirmGuardedDelivery({ agentId, promptId: prompt.id,
+          operationKey: identity.operationKey, davoRequestId: identity.davoRequestId, expiresAt: entry.operationExpiresAt }, entry.id);
+        if (confirmed !== 'recorded' && confirmed !== 'expired') return false;
+        operation = confirmed;
+      }
+      await this.dispatchHooks?.delivered(agentId, prompt.id, sender, entry.id, true);
+      // expire automation reporting without stranding its already accepted native input
+      if (operation === 'recorded') await this.notifyLifecycle('delivered', { agentId, promptId: prompt.id, sender, historyEntryId: entry.id,
+        ...(identity === undefined ? {} : { operationKey: identity.operationKey, davoRequestId: identity.davoRequestId }) });
+      // keep exact terminal ownership even after an uncertain dequeue publication
+      this.markTrackedRequestSubmitted(prompt.id, true);
+      this.senders.set(agentId, sender);
+      const terminalOperation = this.guardedOperation(agentId, entry);
+      this.phases.set(scope, { ...(phase?.requestId === prompt.id ? phase : { state: 'awaiting-start' as const, changedAt: Date.now() }),
+        requestId: prompt.id, historyPrompt: entry.text, historyEntryId: entry.id, sender, exactTerminal: true,
+        ...(terminalOperation === undefined ? {} : { terminalOperation }),
+        ...(owner === undefined ? {} : { structuredOwner: owner }), ...(identity === undefined ? {} : { operationKey: identity.operationKey, davoRequestId: identity.davoRequestId }) });
+      const consumed = await queued.remove(scope, prompt.id, true);
+      // a failed dequeue leaves the provider and full original row fenced
+      if (consumed === undefined) return false;
+      await this.acknowledgeDurableConsumption(transport, agentId, scope);
+      return true;
+    } catch {
+      // a later observation resumes the same publication
+      return false;
+    }
+  }
+
   // scheduled runs may supply a reset instant; interactive resets retain their own
   // return the exact consumed prompt id only when no turn was started
   private async dispatch(transport: TurnTransport, agentId: string, scope: string, resetAt?: number, waited = true): Promise<string | undefined> {
     // claim selection through consumption so queue mutations cannot replace the selected row
-    if (this.dispatching.has(scope) || this.phases.has(scope) || this.restartLocks.has(scope) || transport.held(agentId)) return;
+    if (this.dispatching.has(scope) || this.replacingOwners.has(scope) || this.phases.has(scope) || this.restartLocks.has(scope) || transport.held(agentId)) return;
     this.dispatching.add(scope);
     try {
+      // pending ownership cannot be re-sent through a fresh native selection
+      if (await this.queued?.pendingHandover(scope).catch(() => true)
+        || transport === this.structured && (!await this.retryHistoryRelease(scope) || await this.guardedAttempt(agentId))) return;
       const hooks = this.dispatchHooks;
       const prompt = await this.queued?.next(scope, hooks === undefined ? undefined : candidate => hooks.admits(agentId, candidate));
       // consume only after the adapter confirms submission
@@ -1515,7 +2187,12 @@ export class PromptService {
         // the exact frozen queue identity gates the final send and durable consume
         if (lease !== undefined && !lease.ok) return;
         try {
-          const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId };
+          // a moved queue row must wait for its exact dispatch owner before native delivery
+          if (await hooks?.confirmQueuedDelivery?.(agentId, prompt,
+            async () => transport === this.structured && await this.guardedAttempt(agentId, prompt.id)).catch(() => false) === false) return;
+          // make this row ineligible as unsent before any possible native or pane write
+          if (!await this.queued?.setUnattempted(scope, prompt.id, false).catch(() => false)) return;
+          const identity = prompt.operationKey === undefined || prompt.davoRequestId === undefined ? undefined : { id: prompt.id, operationKey: prompt.operationKey, davoRequestId: prompt.davoRequestId, operationExpiresAt: prompt.operationExpiresAt };
           // only the structured protected transport can redeem this durable accepted queue proof
           const operatorPrompt = transport === this.structured && prompt.browserProof !== undefined ? { promptId: prompt.id, proof: prompt.browserProof } : undefined;
           const delivery = await this.send(transport, agentId, prompt.text, prompt.attachments ?? [], { durable: true, resetAt, queuedPromptId: prompt.id, sender: senderOf(prompt), analyticsActor: prompt.analyticsActor ?? (prompt.from !== undefined ? 'agent' : prompt.label === undefined ? 'unknown' : 'automation'),
@@ -1530,6 +2207,12 @@ export class PromptService {
           }
           // only consumed instant commands need a receipt without a visible prompt
           if (delivery.status === 'submitted') {
+            const guarded = transport === this.structured && await this.guardedAttempt(agentId, prompt.id);
+            // guarded sends require the exact durable echo even after a matched start reply
+            if (guarded && transport === this.structured) {
+              await this.finishGuardedSend(this.structured, agentId, scope, prompt.id);
+              return;
+            }
             await this.queued?.remove(scope, prompt.id);
             return delivery.instant ? prompt.id : undefined;
           }
@@ -1551,14 +2234,35 @@ export class PromptService {
       return { status: 'held' };
     }
     const requestId = options.queuedPromptId;
+    // remember the original structured delivery selection independently of dashboard attention
+    const structuredOwner = requestId !== undefined && options.sender?.from !== undefined && transport === this.structured
+      ? await this.originalStructuredOwner(this.structured, agentId) : undefined;
     const calendar = this.calendar;
     // the Calendar records the exact send intent before the submit keys
     const intent = requestId === undefined || calendar === undefined || transport !== this.transport ? {} : { intent: (send: SendIntent) => calendar.beforeSend({ id: requestId, agentId, submittedAt: send.sentAt, ...send }) };
     // use the owning transport's existing exact delivery receipt
     const observeDelivery = this.analyticsObserver !== undefined && transport === this.transport && requestId !== undefined && options.operatorAction === undefined
       ? (agent: Agent) => this.observeAnalyticsPrompt('prompt-delivered', agent, requestId, options.analyticsActor ?? 'unknown') : undefined;
+    const sender = options.sender ?? {};
+    // reserve protected history capacity using the actual staged prompt before native I/O
+    const guardHistory = requestId === undefined || transport !== this.structured || this.queued === undefined ? {} : {
+      reserveGuardedHistory: async (sentText: string): Promise<boolean> => {
+        let expiresAt: string | undefined;
+        // stable work must have an exact live ledger receipt before native input
+        if (options.identity !== undefined) {
+          const operation = await this.operations?.lookupByPrompt(requestId);
+          if (operation?.agentId !== agentId || operation.operationKey !== options.identity.operationKey
+            || operation.davoRequestId !== options.identity.davoRequestId || operation.lifecycle?.state === 'ended'
+            || options.identity.operationExpiresAt !== undefined && options.identity.operationExpiresAt !== operation.expiresAt) return false;
+          expiresAt = operation.expiresAt;
+        }
+        return (await this.history?.record(scope, sentText, sender, options.identity, requestId, true, structuredOwner, undefined, true, expiresAt))?.guarded === 'reserved';
+      },
+      releaseUnsentGuardedHistory: (): Promise<boolean> => this.restoreUnsentHistory(scope, requestId)
+    };
     // hold the scope so a quick second submit queues behind this one while its draft renders
-    const delivery = await this.withLeasedTransport(agentId, () => transport.deliver(agentId, prompt, attachments, { ...options, ...intent, ...(observeDelivery === undefined ? {} : { observeDelivery }) }, historyPrompt => {
+    const delivery = await this.withLeasedTransport(agentId, () => transport.deliver(agentId, prompt, attachments, { ...options, ...intent, ...guardHistory,
+      ...(observeDelivery === undefined ? {} : { observeDelivery }) }, historyPrompt => {
       this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt, ...(options.sender === undefined ? {} : { sender: options.sender }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
     }));
     // a rejected target cannot leave an admitted interval eligible for later delivery
@@ -1566,10 +2270,12 @@ export class PromptService {
     // halt only when a durable prompt is still waiting
     if (delivery.status === 'held') await this.holdFailedSubmission(scope, delivery.failedDraft);
     if (delivery.status !== 'submitted') return delivery;
-    this.markTrackedRequestSubmitted(requestId);
-    const sender = options.sender ?? {};
+    const guarded = requestId !== undefined && transport === this.structured && await this.guardedAttempt(agentId, requestId);
+    const deferred = guarded && this.queued !== undefined;
+    this.markTrackedRequestSubmitted(requestId, guarded);
     // every accepted prompt replaces prior turn ownership
     this.clearDavoOwnership(agentId);
+    this.recoveredQuiet.delete(agentId);
     this.senders.set(agentId, sender);
     if (delivery.instant) {
       // a handled structured command has no native turn and cannot invent Calendar execution
@@ -1581,12 +2287,19 @@ export class PromptService {
       return delivery;
     }
     // track real prompts and their answers rather than reset commands
-    const entry = await this.history?.record(scope, delivery.prompt, sender, options.identity, requestId).catch(() => undefined);
+    const selectionStamp = !guarded && transport === this.structured && requestId !== undefined && sender.from !== undefined ? delivery.selectionStamp : undefined;
+    const entry = deferred ? undefined : await this.history?.record(scope, delivery.prompt, sender, options.identity, requestId,
+      guarded ? true : undefined, structuredOwner, selectionStamp).catch(() => undefined);
     // monitor managed prompt completion
-    if (this.queued !== undefined || requestId !== undefined) this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt: delivery.prompt, ...(entry === undefined ? {} : { historyEntryId: entry.id }), ...(delivery.rolloutBaseline === undefined ? {} : { rolloutBaseline: delivery.rolloutBaseline }), sender, ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
-    // recorded before the prompt leaves the queue, so a restart never takes a Turn that ran for one that did not
-    if (requestId !== undefined) await this.dispatchHooks?.delivered(agentId, requestId, sender, entry?.id).catch(() => undefined);
-    if (requestId !== undefined) await this.notifyDelivered(agentId, requestId, sender, entry?.id, options.identity);
+    if (this.queued !== undefined || requestId !== undefined) this.phases.set(scope, { state: 'awaiting-start', changedAt: Date.now(), ...(requestId === undefined ? {} : { requestId }), historyPrompt: delivery.prompt, ...(entry === undefined ? {} : { historyEntryId: entry.id }), ...(delivery.rolloutBaseline === undefined ? {} : { rolloutBaseline: delivery.rolloutBaseline }), sender, ...(guarded ? { exactTerminal: true } : {}), ...(structuredOwner === undefined ? {} : { structuredOwner }), ...(options.identity === undefined ? {} : { operationKey: options.identity.operationKey, davoRequestId: options.identity.davoRequestId }) });
+    // the guarded acceptance path publishes its own exact delivery receipts
+    if (requestId !== undefined && !deferred) {
+      // direct guarded deliveries still require exact output ownership
+      if (guarded && (entry?.promptId !== requestId || entry.exactTerminal !== true)) return { status: 'busy' };
+      const reported = await this.dispatchHooks?.delivered(agentId, requestId, sender, entry?.id, guarded ? true : undefined).then(() => true, () => false);
+      if (guarded && sender.from !== undefined && reported !== true) return { status: 'busy' };
+      if (!await this.notifyDelivered(agentId, requestId, sender, entry?.id, options.identity, guarded)) return { status: 'busy' };
+    }
     return delivery;
     } finally { releaseUpdate?.(); }
   }
@@ -1609,10 +2322,10 @@ export class PromptService {
   private async latestUnanswered(scope: string) {
     // skip deployments without prompt history
     if (this.history === undefined || typeof this.history.list !== 'function') return undefined;
-    const entries = await this.history.list(scope);
+    const entries = await this.history.list(scope, true);
     const latest = entries?.[0];
     // never attach new work to older unanswered history
-    return latest?.answer === undefined ? latest : undefined;
+    return latest?.answer === undefined && latest?.nativeOutcome === undefined ? latest : undefined;
   }
 
   // persist one settled Turn's answer to history, retrying transient or missing-entry writes
@@ -1678,12 +2391,16 @@ export class PromptService {
     if (expected !== undefined) this.ownedTurnMutations.add(agentId);
     this.cancelling.add(scope);
     let outcome: InterruptOutcome;
+    let structured = false;
     try {
       const transport = await this.transportFor(agentId);
+      structured = transport === this.structured;
       outcome = current() ? await transport.interrupt(agentId, returned, current) : 'not-working';
     } finally { this.cancelling.delete(scope); this.ownedTurnMutations.delete(agentId); }
     if (outcome !== 'ok') return outcome;
     const phase = this.phases.get(scope);
+    // an accepted structured interrupt must await its actual sender-owned terminal event
+    if (phase?.exactTerminal === true || structured && phase?.sender?.from !== undefined) return outcome;
     this.settleTrackedRequest(phase?.requestId, 'interrupted', 'prompt_interrupted');
     if (this.queued !== undefined) this.phases.set(scope, { state: 'halted', changedAt: Date.now(), ...(phase?.requestId === undefined ? {} : { requestId: phase.requestId }) });
     return 'ok';
@@ -1691,36 +2408,50 @@ export class PromptService {
 
   // stop one Agent; closing it makes every accepted tracked request terminal. A structured
   // Agent's queue becomes Notes at once; a pane's departs with it after the departure grace.
-  async close(agentId: string, restart?: RestartPaneTarget, operator?: { recoveryProcessKey?: string; replacement?: StructuredRestartTarget }): Promise<boolean> {
+  async close(agentId: string, restart?: RestartPaneTarget, operator?: PromptCloseOptions): Promise<boolean> {
     // reuse an outer manual activity stamp when one exists
     if (this.externalActivityEffects.getStore()?.has(agentId)) return await this.closeNow(agentId, restart, false, operator);
-    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart, false, operator), closed => closed, false);
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, restart, false, operator), closed => closed, false, false, false, true, operator?.restartHandover !== undefined);
   }
 
   // only the scheduler's live settlement context may close without ordinary admission
   async closeScheduledRun(agentId: string): Promise<boolean> {
-    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, undefined, true), closed => closed, false, false, 'scheduled-run');
+    return await this.runPromptSource(agentId, async () => await this.closeNow(agentId, undefined, true), closed => closed, false, false, 'scheduled-run', true);
   }
 
   // close one exact transport after its caller owns the activity boundary
-  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false, operator?: { recoveryProcessKey?: string; replacement?: StructuredRestartTarget }): Promise<boolean> {
+  private async closeNow(agentId: string, restart?: RestartPaneTarget, scheduled = false, operator?: PromptCloseOptions): Promise<boolean> {
+    const scope = promptScope(agentId);
+    const pending = await this.queued?.pendingHandover(scope).catch(() => false as const);
+    const reserved = operator?.restartHandover;
+    const transfer = pending !== undefined && pending !== false && reserved !== undefined && pending.from === scope
+      && reserved.from === scope && pending.to === undefined && pending.restartToken === reserved.restartToken;
+    // only the original pre-close intent can authorize a pending source close
+    if (pending === false || (reserved !== undefined || pending !== undefined) && !transfer) return false;
+    // a guarded holder must reconcile before close or replacement
+    if (!await this.retryHistoryRelease(scope) || await this.guardedAttempt(agentId)) return false;
     const transport = await this.transportFor(agentId);
     // never downgrade an exact restart or scheduled settlement to a different transport
     // a disconnected precondition never falls back to a plain or replacement transport
     const closed = operator?.replacement !== undefined ? restart === undefined && transport === this.structured && await this.structured.closeReplacement?.(agentId, operator.replacement) === true
-      : operator !== undefined ? restart === undefined && transport === this.structured && await this.structured.closeOperator?.(agentId, operator.recoveryProcessKey) === true
+      : operator !== undefined && reserved === undefined ? restart === undefined && transport === this.structured && await this.structured.closeOperator?.(agentId, operator.recoveryProcessKey) === true
       : restart !== undefined ? transport === this.transport && await this.transport.close(agentId, restart)
       : scheduled && transport === this.structured ? await this.structured.closeScheduledRun(agentId)
       : await transport.close(agentId);
     // preserve prompt ownership after refusal
     if (!closed) return false;
+    // the durable restart owns queued work until the one launch binds its replacement
+    if (transfer) return true;
     for (const [requestId, request] of this.trackedRequests) {
       if (request.agentId === agentId && request.terminalAt === undefined) this.settleTrackedRequest(requestId, 'interrupted', 'agent_closed');
     }
     // the Turn it was on ends with it, tracked or not
-    this.settleTrackedRequest(this.phases.get(promptScope(agentId))?.requestId, 'interrupted', 'agent_closed');
+    const phase = this.phases.get(promptScope(agentId));
+    // closing the holder does not prove the retained prompt's own terminal
+    if (phase?.exactTerminal !== true) this.settleTrackedRequest(phase?.requestId, 'interrupted', 'agent_closed');
     this.davoOwnedTurns.delete(agentId);
     this.senders.delete(agentId);
+    this.recoveredQuiet.delete(agentId);
     // preserve the closed holder's undelivered prompts under the same settlement
     if (transport === this.structured) await this.saveQueued(promptScope(agentId), scheduled ? 'scheduled-run' : false);
     return true;

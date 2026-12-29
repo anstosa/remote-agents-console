@@ -197,7 +197,7 @@ function exitedOwnerFixture(): Readonly<{
   const sidecarEvidence = evidence(join(sidecarRoot, 'session-owner.json'), sidecarIdentity, directory('13'), sidecar);
   const history = [
     { event: 'session_start', session_id: receipt.ownerId, pid: wrapper.pid, timestamp: startedAt },
-    { event: 'session_start_reconciled', session_id: receipt.ownerId, native_session_id: threadId, pid: child.pid },
+    { event: 'session_start_reconciled', session_id: receipt.ownerId, native_session_id: threadId, pid: child.pid, timestamp: nativeStartedAt }
   ];
   return {
     expected: { receipt, rootPath, rootIdentity: { device: root.device, inode: root.inode, uid }, stateRoot, workspace, uid },
@@ -241,10 +241,14 @@ test('stock OMX owner evidence binds wrapper child pointer sidecar history and a
     const before = state({ sessionId: ownerId, nativeId: null, lineage, cwd: workspace,
       root: stateRoot, startedAt, pid: wrapperPid, birth: wrapperBirth });
     await writePrivateJson(join(stateRoot, 'session.json'), before);
-    await writeFile(join(logs, 'omx-2026-12-08.jsonl'), JSON.stringify({
-      event: 'session_start', session_id: ownerId, pid: wrapperPid, timestamp: startedAt,
-    }) + '\n', { mode: 0o600 });
+    const history = join(logs, 'omx-2026-12-08.jsonl');
+    const startEvent = { event: 'session_start', session_id: ownerId, pid: wrapperPid, timestamp: startedAt };
+    const startRow = JSON.stringify(startEvent) + '\n';
+    const padding = '\0'.repeat(4096);
+    // a crash may leave only zeros after a complete row
+    await writeFile(history, startRow + padding, { mode: 0o600 });
     const baseline = await captureStockOmxOwnerBaseline({ stateRoot, workspace, wrapperPid, childPid });
+    expect(baseline.history).toEqual([startEvent]);
     const historyBaseline = stockOmxHistoryBaseline(baseline);
     const after = state({ sessionId: ownerId, nativeId: threadId, lineage, cwd: workspace,
       root: stateRoot, startedAt, pid: childPid, birth: childBirth });
@@ -257,11 +261,15 @@ test('stock OMX owner evidence binds wrapper child pointer sidecar history and a
       sessionId: threadId, nativeId: threadId, lineage: null, cwd: workspace,
       root: sidecarRoot, startedAt: nativeStartedAt, pid: childPid, birth: childBirth,
     }));
-    await writeFile(join(logs, 'omx-2026-12-08.jsonl'), JSON.stringify({
+    const reconciledEvent = {
       event: 'session_start_reconciled', session_id: ownerId, native_session_id: threadId,
-      pid: childPid, timestamp: '2026-12-08T20:00:01.000Z',
-    }) + '\n', { flag: 'a' });
+      pid: childPid, timestamp: nativeStartedAt
+    };
+    const reconciledRow = JSON.stringify(reconciledEvent) + '\n';
+    // a later append resumes immediately after the zero bytes
+    await writeFile(history, reconciledRow, { flag: 'a' });
     const host = await captureStockOmxOwnerObservation(baseline, threadId);
+    expect(host.history).toEqual([startEvent, reconciledEvent]);
     const expected: StockOmxOwnerExpectation = {
       ownerId, threadId, turnId: 'turn-1', workspace, stateRoot, uid: process.getuid!(),
       wrapper: baseline.wrapper, child: baseline.child, historyBaseline,
@@ -309,6 +317,12 @@ test('stock OMX owner evidence binds wrapper child pointer sidecar history and a
         ...retained,
         history: [...retained.history, retained.history[result.receipt.history.reconciledIndex]!],
       })).toEqual({ ok: false, code: 'retained_history_mismatch' });
+      // a later native session start can reconcile the same owner again
+      const reconciliation = retained.history[result.receipt.history.reconciledIndex]!;
+      expect(verifyStockOmxRetainedOwnerEvidence(retainedExpected, {
+        ...retained,
+        history: [...retained.history, { ...reconciliation, timestamp: '2026-12-08T20:05:00.000Z' }]
+      })).toEqual({ ok: true, receipt: result.receipt });
       const { nativeStartedAt: _nativeStartedAt, ...legacyReceipt } = result.receipt;
       const legacyExpected = { ...retainedExpected, receipt: legacyReceipt };
       expect(verifyStockOmxRetainedOwnerEvidence(legacyExpected, retained)).toEqual({
@@ -329,6 +343,18 @@ test('stock OMX owner evidence binds wrapper child pointer sidecar history and a
     expect(verifyStockOmxOwnerEvidence(expected, {
       ...observed, sidecar: { ...observed.sidecar, value: { ...observed.sidecar.value, pid: process.pid } },
     })).toEqual({ ok: false, code: 'native_sidecar_mismatch' });
+    // reject malformed padding and invalid records
+    for (const [reason, rows] of [
+      ['leading padding', padding + startRow + reconciledRow],
+      ['interior NUL', startRow.replace('session_start', 'session_\0start') + reconciledRow],
+      ['junk after padding', startRow + padding + 'junk\n' + reconciledRow],
+      ['unterminated append', startRow + padding + reconciledRow.slice(0, -1)],
+      ['invalid UTF-8 in owner identity', Buffer.from(startRow.replace(ownerId, `${ownerId}\xff`) + reconciledRow, 'latin1')],
+      ['invalid UTF-8 in ignored field after padding', Buffer.from(startRow + padding + JSON.stringify({ ...reconciledEvent, ignored: '\xff' }) + '\n', 'latin1')]
+    ] as const) {
+      await writeFile(history, rows);
+      await expect(captureStockOmxOwnerObservation(baseline, threadId), reason).rejects.toThrow('stock OMX lifecycle evidence is not JSONL');
+    }
   } finally {
     pair.wrapper.kill('SIGTERM');
     await once(pair.wrapper, 'close');
@@ -401,6 +427,7 @@ test('stock OMX contained owner evidence maps inner pids and requires exact term
     }));
     await writeFile(join(fixture.logs, 'omx-2026-12-08.jsonl'), JSON.stringify({
       event: 'session_start_reconciled', session_id: ownerId, native_session_id: threadId, pid: inner.child,
+      timestamp: '2026-12-08T21:00:01.000Z'
     }) + '\n', { flag: 'a' });
     const host = await captureStockOmxOwnerObservation(baseline, threadId);
     const expected: StockOmxOwnerExpectation = {
@@ -471,9 +498,13 @@ test('stock OMX contained owner evidence maps inner pids and requires exact term
     })).toEqual({ ok: false, code: 'exit_containment_terminal_mismatch' });
     // mirror a clean wrapper exit after its control response was lost
     const endedAt = '2026-12-08T21:05:00.000Z';
-    await writeFile(join(fixture.logs, 'omx-2026-12-08.jsonl'), JSON.stringify({
-      event: 'session_end', session_id: ownerId, native_session_id: threadId, timestamp: endedAt
-    }) + '\n', { flag: 'a' });
+    const laterReconciliation = {
+      event: 'session_start_reconciled', session_id: ownerId, native_session_id: threadId, pid: inner.child,
+      timestamp: '2026-12-08T21:04:00.000Z'
+    };
+    const end = { event: 'session_end', session_id: ownerId, native_session_id: threadId, timestamp: endedAt };
+    await writeFile(join(fixture.logs, 'omx-2026-12-08.jsonl'),
+      [laterReconciliation, end].map(event => JSON.stringify(event)).join('\n') + '\n', { flag: 'a' });
     await writeFile(join(fixture.logs, 'session-history.jsonl'), JSON.stringify({
       session_id: ownerId, native_session_id: threadId, pid: inner.child, cwd: fixture.work,
       started_at: startedAt, ended_at: endedAt
@@ -492,6 +523,11 @@ test('stock OMX contained owner evidence maps inner pids and requires exact term
     const noEnd = finalized.historyBefore.slice(0, -1);
     expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
       ...finalized, historyBefore: noEnd, historyAfter: noEnd
+    })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
+    // the same owner cannot reconcile after its finalization
+    const postEnd = [...noEnd.slice(0, -1), end, laterReconciliation];
+    expect(verifyStockOmxExitedOwnerEvidence(freshExpectation, {
+      ...finalized, historyBefore: postEnd, historyAfter: postEnd
     })).toEqual({ ok: false, code: 'exit_finalization_unproved' });
     const foreignHistory = {
       ...finalized.finalizationBefore!,
@@ -617,6 +653,37 @@ test('stock OMX owner evidence accepts compaction only on restored activation', 
   expect(verifyStockOmxOwnerEvidence(expected, {
     ...observed, history: [{ event: 'session_end', session_id: 'changed' }, ...observed.history.slice(1)],
   })).toEqual({ ok: false, code: 'history_baseline_changed' });
+});
+
+// retain the original indexed reconciliation through later exact native session starts
+test('stock OMX exited owner evidence accepts only later exact reconciliations', () => {
+  const { expected, observed } = exitedOwnerFixture();
+  const [start, original] = observed.historyBefore;
+  const later = { ...original!, timestamp: '2026-12-08T20:30:00.000Z' };
+  // every candidate is observed unchanged across the exit capture
+  const withHistory = (history: typeof observed.historyBefore) => ({
+    ...observed, historyBefore: history, historyAfter: history
+  });
+  expect(verifyStockOmxExitedOwnerEvidence(expected, withHistory([start!, original!, later]))).toMatchObject({
+    ok: true, receipt: { history: expected.receipt.history }
+  });
+  // a later index cannot replace the original reconciliation
+  const shifted = { ...expected, receipt: { ...expected.receipt, history: { startIndex: 0, reconciledIndex: 2 } } };
+  expect(verifyStockOmxExitedOwnerEvidence(shifted, withHistory([start!, original!, later]))).toEqual({
+    ok: false, code: 'exit_history_mismatch'
+  });
+  const conflicts = [
+    original!,
+    { ...later, timestamp: '2026-12-08T20:00:00.000Z' },
+    { ...later, native_session_id: 'other-thread' },
+    { ...later, pid: expected.receipt.child.pid + 1 }
+  ];
+  // replayed or conflicting evidence cannot retire the owner
+  for (const conflict of conflicts) {
+    expect(verifyStockOmxExitedOwnerEvidence(expected, withHistory([start!, original!, conflict]))).toEqual({
+      ok: false, code: 'exit_history_mismatch'
+    });
+  }
 });
 
 // distinguish boot-fenced exit from live, changed, reused, and ambiguous host evidence

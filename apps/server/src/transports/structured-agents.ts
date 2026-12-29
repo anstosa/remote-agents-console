@@ -53,7 +53,7 @@ import { nativeCodexLaunchContext, nativeCodexProcessSpec } from '../adapters/na
 import type { NativeOmxHolderControl, NativeOmxLaunchDescriptor } from '../adapters/native-omx-launch.js';
 import { readNativeOmxReady, retireNativeOmxHolder, terminateNativeOmxHolder, validNativeOmxHolderControl } from './native-omx-host-client.js';
 import type { MaintenanceGate } from '../maintenance/gate.js';
-import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxRuntimeProvider, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
+import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxRuntimeProvider, type StockOmxStartupCloseResult, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
 import { decodeStockOmxHolderEndpoint, type StockOmxHolderEndpoint } from './stock-omx-holder-control.js';
 import type { NativeStockOmxProcessSpec } from '../adapters/native-codex-launch.js';
 import { decodeStockOmxLaunchAttempt, type StockOmxContainedHolderRoute, type StockOmxLaunchAttempt } from './stock-omx-launch-attempt.js';
@@ -118,10 +118,38 @@ export type HolderLaunch = { kind?: AgentKind; program: string; args: string[]; 
  * while it runs.
  */
 /** Durable RAC-request-to-native-turn correlation, scoped to one holder generation. */
-type CalendarActivity = { activityId: string; clientUserMessageId: string; conversationId: string; processGeneration: number; turnId?: string };
+type CalendarActivity = { activityId: string; clientUserMessageId: string; conversationId: string; processGeneration: number; turnId?: string;
+  retainedRecovery?: true; captureUnavailable?: true; startedAt?: number; question?: { requestId: string | number; itemId: string; openedAt: number; resolvedAt?: number };
+  terminal?: { at: number; outcome: Extract<NativeAgentLifecycle, { type: 'settled' }>['outcome'] } };
+type SettledCalendarEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'settled' }>;
+type StartedCalendarEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'started' }>;
+type QuestionCalendarEvent = Extract<StructuredCalendarLifecycleEvent, { type: 'question-opened' | 'question-resolved' }>;
+type WitnessedExitOwner = Readonly<{ original: string | undefined; recovery: string | undefined }>;
+type CalendarOwner = Readonly<Pick<SettledCalendarEvent, 'activityId' | 'processProofId' | 'holderPid' | 'holderStartTime'>>;
+type UnavailableCalendarEvent = Omit<SettledCalendarEvent, 'type' | 'outcome' | 'at'>;
+// persist the first recovered start before native input can take effect
+type RetainedIdleAttempt = Readonly<{ clientUserMessageId: string; conversationId: string; processGeneration: number; activityId?: string; consumed?: true; adoptedTurnId?: string; submittedText?: string; noWire?: true }>;
+// one wire attempt permitted by a live idle observation
+type RetainedIdleDispatch = {
+  clientUserMessageId: string;
+  attempt: RetainedIdleAttempt;
+  attempted?: true;
+  wireTurnId?: string;
+  turnId?: string;
+  echo?: { turnId: string; itemId: string };
+  terminal?: Extract<StructuredEvent, { type: 'turn' }>;
+  adopted?: true;
+  unconfirmed?: true;
+};
+type RetainedIdleEvidence = { conversationId: string; generation: number; connection: StructuredConnection; turnRevision: number; current(): boolean; dispatch?: RetainedIdleDispatch };
+type OwnedNativeTerminal = Exclude<TurnEvent, { type: 'started' | 'exited' }>;
+// a managed echo establishes one outcome lookup without any later control authority
+type OwnedNativeTurn = Readonly<{ promptId: string; turnId: string; userItemId: string; conversationId: string; processGeneration: number; turnRevision: number; ownerProof: string; terminal?: OwnedNativeTerminal; acknowledged?: true }>;
+// keep old outcome ownership separate from the replacement's live control authority
+type GuardedColdResume = Readonly<{ conversationId: string; sourceGeneration: number; sourceProof: string; retiredGeneration: number; successorGeneration?: number; successorProof?: string; calendarOwner?: CalendarOwner }>;
 // retain the selected thread and the protected predecessor through a failed replacement
 type ConductorSandboxTransition = Readonly<{ from: boolean; to: boolean; conversation: string; source?: CodexConductorStartupBinding }>;
-export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: StructuredOwnerRef; codexConductorIntent?: CodexConductorStartupIntent; legacyConductorOwnership?: LegacyConductorOwnership; conductorRetirement?: unknown; conductorSandboxTransition?: ConductorSandboxTransition; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; toolingVersion?: string; processGeneration?: number; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
+export type StructuredRecord = { id: string; kind: AgentKind; placeId: string; home: string; sandboxed: boolean; security?: NativeLaunchSecurity; model?: ModelSetting; conversationId?: string; holder?: StructuredOwnerRef; codexConductorIntent?: CodexConductorStartupIntent; legacyConductorOwnership?: LegacyConductorOwnership; conductorRetirement?: unknown; conductorSandboxTransition?: ConductorSandboxTransition; stockOmxClear?: { conversationId: string; processGeneration: number }; stockOmxIntent?: StockOmxStartupIntent; lifecycle: AgentLifecycle; reason?: string; origin: 'operator' | { conductor: string } | { davo: string }; role?: 'conductor'; access?: string; launchedAt: number; version?: string; toolingVersion?: string; processGeneration?: number; deliverySelectionRevision?: unknown; turnRevision?: number; turnEventRevision?: number; turnState?: 'idle' | 'working' | 'unknown'; turnNativeId?: string; turnNativeRevision?: number; turnConversationId?: string; turnUncertain?: boolean; retainedIdleAttempt?: unknown; ownedNativeTurn?: unknown; guardedColdResume?: unknown; calendarActivity?: CalendarActivity; lifecycleCommand?: { commandId: string; expectedGeneration: number; effectGeneration?: number } };
 /** Exact selected-owner evidence emitted only by a successful conversation reset. */
 export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-process' | 'stock-owner-replacement' | 'codex-conductor-owner-replacement'; before: { conversationId: string; processKey: string }; after: { conversationId: string; processKey: string } };
 /**
@@ -130,7 +158,7 @@ export type StructuredConversationResetReceipt = { agentId: string; mode: 'in-pr
  * Sandboxed or not, with the Launch menu's native `security` choice (kept on the record, so a
  * restart keeps it), the nonce its launch report must echo, and the console's tools it may use.
  */
-export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor'; tools?: ConsoleTools; nativeAdmission?: NativeQuestionProcessCompatibility; bindStockOmxIntent?: (intent: StockOmxStartupIntent) => Promise<boolean>; stageStockOmxHolder?: (holder: HolderRef) => Promise<boolean> };
+export type StructuredLaunch = { id: string; kind: AgentKind; place: Place; resume?: string; continue?: true; model?: ModelSetting; sandboxed: boolean; security?: NativeLaunchSecurity; nonce: string; role?: 'conductor'; tools?: ConsoleTools; nativeAdmission?: NativeQuestionProcessCompatibility; bindStockOmxIntent?: (intent: StockOmxStartupIntent) => Promise<boolean>; stageStockOmxHolder?: (holder: HolderRef) => Promise<boolean>; guardedColdResume?: true };
 /** One line between the console and an Agent's process, as it went over the wire. */
 export type RawLine = { from: 'agent' | 'console'; line: string };
 /**
@@ -140,7 +168,7 @@ export type RawLine = { from: 'agent' | 'console'; line: string };
 // `notice` is what the Agent should show about how its process was launched
 export type StructuredProcess<H extends StructuredOwnerRef = HolderRef> = { connection: StructuredConnection; holder: H; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; toolingVersion?: () => string | undefined; releaseAdmission?: () => void };
 export type ManagedOmxRestart = Readonly<{ sourceGeneration: string; conversation: string; target: ManagedOmxQualification; authorize(): boolean }>;
-type RelaunchSettings = { managedOmx?: ManagedOmxRestart; commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean; retainLaunchRefusal?: boolean };
+type RelaunchSettings = { managedOmx?: ManagedOmxRestart; commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean; retainLaunchRefusal?: boolean; guardedColdResume?: GuardedColdResume };
 /** Starts, reads and stops structured Agent processes; the holder in tmux outside tests. */
 export interface StructuredProcesses {
   /** the only launch, recovery and retirement owner for a protected codex conductor */
@@ -166,7 +194,7 @@ export interface StructuredProcesses {
   /** Recover one persisted pre-holder stock launch intent without discovering unrelated roots. */
   recoverStockOmxIntent?(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupRecovery | undefined>;
   /** Close one persisted pre-holder startup only after exact provider settlement. */
-  closeStockOmxIntent?(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<Extract<StockOmxStartupRecovery, { state: 'no-effect' | 'settled-preparation' }> | undefined>;
+  closeStockOmxIntent?(agentId: string, workspace: string, intent: StockOmxStartupIntent): Promise<StockOmxStartupCloseResult | undefined>;
   /** Fork through a retired creator wrapper without changing the source writer. */
   forkStockOmx?(holder: HolderRef, boundary: import('./structured.js').StockOmxForkBoundary, place: Place): Promise<string | undefined>;
   /** Start the process and connect its protocol client, which reports through `emit`. */
@@ -176,7 +204,7 @@ export interface StructuredProcesses {
    * read (`holder.read`), running in `cwd` on the Conversation the console last knew, with the
    * console's tools it may use; undefined when the process is gone.
    */
-  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; sandboxed?: boolean; tools?: ConsoleTools; signal?: AbortSignal }): Promise<StructuredProcess | undefined>;
+  attach(holder: HolderRef, kind: AgentKind, emit: (event: StructuredEvent) => void, at: { cwd: string; conversation?: string; version?: string; role?: 'conductor'; sandboxed?: boolean; tools?: ConsoleTools; signal?: AbortSignal; guardedColdResume?: true }): Promise<StructuredProcess | undefined>;
   /** Read the exact tagged holder's liveness without connecting to its protocol. */
   holderRunning?(holder: HolderRef): Promise<boolean>;
   /** The current bridged sandbox/runtime generation, or undefined when it cannot be proven. */
@@ -235,7 +263,8 @@ export function clientOver(adapter: StructuredAdapter, holder: HolderRef, { chan
   const counted: LineChannel = { ...channel, send: line => { keep('console', line); channel.send(line); }, onLine: listener => channel.onLine(line => { read += 1; keep('agent', line); listener(line); }) };
   // the pid is signalled on Close, so only a real one is kept
   const process = Number.isSafeInteger(hello.pid) && hello.pid > 1 ? { pid: hello.pid, ...(typeof hello.startTime === 'string' && /^\d+$/u.test(hello.startTime) ? { startTime: hello.startTime } : {}) } : {};
-  return { holder: { ...holder, ...process }, connection: adapter.client(counted, emit, context), cursor: () => read, raw: () => raw, ...(context.attached === undefined ? {} : { dropped: context.attached.dropped }) };
+  return { holder: { ...holder, ...process }, connection: adapter.client(counted, emit, context), cursor: () => read, raw: () => raw,
+    ...(context.attached === undefined ? {} : { dropped: context.attached.dropped }) };
 }
 
 /**
@@ -302,7 +331,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       forkStockOmx: (holder, boundary, place) => native.stockOmx!.fork(holder, boundary, place),
     }),
     // resolve history before creating a holder
-    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools, nativeAdmission, bindStockOmxIntent, stageStockOmxHolder }, emit) {
+    async start({ id, kind, place, resume, continue: latest, model, sandboxed, security, nonce, role, tools, nativeAdmission, bindStockOmxIntent, stageStockOmxHolder, guardedColdResume }, emit) {
       // protected starts use only the dedicated provider and its durable startup callbacks
       if (codexConductorRole(kind, role)) throw new CodexConductorProviderUnavailable();
       const adapter = structuredAdapterFor(kind);
@@ -329,7 +358,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
           : { schema: 'rac-stock-omx-startup-intent/v1', operation: 'resume', conversation: resumed };
         // latest resolution is read-only, but its exact result must be durable before provider effects
         if (bindStockOmxIntent === undefined || !await bindStockOmxIntent(boundIntent)) throw new NativeStructuredLaunchError('omx_workflow_launch_unproved');
-        return await native.stockOmx.start({ id, kind, place, ...(resumed === undefined ? {} : { resume: resumed }), ...(model === undefined ? {} : { model }), sandboxed, ...(security === undefined ? {} : { security }), nonce, ...(tools === undefined ? {} : { tools }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }), ...(stageStockOmxHolder === undefined ? {} : { stageStockOmxHolder }) }, emit);
+        return await native.stockOmx.start({ id, kind, place, ...(resumed === undefined ? {} : { resume: resumed }), ...(model === undefined ? {} : { model }), sandboxed, ...(security === undefined ? {} : { security }), nonce, ...(tools === undefined ? {} : { tools }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }), ...(stageStockOmxHolder === undefined ? {} : { stageStockOmxHolder }), ...(guardedColdResume === undefined ? {} : { guardedColdResume }) }, emit);
       }
       // both Codex kinds use the direct native process and never fall back to a terminal launch
       if (kind === 'codex' || kind === 'omx') {
@@ -398,7 +427,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       return { ...clientOver(adapter, holder, connected, emit, { cwd: place.home, env, ...(model === undefined ? {} : { model }), ...(role === undefined ? {} : { role, sandboxed }), ...(tools === undefined || byToken ? {} : { tools }) }), ...(untrusted === undefined ? {} : { notice: untrusted.notice }), ...(replyRuntimeGeneration === undefined ? {} : { replyRuntimeGeneration }) };
     },
     // restore profile-bound history after reconnecting
-    async attach(holder, kind, emit, { cwd, conversation, version, role, sandboxed, tools, signal }) {
+    async attach(holder, kind, emit, { cwd, conversation, version, role, sandboxed, tools, signal, guardedColdResume }) {
       // a protected role never contacts a legacy endpoint, even for read-only recovery
       if (codexConductorRole(kind, role) || isCodexConductorHolderSelector(holder)) return undefined;
       // expired recovery cannot contact a holder or construct a protocol client
@@ -406,7 +435,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
       // stock owner records are never interpreted by the old patched or plain paths
       if (holder.stockOmx !== undefined) {
         if (kind !== 'omx' || role !== undefined || native?.stockOmx === undefined) return undefined;
-        return await native.stockOmx.attach(holder, emit, { cwd, ...(conversation === undefined ? {} : { conversation }), ...(version === undefined ? {} : { version }), ...(signal === undefined ? {} : { signal }) });
+        return await native.stockOmx.attach(holder, emit, { cwd, ...(conversation === undefined ? {} : { conversation }), ...(version === undefined ? {} : { version }), ...(signal === undefined ? {} : { signal }), ...(guardedColdResume === undefined ? {} : { guardedColdResume }) });
       }
       const adapter = structuredAdapterFor(kind);
       // a holder that is gone, or not this Agent's any more, is never reached
@@ -469,7 +498,7 @@ export function holderProcesses(windows: HolderWindows, configs: AdapterConfigs,
 // must echo, and `refusal` why its report refused it. `access` is the console MCP token a
 // Conductor's process is given once it reports in, and `scripts` the deadlines of its scripts running
 type AnalyticsOrdinaryQuestion = { target: AnalyticsTarget; generation: string; answering: number; closed?: true; terminal?: true };
-type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string }; historyConversationId?: string; historyGeneration?: number; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
+type Live = { toolingVersion?: () => string | undefined; generation: number; legacyConductorProof?: { generation: number; holder: LegacyConductorOwnership['holder']; proof: ConductorHolderRetirement }; legacyConversation?: { generation: number; id: string }; nativeSelectionRevision: number; nativeCatalogNonce: string; nonce?: string; access?: string; scripts?: Map<string, NodeJS.Timeout>; refusal?: string; connection?: StructuredConnection; cursor?: () => number; raw?: () => readonly RawLine[]; prompt?: string; offPin?: boolean; resyncing?: boolean; nativeHolderReconnect?: true; startupFence?: symbol; working: boolean; busy: boolean; turn?: Exclude<TurnEvent, { type: 'started' }>; witnessedExitOwner?: WitnessedExitOwner; questions: StructuredQuestion[]; steers: string[]; offers: number; draft?: { id: number; text: string }; transcript: TranscriptItem[]; previewOrder: Map<string, number>; previewRevision: number; previewFrontier?: number; previewAnswer?: { conversationId: string; generation: number; text: string; nativeTurnId?: string; itemId?: string }; historyConversationId?: string; historyGeneration?: number; nativeDisplayOnly?: true; nativeItemTurns?: Map<string, string>; activeNativeTurnId?: string; retainedNativePrompt?: { turnId: string; itemId: string; text: string; managed?: true; invalidated?: true; promptId?: string }; liveOwnedPrompt?: { promptId: string; generation: number }; acknowledgedOutcome?: OwnedNativeTurn; replyRuntimeGeneration?: string; replySourceGeneration: number; observedAt: Map<string, string>; revision: number; status: Map<string, string>; usage?: AgentUsage; background?: BackgroundTask[]; compacting?: boolean; queuedNext?: boolean; labelNext?: PromptLabel; promptIdNext?: string; stderr?: string; reported?: (reported: boolean) => void; conversationName?: string; model?: ModelSetting; pendingModel?: ModelSetting; serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: NativeReasoningSummary; observedReasoningSummary?: NativeReasoningSummary; collaborationMode?: NativeCollaborationReadback; pendingCollaborationMode?: string; nativeTerminalPreview?: { operationId: string; revision: string; conversationId: string; generation: number; expiresAt: number }; nativeCapabilities?: NativeAgentCapabilities; goal?: AgentGoal; nativeModel?: ModelInfo; models?: ModelInfo[]; modelGuard?: Promise<void>; desiredModel?: ModelSetting; desiredNativeDefault?: true; guarded?: boolean; noticeCount: number; notices: TranscriptItem[]; launchNotice?: string };
 /** Why an operation on a structured Agent did not run: no such live Agent, it is working, or it refused. */
 export type StructuredRefusal = 'unavailable' | 'busy' | 'refused';
 type MaintenanceLease = Readonly<{ release(): boolean }>;
@@ -590,8 +619,10 @@ const structuredPreview = (live: Live | undefined, rows: number): TerminalPrevie
   const observed = live.transcript.flatMap((item, index) => {
     const text = transcriptPreviewText(item);
     const order = live.previewOrder.get(item.id) ?? index - live.transcript.length;
+    // retained output needs exact active turn attribution
+    if (live.working && live.nativeDisplayOnly === true && (live.activeNativeTurnId === undefined || live.nativeItemTurns?.get(item.id) !== live.activeNativeTurnId)) return [];
     // an ordinary active turn cannot borrow observations from its predecessor
-    return text === undefined || live.working && live.previewFrontier !== undefined && order <= live.previewFrontier ? [] : [{ text, order }];
+    return text === undefined || live.working && live.nativeDisplayOnly !== true && live.previewFrontier !== undefined && order <= live.previewFrontier ? [] : [{ text, order }];
   }).sort((left, right) => left.order - right.order);
   const selected: string[] = [];
   let lines = 0;
@@ -605,13 +636,122 @@ const structuredPreview = (live: Live | undefined, rows: number): TerminalPrevie
   return styledTerminalTail(selected.join('\x1b[0m\n'), rows, true);
 };
 const nonNegativeInt = (value: unknown): boolean => value === undefined || Number.isSafeInteger(value) && (value as number) >= 0;
+// corrupted or exhausted selection epochs never attest a delivery owner
+const validDeliverySelectionRevision = (value: unknown): value is number => typeof value === 'number'
+  && Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
+// keep only native instants accepted by the calendar store
+const nativeCalendarInstant = (value: number): boolean => Number.isSafeInteger(value) && value > 0 && value <= 8.64e15;
+// preserve the wire distinction between text and numeric request ids
+const validCalendarRequest = (value: unknown): boolean => typeof value === 'number' ? Number.isSafeInteger(value) && value >= 0
+  : typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/u.test(value);
 // compare a reported version with its bundled minimum
 const meetsMinimumVersion = (installed: unknown, minimum: unknown): installed is string => typeof installed === 'string' && typeof minimum === 'string' && valid(installed) !== null && valid(minimum) !== null && gte(installed, minimum);
 // bound one persisted content-free native item id
 const validNativeTurnId = (value: unknown): boolean => value === undefined || typeof value === 'string' && value.length > 0 && value.length <= 4_096 && !value.includes('\0');
+// validate the exact native wire turn carried by a live event
+const nativeWireTurnId = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.length > 0 && value.length <= 512 && value.trim() === value && !/[\u0000-\u001f\u007f-\u009f]/u.test(value) ? value : undefined;
+// bind recovery to the native holder incarnation without persisting new control data
+const ownedNativeHolderProof = (record: StructuredRecord): string | undefined => {
+  const holder = legacyHolder(record.holder);
+  const proof = holder?.nativeProof;
+  const stock = holder?.stockOmx;
+  // only an exact ordinary OMX holder can own this outcome
+  if (record.kind !== 'omx' || record.role !== undefined || holder?.agentId !== record.id
+    || holder.pid === undefined || holder.startTime === undefined || proof?.kind !== 'omx') return undefined;
+  const child = stock?.owner?.child;
+  const wrapper = stock?.owner?.wrapper;
+  return createHash('sha256').update(JSON.stringify([holder.agentId, holder.socket, holder.pane, holder.tmuxSocket, holder.host,
+    holder.pid, holder.startTime, proof.processProofId, proof.processLaunchGeneration, proof.contextClass, proof.admittedAt,
+    stock?.rootId, stock?.reservationId, stock?.generation, stock?.owner?.ownerId, stock?.owner?.threadId,
+    child?.pid, child?.startTime, child?.bootId, child?.uid, wrapper?.bootId, wrapper?.uid])).digest('hex');
+};
+// accept only bounded content from an exact native terminal receipt
+const validOwnedNativeTerminal = (value: unknown): value is OwnedNativeTerminal => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const terminal = value as { type?: unknown; message?: unknown };
+  return terminal.type === 'settled' ? Object.keys(terminal).length === 2 && typeof terminal.message === 'string' && terminal.message.length <= 64 * 1024
+    : Object.keys(terminal).length === 1 && (terminal.type === 'failed' || terminal.type === 'aborted');
+};
+// parse the persisted lineage before checking the current owner
+const storedGuardedColdResumeLink = (record: StructuredRecord): GuardedColdResume | undefined => {
+  const value = record.guardedColdResume;
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || record.kind !== 'omx' || record.role !== undefined) return undefined;
+  const link = value as Partial<GuardedColdResume>;
+  if (!Object.keys(link).every(key => key === 'conversationId' || key === 'sourceGeneration' || key === 'sourceProof' || key === 'retiredGeneration'
+    || key === 'successorGeneration' || key === 'successorProof' || key === 'calendarOwner') || nativeWireTurnId(link.conversationId) === undefined || link.conversationId !== record.conversationId
+    || !Number.isSafeInteger(link.sourceGeneration) || Number(link.sourceGeneration) < 0
+    || !Number.isSafeInteger(link.retiredGeneration) || Number(link.retiredGeneration) < Number(link.sourceGeneration)
+    || typeof link.sourceProof !== 'string' || !/^[0-9a-f]{64}$/u.test(link.sourceProof)) return undefined;
+  // an orphaned Calendar receipt keeps its old routing identity and cannot select the successor
+  const calendar = link.calendarOwner;
+  if (calendar !== undefined && (calendar === null || typeof calendar !== 'object' || Array.isArray(calendar)
+    || Object.keys(calendar).length !== 4 || nativeWireTurnId(calendar.activityId) === undefined
+    || typeof calendar.processProofId !== 'string' || !/^proof_[a-f0-9]{24}$/u.test(calendar.processProofId)
+    || !Number.isSafeInteger(calendar.holderPid) || calendar.holderPid <= 0
+    || typeof calendar.holderStartTime !== 'string' || !/^\d{1,32}$/u.test(calendar.holderStartTime))) return undefined;
+  return link as GuardedColdResume;
+};
+// only the committed same-thread successor can read a retired owner's outcome
+const guardedColdResumeLink = (record: StructuredRecord): GuardedColdResume | undefined => {
+  const link = storedGuardedColdResumeLink(record);
+  if (link === undefined) return undefined;
+  // an uncommitted link permits only retrying the retired source's same-thread startup
+  if (link.successorGeneration === undefined && link.successorProof === undefined) {
+    return record.holder === undefined && link.retiredGeneration === (record.processGeneration ?? 0) ? link : undefined;
+  }
+  return link.successorGeneration === (record.processGeneration ?? 0) && typeof link.successorProof === 'string'
+    && link.successorProof === ownedNativeHolderProof(record) && link.retiredGeneration + 1 === link.successorGeneration
+    ? link : undefined;
+};
+// a malformed or changed binding may hold the owner but never proves an outcome
+const exactOwnedNativeTurn = (record: StructuredRecord, value: unknown): value is OwnedNativeTurn => {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false;
+  const turn = value as Partial<OwnedNativeTurn>;
+  const link = guardedColdResumeLink(record);
+  return Object.keys(turn).every(key => key === 'promptId' || key === 'turnId' || key === 'userItemId'
+    || key === 'conversationId' || key === 'processGeneration' || key === 'turnRevision' || key === 'ownerProof' || key === 'terminal' || key === 'acknowledged')
+    && nativeWireTurnId(turn.promptId) !== undefined && nativeWireTurnId(turn.turnId) !== undefined
+    && nativeWireTurnId(turn.userItemId) !== undefined && nativeWireTurnId(turn.conversationId) !== undefined
+    && turn.conversationId === record.conversationId && Number.isSafeInteger(turn.processGeneration)
+    && Number.isSafeInteger(turn.turnRevision) && Number(turn.turnRevision) >= 0
+    && (turn.acknowledged === undefined || turn.acknowledged === true && turn.terminal !== undefined) && typeof turn.ownerProof === 'string'
+    && (turn.processGeneration === (record.processGeneration ?? 0) && turn.ownerProof === ownedNativeHolderProof(record)
+      || link?.successorProof !== undefined && link.sourceGeneration === turn.processGeneration && link.sourceProof === turn.ownerProof)
+    && (turn.terminal === undefined || validOwnedNativeTerminal(turn.terminal));
+};
+// retain the original owner until its send and guarded Calendar receipts are durable
+const guardedRetainedOwner = (record: StructuredRecord, live?: Live): boolean =>
+  record.retainedIdleAttempt !== undefined || record.ownedNativeTurn !== undefined && record.ownedNativeTurn !== live?.acknowledgedOutcome || record.calendarActivity?.retainedRecovery === true
+  || record.turnState === 'working' && live?.retainedNativePrompt?.managed === true;
+// malformed or foreign markers remain guards without earning cleanup or adoption
+const exactRetainedIdleAttempt = (record: StructuredRecord, value: unknown): value is RetainedIdleAttempt => {
+  // validate the marker separately so a damaged receipt cannot discard the holder record
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || record.kind !== 'omx' || record.role !== undefined) return false;
+  const attempt = value as Partial<RetainedIdleAttempt>;
+  const link = guardedColdResumeLink(record);
+  return Object.keys(attempt).every(key => key === 'clientUserMessageId' || key === 'conversationId' || key === 'processGeneration' || key === 'activityId' || key === 'consumed' || key === 'adoptedTurnId' || key === 'submittedText' || key === 'noWire')
+    && nativeWireTurnId(attempt.clientUserMessageId) !== undefined && nativeWireTurnId(attempt.conversationId) !== undefined
+    && attempt.conversationId === record.conversationId && Number.isSafeInteger(attempt.processGeneration)
+    && (attempt.processGeneration === (record.processGeneration ?? 0) || link?.successorProof !== undefined && link.sourceGeneration === attempt.processGeneration)
+    && (attempt.activityId === undefined || nativeWireTurnId(attempt.activityId) !== undefined)
+    && (attempt.consumed === undefined || attempt.consumed === true && attempt.activityId !== undefined)
+    && (attempt.adoptedTurnId === undefined || nativeWireTurnId(attempt.adoptedTurnId) !== undefined)
+    && (attempt.submittedText === undefined || typeof attempt.submittedText === 'string' && attempt.submittedText.length <= 64 * 1024 * 1024 && !attempt.submittedText.includes('\0'))
+    && (attempt.noWire === undefined || attempt.noWire === true && attempt.adoptedTurnId === undefined && attempt.consumed === undefined);
+};
 const nativeConversationIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 // distinguish structured native marks from pane completion signatures
 export const structuredTurnMarkPrefix = 'rac-structured-turn:';
+// identify a turn frontier without reading transcript content
+const structuredTurnMark = (record: StructuredRecord): string => `${structuredTurnMarkPrefix}${JSON.stringify({
+  processGeneration: record.processGeneration ?? 0,
+  conversationId: record.conversationId ?? null,
+  turnRevision: record.turnRevision ?? 0,
+  turnEventRevision: record.turnEventRevision ?? 0,
+  state: record.turnState ?? 'idle',
+  uncertain: record.turnUncertain === true
+})}`;
 const sandboxGenerationPattern = /^[0-9a-f]{64}$/u;
 // a model the record may keep: one a launch may name as `--model`/`--effort` values
 const storableModel = (model: unknown): model is ModelSetting => typeof model === 'object' && model !== null && typeof (model as ModelSetting).model === 'string' && /^[^\s-][^\s]{0,239}$/u.test((model as ModelSetting).model) && ((model as ModelSetting).effort === undefined || typeof (model as ModelSetting).effort === 'string' && /^[A-Za-z0-9._-]{1,32}$/u.test((model as ModelSetting).effort!));
@@ -672,7 +812,20 @@ const isStoredRecord = (value: unknown): value is StructuredRecord => {
     || 'davo' in origin! && typeof origin.davo === 'string' && origin.davo.length > 0 && origin.davo.length <= 240 && !origin.davo.includes('\0')
   );
   const activity = record?.calendarActivity;
-  const validActivity = activity === undefined || activity !== null && typeof activity === 'object' && typeof activity.activityId === 'string' && validNativeTurnId(activity.activityId) && typeof activity.clientUserMessageId === 'string' && validNativeTurnId(activity.clientUserMessageId) && typeof activity.conversationId === 'string' && validNativeTurnId(activity.conversationId) && Number.isSafeInteger(activity.processGeneration) && activity.processGeneration >= 0 && validNativeTurnId(activity.turnId);
+  const calendarQuestion = activity?.question;
+  const validCalendarQuestion = calendarQuestion === undefined || calendarQuestion !== null && typeof calendarQuestion === 'object'
+    && activity?.retainedRecovery === true && activity.startedAt !== undefined && validCalendarRequest(calendarQuestion.requestId)
+    && typeof calendarQuestion.itemId === 'string' && validCalendarRequest(calendarQuestion.itemId) && nativeCalendarInstant(calendarQuestion.openedAt)
+    && (calendarQuestion.resolvedAt === undefined || nativeCalendarInstant(calendarQuestion.resolvedAt));
+  const validActivity = activity === undefined || activity !== null && typeof activity === 'object' && typeof activity.activityId === 'string' && validNativeTurnId(activity.activityId) && typeof activity.clientUserMessageId === 'string' && validNativeTurnId(activity.clientUserMessageId) && typeof activity.conversationId === 'string' && validNativeTurnId(activity.conversationId) && Number.isSafeInteger(activity.processGeneration) && activity.processGeneration >= 0 && validNativeTurnId(activity.turnId)
+    && (activity.retainedRecovery === undefined || activity.retainedRecovery === true)
+    && (activity.captureUnavailable === undefined || activity.captureUnavailable === true && activity.retainedRecovery === true)
+    && (activity.startedAt === undefined || activity.retainedRecovery === true && activity.turnId !== undefined
+      && Number.isSafeInteger(activity.startedAt) && Math.abs(activity.startedAt) <= 8.64e15)
+    && validCalendarQuestion
+    && (activity.terminal === undefined || activity.retainedRecovery === true && activity.turnId !== undefined && activity.terminal !== null
+      && Number.isSafeInteger(activity.terminal.at) && Math.abs(activity.terminal.at) <= 8.64e15
+      && (activity.terminal.outcome === 'done' || activity.terminal.outcome === 'failed' || activity.terminal.outcome === 'cancelled'));
   const marker = record?.lifecycleCommand;
   const validMarker = marker === undefined || typeof marker.commandId === 'string' && marker.commandId.length > 0 && marker.commandId.length <= 240 && nonNegativeInt(marker.expectedGeneration) && nonNegativeInt(marker.effectGeneration);
   // the Launch menu's security choice (checked against what it may be on reading) and the model last on
@@ -746,6 +899,9 @@ function restorableSecurity(kind: AgentKind, security: NativeLaunchSecurity): Na
   return Object.fromEntries(Object.entries(security).filter(([control, option]) => !loosening.has(`${control}:${option}`) && controls.find(candidate => candidate.id === control)?.options.some(candidate => candidate.id === option) === true));
 }
 
+// distinguish a refused pre-stop save from an uncertain native close
+export class NativeCloseBeforeStopError extends Error {}
+
 /**
  * The structured Agents (ADR 0015): each gets a console-minted id and a stored record, is
  * recorded at its Place, and is driven through its protocol client. Nothing is delivered before
@@ -758,6 +914,9 @@ export class StructuredAgents {
   private protectedStoreUncertain = false;
   private readonly quarantinedRows: unknown[] = [];
   private readonly live = new Map<string, Live>();
+  private readonly checkingUnownedIdle = new WeakSet<Live>();
+  private readonly readingOwnedNativeTurn = new WeakSet<OwnedNativeTurn>();
+  private readonly unownedIdleEvidence = new WeakMap<Live, RetainedIdleEvidence>();
   private readonly listeners = new Set<() => void>();
   private mutation = Promise.resolve();
   private calendarMutation = Promise.resolve();
@@ -803,11 +962,33 @@ export class StructuredAgents {
       confirmed: () => confirmed
     };
   }
-  private calendarObserver?: (event: StructuredCalendarLifecycleEvent) => Promise<void>;
+  private calendarObserver?: (event: StructuredCalendarLifecycleEvent, confirmTerminal?: true) => Promise<boolean | void>;
+  private calendarCaptureEnabled = false;
+  private readonly replacementReservations = new Map<string, symbol>();
+  private readonly deliveryController = randomUUID();
+  private readonly pendingDeliverySelections = new WeakMap<StructuredRecord, number>();
+  private calendarTerminalCleanup?: (event: SettledCalendarEvent) => Promise<void>;
+  private calendarAdmitted?: (activityId: string, agentId: string) => Promise<boolean>;
+  private calendarConfirmUnavailable?: (event: UnavailableCalendarEvent, released?: true, retryOnly?: true) => Promise<boolean>;
+  private calendarConfirmStart?: (event: StartedCalendarEvent) => Promise<boolean>;
+  private calendarConfirmQuestion?: (event: QuestionCalendarEvent) => Promise<boolean>;
+  private readonly retryingCalendarTerminal = new WeakSet<CalendarActivity>();
   private calendarInvalidator?: (activityId: string, reason: string) => Promise<void>;
 
   /** Connect the exact native lifecycle to the existing Calendar owner. */
-  useCalendarLifecycle(observer: (event: StructuredCalendarLifecycleEvent) => Promise<void>, invalidate?: (activityId: string, reason: string) => Promise<void>): void { this.calendarObserver = observer; this.calendarInvalidator = invalidate; }
+  useCalendarLifecycle(observer: (event: StructuredCalendarLifecycleEvent, confirmTerminal?: true) => Promise<boolean | void>, invalidate?: (activityId: string, reason: string) => Promise<void>,
+    retired?: (event: SettledCalendarEvent) => Promise<void>, admitted?: (activityId: string, agentId: string) => Promise<boolean>,
+    confirmUnavailable?: (event: UnavailableCalendarEvent, released?: true, retryOnly?: true) => Promise<boolean>, confirmStart?: (event: StartedCalendarEvent) => Promise<boolean>,
+    confirmQuestion?: (event: QuestionCalendarEvent) => Promise<boolean>, captureEnabled = true): void {
+    this.calendarObserver = observer;
+    this.calendarInvalidator = invalidate;
+    this.calendarTerminalCleanup = retired;
+    this.calendarAdmitted = admitted;
+    this.calendarConfirmUnavailable = confirmUnavailable;
+    this.calendarConfirmStart = confirmStart;
+    this.calendarConfirmQuestion = confirmQuestion;
+    this.calendarCaptureEnabled = captureEnabled;
+  }
 
   /**
    * `allowedModels` is the approval boundary for a kind's models (`adapters.<kind>.allowedModels`),
@@ -867,7 +1048,7 @@ export class StructuredAgents {
    * the entry's default. Answers the new Agent's id once its process started (it may then have
    * failed to report in); undefined when it could not start, or `model` is not an Allowed model.
    */
-  async launch(place: Place, kind: AgentKind, { resume, continue: latest, model, sandboxed = false, security, role, spawnedBy, workerOwner, nativeDefaultValidated }: { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; role?: 'conductor'; spawnedBy?: string; workerOwner?: { kind: 'davo'; id: string }; nativeDefaultValidated?: true } = {}): Promise<string | undefined> {
+  async launch(place: Place, kind: AgentKind, { resume, continue: latest, model, sandboxed = false, security, role, spawnedBy, workerOwner, nativeDefaultValidated, bindRestartAgent }: { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; role?: 'conductor'; spawnedBy?: string; workerOwner?: { kind: 'davo'; id: string }; nativeDefaultValidated?: true; bindRestartAgent?: (id: string) => Promise<boolean> } = {}): Promise<string | undefined> {
     return await this.withMaintenanceAdmission<string | undefined>(kind, undefined, async () => {
     // the Conductor starts on its configured model
     if (role === 'conductor') model ??= this.conductor?.model;
@@ -898,8 +1079,11 @@ export class StructuredAgents {
     }
     // one pending, failed or live conductor blocks a second protected agent allocation
     if (protectedRole && records.some(candidate => candidate.role === 'conductor')) return undefined;
+    const id = randomUUID();
+    // bind the allocated identity before publishing or starting it
+    if (bindRestartAgent !== undefined && !await bindRestartAgent(id)) return undefined;
     const origin: StructuredRecord['origin'] = workerOwner !== undefined ? { davo: workerOwner.id } : spawnedBy !== undefined ? { conductor: spawnedBy } : 'operator';
-    const record: StructuredRecord = { id: randomUUID(), kind, placeId: place.id, home: place.home, sandboxed, ...(security === undefined ? {} : { security: { ...security } }), lifecycle: 'starting', origin, ...(role === undefined ? {} : { role }), launchedAt: Date.now(), processGeneration: 0, turnRevision: 0, turnEventRevision: 0, turnState: 'idle' };
+    const record: StructuredRecord = { id, kind, placeId: place.id, home: place.home, sandboxed, ...(security === undefined ? {} : { security: { ...security } }), lifecycle: 'starting', origin, ...(role === undefined ? {} : { role }), launchedAt: Date.now(), processGeneration: 0, turnRevision: 0, turnEventRevision: 0, turnState: 'idle' };
     const live = this.idle();
     records.push(record);
     this.live.set(record.id, live);
@@ -1035,14 +1219,81 @@ export class StructuredAgents {
    * `conversationId`), and its held queue drains once it reports in. False when it is not Exited
    * or could not start again; it stays Exited then.
    */
-  async resume(id: string, conversationId?: string): Promise<boolean> {
+  async resume(id: string, conversationId?: string, { automatic = false } = {}): Promise<boolean> {
     return await this.withMaintenanceAdmission(id, false, async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || record.lifecycle !== 'exited' || live.busy) return false;
       this.live.set(id, live);
-      return await this.relaunch(record, live, conversationId ?? record.conversationId) === true;
+      // retry a pending stock switch before falling back to the displayed conversation
+      const pending = record.kind === 'omx' && this.processes.stockOmxStartup === true && record.stockOmxIntent?.operation === 'resume'
+        ? record.stockOmxIntent.conversation : undefined;
+      const selected = conversationId ?? pending ?? record.conversationId;
+      // an explicitly requested same-thread cold view keeps all existing guarded ownership
+      if (guardedRetainedOwner(record, live)) return !automatic && await this.resumeGuardedCold(record, live, selected);
+      return await this.relaunch(record, live, selected) === true;
     });
+  }
+
+  // start a new view only after the stock provider independently proves the old owner retired
+  private async resumeGuardedCold(record: StructuredRecord, live: Live, conversationId: string | undefined): Promise<boolean> {
+    if (record.kind !== 'omx' || record.role !== undefined || this.processes.stockOmxStartup !== true
+      || record.lifecycle !== 'exited' || live.connection !== undefined || live.nativeHolderReconnect
+      || record.stockOmxClear !== undefined || conversationId === undefined || record.conversationId !== conversationId) return false;
+    const holder = legacyHolder(record.holder);
+    const generation = live.generation;
+    const processGeneration = record.processGeneration ?? 0;
+    live.busy = true;
+    try {
+      let link = guardedColdResumeLink(record);
+      // obtain a fresh exact retirement proof before dropping the old holder receipt
+      if (holder !== undefined) {
+        const holderProof = ownedNativeHolderProof(record);
+        if (holder.stockOmx?.owner?.threadId !== conversationId || holderProof === undefined) return false;
+        const retirement = await this.processes.recoverStockOmx?.(holder, record.home).catch(() => undefined);
+        // finish any old-owner Calendar callback before dropping its holder identity
+        await this.calendarMutation;
+        if (retirement?.state !== 'retired-owner' || retirement.conversation !== conversationId || record.holder !== holder
+          || this.live.get(record.id) !== live || live.generation !== generation || live.connection !== undefined
+          || record.lifecycle !== 'exited' || record.conversationId !== conversationId || (record.processGeneration ?? 0) !== processGeneration) return false;
+        const previous = record.guardedColdResume;
+        const activity = record.calendarActivity;
+        const calendarOwner = link?.calendarOwner ?? (activity?.retainedRecovery === true && activity.conversationId === conversationId
+          && activity.processGeneration === processGeneration && holder.nativeProof !== undefined && holder.pid !== undefined && holder.startTime !== undefined
+          ? { activityId: activity.activityId, processProofId: holder.nativeProof.processProofId, holderPid: holder.pid, holderStartTime: holder.startTime } : undefined);
+        link = { conversationId, sourceGeneration: link?.sourceGeneration ?? processGeneration, sourceProof: link?.sourceProof ?? holderProof,
+          retiredGeneration: processGeneration, ...(calendarOwner === undefined ? {} : { calendarOwner }) };
+        record.guardedColdResume = link;
+        delete record.holder;
+        // keep the verified old lineage across preparation failures or a controller restart
+        if (!await this.save()) {
+          record.holder = holder;
+          record.guardedColdResume = previous;
+          await this.save();
+          return false;
+        }
+      }
+      // retry only the specific retired root selected by the durable preparation
+      if (link === undefined || guardedColdResumeLink(record) !== link || link.successorProof !== undefined) return false;
+      const started = await this.relaunch(record, live, conversationId, { guardedColdResume: link }) === true;
+      // use the ordinary same-holder attach for all outcome reads on the verified successor
+      const successor = guardedColdResumeLink(record);
+      const connection = this.live.get(record.id)?.connection;
+      if (!started || successor?.successorProof === undefined || connection === undefined || this.live.get(record.id) !== live
+        || (record.lifecycle as AgentLifecycle) !== 'live') return false;
+      live.busy = true;
+      live.generation += 1;
+      live.connection = undefined;
+      live.nativeHolderReconnect = true;
+      live.resyncing = true;
+      record.lifecycle = 'failed';
+      record.reason = 'Its resumed native holder is waiting for the retained view.';
+      connection.close();
+      await this.save();
+      live.busy = false;
+      const recoveryProcessKey = this.projectAgent(record).recoveryProcessKey;
+      return recoveryProcessKey !== undefined && await this.reconnectHolder(record.id, recoveryProcessKey);
+    } finally { live.busy = false; }
   }
 
   /** Reconnect the selected holder, with verified same-conversation restart for protected Conductor. */
@@ -1066,6 +1317,7 @@ export class StructuredAgents {
     const processGeneration = record.processGeneration;
     const previousLifecycle = record.lifecycle;
     const previousReason = record.reason;
+    const exitOwner = this.witnessedExitOwner(record);
     const attempt = ++live.generation;
     live.busy = true;
     this.changed(live);
@@ -1113,7 +1365,7 @@ export class StructuredAgents {
       if (running === false) {
         delete live.nativeHolderReconnect;
         live.resyncing = false;
-        this.processExited(record, live);
+        this.processExited(record, live, exitOwner);
         record.lifecycle = 'exited';
         record.reason = 'The native holder has exited. Resume can start a new process.';
         await this.save();
@@ -1124,7 +1376,7 @@ export class StructuredAgents {
     try {
       // only a proved running tagged holder may be contacted
       if (!await checkRunning()) return false;
-      attached = await withinDeadline(this.processes.attach(holder, record.kind, receive, { cwd: record.home, conversation, signal: controller.signal, ...(record.version === undefined ? {} : { version: record.version }) }).then(result => {
+      attached = await withinDeadline(this.processes.attach(holder, record.kind, receive, { cwd: record.home, conversation, signal: controller.signal, ...(record.version === undefined ? {} : { version: record.version }), ...(guardedColdResumeLink(record)?.successorProof === undefined ? {} : { guardedColdResume: true as const }) }).then(result => {
         // a late provider result must release only its own provisional connection
         if (expired) { result?.connection.close(); return undefined; }
         return result;
@@ -1157,7 +1409,7 @@ export class StructuredAgents {
       next.working = events.some(event => event.type === 'history' && event.activePrompt === true);
       // publish only the now-authoritative replay in its original order
       for (const event of events) this.observe(record, next, attempt, event);
-      next.resyncing = record.turnUncertain === true;
+      next.resyncing = record.turnUncertain === true || record.retainedIdleAttempt !== undefined;
       const persisted = await this.save();
       const allowed = this.options.allowedModels?.(record.kind);
       // never release activity until the restored frontier is durable and the model remains permitted
@@ -1173,6 +1425,7 @@ export class StructuredAgents {
       if (!stillConnected()) return false;
       delete next.nativeHolderReconnect;
       this.changed(next);
+      this.retryRetainedCalendar(record);
       return stillConnected();
     } finally {
       clearTimeout(timer);
@@ -1224,7 +1477,7 @@ export class StructuredAgents {
     return await this.withMaintenanceAdmission(id, false, async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
-      if (record === undefined || live.busy || live.working || record.lifecycle === 'starting') return false;
+      if (record === undefined || guardedRetainedOwner(record, live) || live.busy || live.working || record.lifecycle === 'starting') return false;
       this.live.set(id, live);
       // a managed target cannot authorize replacing a different source or conversation
       if (managedOmx !== undefined) {
@@ -1251,7 +1504,7 @@ export class StructuredAgents {
       const conversation = record?.conversationId;
       const protectedRole = record !== undefined && codexConductorRole(record.kind, record.role);
       // do not race startup, active native work, or a previously selected successor
-      if (record?.role !== 'conductor' || this.protectedStoreUncertain || record.lifecycle === 'starting'
+      if (record?.role !== 'conductor' || guardedRetainedOwner(record, live) || this.protectedStoreUncertain || record.lifecycle === 'starting'
           || record.conductorSandboxTransition !== undefined || conversation === undefined || live.busy || live.working
           || live.questions.length !== 0 || live.compacting || (live.scripts?.size ?? 0) !== 0
           || record.turnState === 'working' || records.some(candidate => candidate !== record && candidate.role === 'conductor')) return false;
@@ -1320,7 +1573,7 @@ export class StructuredAgents {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || (record.processGeneration ?? 0) !== expectedGeneration) return 'target_changed';
-    if (live.busy || live.working || record.lifecycle === 'starting') return 'invalid_state';
+    if (guardedRetainedOwner(record, live) || live.busy || live.working || record.lifecycle === 'starting') return 'invalid_state';
     if (commandId !== undefined && record.lifecycleCommand !== undefined && record.lifecycleCommand.commandId !== commandId && record.lifecycleCommand.effectGeneration === undefined) return 'target_changed';
     this.live.set(id, live);
     // reserve before marker persistence can yield to another lifecycle mutation
@@ -1352,7 +1605,7 @@ export class StructuredAgents {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
     if (record === undefined || (record.processGeneration ?? 0) !== expectedGeneration) return 'target_changed';
-    if (record.lifecycle !== 'exited' || live.busy) return 'invalid_state';
+    if (guardedRetainedOwner(record, live) || record.lifecycle !== 'exited' || live.busy) return 'invalid_state';
     if (commandId !== undefined && record.lifecycleCommand !== undefined && record.lifecycleCommand.commandId !== commandId && record.lifecycleCommand.effectGeneration === undefined) return 'target_changed';
     this.live.set(id, live);
     // reserve before marker persistence can yield to another lifecycle mutation
@@ -1383,7 +1636,7 @@ export class StructuredAgents {
     return await this.withMaintenanceAdmission(id, false, async () => {
     const record = (await this.load()).find(candidate => candidate.id === id);
     const live = this.live.get(id) ?? this.idle();
-    if (record === undefined || live.busy) return false;
+    if (record === undefined || guardedRetainedOwner(record, live) || live.busy) return false;
     // a generic stop cannot discard an unresolved predecessor retirement
     if (record.conductorRetirement !== undefined) return false;
     this.live.set(id, live);
@@ -1403,6 +1656,7 @@ export class StructuredAgents {
     const legacy = legacyHolder(record.holder);
     // legacy stop cannot reach a protected physical holder
     if (legacy !== undefined) await this.processes.stop(legacy, record);
+    this.discardAcknowledgedOutcome(record, live);
     record.holder = undefined;
     Object.assign(record, { lifecycle: 'exited', reason });
     await this.save();
@@ -1463,7 +1717,7 @@ export class StructuredAgents {
     const marker = record.stockOmxClear;
     const holder = legacyHolder(record.holder);
     // persisted routing never substitutes for the provider's independently verified stop
-    if (marker === undefined || holder?.stockOmx?.owner?.threadId !== marker.conversationId
+    if (guardedRetainedOwner(record, live) || marker === undefined || holder?.stockOmx?.owner?.threadId !== marker.conversationId
         || record.conversationId !== marker.conversationId || (record.processGeneration ?? 0) !== marker.processGeneration) return false;
     const wasBusy = live.busy;
     live.busy = true;
@@ -1474,6 +1728,7 @@ export class StructuredAgents {
     // every awaited phase must retain this exact source and controller generation
     const selected = (): boolean => this.live.get(record.id) === live && live.generation === generation
       && record.stockOmxClear === marker && record.holder === holder
+      && !guardedRetainedOwner(record, live)
       && record.conversationId === marker.conversationId && (record.processGeneration ?? 0) === marker.processGeneration;
     try {
       // retries must establish a fully synced marker even after an ambiguous earlier publication
@@ -1493,6 +1748,7 @@ export class StructuredAgents {
       }
       // a provider receipt for a changed selection cannot advance this clear
       if (!selected()) return false;
+      this.discardAcknowledgedOutcome(record, live);
       delete record.holder;
       delete record.conversationId;
       delete record.stockOmxClear;
@@ -2048,7 +2304,12 @@ export class StructuredAgents {
   }
 
   // replace only under the selected launch scope
-  private async relaunchAdmitted(record: StructuredRecord, live: Live, conversationId: string | undefined, { managedOmx, commandId, model: kept, located = false, requireConversation = false, freshConversation = false, retainLaunchRefusal = false }: RelaunchSettings): Promise<boolean | undefined> {
+  private async relaunchAdmitted(record: StructuredRecord, live: Live, conversationId: string | undefined, { managedOmx, commandId, model: kept, located = false, requireConversation = false, freshConversation = false, retainLaunchRefusal = false, guardedColdResume }: RelaunchSettings): Promise<boolean | undefined> {
+    // an unresolved retained send still owns its original holder
+    const coldSource = (): boolean => guardedColdResume !== undefined && guardedColdResumeLink(record) === guardedColdResume
+      && guardedColdResume.successorProof === undefined && guardedColdResume.conversationId === conversationId
+      && record.lifecycle === 'exited' && record.holder === undefined && live.connection === undefined && !freshConversation;
+    if (guardedColdResume === undefined ? guardedRetainedOwner(record, live) : !coldSource()) return false;
     const sandboxTransition = record.conductorSandboxTransition;
     // retries retain the handoff's thread and can never manufacture a fresh conversation
     if (sandboxTransition !== undefined) {
@@ -2136,6 +2397,8 @@ export class StructuredAgents {
       if (freshConversation && (sourceRevision === undefined || this.live.get(record.id) !== live
           || record.holder !== sourceHolder || this.nativeRevision(record, live) !== sourceRevision
           || live.working || live.questions.length > 0 || live.compacting || live.resyncing)) return false;
+      // recheck the durable send guard immediately before any retirement path
+      if (guardedColdResume === undefined ? guardedRetainedOwner(record, live) : !coldSource()) return false;
       // clear intent must survive a controller crash before the owner can be touched
       if (freshConversation) {
         // this transition cannot name an uncommitted or unselected native owner
@@ -2145,7 +2408,7 @@ export class StructuredAgents {
         // a refused first phase leaves the original process and connection usable
         if (!await this.save()) { await this.refuseStockOmxClear(record, live, marker); return false; }
         // persistence yields too, so recheck the selected idle owner before retirement
-        if (this.live.get(record.id) !== live || record.holder !== sourceHolder || record.stockOmxClear !== marker
+        if (guardedRetainedOwner(record, live) || this.live.get(record.id) !== live || record.holder !== sourceHolder || record.stockOmxClear !== marker
             || this.nativeRevision(record, live) !== sourceRevision || live.working || live.questions.length > 0 || live.compacting || live.resyncing) {
           delete record.stockOmxClear;
           // failed rollback may still leave the retirement marker published
@@ -2169,6 +2432,7 @@ export class StructuredAgents {
     // legacy stop cannot reach a protected physical holder
     if (legacy !== undefined) await this.processes.stop(legacy, record);
       }
+      this.discardAcknowledgedOutcome(record, live);
       record.holder = undefined;
       record.lifecycle = 'starting';
       delete record.reason;
@@ -2182,6 +2446,10 @@ export class StructuredAgents {
         live.conversationName = undefined;
         live.historyConversationId = undefined;
         live.historyGeneration = undefined;
+        delete live.nativeDisplayOnly;
+        delete live.activeNativeTurnId;
+        delete live.retainedNativePrompt;
+        live.nativeItemTurns?.clear();
         live.previewAnswer = undefined;
         live.replySourceGeneration += 1;
       }
@@ -2208,7 +2476,8 @@ export class StructuredAgents {
       // does not restore its model goes on with the Agent's
       const started = await this.start(record, live, { id: record.id, kind: record.kind, place,
         ...(retryLatestStock ? { continue: true as const } : resume === undefined ? {} : { resume }),
-        ...(model === undefined ? {} : { model }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }) }, commandId);
+        ...(model === undefined ? {} : { model }), ...(nativeAdmission === undefined ? {} : { nativeAdmission }),
+        ...(guardedColdResume === undefined ? {} : { guardedColdResume: true as const }) }, commandId, guardedColdResume);
       // one that did not start, or did not report in, stays Exited, so it can be resumed again
       if (started === undefined || (record.lifecycle as AgentLifecycle) === 'failed') {
         const refusal = live.refusal === 'omx_hook_trust_required' ? 'native_admission_changed' : live.refusal;
@@ -2234,7 +2503,7 @@ export class StructuredAgents {
   // Start a process for the record and wait for its launch report: true once started (it may
   // then have failed to report in), false when it was closed meanwhile, undefined when no process
   // started. Events from an earlier process of the same Agent are ignored.
-  private async start(record: StructuredRecord, live: Live, launch: Omit<StructuredLaunch, 'sandboxed' | 'nonce'>, commandId?: string): Promise<boolean | undefined> {
+  private async start(record: StructuredRecord, live: Live, launch: Omit<StructuredLaunch, 'sandboxed' | 'nonce'>, commandId?: string, guardedColdResume?: GuardedColdResume): Promise<boolean | undefined> {
     const generation = live.generation += 1;
     // a successor cannot inherit an earlier startup waiter
     live.reported?.(false);
@@ -2296,11 +2565,12 @@ export class StructuredAgents {
       return true;
     };
     const sandboxTransition = record.conductorSandboxTransition;
-    let startupPending = sandboxTransition !== undefined;
-    let selectedConversation = sandboxTransition === undefined;
+    const requiredConversation = sandboxTransition?.conversation ?? guardedColdResume?.conversationId;
+    let startupPending = requiredConversation !== undefined;
+    let selectedConversation = requiredConversation === undefined;
     let wrongConversation = false;
     let confirmConversation: (() => void) | undefined;
-    const conversationConfirmed = sandboxTransition === undefined ? undefined
+    const conversationConfirmed = requiredConversation === undefined ? undefined
       : new Promise<void>(resolve => { confirmConversation = resolve; });
     if (!current()) return false;
     let reportTimer: ReturnType<typeof setTimeout> | undefined;
@@ -2322,19 +2592,28 @@ export class StructuredAgents {
       // a replaced holder cannot satisfy either of this startup's observations
       if (!current()) return;
       // never adopt fresh history during a mode-only resume
-      if (startupPending && sandboxTransition !== undefined && (event.type === 'conversation' || event.type === 'history')) {
+      if (startupPending && requiredConversation !== undefined && (event.type === 'conversation' || event.type === 'history')) {
         const observed = event.type === 'conversation' ? event.id : event.conversationId;
         // permit ordinary conversation changes only after the transition was committed
-        if (observed !== sandboxTransition.conversation) {
+        if (observed !== requiredConversation) {
           wrongConversation = true;
           confirmConversation?.();
           return;
         }
         // wait for the actual process to report its selected session
-        if (event.type === 'conversation' && observed === sandboxTransition.conversation) {
+        if (event.type === 'conversation' && observed === requiredConversation) {
           selectedConversation = true;
           confirmConversation?.();
         }
+      }
+      // the quiet bootstrap may show history but cannot recover the old owner's live turn
+      if (guardedColdResume !== undefined) {
+        if (event.type === 'history') {
+          this.observe(record, live, generation, { type: 'history', items: event.items, conversationId: event.conversationId, nativeDisplayOnly: true });
+          return;
+        }
+        // defer all turn and question events to the verified retained connection
+        if (event.type !== 'report' && event.type !== 'conversation' && event.type !== 'model' && event.type !== 'exited') return;
       }
       this.observe(record, live, generation, event);
     }).catch(error => {
@@ -2368,12 +2647,18 @@ export class StructuredAgents {
     // persist one durable effect generation only after a new process was adopted
     record.processGeneration = (record.processGeneration ?? 0) + 1;
     // replacement cannot complete an earlier holder’s activity
-    if (record.calendarActivity !== undefined) await this.retireCalendarActivity(record);
-    record.turnState = 'idle';
-    record.turnUncertain = false;
-    delete record.turnNativeId;
-    delete record.turnNativeRevision;
-    delete record.turnConversationId;
+    if (guardedColdResume === undefined) {
+      if (record.calendarActivity !== undefined) await this.retireCalendarActivity(record);
+      record.turnState = 'idle';
+      record.turnUncertain = false;
+      delete record.turnNativeId;
+      delete record.turnNativeRevision;
+      delete record.turnConversationId;
+    } else {
+      // preserve the old exact frontier and receipts until read-only recovery
+      record.turnUncertain = true;
+      live.resyncing = true;
+    }
     // bind the observed generation to the command that caused it
     if (commandId !== undefined) record.lifecycleCommand = { commandId, expectedGeneration: record.processGeneration - 1, effectGeneration: record.processGeneration };
     stockPublicationStage = 'generation_persist';
@@ -2427,6 +2712,15 @@ export class StructuredAgents {
         }
         const retained = { ...holder, stockOmx: ready };
         record.holder = retained;
+        // a quiet resume links only the verified same-thread successor to the retired source
+        if (guardedColdResume !== undefined) {
+          const successorProof = ownedNativeHolderProof(record);
+          if (successorProof === undefined || record.guardedColdResume !== guardedColdResume || conversationId !== guardedColdResume.conversationId) {
+            await this.fail(record, live, 'Its resumed native owner could not be linked to the pending outcome.', true);
+            return true;
+          }
+          record.guardedColdResume = { ...guardedColdResume, successorGeneration: record.processGeneration ?? 0, successorProof };
+        }
         stockPublicationStage = 'stock_owner_persist';
         const persistedOwner = await this.save();
         if (record.holder !== retained || record.conversationId !== conversationId || this.live.get(record.id) !== live || live.generation !== generation || record.lifecycle !== 'starting') return false;
@@ -2552,6 +2846,15 @@ export class StructuredAgents {
         const expectedLifecycle = record.lifecycle;
         const expectedConversation = record.conversationId;
         const expectedGeneration = record.processGeneration;
+        const expectedColdLink = record.guardedColdResume;
+        const coldLink = storedGuardedColdResumeLink(record);
+        // recover only the exact queued same-thread successor and its one launch generation
+        const coldStartup = coldLink !== undefined && coldLink.successorGeneration === undefined && coldLink.successorProof === undefined
+          && expectedIntent?.operation === 'resume' && expectedIntent.conversation === coldLink.conversationId
+          && ((expectedGeneration ?? 0) === coldLink.retiredGeneration || expectedGeneration === coldLink.retiredGeneration + 1) ? coldLink : undefined;
+        // the committed successor may have exited before its live publication
+        const committedCold = guardedColdResumeLink(record);
+        const coldRetirement = coldStartup ?? (committedCold?.successorProof === undefined ? undefined : committedCold);
         const recoveryGeneration = live.generation += 1;
         const recoveryFence = Symbol('stock-omx-recovery');
         live.startupFence = recoveryFence;
@@ -2562,27 +2865,41 @@ export class StructuredAgents {
           && live.generation === recoveryGeneration && live.startupFence === recoveryFence && live.busy
           && record.holder === expectedHolder && record.stockOmxIntent === expectedIntent
           && record.lifecycle === expectedLifecycle && record.conversationId === expectedConversation
-          && record.processGeneration === expectedGeneration;
+          && record.processGeneration === expectedGeneration && record.guardedColdResume === expectedColdLink;
         try {
           const recovered = stagedStock
             ? await this.processes.recoverStockOmx?.(expectedHolder!, record.home).catch(() => undefined)
             : await this.processes.recoverStockOmxIntent?.(record.id, record.home, expectedIntent!).catch(() => undefined);
           if (!selected()) return;
           const previous = { holder: record.holder, intent: record.stockOmxIntent, lifecycle: record.lifecycle,
-            conversation: record.conversationId, reason: record.reason };
-          if (stagedStock && recovered?.state === 'committed' && this.sameRecoveredStockHolder(expectedHolder!, recovered)) {
+            conversation: record.conversationId, reason: record.reason, uncertainty: record.turnUncertain };
+          if (stagedStock && recovered?.state === 'committed' && this.sameRecoveredStockHolder(expectedHolder!, recovered)
+            && (coldStartup === undefined || recovered.conversation === coldStartup.conversationId)) {
             record.holder = recovered.holder;
             record.conversationId = recovered.conversation;
             record.lifecycle = 'live';
             delete record.stockOmxIntent;
             delete record.reason;
-          } else if (recovered?.state === 'retired-owner') {
+            // link the same owner even if startup crashed before the controller counted it
+            if (coldStartup !== undefined) {
+              const successorProof = ownedNativeHolderProof(record);
+              if (successorProof === undefined) {
+                record.lifecycle = 'failed';
+                record.reason = 'Its recovered native owner could not be linked to the pending outcome.';
+              } else {
+                const successorGeneration = coldStartup.retiredGeneration + 1;
+                record.processGeneration = successorGeneration;
+                record.turnUncertain = true;
+                record.guardedColdResume = { ...coldStartup, successorGeneration, successorProof };
+              }
+            }
+          } else if (recovered?.state === 'retired-owner' && (coldRetirement === undefined || recovered.conversation === coldRetirement.conversationId)) {
             record.holder = undefined;
             record.conversationId = recovered.conversation;
             record.lifecycle = 'exited';
             delete record.stockOmxIntent;
             record.reason = 'Its committed stock OMX owner exited during startup and can be resumed.';
-          } else if (recovered?.state === 'settled-preparation' || pendingStock && (recovered?.state === 'no-effect' || recovered?.state === 'retryable-preparation')) {
+          } else if (committedCold?.successorProof === undefined && (recovered?.state === 'settled-preparation' || pendingStock && (recovered?.state === 'no-effect' || recovered?.state === 'retryable-preparation'))) {
             record.holder = undefined;
             record.lifecycle = 'exited';
             record.reason = recovered.state === 'no-effect'
@@ -2596,28 +2913,41 @@ export class StructuredAgents {
               ? 'Its staged stock OMX launch could not be recovered safely.'
               : 'Its pending stock OMX launch could not be recovered safely.';
           }
+          // a witnessed no-effect or retired successor leaves the original outcome retryable
+          if (coldRetirement !== undefined && record.lifecycle === 'exited' && record.holder === undefined) {
+            const { successorGeneration: _generation, successorProof: _proof, ...source } = coldRetirement;
+            record.guardedColdResume = { ...source, retiredGeneration: record.processGeneration ?? 0 };
+          }
           const appliedHolder = record.holder;
           const appliedIntent = record.stockOmxIntent;
           const appliedLifecycle = record.lifecycle;
           const appliedConversation = record.conversationId;
           const appliedReason = record.reason;
+          const appliedGeneration = record.processGeneration;
+          const appliedColdLink = record.guardedColdResume;
+          const appliedUncertainty = record.turnUncertain;
           const persisted = await this.save();
           // persistence and ownership must both survive before recovery is exposed
           const retained = records.includes(record) && this.live.get(record.id) === live
             && live.generation === recoveryGeneration && live.startupFence === recoveryFence && live.busy
             && record.holder === appliedHolder && record.stockOmxIntent === appliedIntent
             && record.lifecycle === appliedLifecycle && record.conversationId === appliedConversation
-            && record.reason === appliedReason && record.processGeneration === expectedGeneration;
+            && record.reason === appliedReason && record.processGeneration === appliedGeneration
+            && record.guardedColdResume === appliedColdLink && record.turnUncertain === appliedUncertainty;
           if (!persisted || !retained) {
             // restore only fields still owned by this exact recovery mutation
             if (record.holder === appliedHolder && record.stockOmxIntent === appliedIntent
                 && record.lifecycle === appliedLifecycle && record.conversationId === appliedConversation
-                && record.reason === appliedReason && record.processGeneration === expectedGeneration) {
+                && record.reason === appliedReason && record.processGeneration === appliedGeneration
+                && record.guardedColdResume === appliedColdLink && record.turnUncertain === appliedUncertainty) {
               record.holder = previous.holder;
               if (previous.intent === undefined) delete record.stockOmxIntent; else record.stockOmxIntent = previous.intent;
               record.lifecycle = previous.lifecycle;
               if (previous.conversation === undefined) delete record.conversationId; else record.conversationId = previous.conversation;
               if (previous.reason === undefined) delete record.reason; else record.reason = previous.reason;
+              if (expectedGeneration === undefined) delete record.processGeneration; else record.processGeneration = expectedGeneration;
+              if (expectedColdLink === undefined) delete record.guardedColdResume; else record.guardedColdResume = expectedColdLink;
+              if (previous.uncertainty === undefined) delete record.turnUncertain; else record.turnUncertain = previous.uncertainty;
               if (persisted) await this.save();
             }
             return;
@@ -2662,7 +2992,7 @@ export class StructuredAgents {
       // no ordinary replay can reach a protected or missing holder
       if (holder === undefined) return;
       // match the attached role's settings to the stored launch mode
-      const attached = await this.processes.attach(holder, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.version === undefined ? {} : { version: record.version }), ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role, sandboxed: record.sandboxed }), ...this.toolsFor(record) }).catch(() => undefined);
+      const attached = await this.processes.attach(holder, record.kind, event => this.observe(record, live, generation, event), { cwd: record.home, ...(record.version === undefined ? {} : { version: record.version }), ...(record.conversationId === undefined ? {} : { conversation: record.conversationId }), ...(record.role === undefined ? {} : { role: record.role, sandboxed: record.sandboxed }), ...this.toolsFor(record), ...(guardedColdResumeLink(record)?.successorProof === undefined ? {} : { guardedColdResume: true as const }) }).catch(() => undefined);
       if (this.live.get(record.id) !== live || live.generation !== generation) { attached?.connection.close(); return; }
       if (attached === undefined) {
         // a refused exact native attach is not proof that its holder exited
@@ -2695,10 +3025,10 @@ export class StructuredAgents {
     const holder = legacyHolder(record.holder);
     const bridged = holder?.host === true || process.env.RAC_HOST_TMUX_DIR !== undefined;
     // native and unsandboxed processes, and kinds the console does not sandbox, keep their normal reattach path
-    if (holder === undefined || !bridged || !record.sandboxed || structuredAdapterFor(record.kind)?.sandbox !== true) return false;
+    if (guardedRetainedOwner(record, live) || holder === undefined || !bridged || !record.sandboxed || structuredAdapterFor(record.kind)?.sandbox !== true) return false;
     const current = await this.processes.sandboxGeneration?.(record.kind).catch(() => undefined);
     // only the exact current generation may keep running across a deploy
-    if (current !== undefined && holder.sandboxGeneration === current) return false;
+    if (guardedRetainedOwner(record, live) || current !== undefined && holder.sandboxGeneration === current) return false;
     await this.replaceProcess(record, live, 'Its sandbox policy changed');
     return true;
   }
@@ -2707,10 +3037,12 @@ export class StructuredAgents {
   private async replaceProcess(record: StructuredRecord, live: Live, why: string): Promise<void> {
     const holder = legacyHolder(record.holder);
     // only a legacy holder can be replaced through its ordinary adapter
-    if (holder === undefined) return;
+    if (guardedRetainedOwner(record, live) || holder === undefined) return;
     // invalidate console access before waiting for the old host process to stop
     delete record.access;
     await this.save();
+    // persistence cannot grant retirement while a send owns the holder
+    if (guardedRetainedOwner(record, live)) return;
     live.generation += 1;
     live.reported?.(false);
     live.connection?.close();
@@ -2725,6 +3057,7 @@ export class StructuredAgents {
       this.changed(live);
       return;
     }
+    this.discardAcknowledgedOutcome(record, live);
     record.holder = undefined;
     record.lifecycle = 'exited';
     record.reason = `${why} and its process was stopped.`;
@@ -2750,6 +3083,7 @@ export class StructuredAgents {
     if (live.guarded === true && live.model !== undefined) await this.guardAllowedModels(record, live);
     const persisted = await this.save();
     this.changed(live);
+    this.retryRetainedCalendar(record);
     return persisted;
   }
 
@@ -2859,7 +3193,8 @@ export class StructuredAgents {
 
   // where a restarted console would reconnect from: the lines read through this idle point
   private idlePoint(record: StructuredRecord, live: Live, protectedCursor?: number): void {
-    if (record.holder !== undefined && live.cursor !== undefined) {
+    // retain the prior cursor until replay supplies a safe frame position for this terminal
+    if (live.nativeDisplayOnly !== true && record.holder !== undefined && live.cursor !== undefined) {
       const cursor = protectedCursor ?? live.cursor();
       // a protected cursor cannot regress or turn an invalid reading into a fresh replay boundary
       if (!codexConductorRole(record.kind, record.role) || Number.isSafeInteger(cursor) && cursor >= (record.holder.read ?? 0)) {
@@ -2909,70 +3244,171 @@ export class StructuredAgents {
    * Deliver a prompt as a Turn: only to a live Agent that is not already working (`busy` until
    * then, as is one not live). A prompt from the queue is marked so in the transcript.
    */
-  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt, analyticsActor }: { queued?: boolean; label?: PromptLabel;
-    activityId?: string; analyticsActor?: AnalyticsActor; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof } = {}): Promise<PromptDisposition | undefined> {
+  async deliver(id: string, prompt: string, { queued = false, label, activityId, operatorPrompt, analyticsActor, preserveStaging, captureSelectionStamp, reserveGuardedHistory, releaseUnsentGuardedHistory }: { queued?: boolean; label?: PromptLabel;
+    activityId?: string; analyticsActor?: AnalyticsActor; operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof;
+    preserveStaging?: () => void; captureSelectionStamp?: (stamp: string) => void; reserveGuardedHistory?: (text: string) => Promise<boolean>; releaseUnsentGuardedHistory?: () => Promise<boolean> } = {}): Promise<PromptDisposition | undefined> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     if (record === undefined) return undefined;
     const live = this.live.get(id);
-    if (record.lifecycle !== 'live' || live?.connection === undefined || live.working || live.busy || live.resyncing === true) return 'busy';
+    if (record.lifecycle !== 'live' || guardedRetainedOwner(record, live) || this.replacementReservations.has(id)
+      || live?.connection === undefined || live.working || live.busy || live.resyncing === true) return 'busy';
     // native operator controls never fall through into a model turn
     if (codexFamily(record.kind) && nativeOperatorCommand(prompt) !== undefined) return 'refused';
     // a restored forbidden native model may only run with an exact allowed override
     const allowed = this.allowed(record.kind);
     if (codexFamily(record.kind) && this.options.allowedModels?.(record.kind) !== undefined && !allowed.some(entry => entry.model === (live.pendingModel ?? live.model)?.model)) return 'refused';
+    const connection = live.connection;
+    const deliveryGeneration = live.generation;
+    const recoveredIdle = this.retainedIdleEvidence(record, live);
+    // a stale native idle observation cannot authorize a managed send
+    if (recoveredIdle !== undefined && (!recoveredIdle.current() || live.goal?.status === 'active')) {
+      this.revokeRetainedIdle(live, recoveredIdle);
+      return 'busy';
+    }
     live.busy = true;
     live.queuedNext = queued;
     live.labelNext = label;
     live.promptIdNext = undefined;
-    let started = false;
+    let keepDeliveryMetadata = false;
     // the Turn this prompt starts settles afresh, and an offered draft is spent
     live.turn = undefined;
     live.draft = undefined;
     try {
-      const connection = live.connection;
       // resolve dynamic controls under the same delivery reservation
       if (codexFamily(record.kind) && await this.nativeOperatorControl(id, prompt)) return 'refused';
       // persist identity before a native request can produce a lifecycle notification
       let activity: CalendarActivity | undefined;
+      let stagedAttempt: RetainedIdleAttempt | undefined;
+      let calendarWanted = this.calendarCaptureEnabled;
+      // suppressed Calendar input has no durable correlation to own the recovered send
+      if (calendarWanted && recoveredIdle !== undefined && activityId !== undefined && this.calendarAdmitted !== undefined) {
+        try { calendarWanted = await this.calendarAdmitted(activityId, id); } catch { return 'busy'; }
+      }
       // wait for the preceding exact settlement before reserving the next activity
       if (codexFamily(record.kind) && record.calendarActivity !== undefined) {
         await this.calendarMutation;
         if (record.calendarActivity !== undefined) await this.retireCalendarActivity(record);
       }
-      if (activityId !== undefined && this.calendarObserver !== undefined && codexFamily(record.kind) && legacyHolder(record.holder)?.nativeProof?.kind === record.kind && legacyHolder(record.holder)?.pid !== undefined && legacyHolder(record.holder)?.startTime !== undefined && record.conversationId !== undefined && record.calendarActivity === undefined) {
-        activity = { activityId, clientUserMessageId: randomUUID(), conversationId: record.conversationId, processGeneration: record.processGeneration ?? 0 };
+      if (calendarWanted && activityId !== undefined && this.calendarObserver !== undefined && codexFamily(record.kind) && legacyHolder(record.holder)?.nativeProof?.kind === record.kind && legacyHolder(record.holder)?.pid !== undefined && legacyHolder(record.holder)?.startTime !== undefined && record.conversationId !== undefined && record.calendarActivity === undefined) {
+        activity = { activityId, clientUserMessageId: randomUUID(), conversationId: record.conversationId, processGeneration: record.processGeneration ?? 0,
+          ...(recoveredIdle === undefined ? {} : { retainedRecovery: true }) };
+        // publish rollback authority in the same first write as its retained calendar guard
+        if (recoveredIdle !== undefined) {
+          stagedAttempt = { clientUserMessageId: activity.clientUserMessageId, conversationId: activity.conversationId,
+            processGeneration: activity.processGeneration, activityId, submittedText: prompt, noWire: true };
+          record.retainedIdleAttempt = stagedAttempt;
+        }
         record.calendarActivity = activity;
         // an unpersisted correlation must never claim provider lifecycle
-        if (!await this.save()) { delete record.calendarActivity; activity = undefined; }
+        if (!await this.save()) {
+          if (recoveredIdle !== undefined) { await this.retireDurableField(record, 'calendarActivity', activity); return 'busy'; }
+          delete record.calendarActivity;
+          activity = undefined;
+        }
       }
       // a prompt may still run without Calendar, but no uncorrelated admission is left active
-      if (activityId !== undefined && codexFamily(record.kind) && activity === undefined) void this.calendarInvalidator?.(activityId, 'missing_lifecycle_evidence').catch(() => undefined);
+      if (calendarWanted && activityId !== undefined && codexFamily(record.kind) && activity === undefined) void this.calendarInvalidator?.(activityId, 'missing_lifecycle_evidence').catch(() => undefined);
       // only the protected role receives an accepted browser proof; ordinary native calendar correlation is unchanged
       const protectedPrompt = record.kind === 'codex' && record.role === 'conductor' && isCodexConductorHolderSelector(record.holder) ? operatorPrompt : undefined;
-      const correlation = protectedPrompt === undefined ? activity === undefined ? undefined : { clientUserMessageId: activity.clientUserMessageId }
-        : { clientUserMessageId: protectedPrompt.promptId, operatorPrompt: protectedPrompt };
       const skill = codexFamily(record.kind) && live.nativeCapabilities?.skillsTypedInput === true ? /^(\$[^\s]+)(?:\s+([\s\S]*))?$/u.exec(prompt.trim()) : null;
       // typed dispatch requires a selection from the actual enabled native catalog
       const selected = skill !== null && connection.invokeSkill !== undefined ? nativeSkillSelection(record.kind, skill[1]!, await connection.commands?.().catch(() => []) ?? []) : undefined;
       const requestedAlias = selected !== undefined && record.kind === 'omx' && selected !== skill![1] ? skill![1].slice(1) : undefined;
       // arm correlation just before dispatch because an echo can arrive synchronously
       live.promptIdNext = activityId;
-      const deliveryGeneration = live.generation;
+      let staleRecovery = false;
+      let prepared: RetainedIdleAttempt | undefined = stagedAttempt;
+      // revalidate after provider and native asynchronous preflight
+      const current = (): boolean => {
+        if (recoveredIdle !== undefined && this.retainedIdleEvidence(record, live) === recoveredIdle
+          && this.live.get(id) === live && live.connection === connection && live.generation === deliveryGeneration
+          && record.retainedIdleAttempt === prepared
+          && !live.resyncing && !live.working && !live.compacting && live.questions.length === 0
+          && live.goal?.status !== 'active' && recoveredIdle.current()) return true;
+        staleRecovery = true;
+        // restore the recovery flag only for this exact observation
+        if (recoveredIdle !== undefined) this.revokeRetainedIdle(live, recoveredIdle);
+        return false;
+      };
+      const attempt: RetainedIdleAttempt | undefined = recoveredIdle !== undefined && current() ? stagedAttempt ?? {
+        clientUserMessageId: activity?.clientUserMessageId ?? randomUUID(), conversationId: recoveredIdle.conversationId,
+        processGeneration: record.processGeneration ?? 0, ...(activityId === undefined ? {} : { activityId, submittedText: prompt })
+      } : undefined;
+      const recoveryDispatch: RetainedIdleDispatch | undefined = attempt === undefined ? undefined : { clientUserMessageId: attempt.clientUserMessageId, attempt };
+      let preparedForSend = recoveredIdle === undefined;
+      // persist the claim while the old uncertainty and busy admission still hold
+      if (attempt !== undefined && exactRetainedIdleAttempt(record, attempt)) {
+        prepared = attempt;
+        record.retainedIdleAttempt = attempt;
+        preparedForSend = await this.save() && current();
+      }
+      // reserve the exact receipt before any native write can be accepted
+      if (preparedForSend && recoveryDispatch !== undefined && reserveGuardedHistory !== undefined) {
+        try { preparedForSend = await reserveGuardedHistory(prompt) && current(); }
+        catch { preparedForSend = false; }
+      }
+      // withdraw rollback authority durably before handing control to the native writer
+      if (preparedForSend && recoveryDispatch?.attempt.noWire === true) {
+        const { noWire: _noWire, ...wireAttempt } = recoveryDispatch.attempt;
+        prepared = wireAttempt;
+        record.retainedIdleAttempt = wireAttempt;
+        recoveryDispatch.attempt = wireAttempt;
+        preparedForSend = await this.save() && current();
+      }
+      const clientUserMessageId = recoveryDispatch?.clientUserMessageId ?? activity?.clientUserMessageId;
+      const retainedIdle = recoveryDispatch === undefined ? undefined : {
+        current,
+        // the native client calls this only at the actual write boundary
+        attempted: () => {
+          recoveryDispatch.attempted = true;
+          live.resyncing = true;
+        }
+      };
+      const correlation = protectedPrompt === undefined ? clientUserMessageId === undefined ? undefined : { clientUserMessageId, ...(retainedIdle === undefined ? {} : { retainedIdle }) }
+        : { clientUserMessageId: protectedPrompt.promptId, operatorPrompt: protectedPrompt };
       const analytics = this.analyticsSource === undefined || activityId === undefined || record.kind !== 'codex' || record.role === 'conductor' || this.analyticsAttempts >= 128
         ? undefined : this.analyticsTurn(record, live, connection, activityId, analyticsActor ?? 'unknown');
+      // stamp the selected owner at the native write boundary after asynchronous preflight
+      const needsSelectionStamp = captureSelectionStamp !== undefined && recoveredIdle === undefined;
+      const selectionStamp = needsSelectionStamp && this.live.get(id) === live && live.connection === connection
+        && live.generation === deliveryGeneration && record.lifecycle === 'live' && !live.working ? this.deliverySelectionStamp(record) : undefined;
+      // a new ordinary dispatch cannot fall back to a legacy unstamped row
+      if (needsSelectionStamp && selectionStamp === undefined) preparedForSend = false;
       // arm bounded optional telemetry immediately before the existing dispatch
       if (analytics !== undefined) this.analyticsAttempts += 1;
-      let delivery: PromptDisposition;
+      let delivery: PromptDisposition | undefined;
       try {
-        // leave the protected and uninstrumented call shapes unchanged
-        delivery = selected !== undefined
+        // only a new managed dispatch can use the earlier empty proof for its echo
+        if (preparedForSend && recoveredIdle !== undefined && recoveryDispatch !== undefined) recoveredIdle.dispatch = recoveryDispatch;
+        // treat changed recovery evidence as busy so the pending activity is released
+        delivery = !preparedForSend ? 'busy' : selected !== undefined
           ? analytics === undefined ? await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias)
             : await connection.invokeSkill!(selected.slice(1), record.kind === 'omx' ? prompt : skill![2], correlation, requestedAlias, analytics.observe)
           : analytics === undefined ? await connection.deliver(prompt, correlation) : await connection.deliver(prompt, correlation, analytics.observe);
+      } catch (error) {
+        // an exception after a native write is another unproved first send
+        if (recoveryDispatch === undefined) throw error;
+        delivery = 'refused';
       } finally {
         // retire only the provisional latch budget
         if (analytics !== undefined) this.analyticsAttempts -= 1;
       }
+      // distinguish exact adoption from a reply that cannot establish a native start
+      if (recoveryDispatch?.adopted === true) delivery = 'started';
+      if (delivery === 'started' && selectionStamp !== undefined) captureSelectionStamp?.(selectionStamp);
+      const unconfirmed = recoveryDispatch?.attempted === true && delivery !== 'started';
+      // keep the same native correlation and its input alive after a possible write
+      if (unconfirmed) {
+        recoveryDispatch.unconfirmed = true;
+        preserveStaging?.();
+        delivery = 'busy';
+        this.changed(live);
+      }
+      // a revoked preflight leaves the prompt queued and cannot own a later echo
+      if (staleRecovery && recoveryDispatch?.attempted !== true) delivery = 'busy';
+      if (recoveredIdle !== undefined && recoveryDispatch?.attempted !== true && recoveredIdle.dispatch === recoveryDispatch) delete recoveredIdle.dispatch;
+      // only the exact admitted attempt with no native write can be cleaned up here
+      if (prepared !== undefined && recoveryDispatch?.attempted !== true && !await this.clearUnsentRetainedIdleAttempt(record, live, prepared, releaseUnsentGuardedHistory)) delivery = 'busy';
       // the adapter disposition proves delivery even when native coverage is absent
       if (delivery === 'started' && analytics?.confirmed() !== true && this.analyticsSource !== undefined && activityId !== undefined
         && !codexConductorRole(record.kind, record.role) && this.live.get(id) === live && live.connection === connection && live.generation === deliveryGeneration) {
@@ -2980,23 +3416,300 @@ export class StructuredAgents {
         reportAnalytics(this.analyticsSource.observe, { ...target, type: 'prompt-delivered', actor: analyticsActor ?? 'unknown' });
         reportAnalytics(this.analyticsSource.observe, { ...target, type: 'native-coverage-unavailable' });
       }
-      started = delivery === 'started';
+      keepDeliveryMetadata = delivery === 'started' || unconfirmed;
       // retain uncertain starts until exact settlement; a definitive busy result did not start
-      if (delivery !== 'started' && activity !== undefined && record.calendarActivity === activity && activity.turnId === undefined) {
+      if (!keepDeliveryMetadata && activity !== undefined && record.calendarActivity === activity && activity.turnId === undefined) {
         // a busy attempt can retry the same queued activity, whereas refusal is ambiguous
         if (delivery !== 'busy') void this.calendarInvalidator?.(activity.activityId, 'missing_lifecycle_evidence').catch(() => undefined);
-        delete record.calendarActivity;
-        await this.save();
+        if (activity.retainedRecovery) await this.retireDurableField(record, 'calendarActivity', activity);
+        else { delete record.calendarActivity; await this.save(); }
       }
-      // bind a successful native delivery even before its echoed start event
-      if (delivery === 'started') this.observeTurnEvent(record, { type: 'started' });
+      // the first recovered native frontier moves only after its exact echo is adopted
+      if (delivery === 'started' && recoveredIdle === undefined) this.observeTurnEvent(record, { type: 'started' });
       // a process that went with the prompt unanswered refused nothing: the queue waits for a resume
       return delivery === 'refused' && live.connection !== connection ? 'busy' : delivery;
     } finally {
       // a refused or handled dispatch must not tag a later independent prompt
-      if (!started) { live.queuedNext = undefined; live.labelNext = undefined; live.promptIdNext = undefined; }
+      if (!keepDeliveryMetadata) { live.queuedNext = undefined; live.labelNext = undefined; live.promptIdNext = undefined; }
       live.busy = false;
     }
+  }
+
+  // return only the current retained connection's proof of the old unowned frontier
+  private retainedIdleEvidence(record: StructuredRecord, live: Live) {
+    const evidence = this.unownedIdleEvidence.get(live);
+    return evidence !== undefined && record.lifecycle === 'live' && record.lifecycleCommand === undefined
+      && (record.turnUncertain === true || live.acknowledgedOutcome !== undefined && record.ownedNativeTurn === live.acknowledgedOutcome)
+      && live.nativeDisplayOnly === true
+      && evidence.connection === live.connection && evidence.generation === live.generation
+      && evidence.conversationId === record.conversationId ? evidence : undefined;
+  }
+
+  // refresh a live observation without discarding an already attempted write
+  private revokeRetainedIdle(live: Live, evidence: RetainedIdleEvidence): void {
+    // only the current unspent proof can lose admission
+    if (this.unownedIdleEvidence.get(live) !== evidence || evidence.dispatch?.attempted === true) return;
+    this.unownedIdleEvidence.delete(live);
+    delete live.acknowledgedOutcome;
+    live.resyncing = true;
+    this.changed(live);
+  }
+
+  // an actual owner transition can drop an already acknowledged, live-released outcome
+  private discardAcknowledgedOutcome(record: StructuredRecord, live: Live): void {
+    if (live.acknowledgedOutcome === undefined || live.acknowledgedOutcome !== record.ownedNativeTurn) return;
+    delete record.ownedNativeTurn;
+    delete live.acknowledgedOutcome;
+    this.unownedIdleEvidence.delete(live);
+  }
+
+  // record no-wire proof before retiring its history and queue reservation
+  private async clearUnsentRetainedIdleAttempt(record: StructuredRecord, live: Live, attempt: RetainedIdleAttempt, restore?: () => Promise<boolean>): Promise<boolean> {
+    // a different owner or malformed marker cannot be removed by this attempt
+    if (record.retainedIdleAttempt !== attempt || !exactRetainedIdleAttempt(record, attempt)) return false;
+    const noWire: RetainedIdleAttempt = { ...attempt, noWire: true };
+    record.retainedIdleAttempt = noWire;
+    // a failed publication keeps the selected holder fenced for an exact retry
+    if (!await this.save() || record.retainedIdleAttempt !== noWire) { live.resyncing = true; this.changed(live); return false; }
+    // direct inputs have no application reservation to restore
+    if (noWire.activityId === undefined) return await this.retireAdoptedAttempt(record, noWire);
+    return await this.restoreUnsentGuardedPrompt(record.id, async () => restore === undefined || await restore());
+  }
+
+  // resume only a durable rollback proved before the native write boundary
+  private async restoreUnsentGuardedPrompt(id: string, restore: (promptId: string) => Promise<boolean>): Promise<boolean> {
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    const attempt = record?.retainedIdleAttempt;
+    // neither an ambiguous request nor an adopted turn can lend rollback authority
+    if (record === undefined || !exactRetainedIdleAttempt(record, attempt) || attempt.noWire !== true || attempt.activityId === undefined) return false;
+    // keep the exact selected rollback until its commit
+    const current = (): boolean => records.includes(record) && record.retainedIdleAttempt === attempt && exactRetainedIdleAttempt(record, attempt);
+    // republish after a possible post-rename sync failure before releasing reservations
+    if (!await this.save() || !current()) return false;
+    const activity = record.calendarActivity;
+    // only this unsent request can retire its own pre-start native calendar guard
+    if (activity !== undefined) {
+      if (activity.retainedRecovery !== true || activity.activityId !== attempt.activityId
+        || activity.clientUserMessageId !== attempt.clientUserMessageId || activity.conversationId !== attempt.conversationId
+        || activity.processGeneration !== attempt.processGeneration || activity.turnId !== undefined
+        || activity.startedAt !== undefined || activity.question !== undefined || activity.terminal !== undefined || activity.captureUnavailable !== undefined) return false;
+      // keep the no-wire receipt until the calendar clear is durably confirmed
+      if (!await this.retireDurableField(record, 'calendarActivity', activity) || !current()) return false;
+    }
+    // restoration cannot leave a new or foreign native calendar owner behind
+    if (!await restore(attempt.activityId).catch(() => false) || !current() || record.calendarActivity !== undefined) return false;
+    return await this.retireAdoptedAttempt(record, attempt);
+  }
+
+  // expose only an exact durably adopted request for receipt completion without resend
+  private async readAcceptedGuardedPrompt(id: string): Promise<{ promptId: string; text: string } | undefined> {
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    const attempt = record?.retainedIdleAttempt;
+    const owned = record?.ownedNativeTurn;
+    // a response alone does not prove the native start and user echo joined
+    if (record === undefined || !exactRetainedIdleAttempt(record, attempt) || attempt.activityId === undefined
+      || attempt.adoptedTurnId === undefined || !exactOwnedNativeTurn(record, owned)
+      || owned.promptId !== attempt.activityId || owned.turnId !== attempt.adoptedTurnId) return undefined;
+    const binding = this.live.get(id)?.retainedNativePrompt;
+    const text = attempt.submittedText ?? (binding?.managed === true && binding.promptId === owned.promptId
+      && binding.turnId === owned.turnId && binding.itemId === owned.userItemId && !binding.invalidated ? binding.text : undefined);
+    // old or altered display rows cannot reconstruct missing submitted input
+    if (text === undefined || binding?.itemId === owned.userItemId && binding.invalidated === true) return undefined;
+    // refuse an acceptance receipt replaced during its durable publication
+    const current = (): boolean => records.includes(record) && record.retainedIdleAttempt === attempt && record.ownedNativeTurn === owned
+      && exactRetainedIdleAttempt(record, attempt) && exactOwnedNativeTurn(record, owned);
+    // acceptance becomes visible only after both durable records survive the write
+    if (!await this.save() || !current()) return undefined;
+    return { promptId: attempt.activityId, text };
+  }
+
+  // discharge a queued send only after its owner durably consumes the exact row
+  private async acknowledgeRetainedIdleConsumption(id: string, promptId: string): Promise<boolean> {
+    const record = (await this.load()).find(candidate => candidate.id === id);
+    const attempt = record?.retainedIdleAttempt;
+    // unrelated or unreadable markers cannot acknowledge another queue row
+    if (record === undefined) return false;
+    if (attempt === undefined) return true;
+    if (!exactRetainedIdleAttempt(record, attempt) || attempt.activityId !== promptId) return false;
+    const live = this.live.get(id);
+    const dispatch = live === undefined ? undefined : this.retainedIdleEvidence(record, live)?.dispatch;
+    // only an adopted turn or its still-classifiable live dispatch can accept consumption
+    if (attempt.adoptedTurnId === undefined && (attempt.consumed || dispatch?.attempt !== attempt || dispatch.attempted !== true || dispatch.unconfirmed)) return false;
+    const acknowledged: RetainedIdleAttempt = attempt.consumed ? attempt : { ...attempt, consumed: true };
+    record.retainedIdleAttempt = acknowledged;
+    // keep the exact claim until both proofs exist
+    if (attempt.adoptedTurnId === undefined) {
+      dispatch!.attempt = acknowledged;
+      await this.save();
+      return record.retainedIdleAttempt === undefined;
+    }
+    return await this.retireAdoptedAttempt(record, acknowledged);
+  }
+
+  // expose readiness only after the exact consumed claim is durably retired
+  private async retireAdoptedAttempt(record: StructuredRecord, attempt: RetainedIdleAttempt): Promise<boolean> {
+    const live = this.live.get(record.id);
+    const connection = live?.connection;
+    const generation = live?.generation;
+    const retired = await this.retireDurableField(record, 'retainedIdleAttempt', attempt);
+    // a retry can finish a guard restored on this controller
+    if (retired && live !== undefined && connection !== undefined && this.live.get(record.id) === live
+      && live.connection === connection && live.generation === generation && record.turnUncertain !== true
+      && !live.nativeHolderReconnect && live.historyConversationId === record.conversationId && live.historyGeneration === generation) {
+      live.resyncing = false;
+      this.changed(live);
+    }
+    return retired || record.retainedIdleAttempt === undefined;
+  }
+
+  // adopt a fresh echo only when its managed start and exact wire identity agree
+  private adoptRetainedIdleEcho(record: StructuredRecord, live: Live, generation: number, dispatch: RetainedIdleDispatch): void {
+    const { echo, terminal, turnId } = dispatch;
+    // a displaced or incomplete echo cannot attest the delivered prompt
+    if (dispatch.attempted !== true || dispatch.unconfirmed || record.retainedIdleAttempt !== dispatch.attempt
+      || !exactRetainedIdleAttempt(record, dispatch.attempt) || turnId === undefined || dispatch.wireTurnId !== turnId
+      || echo?.turnId !== turnId || live.nativeItemTurns?.get(echo.itemId) !== turnId
+      || (live.activeNativeTurnId !== turnId && (live.working || live.activeNativeTurnId !== undefined || terminal?.nativeTurnId !== turnId))) return;
+    const index = live.transcript.findIndex(item => item.id === echo.itemId);
+    const item = live.transcript[index];
+    // recheck the retained display row after any asynchronous wire ordering
+    if (item?.kind !== 'message' || item.role !== 'user' || item.steer === true) return;
+    const promptId = dispatch.attempt.activityId;
+    const ownerProof = ownedNativeHolderProof(record);
+    const priorOwned = record.ownedNativeTurn;
+    // only a previously acknowledged binding may give way to a new exact prompt
+    if (promptId !== undefined && ownerProof === undefined || priorOwned !== undefined && priorOwned !== live.acknowledgedOutcome) return;
+    const { queuedNext, labelNext, promptIdNext } = live;
+    live.transcript[index] = { ...item, ...(queuedNext === true ? { queued: true } : {}), ...(labelNext === undefined ? {} : { label: labelNext }), ...(promptIdNext === undefined ? {} : { promptId: promptIdNext }) };
+    live.queuedNext = undefined;
+    live.labelNext = undefined;
+    live.promptIdNext = undefined;
+    live.prompt = item.text;
+    live.retainedNativePrompt = { turnId, itemId: item.id, text: item.text, managed: true, promptId: dispatch.attempt.activityId };
+    live.resyncing = false;
+    dispatch.adopted = true;
+    const unobservedStart = this.retainedIdleEvidence(record, live)?.turnRevision === (record.turnRevision ?? 0);
+    this.unownedIdleEvidence.delete(live);
+    // adoption records the exact successor while the application's queue row is still owned
+    const acknowledged = dispatch.attempt.activityId === undefined || dispatch.attempt.consumed === true;
+    const adopted = { ...dispatch.attempt, adoptedTurnId: turnId, submittedText: dispatch.attempt.submittedText ?? item.text };
+    record.retainedIdleAttempt = adopted;
+    this.observeNativePrompt(record, item.id, unobservedStart);
+    // capture the assigned native revision in the same durable echo publication
+    if (promptId !== undefined && ownerProof !== undefined) {
+      record.ownedNativeTurn = { promptId, turnId, userItemId: item.id, conversationId: dispatch.attempt.conversationId,
+        processGeneration: dispatch.attempt.processGeneration, turnRevision: record.turnRevision ?? 0, ownerProof } satisfies OwnedNativeTurn;
+      live.liveOwnedPrompt = { promptId, generation };
+    } else delete record.ownedNativeTurn;
+    // a new managed echo belongs to the current holder, so its predecessor's lineage is spent
+    if (priorOwned === live.acknowledgedOutcome && priorOwned !== undefined) delete record.guardedColdResume;
+    delete live.acknowledgedOutcome;
+    // settle the exact held terminal without republishing its preview eligibility
+    if (terminal?.nativeTurnId === turnId) this.observe(record, live, generation, { type: 'turn', nativeTurnId: turnId, turn: terminal.turn });
+    // use the guarded write when queue acknowledgment already arrived
+    if (acknowledged) void this.retireAdoptedAttempt(record, adopted);
+  }
+
+  // resolve only an exact recorded application prompt on the verified attached owner
+  private async readOwnedNativeTerminal(id: string, promptId: string): Promise<OwnedNativeTerminal | undefined> {
+    const record = (await this.load()).find(candidate => candidate.id === id);
+    const live = this.live.get(id);
+    const connection = live?.connection;
+    const turn = record?.ownedNativeTurn;
+    // detached or unbound records cannot give read-side owner proof
+    if (record === undefined || live === undefined || connection === undefined || !exactOwnedNativeTurn(record, turn)
+      || turn.acknowledged || turn.promptId !== promptId || this.readingOwnedNativeTurn.has(turn)) return undefined;
+    const generation = live.generation;
+    // revalidate the complete selected binding around both read and persistence
+    const current = (expected: OwnedNativeTurn): boolean => this.live.get(id) === live && live.connection === connection
+      && live.generation === generation && record.lifecycle === 'live' && live.nativeDisplayOnly === true
+      && !live.nativeHolderReconnect && live.historyConversationId === turn.conversationId && live.historyGeneration === generation
+      && record.ownedNativeTurn === expected && exactOwnedNativeTurn(record, expected);
+    if (!current(turn)) return undefined;
+    this.readingOwnedNativeTurn.add(turn);
+    try {
+      // an exact live terminal still needs a durable receipt before it can settle the history owner
+      if (turn.terminal !== undefined) return await this.save() && current(turn) ? turn.terminal : undefined;
+      const result = await connection.recoverOwnedTerminal?.(turn.conversationId, turn.turnId, turn.userItemId);
+      // a stale, incomplete or unavailable native read leaves the exact prompt pending
+      if (result === undefined || !current(turn) || (result.outcome !== 'completed' && result.outcome !== 'failed' && result.outcome !== 'interrupted')) return undefined;
+      const terminal: OwnedNativeTerminal = result.outcome === 'completed' ? { type: 'settled', message: result.answer }
+        : { type: result.outcome === 'failed' ? 'failed' : 'aborted' };
+      if (!validOwnedNativeTerminal(terminal)) return undefined;
+      const resolved = { ...turn, terminal };
+      record.ownedNativeTurn = resolved;
+      return await this.save() && current(resolved) ? terminal : undefined;
+    } catch {
+      // the next observation can retry without turning a failed read into an outcome
+      return undefined;
+    } finally { this.readingOwnedNativeTurn.delete(turn); }
+  }
+
+  // discard the provider receipt only after durable outcome bookkeeping confirms it
+  private async acknowledgeOwnedNativeTerminal(id: string, promptId: string): Promise<boolean> {
+    const record = (await this.load()).find(candidate => candidate.id === id);
+    const turn = record?.ownedNativeTurn;
+    if (record === undefined) return false;
+    if (turn === undefined) return true;
+    if (!exactOwnedNativeTurn(record, turn) || turn.promptId !== promptId || turn.terminal === undefined) return false;
+    const live = this.live.get(id);
+    // a terminal observed on this attachment has no inherited readiness to restore
+    if (!turn.acknowledged && live?.liveOwnedPrompt?.promptId === promptId && live.liveOwnedPrompt.generation === live.generation
+      && record.turnState === 'idle' && record.turnUncertain !== true) {
+      await this.resolveOwnedCalendar(record, turn);
+      // preserve an exact app binding while its Calendar owner still has unresolved evidence
+      if (record.calendarActivity?.retainedRecovery === true && record.calendarActivity.activityId === promptId) return false;
+      return await this.retireDurableField(record, 'ownedNativeTurn', turn) || record.ownedNativeTurn === undefined;
+    }
+    // retain durable bookkeeping proof so another controller can retry the idle check
+    const acknowledged: OwnedNativeTurn = turn.acknowledged ? turn : { ...turn, acknowledged: true };
+    if (!turn.acknowledged) {
+      record.ownedNativeTurn = acknowledged;
+      if (!await this.save()) {
+        if (record.ownedNativeTurn === acknowledged) record.ownedNativeTurn = turn;
+        return false;
+      }
+    }
+    await this.resolveOwnedCalendar(record, acknowledged);
+    return live !== undefined && await this.releaseAcknowledgedOutcome(record, live, acknowledged);
+  }
+
+  // release only the inherited frontier after an independent native idle observation
+  private async releaseAcknowledgedOutcome(record: StructuredRecord, live: Live, turn: OwnedNativeTurn): Promise<boolean> {
+    const connection = live.connection;
+    if (connection?.confirmIdle === undefined || this.checkingUnownedIdle.has(live)) return false;
+    const generation = live.generation;
+    const revision = live.revision;
+    const eventRevision = record.turnEventRevision;
+    // a newer frontier or competing claim must not borrow the older prompt's outcome
+    const selected = (): boolean => this.live.get(record.id) === live && live.connection === connection
+      && live.generation === generation && live.revision === revision && live.nativeDisplayOnly === true
+      && record.lifecycle === 'live' && !live.nativeHolderReconnect && !live.working && !live.compacting && !live.busy
+      && live.questions.length === 0 && live.steers.length === 0 && live.goal?.status !== 'active' && !live.status.has('native-answer-recovery')
+      && live.historyConversationId === turn.conversationId && live.historyGeneration === generation
+      && record.ownedNativeTurn === turn && exactOwnedNativeTurn(record, turn)
+      && record.turnNativeId === turn.userItemId && record.turnConversationId === turn.conversationId
+      && record.turnNativeRevision === turn.turnRevision && record.turnRevision === turn.turnRevision && record.turnEventRevision === eventRevision
+      && (live.retainedNativePrompt?.managed !== true || live.retainedNativePrompt.promptId === turn.promptId
+        && live.retainedNativePrompt.turnId === turn.turnId && live.retainedNativePrompt.itemId === turn.userItemId)
+      && record.retainedIdleAttempt === undefined && record.calendarActivity === undefined && record.lifecycleCommand === undefined;
+    if (!selected()) return false;
+    this.checkingUnownedIdle.add(live);
+    try {
+      const idle = await connection.confirmIdle(turn.conversationId);
+      // retain the old marker on disk and release only this live observation
+      if (idle === undefined || !selected() || !idle()) return false;
+      this.unownedIdleEvidence.set(live, { conversationId: turn.conversationId, generation, connection, turnRevision: turn.turnRevision, current: idle });
+      live.acknowledgedOutcome = turn;
+      // the separately verified idle proof retires only this exact old live binding
+      if (live.retainedNativePrompt?.managed === true) delete live.retainedNativePrompt;
+      live.resyncing = false;
+      this.changed(live);
+      return true;
+    } catch { return false; }
+    finally { this.checkingUnownedIdle.delete(live); }
   }
 
   /** Steer a working Agent only while its caller's freshly sampled Turn guard still holds. */
@@ -3115,16 +3828,7 @@ export class StructuredAgents {
   private async turnMark(id: string): Promise<{ baselineCompletion?: string }> {
     const record = (await this.load()).find(candidate => candidate.id === id);
     // omit a mark for a vanished structured target
-    if (record === undefined) return {};
-    const frontier = {
-      processGeneration: record.processGeneration ?? 0,
-      conversationId: record.conversationId ?? null,
-      turnRevision: record.turnRevision ?? 0,
-      turnEventRevision: record.turnEventRevision ?? 0,
-      state: record.turnState ?? 'idle',
-      uncertain: record.turnUncertain === true
-    };
-    return { baselineCompletion: `${structuredTurnMarkPrefix}${JSON.stringify(frontier)}` };
+    return record === undefined ? {} : { baselineCompletion: structuredTurnMark(record) };
   }
 
   // publish one owner-observed close without interpreting an unknown disposition
@@ -3151,6 +3855,69 @@ export class StructuredAgents {
     if (live.questions.length !== before) { live.replySourceGeneration += 1; this.changed(live); }
   }
 
+  // rule out owned activity before checking the retained native thread
+  private unownedIdleCandidate(record: StructuredRecord, live: Live, conversationId: string): boolean {
+    const allowed = this.options.allowedModels?.(record.kind);
+    return record.lifecycle === 'live' && record.turnUncertain === true && live.resyncing === true
+      && live.nativeDisplayOnly === true && !live.nativeHolderReconnect && !live.working && !live.compacting
+      && live.historyConversationId === conversationId && live.historyGeneration === live.generation
+      && live.questions.length === 0 && live.steers.length === 0 && !live.status.has('native-answer-recovery') && live.goal?.status !== 'active'
+      && record.calendarActivity === undefined && record.lifecycleCommand === undefined && record.retainedIdleAttempt === undefined && record.ownedNativeTurn === undefined
+      && this.retainedIdleEvidence(record, live)?.dispatch?.attempted !== true
+      && live.promptIdNext === undefined && live.draft === undefined
+      && (allowed === undefined || allowed.some(entry => entry.model === live.model?.model));
+  }
+
+  // release only a stale recovery fence on the same idle holder
+  private async reconcileUnownedIdle(id: string, proveEmpty: (processGeneration: number) => Promise<(() => boolean) | undefined>): Promise<boolean> {
+    const live = this.live.get(id);
+    const connection = live?.connection;
+    const records = await this.load();
+    const record = records.find(candidate => candidate.id === id);
+    // terminal confirmation is independent of idle reconciliation and store admission
+    if (record !== undefined) this.retryRetainedCalendar(record);
+    // skip ordinary observations without reading prompt stores
+    if (live?.resyncing !== true || live.busy || connection?.confirmIdle === undefined) return false;
+    const conversationId = record?.conversationId;
+    const holder = record?.kind === 'omx' ? this.nativeHolderReceipt(record) : undefined;
+    // match the adopted native owner and exact display-only history
+    if (record === undefined || holder === undefined || conversationId === undefined
+      || this.live.get(id) !== live || live.connection !== connection || live.busy || this.checkingUnownedIdle.has(live)
+      || !this.unownedIdleCandidate(record, live, conversationId)) return false;
+    const generation = live.generation;
+    const processGeneration = record.processGeneration;
+    const revision = live.revision;
+    const turnState = record.turnState;
+    const turnRevision = record.turnRevision;
+    const turnEventRevision = record.turnEventRevision;
+    // coalesce reads without blocking a newly claimed lifecycle operation
+    this.checkingUnownedIdle.add(live);
+    // check both durable and live boundaries across each asynchronous proof
+    const selected = (): boolean => records.includes(record) && this.live.get(id) === live && live.connection === connection
+      && live.generation === generation && live.revision === revision && !live.busy
+      && record.holder === holder && record.conversationId === conversationId && record.processGeneration === processGeneration
+      && record.turnState === turnState && record.turnRevision === turnRevision && record.turnEventRevision === turnEventRevision
+      && this.unownedIdleCandidate(record, live, conversationId);
+    try {
+      const empty = await proveEmpty(processGeneration ?? 0);
+      // avoid native reads when the application still owns work
+      if (empty === undefined || !selected() || !empty()) return false;
+      const idle = await connection.confirmIdle(conversationId);
+      // keep the durable uncertainty and publish only the current live observation
+      if (idle === undefined || !selected() || !empty() || !idle()) return false;
+      this.unownedIdleEvidence.set(live, { conversationId, generation, connection, turnRevision: turnRevision ?? 0, current: idle });
+      delete live.retainedNativePrompt;
+      live.resyncing = false;
+      this.changed(live);
+      return true;
+    } catch {
+      // unreadable proof sources cannot establish idle
+      return false;
+    } finally {
+      this.checkingUnownedIdle.delete(live);
+    }
+  }
+
   /**
    * The structured Agents' Transport for the queue policy: a prompt is delivered as a Turn, and
    * the Turn is read from the events its protocol client reported. A busy Agent leaves the prompt
@@ -3159,6 +3926,70 @@ export class StructuredAgents {
    */
   readonly turns: StructuredTurnTransport = {
     owns: async id => await this.has(id),
+    // native admission and replacement stamping reserve the same owner without waiting on each other
+    reserveOwnerReplacement: async id => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      if (record === undefined) return () => {};
+      const live = this.live.get(id);
+      if (this.replacementReservations.has(id) || live?.busy || guardedRetainedOwner(record, live)) return undefined;
+      const reservation = Symbol(id);
+      this.replacementReservations.set(id, reservation);
+      // a duplicate release cannot erase another operation's reservation
+      return () => { if (this.replacementReservations.get(id) === reservation) this.replacementReservations.delete(id); };
+    },
+    // bind a dispatch to the exact physical owner and selected conversation across reconnects
+    originalDeliveryOwner: async id => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      if (record === undefined) return undefined;
+      const selection = this.pendingDeliverySelections.get(record);
+      // a failed same-owner selection write can retry without borrowing the previous epoch
+      if (selection !== undefined) await this.persistDeliverySelection(record, selection);
+      return record.lifecycle === 'live' && this.live.get(id)?.connection !== undefined ? this.originalDeliveryOwner(record) : undefined;
+    },
+    // compare only the durable current selection without changing its publication state
+    deliverySelectionStamp: async id => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      return record?.lifecycle === 'live' && this.live.get(id)?.connection !== undefined ? this.deliverySelectionStamp(record) : undefined;
+    },
+    // only a witnessed exit belongs to an original owner after its connection is gone
+    attestTerminalOwner: async (id, owner, type) => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      const live = this.live.get(id);
+      return type === 'exited' && record?.lifecycle === 'exited' && live?.turn?.type === 'exited'
+        && (live.witnessedExitOwner?.original === owner || live.witnessedExitOwner?.recovery === owner);
+    },
+    // protect the exact queued request or every candidate under an unreadable marker
+    guardedAttempt: async (id, promptId) => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      const attempt = record?.retainedIdleAttempt;
+      const activity = record?.calendarActivity;
+      const owned = record?.ownedNativeTurn;
+      const live = this.live.get(id);
+      const native = live?.retainedNativePrompt;
+      return record !== undefined && (attempt !== undefined
+        && (promptId === undefined || !exactRetainedIdleAttempt(record, attempt) || attempt.activityId === promptId)
+        || activity?.retainedRecovery === true && (promptId === undefined || activity.activityId === promptId)
+        || owned !== undefined && owned !== live?.acknowledgedOutcome && (promptId === undefined || !exactOwnedNativeTurn(record, owned) || owned.promptId === promptId)
+        || record.turnState === 'working' && native?.managed === true && (promptId === undefined || native.promptId === promptId));
+    },
+    // finish only an exact adopted send without another native write
+    acceptedGuardedPrompt: async id => await this.readAcceptedGuardedPrompt(id),
+    // restore only the exact row whose native write was independently ruled out
+    restoreUnsentGuardedPrompt: async (id, restore) => await this.restoreUnsentGuardedPrompt(id, restore),
+    // consume only an owner-confirmed queue receipt
+    acknowledgeConsumed: async (id, promptId) => await this.acknowledgeRetainedIdleConsumption(id, promptId),
+    // find the exact durable prompt for a controller that lost its prior phase
+    pendingOwnedTerminal: async id => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
+      const turn = record?.ownedNativeTurn;
+      return record !== undefined && turn !== this.live.get(id)?.acknowledgedOutcome && exactOwnedNativeTurn(record, turn) ? turn.promptId : undefined;
+    },
+    // consume the outcome guard only after the application's exact durable receipt
+    acknowledgeOwnedTerminal: async (id, promptId) => await this.acknowledgeOwnedNativeTerminal(id, promptId),
+    // expose exact terminal evidence without changing holder control or preview state
+    ownedTerminal: async (id, promptId) => await this.readOwnedNativeTerminal(id, promptId),
+    // share reconciliation between startup adoption and explicit reconnect
+    reconcileUnownedIdle: async (id, proveEmpty) => await this.reconcileUnownedIdle(id, proveEmpty),
     target: async id => {
       const agent = (await this.agents()).find(candidate => candidate.id === id);
       return agent === undefined ? undefined : { agent };
@@ -3173,6 +4004,8 @@ export class StructuredAgents {
       if (options.operatorAction === 'clear') {
         // refuse altered actions and target changes rather than resetting another kind
         if (target === undefined || !codexFamily(target.kind) || prompt !== '/clear' || attachments.length > 0 || options.sender?.from !== undefined || options.sender?.label !== undefined) return { status: 'held' };
+        // leave a queued clear pending while the original holder still owns an unresolved send
+        if (guardedRetainedOwner(target, this.live.get(id)) || this.replacementReservations.has(id)) return { status: 'busy' };
         const revision = await this.nativeCommandRevision(id);
         // wait for a live selected owner before attempting the idle-only reset
         if (revision === undefined) return { status: 'busy' };
@@ -3228,26 +4061,51 @@ export class StructuredAgents {
       if (staged === undefined) return { status: 'refused' };
       // reference the agent's namespace, but clean up using the local staging directory
       const sent = withAttachedFiles(prompt, staged.map(path => `@${hostWorkspace === undefined ? path : join(hostWorkspace, path)}`));
+      let keepStagedInputs = false;
+      let selectionStamp: string | undefined;
+      const captureSelectionStamp = options.queuedPromptId !== undefined && options.sender?.from !== undefined
+        ? (stamp: string): void => { selectionStamp = stamp; } : undefined;
       const delivery = await this.deliver(id, sent, { queued: options.waited === true, ...(options.queuedPromptId === undefined ? {} : { activityId: options.queuedPromptId }),
-        ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }), analyticsActor: options.analyticsActor });
+        ...(options.sender?.label === undefined ? {} : { label: options.sender.label }), ...(options.operatorPrompt === undefined ? {} : { operatorPrompt: options.operatorPrompt }), analyticsActor: options.analyticsActor,
+        captureSelectionStamp, reserveGuardedHistory: options.reserveGuardedHistory, releaseUnsentGuardedHistory: options.releaseUnsentGuardedHistory,
+        // a possible native start can still be reading these staged files
+        preserveStaging: () => { keepStagedInputs = true; } });
       // abandoned batches must not survive a refused delivery
-      if (workspace !== undefined && (delivery === undefined || delivery === 'busy' || delivery === 'refused')) await removeStagedAttachments(workspace, staged);
+      if (!keepStagedInputs && workspace !== undefined && (delivery === undefined || delivery === 'busy' || delivery === 'refused')) await removeStagedAttachments(workspace, staged);
       if (delivery === undefined) return { status: 'refused' };
       if (delivery === 'busy') return { status: 'busy' };
-      return delivery === 'refused' ? { status: 'held' } : { status: 'submitted', instant: delivery === 'handled', prompt: sent };
+      return delivery === 'refused' ? { status: 'held' } : { status: 'submitted', instant: delivery === 'handled', prompt: sent,
+        ...(selectionStamp === undefined ? {} : { selectionStamp }) };
     },
     observe: async agent => {
       const live = this.live.get(agent.id);
+      // a successor cannot complete work still awaiting recovery
+      if (live?.nativeDisplayOnly === true && live.resyncing === true) return undefined;
       return live?.working === true ? { type: 'started', mark: await this.turnMark(agent.id) } : live?.turn;
     },
     // work the queue adopted while a reattached Agent resynced ended without a Turn: release it
     externalReset: async id => { const live = this.live.get(id); return live !== undefined && !live.working && live.resyncing !== true; },
     // after a console restart, the answer to a prompt whose Turn settled once the console reattached
     recoverAnswer: async (id, entries) => {
+      const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id);
-      if (live?.resyncing === true) return 'pending';
-      const entry = live?.turn?.type === 'settled' ? entries.find(candidate => candidate.answer === undefined && candidate.text === live.prompt) : undefined;
-      return entry === undefined || live?.turn?.type !== 'settled' ? 'settled' : { entryId: entry.id, text: live.turn.message, correlation: 'exact' };
+      // only a live turn can supply recovered text
+      if (live === undefined) return 'settled';
+      if (live.resyncing === true) return 'pending';
+      const turn = live.turn;
+      const entry = turn?.type === 'settled' ? entries.find(candidate => candidate.answer === undefined && candidate.text === live.prompt) : undefined;
+      // no answer has matched the current settled turn
+      if (entry === undefined || turn?.type !== 'settled') return 'settled';
+      const answer = { entryId: entry.id, text: turn.message, correlation: 'heuristic' as const };
+      // only an automation sender needs a notification hint
+      if (entry.from === undefined && entry.label === undefined) return answer;
+      const frontier = record === undefined ? undefined : structuredTurnMark(record);
+      const selection = record?.deliverySelectionRevision;
+      const generation = live.generation;
+      // retire the hint even if working and settled both arrived between polls
+      return { ...answer, quietCurrent: () => record !== undefined && this.live.get(id) === live
+        && live.turn === turn && live.generation === generation && !live.working && live.resyncing !== true
+        && record.deliverySelectionRevision === selection && structuredTurnMark(record) === frontier };
     },
     clearDraft: async () => true,
     answer: async (id, questionId, answer, operator) => await this.answer(id, questionId, answer, operator),
@@ -3255,7 +4113,13 @@ export class StructuredAgents {
     latestAnswer: async id => {
       const live = this.live.get(id);
       // unresolved native replay cannot certify a completed answer
-      return live?.working === true || live?.resyncing === true ? undefined : live?.transcript.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text;
+      if (live === undefined || live.working || live.resyncing === true) return undefined;
+      // retained display history needs protocol-proven final prose
+      if (live.nativeDisplayOnly === true) {
+        const answer = live.previewAnswer;
+        return answer?.generation === live.generation && answer.conversationId === live.historyConversationId ? answer.text : undefined;
+      }
+      return live.transcript.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'assistant').at(-1)?.text;
     },
     recentLines: async (id, rows) => {
       if (!await this.has(id)) return undefined;
@@ -3294,7 +4158,7 @@ export class StructuredAgents {
 
   // bind native controls to the selected live owner, not the changing transcript
   private nativeRevision(record: StructuredRecord | undefined, live: Live | undefined): string | undefined {
-    if (record === undefined || !codexFamily(record.kind) || record.lifecycle !== 'live' || record.conversationId === undefined || live?.connection === undefined || live.resyncing) return undefined;
+    if (record === undefined || guardedRetainedOwner(record, live) || !codexFamily(record.kind) || record.lifecycle !== 'live' || record.conversationId === undefined || live?.connection === undefined || live.resyncing) return undefined;
     return tokenHash(JSON.stringify([record.id, record.kind, record.processGeneration ?? 0, live.generation, legacyHolder(record.holder)?.pid, legacyHolder(record.holder)?.startTime, legacyHolder(record.holder)?.nativeProof?.processProofId, record.conversationId, live.nativeCatalogNonce, live.nativeSelectionRevision, live.model, live.pendingModel, live.serviceTier, live.pendingServiceTier, live.pendingReasoningSummary, live.observedReasoningSummary, live.collaborationMode, live.pendingCollaborationMode, live.nativeCapabilities]));
   }
 
@@ -3319,7 +4183,7 @@ export class StructuredAgents {
         if (await this.relaunch(record, live, undefined, { freshConversation: true, retainLaunchRefusal, ...(live.model === undefined ? {} : { model: live.model }) }) !== true || record.lifecycle !== 'live') return false;
       } else {
         // in-process adapters retain their existing reset and model enforcement contract
-        if (!await connection.newConversation()) return false;
+        if (!await this.revokeDeliverySelection(record, live, connection) || !await connection.newConversation()) return false;
         await this.holdToAllowedModels(record, live);
       }
       const after = this.projectAgent(record);
@@ -3349,7 +4213,7 @@ export class StructuredAgents {
       // a different stock conversation has a different durable owner root
       if (legacyHolder(record.holder)?.stockOmx !== undefined) return await this.relaunch(record, live, conversationId, { located: true, ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
       if (connection.switchConversation === undefined) return await this.relaunch(record, live, conversationId, { located: true, ...(live.model === undefined ? {} : { model: live.model }) }) === true && record.lifecycle === 'live';
-      if (!await connection.switchConversation(reference)) return false;
+      if (!await this.revokeDeliverySelection(record, live, connection) || !await connection.switchConversation(reference)) return false;
       await this.holdToAllowedModels(record, live);
       return record.lifecycle === 'live';
     });
@@ -3357,7 +4221,7 @@ export class StructuredAgents {
 
   /** Fork only the exact settled native conversation and require a new selected id. */
   async forkConversation(id: string, expectedRevision?: string): Promise<'ok' | StructuredRefusal> {
-    return await this.whileIdle(id, async ({ record, connection }) => {
+    return await this.whileIdle(id, async ({ record, live, connection }) => {
       const original = record.conversationId;
       // role ownership is not a worker-fork authorization
       if (codexConductorRole(record.kind, record.role)) return false;
@@ -3375,7 +4239,9 @@ export class StructuredAgents {
         const selected = childAgent === undefined ? undefined : (await this.load()).find(candidate => candidate.id === childAgent);
         return selected?.lifecycle === 'live' && selected.conversationId === child && record.holder === holder && record.conversationId === original;
       }
-      return original !== undefined && await connection.forkConversation?.() === true && record.conversationId !== undefined && record.conversationId !== original;
+      return original !== undefined && connection.forkConversation !== undefined
+        && await this.revokeDeliverySelection(record, live, connection) && await connection.forkConversation() === true
+        && record.conversationId !== undefined && record.conversationId !== original;
     }, expectedRevision);
   }
 
@@ -3921,7 +4787,8 @@ export class StructuredAgents {
   private async closeRecord(id: string, { retired = false, requireConductorRetirement, expectedGeneration, requireIdle = false, operator, recoveryProcessKey, replacement }: { retired?: boolean; requireConductorRetirement?: true; expectedGeneration?: number; requireIdle?: boolean; operator?: true; recoveryProcessKey?: string; replacement?: StructuredRestartTarget } = {}): Promise<boolean> {
     const records = await this.load();
     const record = records.find(candidate => candidate.id === id);
-    if (record === undefined || record.role === 'conductor' && !retired) return false;
+    // closing a holder cannot discard the only receipt for an unclassified send
+    if (record === undefined || guardedRetainedOwner(record, this.live.get(id)) || record.role === 'conductor' && !retired) return false;
     const selected = this.live.get(id);
     // an in-flight startup or recovery owns the record until its exact CAS settles
     if (selected?.busy) return false;
@@ -3961,7 +4828,9 @@ export class StructuredAgents {
         const retained = records.includes(record) && this.live.get(id) === live && live.generation === recoveryGeneration
           && live.startupFence === closeFence && live.busy && record.stockOmxIntent === intent && record.holder === undefined
           && record.lifecycle === lifecycle && record.conversationId === conversation && record.processGeneration === processGeneration;
-        if (!retained || settled === undefined || settled.state !== 'no-effect' && settled.state !== 'settled-preparation') return false;
+        // retirement must settle the exact conversation selected by the resume intent
+        const retiredResume = settled?.state === 'retired-owner' && intent.operation === 'resume' && settled.conversation === intent.conversation;
+        if (!retained || !retiredResume && settled?.state !== 'no-effect' && settled?.state !== 'settled-preparation') return false;
         const index = records.indexOf(record);
         records.splice(index, 1);
         if (!await this.save()) {
@@ -4003,7 +4872,7 @@ export class StructuredAgents {
       const live = this.live.get(id);
       if (live !== undefined) live.busy = true;
       try {
-        if (!await this.save()) throw new Error('The native holder could not be safely recorded before Close.');
+        if (!await this.save()) throw new NativeCloseBeforeStopError('The native holder could not be safely recorded before Close.');
         // persistence cannot release the exact inactive replacement fence
         if (replacement !== undefined && !replacementAllowed()) return false;
         // recheck the operator fence after persistence without releasing its busy admission
@@ -4011,6 +4880,7 @@ export class StructuredAgents {
         // recheck the idle task fence after the durable write
         if (expectedGeneration !== undefined && (record.processGeneration ?? 0) !== expectedGeneration || requireIdle && (record.lifecycle !== 'live' || live?.working || live?.resyncing || (live?.questions.length ?? 0) > 0)) return false;
         // retain the connection and visible question on a failed exact-holder stop
+        if (guardedRetainedOwner(record, live)) return false;
         await this.processes.stop(nativeHolder, record);
         live?.connection?.close();
         record.lifecycle = 'exited';
@@ -4057,6 +4927,56 @@ export class StructuredAgents {
     return (await this.load()).map(record => this.projectAgent(record));
   }
 
+  // carry the durable physical owner and selection frontier across controller restart
+  private deliverySelectionStamp(record: StructuredRecord): string | undefined {
+    const revision = record.deliverySelectionRevision === undefined ? 0 : record.deliverySelectionRevision;
+    if (!validDeliverySelectionRevision(revision) || this.pendingDeliverySelections.has(record)) return undefined;
+    const holder = legacyHolder(record.holder);
+    const protectedHolder = codexConductorHolderRef(record.holder);
+    const identity = protectedHolder !== undefined
+      ? [protectedHolder.holderId, protectedHolder.generation, protectedHolder.native.pid, protectedHolder.native.startTime]
+      : holder?.agentId === record.id ? [holder.socket, holder.pane, holder.tmuxSocket, holder.host, holder.pid, holder.startTime,
+        holder.nativeProof?.processProofId, holder.stockOmx?.owner?.ownerId, holder.stockOmx?.owner?.child?.bootId] : undefined;
+    return identity === undefined ? undefined : tokenHash(JSON.stringify([record.id, record.processGeneration ?? 0, revision, identity]));
+  }
+
+  // exact live-phase attribution still requires this controller to have observed delivery
+  private originalDeliveryOwner(record: StructuredRecord): string | undefined {
+    const stamp = this.deliverySelectionStamp(record);
+    return stamp === undefined ? undefined : tokenHash(JSON.stringify([this.deliveryController, stamp]));
+  }
+
+  // durably retire the old selection before sending any in-place session change
+  private async revokeDeliverySelection(record: StructuredRecord, live: Live, connection: StructuredConnection): Promise<boolean> {
+    const holder = record.holder;
+    const generation = live.generation;
+    const processGeneration = record.processGeneration;
+    const conversation = record.conversationId;
+    const selected = (): boolean => this.live.get(record.id) === live && record.lifecycle === 'live' && record.holder === holder
+      && live.generation === generation && live.connection === connection && !live.working && !guardedRetainedOwner(record, live)
+      && record.processGeneration === processGeneration && record.conversationId === conversation;
+    const currentRevision = record.deliverySelectionRevision === undefined ? 0 : record.deliverySelectionRevision;
+    if (!selected() || !validDeliverySelectionRevision(currentRevision)) return false;
+    const revision = currentRevision + 1;
+    record.deliverySelectionRevision = revision;
+    this.pendingDeliverySelections.set(record, revision);
+    await this.persistDeliverySelection(record, revision);
+    return selected() && record.deliverySelectionRevision === revision && !this.pendingDeliverySelections.has(record);
+  }
+
+  // publish a changed selection only after its exact record is durable
+  private async persistDeliverySelection(record: StructuredRecord, revision: number): Promise<void> {
+    if (await this.save() && record.deliverySelectionRevision === revision && this.pendingDeliverySelections.get(record) === revision) {
+      this.pendingDeliverySelections.delete(record);
+    }
+  }
+
+  // capture both private and browser-owner coordinates before a disconnect advances its fence
+  private witnessedExitOwner(record: StructuredRecord): WitnessedExitOwner {
+    const original = this.originalDeliveryOwner(record);
+    return { original, recovery: original === undefined ? undefined : this.projectAgent(record).recoveryProcessKey };
+  }
+
   // project the same process identity for dashboard tokens and transport reads
   private projectAgent(record: StructuredRecord): Agent {
     const live = this.live.get(record.id);
@@ -4089,6 +5009,8 @@ export class StructuredAgents {
     const live = this.live.get(id);
     // ignore superseded history and unresolved or active turns
     if (conversationId === undefined || live?.connection === undefined || live.working || live.busy || live.resyncing === true || live.questions.length > 0 || live.historyConversationId !== conversationId || live.historyGeneration !== live.generation) return false;
+    // only a fresh exact completion can make retained response suggestions eligible
+    if (live.nativeDisplayOnly === true) return this.retainedReplyHead(live, conversationId) !== undefined;
     // status and tool items do not change the latest authored role
     for (let index = live.transcript.length - 1; index >= 0; index -= 1) {
       const item = live.transcript[index];
@@ -4096,6 +5018,29 @@ export class StructuredAgents {
       if (item?.kind === 'message') return item.role === 'assistant' && item.text.trim() !== '';
     }
     return false;
+  }
+
+  // require the exact completed message and a live user item from its turn
+  private retainedReplyHead(live: Live, conversationId: string): Extract<TranscriptItem, { kind: 'message' }> | undefined {
+    const completed = live.previewAnswer;
+    // snapshot previews lack a proven live answer item
+    if (completed?.itemId === undefined || completed.nativeTurnId === undefined || completed.conversationId !== conversationId || completed.generation !== live.generation) return undefined;
+    let head: Extract<TranscriptItem, { kind: 'message' }> | undefined;
+    // scan the authored head and look behind it for a live prompt
+    for (let index = live.transcript.length - 1; index >= 0; index -= 1) {
+      const item = live.transcript[index];
+      // tool output and status rows do not certify a response
+      if (item?.kind !== 'message') continue;
+      const sameTurn = live.nativeItemTurns?.get(item.id) === completed.nativeTurnId;
+      // the newest message must still match the actual completed response
+      if (head === undefined) {
+        // a different response or a replacement of its text invalidates eligibility
+        if (item.role !== 'assistant' || !sameTurn || item.id !== completed.itemId || item.text !== completed.text) return undefined;
+        head = item;
+      // only the newest regular input can give the response its context
+      } else if (item.role === 'user' && item.steer !== true) return sameTurn ? head : undefined;
+    }
+    return undefined;
   }
 
   // prove stock resume ownership before an external replacement retires its exact source
@@ -4195,7 +5140,7 @@ export class StructuredAgents {
     const questionOpen = (live?.questions.length ?? 0) > 0;
     return { generation, versionKind, recoveryProcessKey: this.projectAgent(record).recoveryProcessKey,
       connected: live?.connection !== undefined && live.resyncing !== true,
-      unsettled: live?.busy === true || live?.compacting === true || record.turnUncertain === true || record.turnState === 'unknown'
+      unsettled: guardedRetainedOwner(record, live) || live?.busy === true || live?.compacting === true || record.turnUncertain === true || record.turnState === 'unknown'
         || !questionOpen && (live?.working === true || record.turnState === 'working'),
       questionOpen,
       ...(record.kind === 'omx' && live?.connection !== undefined && !live.resyncing && holder.nativeProof?.kind === 'omx'
@@ -4317,6 +5262,9 @@ export class StructuredAgents {
     const head = this.replySuggestionMessages(live.transcript)?.at(-1);
     // require the same complete displayed source head before reading private route evidence
     if (head?.role !== 'assistant') return undefined;
+    const retainedHead = live.nativeDisplayOnly === true ? this.retainedReplyHead(live, conversationId) : undefined;
+    // retained rollout access needs the same proven authored head as discovery
+    if (live.nativeDisplayOnly === true && retainedHead === undefined) return undefined;
     const stock = holder.stockOmx;
     const stockChild = stock?.owner?.child;
     // a retained stock receipt can select a bounded private read but cannot authorize publication
@@ -4330,6 +5278,8 @@ export class StructuredAgents {
     const latest = snapshot?.messages.at(-1);
     // native settings and authored final prose must agree with the live selection
     if (snapshot?.provider !== 'openai' || latest?.role !== 'assistant' || latest.text !== head.text || observed !== undefined && (observed.model !== snapshot.model || observed.effort !== undefined && observed.effort !== snapshot.effort)) return undefined;
+    // rollout ids prefix a native payload id with its ordinal and may substitute the role
+    if (retainedHead !== undefined && (retainedHead.id === 'assistant' || !/^(?:0|[1-9]\d*):/u.test(latest.id) || latest.id.slice(latest.id.indexOf(':') + 1) !== retainedHead.id)) return undefined;
     const allowed = this.options.allowedModels?.(kind);
     // preserve the operator's model policy without substituting another model
     if (allowed !== undefined && !allowed.some(entry => entry.model === snapshot.model)) return undefined;
@@ -4338,6 +5288,8 @@ export class StructuredAgents {
     const current = (await this.load()).find(candidate => candidate.id === record.id);
     // discard evidence if any asynchronous read raced the selected process or conversation
     if (current !== record || this.live.get(record.id) !== live || record.lifecycle !== 'live' || live.connection !== connection || live.replySourceGeneration !== generation || (record.processGeneration ?? 0) !== processGeneration || record.conversationId !== conversationId || live.historyConversationId !== conversationId || live.historyGeneration !== historyGeneration || live.working || live.busy || live.resyncing || live.questions.length > 0 || legacyHolder(record.holder)?.pid !== holder.pid || legacyHolder(record.holder)?.startTime !== holder.startTime || legacyHolder(record.holder)?.nativeProof?.processProofId !== holder.nativeProof.processProofId || stock !== undefined && (record.stockOmxClear !== undefined || !this.sameNativeHolder(holder, legacyHolder(record.holder)!))) return undefined;
+    // recheck the completed item and its prompt after private reads
+    if (retainedHead !== undefined && this.retainedReplyHead(live, conversationId) !== retainedHead) return undefined;
     const model = { model: snapshot.model, effort: snapshot.effort };
     const runtimeGeneration = scope.fingerprint;
     const identity = createHash('sha256').update(JSON.stringify([record.id, kind, processGeneration, holder.nativeProof.processProofId, runtimeGeneration, conversationId, generation, model, snapshot.transcriptGeneration, latest.id, latest.text])).digest('base64url');
@@ -4446,9 +5398,9 @@ export class StructuredAgents {
   }
 
   // bind the active turn to its exact native user item
-  private observeNativePrompt(record: StructuredRecord, nativeId: string): void {
+  private observeNativePrompt(record: StructuredRecord, nativeId: string, unobservedStart = false): void {
     const currentIdentified = record.turnNativeRevision === (record.turnRevision ?? 0);
-    const missedStart = record.turnState !== 'working' || currentIdentified && record.turnNativeId !== nativeId;
+    const missedStart = unobservedStart || record.turnState !== 'working' || currentIdentified && record.turnNativeId !== nativeId;
     // recover a start whose protocol event was unavailable
     if (missedStart) {
       record.turnRevision = (record.turnRevision ?? 0) + 1;
@@ -4509,10 +5461,106 @@ export class StructuredAgents {
   /** Invalidate an unresolved activity without manufacturing a native completion. */
   private async retireCalendarActivity(record: StructuredRecord): Promise<void> {
     const activity = record.calendarActivity;
-    if (activity === undefined) return;
+    // retirement cannot invalidate the Calendar ownership of a guarded send
+    if (activity === undefined || guardedRetainedOwner(record, this.live.get(record.id))) return;
     // only retire the matching receipt
     await this.calendarInvalidator?.(activity.activityId, 'missing_lifecycle_evidence').catch(() => undefined);
-    if (record.calendarActivity === activity) { delete record.calendarActivity; await this.save(); }
+    if (record.calendarActivity === activity && !guardedRetainedOwner(record, this.live.get(record.id))) { delete record.calendarActivity; await this.save(); }
+  }
+
+  // preserve Calendar's original process coordinates during a verified cold resume
+  private retainedCalendarIdentity(record: StructuredRecord, activity: CalendarActivity, turnId: string): UnavailableCalendarEvent | undefined {
+    if (record.calendarActivity !== activity || record.kind !== 'omx' || record.conversationId !== activity.conversationId) return undefined;
+    const lineage = storedGuardedColdResumeLink(record);
+    const retired = lineage?.sourceGeneration === activity.processGeneration
+      && lineage.calendarOwner?.activityId === activity.activityId ? lineage.calendarOwner : undefined;
+    // before the persisted generation advances, a staged successor is still a different owner
+    if (retired !== undefined && guardedColdResumeLink(record)?.successorProof === undefined) return undefined;
+    const holder = legacyHolder(record.holder);
+    const current = (record.processGeneration ?? 0) === activity.processGeneration && holder?.nativeProof?.kind === 'omx'
+      && holder.pid !== undefined && holder.startTime !== undefined
+      ? { activityId: activity.activityId, processProofId: holder.nativeProof.processProofId, holderPid: holder.pid, holderStartTime: holder.startTime } : undefined;
+    const owner = retired ?? current;
+    return owner === undefined ? undefined : { ...owner, agentId: record.id, kind: 'omx', processGeneration: activity.processGeneration,
+      conversationId: activity.conversationId, turnId };
+  }
+
+  // resolve capture separately from the owned outcome without deriving a timestamp
+  private async resolveOwnedCalendar(record: StructuredRecord, turn: OwnedNativeTurn): Promise<void> {
+    const activity = record.calendarActivity;
+    if (activity?.retainedRecovery !== true || activity.activityId !== turn.promptId) return;
+    this.calendarMutation = this.calendarMutation.then(async () => {
+      if (record.ownedNativeTurn !== turn || !exactOwnedNativeTurn(record, turn) || record.calendarActivity !== activity
+        || activity.conversationId !== turn.conversationId || activity.processGeneration !== turn.processGeneration
+        || activity.turnId !== undefined && activity.turnId !== turn.turnId) return;
+      // the existing exact timestamped receipt takes precedence over unavailable capture
+      if (activity.terminal !== undefined) { await this.confirmRetainedCalendarTerminal(record, activity); return; }
+      // only exact native unavailability or physical retirement proves this capture cannot finish
+      if (activity.captureUnavailable !== true && (record.processGeneration ?? 0) === activity.processGeneration) return;
+      const identity = this.retainedCalendarIdentity(record, activity, turn.turnId);
+      if (identity === undefined) return;
+      // a retained unavailable transition resumes at the sink instead of replaying an already closed start
+      const resumed = activity.question !== undefined && await this.calendarConfirmUnavailable?.(identity, undefined, true) === true;
+      if (!resumed && (activity.question !== undefined && !await this.confirmRetainedCalendarProgress(record, activity, identity)
+        || await this.calendarConfirmUnavailable?.(identity) !== true) || record.calendarActivity !== activity) return;
+      // keep the owner fenced until unavailable capture and holder retirement are durable
+      if (await this.retireDurableField(record, 'calendarActivity', activity)) {
+        this.changed(this.live.get(record.id));
+        await this.calendarConfirmUnavailable?.(identity, true);
+      }
+    }).catch(() => {});
+    await this.calendarMutation;
+  }
+
+  // replay persisted progress in native order, even if Calendar lost the first write
+  private async confirmRetainedCalendarProgress(record: StructuredRecord, activity: CalendarActivity, identity: UnavailableCalendarEvent): Promise<boolean> {
+    const holder = record.holder;
+    const link = record.guardedColdResume;
+    const current = (): boolean => record.calendarActivity === activity && record.holder === holder && record.guardedColdResume === link;
+    if (!await this.save() || !current()) return false;
+    if (activity.startedAt !== undefined && this.calendarConfirmStart !== undefined) {
+      const start: StartedCalendarEvent = { ...identity, type: 'started', at: new Date(activity.startedAt).toISOString() };
+      if (await this.calendarConfirmStart(start) !== true || !current()) return false;
+    }
+    const question = activity.question;
+    if (question === undefined) return true;
+    // exact receipt confirmation must preserve a pending question on storage failure
+    const questionIdentity = { ...identity, requestId: question.requestId, itemId: question.itemId };
+    if (await this.calendarConfirmQuestion?.({ ...questionIdentity, type: 'question-opened', at: new Date(question.openedAt).toISOString() }) !== true || !current()) return false;
+    if (question.resolvedAt !== undefined) {
+      if (await this.calendarConfirmQuestion?.({ ...questionIdentity, type: 'question-resolved', at: new Date(question.resolvedAt).toISOString() }) !== true || !current()) return false;
+    }
+    return true;
+  }
+
+  // confirm the exact persisted native terminal before retiring either receipt
+  private async confirmRetainedCalendarTerminal(record: StructuredRecord, activity: CalendarActivity): Promise<void> {
+    const terminal = activity.terminal;
+    const observer = this.calendarObserver;
+    // an unresolved callback cannot borrow an unrelated holder's Calendar identity
+    if (observer === undefined || activity.retainedRecovery !== true || terminal === undefined || activity.turnId === undefined) return;
+    const identity = this.retainedCalendarIdentity(record, activity, activity.turnId);
+    if (identity === undefined) return;
+    const receipt: SettledCalendarEvent = { ...identity, type: 'settled', at: new Date(terminal.at).toISOString(), outcome: terminal.outcome };
+    // an unexpected sink failure must leave the native receipt retryable across restart
+    if (!await this.confirmRetainedCalendarProgress(record, activity, identity)) return;
+    if (await observer(receipt, true) !== true) return;
+    // only remove the Calendar retry copy after the holder write is confirmed
+    if (await this.retireDurableField(record, 'calendarActivity', activity)) {
+      this.changed(this.live.get(record.id));
+      await this.calendarTerminalCleanup?.(receipt).catch(() => undefined);
+    }
+  }
+
+  // share guarded Calendar receipt recovery across attach and observation
+  private retryRetainedCalendar(record: StructuredRecord): void {
+    const activity = record.calendarActivity;
+    // keep at most one retry for the same exact persisted terminal
+    if (activity?.terminal === undefined || this.retryingCalendarTerminal.has(activity) || this.calendarObserver === undefined) return;
+    this.retryingCalendarTerminal.add(activity);
+    this.calendarMutation = this.calendarMutation.then(async () => {
+      await this.confirmRetainedCalendarTerminal(record, activity);
+    }).catch(() => {}).finally(() => { this.retryingCalendarTerminal.delete(activity); });
   }
 
   /** Serialize delivery correlation and provider observations without guessing turn ownership. */
@@ -4530,14 +5578,35 @@ export class StructuredAgents {
       if (this.live.get(record.id) !== live || record.calendarActivity !== activity || legacyHolder(record.holder)?.nativeProof?.processProofId !== identity.processProofId || legacyHolder(record.holder)?.pid !== identity.holderPid || legacyHolder(record.holder)?.startTime !== identity.holderStartTime || (record.processGeneration ?? 0) !== generation) return;
       if (event.type === 'started') {
         if (event.clientUserMessageId !== activity.clientUserMessageId || activity.turnId !== undefined && activity.turnId !== event.turnId) return;
+        // retain the first exact native start across failures in either Calendar store
+        if (activity.startedAt !== undefined && activity.startedAt !== event.at) return;
         activity.turnId = event.turnId;
+        if (activity.retainedRecovery === true) activity.startedAt = event.at;
         if (!await this.save()) return;
-        await observer({ ...identity, type: 'started' });
+        const start: StartedCalendarEvent = { ...identity, type: 'started' };
+        if (activity.retainedRecovery === true && this.calendarConfirmStart !== undefined) await this.calendarConfirmStart(start);
+        else await observer(start);
       } else if (activity.turnId === event.turnId) {
         if (event.type === 'settled') {
+          // guarded delivery needs a positive durable receipt and restartable retry data
+          if (activity.retainedRecovery === true) {
+            if (activity.terminal === undefined) activity.terminal = { at: event.at, outcome: event.outcome };
+            await this.confirmRetainedCalendarTerminal(record, activity);
+            return;
+          }
           await observer({ ...identity, type: 'settled', outcome: event.outcome });
           // retire only the exact settled correlation
           if (record.calendarActivity === activity) { delete record.calendarActivity; await this.save(); }
+        } else if (activity.retainedRecovery === true) {
+          // only the first exact question and its matching resolution belong to guarded capture
+          if (activity.startedAt === undefined || activity.terminal !== undefined || !nativeCalendarInstant(event.at)
+            || !validCalendarRequest(event.requestId) || typeof event.itemId !== 'string' || !validCalendarRequest(event.itemId)) return;
+          const question = activity.question;
+          if (event.type === 'question-opened' && question === undefined) activity.question = { requestId: event.requestId, itemId: event.itemId, openedAt: event.at };
+          else if (question === undefined || question.requestId !== event.requestId || question.itemId !== event.itemId) return;
+          else if (event.type === 'question-resolved') question.resolvedAt ??= event.at;
+          const { at: _at, ...retainedIdentity } = identity;
+          await this.confirmRetainedCalendarProgress(record, activity, retainedIdentity);
         } else {
           await observer({ ...identity, type: event.type, requestId: event.requestId, itemId: event.itemId });
         }
@@ -4547,6 +5616,9 @@ export class StructuredAgents {
 
   private observe(record: StructuredRecord, live: Live, generation: number, event: StructuredEvent): void {
     if (this.live.get(record.id) !== live || live.generation !== generation) return;
+    const readiness = this.retainedIdleEvidence(record, live);
+    // native changes can revoke readiness before reporting a working turn
+    if (readiness !== undefined && readiness.dispatch?.attempted !== true && !readiness.current()) this.revokeRetainedIdle(live, readiness);
     switch (event.type) {
       case 'report':
         if (record.lifecycle !== 'starting' || event.report.nonce !== live.nonce) return;
@@ -4566,10 +5638,26 @@ export class StructuredAgents {
         if (record.kind !== 'omx' && record.access === undefined && record.role !== 'conductor') { record.lifecycle = 'live'; this.idlePoint(record, live); }
         live.reported?.(true);
         break;
-      case 'conversation':
+      case 'conversation': {
+        let changedDeliverySelection: number | undefined;
+        // only later conversation changes retire the physical delivery owner's selection
+        if (record.conversationId !== undefined && record.conversationId !== event.id) {
+          const revision = record.deliverySelectionRevision === undefined ? 0 : record.deliverySelectionRevision;
+          if (validDeliverySelectionRevision(revision)) {
+            changedDeliverySelection = revision + 1;
+            record.deliverySelectionRevision = changedDeliverySelection;
+            this.pendingDeliverySelections.set(record, changedDeliverySelection);
+          }
+          this.discardAcknowledgedOutcome(record, live);
+        }
+        this.unownedIdleEvidence.delete(live);
+        delete live.acknowledgedOutcome;
         // the console's own notices belong to the Conversation they were made in
         if (record.conversationId !== undefined && record.conversationId !== event.id) {
           live.notices = [];
+          delete live.activeNativeTurnId;
+          delete live.retainedNativePrompt;
+          live.nativeItemTurns?.clear();
           // a pending echo cannot carry the prior conversation's receipt into the next one
           live.promptIdNext = undefined;
           live.queuedNext = undefined;
@@ -4592,10 +5680,12 @@ export class StructuredAgents {
         }
         if (live.launchNotice !== undefined) { this.notice(live, live.launchNotice, 'warning'); delete live.launchNotice; }
         live.conversationName = event.name;
-        live.resyncing = false;
-        void this.save();
+        live.resyncing = record.retainedIdleAttempt !== undefined || live.nativeDisplayOnly === true && record.turnUncertain === true;
+        if (changedDeliverySelection === undefined) void this.save();
+        else void this.persistDeliverySelection(record, changedDeliverySelection);
         void this.restartOffPin(record, live);
         break;
+      }
       case 'model':
         // model identity changes retire prior suggestion sources
         if (live.model?.model !== event.current.model || live.model.effort !== event.current.effort || live.nativeModel?.id !== event.native?.id || live.nativeModel?.provider !== event.native?.provider || live.nativeModel?.api !== event.native?.api || live.nativeModel?.baseUrl !== event.native?.baseUrl) {
@@ -4675,6 +5765,8 @@ export class StructuredAgents {
         // goal identity or instructions changing invalidates stale goal controls, not token usage
         if (live.goal?.createdAt !== event.goal?.createdAt || live.goal?.objective !== event.goal?.objective || live.goal?.status !== event.goal?.status || live.goal?.tokenBudget !== event.goal?.tokenBudget) live.nativeSelectionRevision += 1;
         live.goal = event.goal;
+        // a selected active goal invalidates the earlier idle observation immediately
+        if (readiness !== undefined && event.goal?.status === 'active') this.revokeRetainedIdle(live, readiness);
         break;
       case 'analytics-conversation-started':
         // accept only the exact newly selected ordinary native thread
@@ -4682,31 +5774,145 @@ export class StructuredAgents {
           reportAnalytics(this.analyticsSource.observe, { ...this.analyticsTarget(record), ...analyticsStamp(), type: 'conversation-started' });
         }
         return;
-      case 'native-lifecycle':
-        this.observeNativeCalendar(record, live, event.lifecycle);
+      case 'native-lifecycle': {
+        const { lifecycle } = event;
+        const dispatch = this.retainedIdleEvidence(record, live)?.dispatch;
+        // a quarantined first send keeps its exact Calendar reservation for recovery
+        if (dispatch?.unconfirmed !== true || record.calendarActivity?.clientUserMessageId !== dispatch.clientUserMessageId) {
+          this.observeNativeCalendar(record, live, lifecycle);
+        }
+        // the native client emits a managed start only after response and start notice agree
+        if (lifecycle.type === 'started' && dispatch?.attempted === true && lifecycle.conversationId === record.conversationId
+          && lifecycle.clientUserMessageId === dispatch.clientUserMessageId && nativeWireTurnId(lifecycle.turnId) !== undefined
+          && (dispatch.turnId === undefined || dispatch.turnId === lifecycle.turnId)) {
+          dispatch.turnId = lifecycle.turnId;
+          this.adoptRetainedIdleEcho(record, live, generation, dispatch);
+        }
         break;
+      }
       case 'native-lifecycle-unavailable': {
         const activity = record.calendarActivity;
-        // history without an exact native receipt can retire, but never finish, its activity
-        if (activity !== undefined && activity.conversationId === event.conversationId && (activity.turnId === undefined || activity.turnId === event.turnId) && activity.processGeneration === (record.processGeneration ?? 0)) {
+        const holder = legacyHolder(record.holder);
+        // late incomplete lifecycle evidence cannot retire a quarantined reservation
+        if (readiness?.dispatch?.unconfirmed && readiness.dispatch.clientUserMessageId === activity?.clientUserMessageId) break;
+        // only an independently proved holder can retire a native reservation
+        if (activity !== undefined && holder?.nativeProof?.kind === record.kind && holder.pid !== undefined && holder.startTime !== undefined) {
           this.calendarMutation = this.calendarMutation.then(async () => {
-            if (this.live.get(record.id) === live && record.calendarActivity === activity) await this.retireCalendarActivity(record);
+            const current = legacyHolder(record.holder);
+            // let a queued exact start bind first and then check the whole scope
+            if (this.live.get(record.id) !== live || live.generation !== generation || current === undefined || !this.sameNativeHolder(holder, current)
+              || record.calendarActivity !== activity || activity.turnId !== event.turnId || activity.conversationId !== event.conversationId
+              || record.conversationId !== event.conversationId || activity.processGeneration !== (record.processGeneration ?? 0)) return;
+            // a guarded unavailable notice cannot discard a timestamped receipt
+            if (activity.retainedRecovery === true) {
+              if (activity.terminal === undefined) { activity.captureUnavailable = true; await this.save(); }
+            } else await this.retireCalendarActivity(record);
           }).catch(() => {});
         }
         break;
       }
-      case 'turn':
+      case 'native-response-unavailable': {
+        const completed = live.previewAnswer;
+        // revoke only the exact eligible response and preserve its display text
+        if (live.nativeDisplayOnly === true && record.conversationId === event.conversationId && completed?.conversationId === event.conversationId
+          && completed.generation === generation && completed.nativeTurnId === event.turnId && completed.itemId === event.itemId) {
+          delete completed.itemId;
+          live.replySourceGeneration += 1;
+        }
+        break;
+      }
+      case 'native-idle-invalidated':
+        // reject only the exact selected retained proof without changing occupancy
+        if (readiness !== undefined && event.conversationId === record.conversationId) this.revokeRetainedIdle(live, readiness);
+        return;
+      case 'native-thread-status': {
+        // only this live selected OMX thread can change its display occupancy
+        if (record.kind !== 'omx' || record.lifecycle !== 'live' || event.conversationId !== record.conversationId) return;
+        const activeNativeTurnId = event.working ? nativeWireTurnId(event.nativeTurnId) : undefined;
+        const dispatch = readiness?.dispatch;
+        // a newer exact working turn retires the verified adopted binding
+        if (activeNativeTurnId !== undefined && live.retainedNativePrompt?.managed === true
+          && live.retainedNativePrompt.turnId !== activeNativeTurnId) delete live.retainedNativePrompt;
+        // exact competing occupancy retires the older candidate but idle alone does not
+        if (dispatch?.wireTurnId !== undefined && activeNativeTurnId !== undefined && activeNativeTurnId !== dispatch.wireTurnId) {
+          delete dispatch.wireTurnId;
+          delete dispatch.echo;
+          delete dispatch.terminal;
+        }
+        // exact identity can change without changing occupancy
+        if (live.working === event.working && live.activeNativeTurnId === activeNativeTurnId) return;
+        live.activeNativeTurnId = activeNativeTurnId;
+        live.working = event.working;
+        live.replySourceGeneration += 1;
+        // keep status separate from turn delivery, completion, and uncertainty
+        if (event.working) live.previewFrontier = live.previewRevision;
+        break;
+      }
+      case 'turn': {
+        const retained = live.nativeDisplayOnly === true;
+        const turnId = nativeWireTurnId(event.nativeTurnId);
+        const dispatch = readiness?.dispatch;
+        // retained terminals need exact current turn proof
+        if (retained && event.turn.type !== 'started' && (turnId === undefined
+          || live.activeNativeTurnId !== undefined && live.activeNativeTurnId !== turnId
+          || dispatch?.wireTurnId !== undefined && dispatch.wireTurnId !== turnId)) return;
+        const recovered = live.retainedNativePrompt;
+        const authored = retained && recovered !== undefined
+          && turnId === recovered.turnId && record.turnNativeId === recovered.itemId && record.turnNativeRevision === (record.turnRevision ?? 0)
+          && record.turnConversationId === record.conversationId && recovered.invalidated !== true
+          && (recovered.managed === true || live.nativeItemTurns?.get(recovered.itemId) === turnId);
+        // only the echoed durable prompt's own terminal can settle recovery
+        if (authored && record.turnUncertain === true && record.retainedIdleAttempt === undefined && event.turn.type !== 'started') {
+          record.turnUncertain = false;
+          live.prompt = recovered.text;
+        }
+        const attempt = record.retainedIdleAttempt;
+        const adoptedTerminal = authored && event.turn.type !== 'started' && exactRetainedIdleAttempt(record, attempt) && attempt.adoptedTurnId === turnId;
+        // an exact adopted turn can settle before its queue row is consumed
+        const pending = attempt !== undefined && !adoptedTerminal || retained && record.turnUncertain === true;
+        // a newer exact start supersedes the earlier provisional evidence
+        if (dispatch?.attempted === true && event.turn.type === 'started' && turnId !== undefined) {
+          dispatch.wireTurnId = turnId;
+          // preserve only evidence for this new exact turn
+          if (dispatch.echo?.turnId !== turnId) delete dispatch.echo;
+          if (dispatch.terminal?.nativeTurnId !== turnId) delete dispatch.terminal;
+        }
+        // a competing start retires the adopted wire binding independently of queue consumption
+        if (event.turn.type === 'started' && turnId !== undefined && recovered?.managed === true
+          && recovered.turnId !== turnId) delete live.retainedNativePrompt;
+        // idle may clear display occupancy before the matching terminal arrives
+        if (dispatch?.attempted === true && event.turn.type !== 'started' && turnId !== undefined && dispatch.wireTurnId === turnId) dispatch.terminal = event;
         // even a cancelled turn retires the earlier idle source
         live.replySourceGeneration += 1;
-        this.observeTurnEvent(record, event.turn);
+        // only authored activity can move the retained durable frontier
+        if (!pending && (!retained || authored)) this.observeTurnEvent(record, event.turn);
         live.working = event.turn.type === 'started';
+        // an accepted start without wire proof cannot replace a known source
+        if (retained && (turnId !== undefined || !live.working)) live.activeNativeTurnId = live.working ? turnId : undefined;
         // keep the last proven answer while live output owns the active display
         if (event.turn.type === 'started') live.previewFrontier = live.previewRevision;
         // bind only a nonblank answer the adapter explicitly proved for this process history
-        if (event.turn.type === 'settled' && event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && live.historyConversationId === record.conversationId && live.historyGeneration === live.generation) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
-        // save the ordinary idle state without waiting for protected provider checkpoint publication
-        if (event.turn.type !== 'started') {
+        if (event.turn.type === 'settled' && event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && live.historyConversationId === record.conversationId && live.historyGeneration === live.generation) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer, nativeTurnId: turnId, itemId: nativeWireTurnId(event.previewAnswerItemId) };
+        // keep an unrelated terminal away from queue and cursor recovery
+        if (pending) {
+          live.resyncing = true;
+          // an exact late terminal can finish the pending echo and receipt join
+          if (dispatch !== undefined) this.adoptRetainedIdleEcho(record, live, generation, dispatch);
+          break;
+        }
+        // goal-only completions cannot replace queue results or move their idle cursor
+        if (event.turn.type !== 'started' && (!retained || authored)) {
           live.turn = event.turn;
+          // preserve exact outcome evidence independently of display and idle status
+          const owned = record.ownedNativeTurn;
+          if (authored && recovered?.managed === true && exactOwnedNativeTurn(record, owned)
+            && owned.promptId === recovered.promptId && owned.turnId === turnId && owned.userItemId === recovered.itemId
+            && owned.terminal === undefined && validOwnedNativeTerminal(event.turn)) {
+            record.ownedNativeTurn = { ...owned, terminal: event.turn };
+            void this.save();
+          }
+          // the exact adopted native result spends its still-live user binding
+          if (recovered?.managed === true) delete live.retainedNativePrompt;
           live.resyncing = false;
           this.endScripts(live);
           this.idlePoint(record, live);
@@ -4715,6 +5921,7 @@ export class StructuredAgents {
           void this.restartOffPin(record, live);
         }
         break;
+      }
       case 'steers':
         live.steers = event.pending;
         break;
@@ -4741,18 +5948,65 @@ export class StructuredAgents {
         return;
 
       case 'transcript': {
-        let item = event.item;
+        const incoming = event.item;
+        let item = incoming;
         const index = live.transcript.findIndex(candidate => candidate.id === item.id);
         const previous = index === -1 ? undefined : live.transcript[index];
+        const retainedHistory = live.nativeDisplayOnly === true;
+        const turnId = nativeWireTurnId(event.nativeTurnId);
+        const currentNativeItem = turnId !== undefined && turnId === live.activeNativeTurnId;
+        const userPrompt = incoming.kind === 'message' && incoming.role === 'user' && incoming.steer !== true;
+        const emptyIdle = this.retainedIdleEvidence(record, live);
+        const dispatch = emptyIdle?.dispatch;
+        const adopted = live.retainedNativePrompt?.managed === true ? live.retainedNativePrompt : undefined;
+        const binding = dispatch?.echo ?? adopted;
+        const exactRepeat = binding?.itemId === incoming.id && binding.turnId === turnId && userPrompt
+          && (adopted?.itemId === incoming.id ? adopted.invalidated !== true && adopted.text === incoming.text
+            : previous?.kind === 'message' && previous.role === 'user' && previous.steer !== true
+              && previous.text === incoming.text && live.nativeItemTurns?.get(incoming.id) === turnId)
+          && (live.activeNativeTurnId === undefined || currentNativeItem);
+        // a foreign or changed version cannot reestablish the old provisional echo
+        if (dispatch?.echo?.itemId === incoming.id && !exactRepeat) delete dispatch.echo;
+        const replacesManaged = adopted?.itemId === incoming.id && !exactRepeat;
+        // retain only a negative marker so another replay cannot reclaim this user item
+        if (replacesManaged) adopted.invalidated = true;
+        // bind live items without reusing prior attribution for untagged replacements
+        if (retainedHistory) {
+          const completed = live.previewAnswer;
+          // a changed response needs a new terminal proof even if its old text returns
+          if (completed?.itemId === incoming.id && completed.generation === generation && completed.conversationId === record.conversationId
+            && (turnId !== completed.nativeTurnId || incoming.kind !== 'message' || incoming.role !== 'assistant' || incoming.text !== completed.text)) {
+            delete completed.itemId;
+            live.replySourceGeneration += 1;
+          }
+          // preserve the same already-bound echo when idle removed display occupancy
+          if (turnId === undefined || userPrompt && !currentNativeItem && !exactRepeat) live.nativeItemTurns?.delete(item.id);
+          else (live.nativeItemTurns ??= new Map()).set(item.id, turnId);
+        }
+        const exactPendingPrompt = item.id === record.turnNativeId && record.turnNativeRevision === (record.turnRevision ?? 0) && record.turnConversationId === record.conversationId;
+        // an exact echo is provisional while its durable prompt remains uncertain
+        if (retainedHistory && userPrompt && currentNativeItem && record.retainedIdleAttempt === undefined && adopted === undefined
+          && (record.turnUncertain !== true || exactPendingPrompt && emptyIdle === undefined)) {
+          // a new authored turn cannot inherit its predecessor's queue result
+          if (live.retainedNativePrompt?.turnId !== turnId) live.turn = undefined;
+          live.retainedNativePrompt = { turnId, itemId: incoming.id, text: incoming.text };
+        }
+        // a changed item cannot leave a stale recovered prompt behind
+        else if (retainedHistory && live.retainedNativePrompt?.itemId === incoming.id && !exactRepeat && !replacesManaged) delete live.retainedNativePrompt;
+        // an exact repeated echo keeps any presentation already attached to the item
+        if (exactRepeat && previous?.kind === 'message') {
+          const { queued, label, promptId } = previous;
+          item = { ...incoming, ...(queued === undefined ? {} : { queued }), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
+        }
         // one prompt is delivered at a time, so the next prompt shown (not a steer) is the delivered one
-        if (item.kind === 'message' && item.role === 'user' && item.steer !== true) {
-          live.prompt = item.text;
+        if (userPrompt && adopted === undefined && record.retainedIdleAttempt === undefined && (!retainedHistory || currentNativeItem && record.turnUncertain !== true)) {
+          live.prompt = incoming.text;
           // a replacement retains its own metadata without consuming the next prompt's receipt
           const original = previous?.kind === 'message' ? previous : undefined;
           const queued = previous === undefined ? live.queuedNext : original?.queued;
           const label = previous === undefined ? live.labelNext : original?.label;
           const promptId = previous === undefined ? live.promptIdNext : original?.promptId;
-          item = { ...item, ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
+          item = { ...incoming, ...(queued === true ? { queued: true } : {}), ...(label === undefined ? {} : { label }), ...(promptId === undefined ? {} : { promptId }) };
           // retire pending correlation only when the new user row appears
           if (previous === undefined) {
             live.queuedNext = undefined;
@@ -4767,7 +6021,8 @@ export class StructuredAgents {
           live.observedAt.set(item.id, new Date().toISOString());
           live.transcript.push(item);
         } else live.transcript[index] = item;
-        observePreview(live, item, previous);
+        // late output updates the transcript without advancing the active preview
+        if (!retainedHistory || !live.working || currentNativeItem) observePreview(live, item, previous);
         // only authored prose can change suggestion context
         if (item.kind === 'message' && (item.role === 'user' || item.role === 'assistant')) live.replySourceGeneration += 1;
         live.transcript.splice(0, live.transcript.length - maxTranscriptItems);
@@ -4775,17 +6030,29 @@ export class StructuredAgents {
         const retained = new Set(live.transcript.map(candidate => candidate.id));
         for (const id of live.observedAt.keys()) {
           // discard the timestamp with its removed transcript item
-          if (!retained.has(id)) live.observedAt.delete(id);
+          if (!retained.has(id)) {
+            live.observedAt.delete(id);
+            live.nativeItemTurns?.delete(id);
+          }
         }
         for (const id of live.previewOrder.keys()) {
           // keep preview recency bounded to retained transcript items
           if (!retained.has(id)) live.previewOrder.delete(id);
+        }
+        // retain only a fresh current wire echo while the native start proof is pending
+        if (dispatch?.attempted === true && userPrompt && currentNativeItem && dispatch.wireTurnId === turnId
+          && previous === undefined && item.id !== record.turnNativeId) {
+          dispatch.echo = { turnId, itemId: item.id };
+          this.adoptRetainedIdleEcho(record, live, generation, dispatch);
         }
         break;
       }
       case 'history': {
         // ignore stale history from a replaced Conversation
         if (event.conversationId !== undefined && event.conversationId !== record.conversationId) return;
+        // a new replacement projection must earn its own idle proof
+        this.unownedIdleEvidence.delete(live);
+        delete live.acknowledgedOutcome;
         // a history (loaded on a launch or a Conversation change) replaces the transcript, but not the
         // notices the console made for this Conversation since
         const byId = new Map(live.transcript.map(item => [item.id, item]));
@@ -4800,14 +6067,31 @@ export class StructuredAgents {
         live.transcript = [...items, ...live.notices].slice(-maxTranscriptItems);
         live.historyConversationId = event.conversationId;
         live.historyGeneration = live.generation;
+        live.nativeDisplayOnly = record.kind === 'omx' && event.nativeDisplayOnly === true ? true : undefined;
+        live.nativeItemTurns?.clear();
+        const managed = live.retainedNativePrompt;
+        // a same-thread display refresh cannot grant or discard an exact live echo
+        if (managed?.managed !== true || live.nativeDisplayOnly !== true || event.conversationId === undefined) delete live.retainedNativePrompt;
+        else {
+          const replacement = event.items.find(item => item.id === managed.itemId);
+          // a changed copy can only invalidate the existing binding
+          if (replacement !== undefined && (replacement.kind !== 'message' || replacement.role !== 'user' || replacement.steer === true
+            || replacement.text !== managed.text)) managed.invalidated = true;
+        }
         live.replySourceGeneration += 1;
         // history protocols provide no source time, so record bounded server observation explicitly
         live.observedAt = new Map(live.transcript.map(item => [item.id, live.observedAt.get(item.id) ?? new Date().toISOString()]));
         resetPreview(live);
         // an active restored turn starts after its latest native prompt
         live.previewFrontier = live.working ? event.activePrompt === false ? live.previewRevision : restoredPreviewFrontier(live) : undefined;
-        live.prompt = event.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true).at(-1)?.text;
-        this.observeTurnHistory(record, live, event.items);
+        // display snapshots cannot establish a prompt or resolve its uncertainty
+        if (live.nativeDisplayOnly === true || record.retainedIdleAttempt !== undefined) {
+          // preserve queue recovery while the durable turn remains uncertain
+          if (record.turnUncertain === true || record.retainedIdleAttempt !== undefined) live.resyncing = true;
+        } else {
+          live.prompt = event.items.filter((item): item is Extract<TranscriptItem, { kind: 'message' }> => item.kind === 'message' && item.role === 'user' && item.steer !== true).at(-1)?.text;
+          this.observeTurnHistory(record, live, event.items);
+        }
         // history may restore a protocol-proven completed answer without a live turn event
         if (event.previewAnswer !== undefined && event.previewAnswer.trim() !== '' && record.conversationId !== undefined && event.conversationId === record.conversationId) live.previewAnswer = { conversationId: record.conversationId, generation: live.generation, text: event.previewAnswer };
         break;
@@ -4836,7 +6120,8 @@ export class StructuredAgents {
         if (record.role === 'conductor' && (record.kind === 'pi' || record.kind === 'claude')
             && (record.turnState === 'working' || record.turnState === 'unknown' || live.working || live.compacting || live.questions.length !== 0
               || (live.scripts?.size ?? 0) !== 0 || (live.background?.length ?? 0) !== 0)) record.turnUncertain = true;
-        this.processExited(record, live);
+        // only an in-generation live callback can witness the owner's direct exit
+        this.processExited(record, live, record.lifecycle === 'live' && record.holder !== undefined ? this.witnessedExitOwner(record) : undefined);
         if (record.lifecycle === 'starting') { void this.fail(record, live, 'Its process exited before reporting in.'); return; }
         if (record.lifecycle === 'live') { record.lifecycle = 'exited'; void this.save(); void this.readStderr(record, live); }
         break;
@@ -4867,6 +6152,7 @@ export class StructuredAgents {
     const process = live.connection;
     // invalidate callbacks and browser answers before asynchronous host status observation
     if (this.live.get(record.id) !== live || live.generation !== generation || record.lifecycle !== 'live') return;
+    const exitOwner = this.witnessedExitOwner(record);
     const fence = ++live.generation;
     live.connection = undefined;
     live.resyncing = true;
@@ -4877,7 +6163,7 @@ export class StructuredAgents {
     // the result belongs only to this still-selected loss fence
     if (!current()) return;
     if (status === 'retired') {
-      this.processExited(record, live);
+      this.processExited(record, live, exitOwner);
       live.resyncing = false;
       record.lifecycle = 'exited';
       await this.save();
@@ -4890,6 +6176,7 @@ export class StructuredAgents {
     // ignore any loss reported by a replaced connection
     if (this.live.get(record.id) !== live || live.generation !== generation || record.lifecycle !== 'live') return;
     const holder = legacyHolder(record.holder);
+    const exitOwner = this.witnessedExitOwner(record);
     // invalidate late replay and an attach that has not yet been adopted
     const lossGeneration = ++live.generation;
     // remove delivery authority before any asynchronous liveness check
@@ -4908,7 +6195,7 @@ export class StructuredAgents {
       // the specific holder is gone, so the usual exited transition is authoritative
       delete live.nativeHolderReconnect;
       live.resyncing = false;
-      this.processExited(record, live);
+      this.processExited(record, live, exitOwner);
       record.lifecycle = 'exited';
     } else {
       // preserve the holder receipt and unresolved turn identity; never auto-resume it
@@ -4929,7 +6216,7 @@ export class StructuredAgents {
 
   // an Agent's process is gone: a Turn in flight ends failed, the queue waits for a resume, and
   // the console token the process held works no more
-  private processExited(record: StructuredRecord, live: Live): void {
+  private processExited(record: StructuredRecord, live: Live, owner?: WitnessedExitOwner): void {
     // timestamp the synthetic terminal item at server observation
     if (live.working) {
       const id = `exited-${live.revision}`;
@@ -4937,6 +6224,7 @@ export class StructuredAgents {
       live.observedAt.set(id, new Date().toISOString());
     }
     live.turn = { type: 'exited' };
+    live.witnessedExitOwner = owner;
     live.working = false;
     live.background = undefined;
     // persist the exact terminal transition of an interrupted native turn
@@ -4985,6 +6273,8 @@ export class StructuredAgents {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id);
       if (record === undefined || record.lifecycle !== 'live' || live?.connection === undefined) return 'unavailable';
+      // a guarded send owns this holder even after the native turn stops working
+      if (guardedRetainedOwner(record, live)) return 'busy';
       // revalidate the selection after asynchronous admission, before taking the owner lock
       if (expectedRevision !== undefined && this.nativeRevision(record, live) !== expectedRevision) return 'refused';
       if (live.working || live.busy || expectedRevision !== undefined && (live.resyncing || live.questions.length > 0 || live.compacting)) return 'busy';
@@ -5125,13 +6415,39 @@ export class StructuredAgents {
   // write the records in order, each write replacing the file whole
   // (whether it was written, which a caller that must not go on without it checks)
   private save(): Promise<boolean> {
-    const write = this.mutation.then(async () => {
-      const records = await this.load();
+    return this.writeRecords(async records => {
       // a staged owner or selection must survive controller and filesystem crash boundaries
       await writePrivate(this.file, JSON.stringify([...records, ...this.quarantinedRows]));
+      return true;
     });
-    this.mutation = write.catch(error => { console.error(`[structured] ${this.file} could not be written:`, error instanceof Error ? error.message : error); });
-    return write.then(() => true, () => false);
+  }
+
+  // retain the live field until its removal is durably published
+  private retireDurableField<K extends 'retainedIdleAttempt' | 'calendarActivity' | 'ownedNativeTurn'>(record: StructuredRecord, key: K, value: NonNullable<StructuredRecord[K]>): Promise<boolean> {
+    return this.writeRecords(async records => {
+      // a replaced field or owner cannot be retired by earlier evidence
+      if (!records.includes(record) || record[key] !== value) return false;
+      const retired = { ...record };
+      delete retired[key];
+      let committed = false;
+      try {
+        await writePrivate(this.file, JSON.stringify([...records.map(entry => entry === record ? retired : entry), ...this.quarantinedRows]));
+        committed = record[key] === value;
+        // publish only the exact confirmed clear
+        if (committed) delete record[key];
+        return committed;
+      } finally {
+        // a failure after rename may have published the clear despite its rejection
+        if (!committed) await writePrivate(this.file, JSON.stringify([...records, ...this.quarantinedRows]));
+      }
+    });
+  }
+
+  // serialize ordinary saves and exact retirements on the same owner queue
+  private writeRecords(operation: (records: StructuredRecord[]) => Promise<boolean>): Promise<boolean> {
+    const write = this.mutation.then(async () => await operation(await this.load()));
+    this.mutation = write.then(() => {}, error => { console.error(`[structured] ${this.file} could not be written:`, error instanceof Error ? error.message : error); });
+    return write.catch(() => false);
   }
 }
 

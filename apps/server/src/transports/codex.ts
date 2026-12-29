@@ -171,7 +171,7 @@ export function parseCodexRpcLine(line: string, historyResponse?: (id: string) =
   return 'error' in value ? { kind: 'error', id: value.id, error: value.error } : { kind: 'response', id: value.id, result: value.result };
 }
 
-type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; diagnoseStockSandboxProbe?: true; observeResult?: (result: unknown) => void };
+type Pending = { method: string; resolve(value: unknown): void; reject(error: Error): void; diagnoseStockSandboxProbe?: true; observeResult?: (result: unknown) => void; dispose?: () => void };
 
 /** Content-free client error that retains only a native JSON-RPC code. */
 export class CodexRpcRequestError extends Error {
@@ -262,15 +262,30 @@ export class CodexLineClient {
   }
 
   // send one client request without a user-question deadline
-  request(method: string, params?: unknown, observeResult?: (result: unknown) => void): Promise<unknown> {
+  request(method: string, params?: unknown, observeResult?: (result: unknown) => void, options?: { signal?: AbortSignal; beforeSend?: () => void }): Promise<unknown> {
+    const signal = options?.signal;
+    // expired reads never reach the native wire
+    if (signal?.aborted === true) return Promise.reject(new Error('Codex app-server read expired'));
     if (this.closed || this.pending.size >= maxPendingRequests) return Promise.reject(new Error('Codex app-server client is unavailable'));
     const id = `${this.prefix}-${++this.nextId}`;
     return new Promise((resolve, reject) => {
       // only the injected fixture mode can project errors from this fixed request
       const diagnoseStockSandboxProbe = this.handlers.diagnoseStockSandboxProbe === true && isFixedStockSandboxProbe(method, params);
-      this.pending.set(id, { method, resolve, reject, ...(observeResult === undefined ? {} : { observeResult }), ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}) });
+      // expire only the matched local request without affecting the native holder
+      const abort = (): void => {
+        // a reply or disconnect may already have retired this id
+        if (this.pending.delete(id)) reject(new Error('Codex app-server read expired'));
+      };
+      this.pending.set(id, { method, resolve, reject, ...(observeResult === undefined ? {} : { observeResult }), ...(diagnoseStockSandboxProbe ? { diagnoseStockSandboxProbe: true } : {}),
+        ...(signal === undefined ? {} : { dispose: () => signal.removeEventListener('abort', abort) }) });
+      signal?.addEventListener('abort', abort, { once: true });
       // treat a failed write as an uncertain transport failure
-      try { this.channel.send(JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) })); }
+      try {
+        const line = JSON.stringify({ id, method, ...(params === undefined ? {} : { params }) });
+        // pin the attempted request before any synchronous observation from the channel
+        options?.beforeSend?.();
+        this.channel.send(line);
+      }
       catch { this.fail(new Error('Codex app-server request write failed')); }
     });
   }
@@ -351,6 +366,7 @@ export class CodexLineClient {
         const pending = this.pending.get(message.id);
         if (pending === undefined) return;
         this.pending.delete(message.id);
+        pending.dispose?.();
         // retain only content-free native error classification for bounded fallback decisions
         if (message.kind === 'error') {
           const detail = isObject(message.error) ? message.error : undefined;
@@ -380,7 +396,11 @@ export class CodexLineClient {
   private fail(error: Error, report = true): void {
     if (this.closed) return;
     this.closed = true;
-    for (const pending of this.pending.values()) pending.reject(error);
+    // detach abort listeners alongside the outstanding local reads
+    for (const pending of this.pending.values()) {
+      pending.dispose?.();
+      pending.reject(error);
+    }
     this.pending.clear();
     this.incoming.clear();
     this.channel.close();

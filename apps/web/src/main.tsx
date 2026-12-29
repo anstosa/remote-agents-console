@@ -217,7 +217,7 @@ function CleanupSkeletons() {
 // `worktreeLabel`/`worktreeOrder` are no longer on the wire (the server carries them on the
 // Worktree); they remain as optional read-only fallbacks the tab bar consults when an Agent's
 // Worktree is not present in the payload, absent from the real server.
-type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
+type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; handoverPending?: boolean; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
 type Worktree = { id: string; analyticsScopeId?: string; projectId: string; label: string; customLabel?: boolean; path: string; main: boolean; detached: boolean; locked: boolean; branch?: string; sha?: string; consoleShells?: number; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; available: boolean; pinned: boolean; order: number; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; stack?: Stack; launch?: LaunchResolution };
 // `mode: 'directory'` marks a non-git Project the console launches in place (like Scratch);
 // `launch` is its resolved Launch profile for the Project-level Launch button. A git
@@ -769,7 +769,7 @@ const pendingNewTaskSources = new Map<string, string>();
 // retain launch handoffs by place
 // `excludedAgentIds` are the Agents already at the Worktree when the launch began (a restart's
 // siblings), none of which can be the launch's replacement
-type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; sourceAgent?: Agent; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; skipScratchFollow?: true; feedbackOwner?: OperationFeedbackOwner };
+type PendingWorktreeLaunch = { operationKey: string; kind?: AgentKind; sourceAgentId?: string; sourceAgent?: Agent; excludedAgentIds?: readonly string[]; agentId?: string; confirmationTimer?: number; scratchRestart?: true; awaitingHandover?: true; skipScratchFollow?: true; feedbackOwner?: OperationFeedbackOwner };
 const pendingWorktreeLaunches = new Map<string, PendingWorktreeLaunch>();
 // retain failed restart input until its source or place can show it
 const failedRestartPrompts = new Map<string, string>();
@@ -787,6 +787,8 @@ const compactOperationKey = (agentId: string) => `compact:${agentId}`;
 // select one active agent transition
 const agentPendingOperation = (agent: Agent): DashboardOperation | undefined => {
   const scope = agent.worktreeId ?? agent.id;
+  // a restarted controller still reports a durable transfer reservation
+  if (agent.handoverPending === true) return 'restarting';
   // prioritize new-task replacement
   if (pendingOperations.has(newTaskOperationKey(scope))) return 'new-task';
   // preserve restart handoff state
@@ -9709,6 +9711,19 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       const response = await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/restart`, choice === undefined ? emptyJsonMutation('POST') : launchRequestInit(choice));
       // unwind pending feedback without reporting a failed restart
       if (response === undefined) return operationFeedback?.dismiss(initialFeedbackId);
+      const payload = await response.clone().json().catch(() => undefined) as { agentId?: unknown; handoverPending?: unknown } | undefined;
+      const replacementId = typeof payload?.agentId === 'string' && payload.agentId !== '' ? payload.agentId : undefined;
+      const pendingLaunch = pendingWorktreeLaunches.get(restartPlaceId);
+      // retain the exact launched replacement while the server retries its transfer
+      if (!response.ok && payload?.handoverPending === true && replacementId !== undefined
+        && replacementId !== agent.id && !excludedAgentIds.includes(replacementId) && pendingLaunch?.sourceAgentId === agent.id) {
+        pendingWorktreeLaunches.set(restartPlaceId, { ...pendingLaunch, agentId: replacementId, awaitingHandover: true });
+        handedOff = true;
+        operationFeedback?.dismiss(initialFeedbackId);
+        onOperationFeedback({ tone: 'error', message: `${label} restarted with queued work still transferring`, detail: await launchError(response) });
+        await onDeleted().catch(() => undefined);
+        return;
+      }
       // surface failed restarts after refreshing the closed agent; the errors are global because
       // an unpinned Worktree's tab closes with its last agent, taking a tab-scoped message with it
       if (!response.ok) {
@@ -9717,15 +9732,12 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
         await onDeleted();
         return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: message });
       }
-      const payload = await response.json() as { agentId?: unknown };
       // require the discovered replacement agent
-      if (typeof payload.agentId !== 'string') {
+      if (replacementId === undefined) {
         retainFailedRestart();
         await onDeleted();
         return onOperationFeedback({ tone: 'error', message: `${label} could not restart`, detail: 'The console did not identify the restarted agent.' });
       }
-      const replacementId = payload.agentId;
-      const pendingLaunch = pendingWorktreeLaunches.get(restartPlaceId);
       // a scratch receipt identifies the pane even before discovery can list it
       if (scratchPlaceId !== undefined && pendingLaunch !== undefined) {
         const reconnectScope = { workspaceKey: workspace.viewKey };
@@ -10010,7 +10022,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   } : undefined;
   const commandRevision = JSON.stringify([agent.recoveryProcessKey, agent.conversationId, agent.structured?.nativeActionCatalogRevision, agent.structured?.model, agent.structured?.pendingModel, agent.structured?.serviceTier, agent.structured?.pendingServiceTier, agent.structured?.collaborationMode, agent.structured?.pendingCollaborationMode, agent.structured?.nativeCapabilities]);
   const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
-  const prompt = <Prompt id={agent.id} preparing={restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  const prompt = <Prompt id={agent.id} preparing={agent.handoverPending === true || restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
@@ -12376,7 +12388,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const chooseAgent = useCallback((key: string, agentId: string) => {
     const pending = key.startsWith('place-') ? pendingWorktreeLaunches.get(key.slice('place-'.length)) : undefined;
     // respect a deliberate sibling selection instead of the temporary fallback agent
-    if (pending?.scratchRestart === true && pending.sourceAgentId !== agentId && pending.agentId !== agentId) pending.skipScratchFollow = true;
+    if (pending?.sourceAgent !== undefined && pending.sourceAgentId !== agentId && pending.agentId !== agentId) pending.skipScratchFollow = true;
     setAgentChoice(current => current[key] === agentId ? current : { ...current, [key]: agentId });
   }, []);
   // the Agent in view (the active tab's switcher choice), so its notifications stay quiet
@@ -12594,6 +12606,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // never hand a replacement draft to the old or mismatched session
       if (pendingLaunch !== undefined && pendingLaunch.agentId === undefined || pendingLaunch?.sourceAgentId === agent.id || pendingLaunch?.excludedAgentIds?.includes(agent.id) === true || pendingNewTaskSources.get(agent.worktreeId) === agent.id
         || pendingLaunch?.agentId !== undefined && pendingLaunch.agentId !== agent.id) continue;
+      // an exact launch receipt still waits for the durable queue transfer
+      if (pendingLaunch?.awaitingHandover === true && agent.handoverPending !== false) continue;
       const preparedId = worktreePromptId(agent.worktreeId);
       // recovery drafts and queued files need an exact new receipt too
       if ((failedRestartPrompts.has(agent.worktreeId) || preparingPrompts.list(preparedId).length > 0) && pendingLaunch?.agentId !== agent.id) continue;
@@ -12670,6 +12684,11 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // wait for the matching agent identity
       if (replacement === undefined) continue;
       const shouldActivate = selectedItemKey.current === placeItemKey(placeId) && pendingLaunch.skipScratchFollow !== true;
+      // show the replacement while the source draft and prepared sends stay reserved
+      if (pendingLaunch.awaitingHandover === true && replacement.handoverPending !== false) {
+        if (shouldActivate) setActivateAgentId(replacement.id);
+        continue;
+      }
       // move the draft only when the restarted pane has a different identity
       if (pendingLaunch.sourceAgentId !== undefined && pendingLaunch.sourceAgentId !== replacement.id) handoffPromptDraft(pendingLaunch.sourceAgentId, replacement.id, true);
       handoffPromptDraft(worktreePromptId(placeId), replacement.id, true);
@@ -12678,7 +12697,8 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       pendingWorktreeLaunches.delete(placeId);
       setPendingOperation(pendingLaunch.operationKey, false);
       // confirm scratch success only when discovery shows the exact pane
-      if (pendingLaunch.scratchRestart === true) showOperationFeedback({ tone: 'success', message: `${agentLabel(replacement)} restarted`, detail: 'The conversation reconnected.', workspaceKey: placeItemKey(placeId) });
+      if (pendingLaunch.awaitingHandover === true) showOperationFeedback({ tone: 'success', message: 'Queued work transferred', detail: 'The restarted agent is ready.' });
+      else if (pendingLaunch.scratchRestart === true) showOperationFeedback({ tone: 'success', message: `${agentLabel(replacement)} restarted`, detail: 'The conversation reconnected.', workspaceKey: placeItemKey(placeId) });
       // preserve newer navigation choices
       if (shouldActivate) setActivateAgentId(replacement.id);
     }
@@ -14220,7 +14240,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     ];
     const restart = entry.placeId === undefined ? undefined : pendingWorktreeLaunches.get(entry.placeId);
     // let an operator end a stalled handoff without stopping the launched process
-    if (entry.placeId !== undefined && restart?.scratchRestart === true && restart.agentId !== undefined) {
+    if (entry.placeId !== undefined && restart?.scratchRestart === true && restart.agentId !== undefined && restart.awaitingHandover !== true) {
       const placeId = entry.placeId;
       menu.push({ type: 'action', id: 'stop-waiting-restart', label: 'Stop waiting for restart', onSelect: () => {
         const pending = pendingWorktreeLaunches.get(placeId);

@@ -13,7 +13,7 @@ import { availableSessionName, worktreeSessionName } from '../tmux/session-name.
 import { recolorConsolePanes, terminalColorFallbackArgv, type PaneTheme } from '../tmux/terminal-colors.js';
 import { holderAgentOption, holderPaneRole, processPaneRole } from '../tmux/stack-sessions.js';
 import { ProcInspector } from '../discovery/processes.js';
-import { terminalAgentId, terminalGenerationOption, terminalLaunchVariable, terminalProcessBirth, terminalProcessWasLaunched, type TerminalInputReceipt } from './terminal-policy.js';
+import { restartReleaseOption, restartTerminalAgentId, terminalGenerationOption, terminalLaunchVariable, terminalProcessBirth, terminalProcessWasLaunched, terminalRestartRelease, type TerminalInputReceipt } from './terminal-policy.js';
 import { ProcSocketFinder, workspaceRoot, type SocketFinder } from '../discovery/service.js';
 import { projectIdOf, worktreeHostRoot, worktreeMatchesWorkspace } from '../workspaces/resolver.js';
 import { adapterCapabilities, adapterFor, launchTransport, structuredAdapterFor } from '../adapters/registry.js';
@@ -50,9 +50,18 @@ import type { NativeLaunchSecurity, PreparedLaunchChoice } from './options-types
 import { claudeReplyObserverConfiguration } from '../reply-suggestions/claude-observer.js';
 import { withCodexResponseUrlContext } from '../adapters/response-urls.js';
 import type { MaintenanceGate } from '../maintenance/gate.js';
+import type { RestartTmuxReceipt } from '../prompts/queue.js';
 
 /** How a structured Agent launches: resuming one Conversation, continuing the latest, or a new one on a chosen model; Sandboxed or not. */
-export type StructuredLaunchOptions = { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; nativeDefaultValidated?: true };
+export type StructuredLaunchOptions = { resume?: string; continue?: true; model?: ModelSetting; sandboxed?: boolean; security?: NativeLaunchSecurity; nativeDefaultValidated?: true; bindRestartAgent?: BindRestartAgent };
+// bind a server-owned launch to its reserved source before handing it to discovery
+type BindRestartAgent = (agentId: string, tmux?: RestartTmuxReceipt) => Promise<boolean>;
+type RestartPaneBirth = { generation: string; selector?: string };
+const restartPaneBirthFormat = '#{pane_id}:#{pid}:#{pane_pid}';
+const restartReleaseFormat = `#{${restartReleaseOption}}`;
+const restartGenerationFormat = `#{${terminalGenerationOption}}`;
+const restartSelectorPattern = /^(%\d{1,12}):([1-9]\d{0,9}):([1-9]\d{0,9})$/u;
+type WorktreeLaunch = { mode: LaunchMode; conversationId?: string; sandboxed?: boolean; kind?: AgentKind; model?: ModelSetting; kept?: ModelSetting; spawnedBy?: string; prepared?: PreparedLaunchChoice; bindRestartAgent?: BindRestartAgent };
 
 export function expandCommand(command: string, worktree: Pick<Worktree, 'identity'>): string {
   const directory = `'${worktree.identity.replaceAll("'", "'\\''")}'`;
@@ -881,7 +890,7 @@ export class LaunchService implements HolderWindows {
   }
 
   // resume an exact pane conversation and identify only the pane this launch opened
-  async resumeScratch(place: Place, conversationId: string, prepared: PreparedLaunchChoice, closeSource: () => Promise<boolean>, spawnedBy?: string): Promise<{ agentId: string } | { sourceClosed: boolean }> {
+  async resumeScratch(place: Place, conversationId: string, prepared: PreparedLaunchChoice, closeSource: () => Promise<boolean>, spawnedBy: string | undefined, bindRestartAgent: BindRestartAgent): Promise<{ agentId: string } | { sourceClosed: boolean }> {
     const kind = prepared.kind;
     // never fall back to the latest conversation in a shared folder
     if (place.kind !== 'scratch' || launchTransport(kind, this.config.adapters) !== 'tmux' || adapterFor(kind)?.conversations?.validId(conversationId) !== true) return { sourceClosed: false };
@@ -891,32 +900,73 @@ export class LaunchService implements HolderWindows {
     const launched = await this.launchInPlace(place, kind, prepared.model, undefined, prepared, spawnedBy, { conversationId, closeSource: async () => {
       sourceClosed = await closeSource();
       return sourceClosed;
-    }, identify: async (pane, socket, generation) => {
-      // use the bridge's visible path or ask the local default server for its socket
-      const knownPath = socket?.path ?? this.hostSocket;
-      const socketPath = knownPath === undefined ? await run(this.tmux, ['display-message', '-p', '-t', pane, '#{socket_path}']) : undefined;
-      const path = knownPath ?? (socketPath?.code === 0 ? socketPath.stdout.trim() : '');
-      // an unproven socket cannot identify the replacement
-      if (path === '') return false;
-      const canonical = await realpath(path).catch(() => path);
-      const found = (await this.finder.find()).find(candidate => candidate.path === canonical);
-      // a replaced server cannot prove that the joined session still belongs to this place
-      if (found === undefined || socket !== undefined && found.fingerprint !== socket.fingerprint) return false;
-      agentId = terminalAgentId(found.fingerprint, pane, generation);
-      return true;
+    }, identify: async (pane, birth, socket) => {
+      agentId = await this.releaseRestartPane(pane, birth, bindRestartAgent, socket);
+      return agentId !== undefined;
     } });
     return launched && agentId !== undefined ? { agentId } : { sourceClosed };
   }
 
+  // arm and durably bind the created pane before waking its startup gate
+  private async releaseRestartPane(pane: string, birth: RestartPaneBirth, bind: BindRestartAgent, socket?: SocketRef): Promise<string | undefined> {
+    const knownPath = socket?.path ?? this.hostSocket;
+    const reported = knownPath === undefined ? await run(this.tmux, ['display-message', '-p', '-t', pane, '#{socket_path}']) : undefined;
+    // bridged sockets are addressed through their mounted path
+    const path = knownPath ?? (reported?.code === 0 ? reported.stdout.trim() : '');
+    if (path === '' || birth.selector === undefined) return undefined;
+    const canonical = await realpath(path).catch(() => path);
+    const found = (await this.finder.find()).find(candidate => candidate.path === canonical);
+    // a different socket cannot inherit the launch receipt
+    if (found === undefined || socket !== undefined && found.fingerprint !== socket.fingerprint) return undefined;
+    const exactPane = `#{==:${restartPaneBirthFormat},${birth.selector}}`;
+    const armed = await run(this.tmux, ['-S', found.path, 'if-shell', '-F', '-t', pane, exactPane, `set-option -p -t ${pane} ${terminalGenerationOption} ${birth.generation}`, 'display-message -p skipped']);
+    // require the gate's exact pane and process birth before journaling it
+    if (armed.code !== 0 || armed.stdout.trim() !== '') return undefined;
+    const observed = await this.readRestartPane(found, pane);
+    if (observed === undefined || observed.selector !== birth.selector || observed.generation !== birth.generation || observed.release !== '') return undefined;
+    const receipt: RestartTmuxReceipt = { socket: found.fingerprint, paneId: pane, generation: birth.generation, server: observed.server, pane: observed.pane };
+    const agentId = restartTerminalAgentId(found.fingerprint, pane, receipt.generation, receipt.pane);
+    // no adapter code can run until binding is durable and the same gate remains staged
+    if (!await bind(agentId, receipt) || !await this.restartPaneCurrent(receipt, false)) return undefined;
+    const current = `#{&&:${exactPane},#{==:${restartGenerationFormat},${birth.generation}}}`;
+    const release = terminalRestartRelease(receipt.generation, receipt.pane);
+    const wake = await run(this.tmux, ['-S', found.path, 'if-shell', '-F', '-t', pane, current,
+      `set-option -p -t ${pane} ${restartReleaseOption} ${release} ; wait-for -S ${birth.generation}`, 'display-message -p skipped']);
+    return wake.code === 0 && wake.stdout.trim() === '' ? agentId : undefined;
+  }
+
+  // recheck stored birth and release on the actual tmux server before handing over work
+  async restartPaneCurrent(receipt: RestartTmuxReceipt, released = true): Promise<boolean> {
+    const socket = (await this.finder.find()).find(candidate => candidate.fingerprint === receipt.socket);
+    // a different socket or a respawned pane cannot inherit the persisted transfer
+    if (socket === undefined) return false;
+    const observed = await this.readRestartPane(socket, receipt.paneId);
+    return observed?.generation === receipt.generation && observed.release === (released ? terminalRestartRelease(receipt.generation, receipt.pane) : '')
+      && isDeepStrictEqual(observed.server, receipt.server) && isDeepStrictEqual(observed.pane, receipt.pane);
+  }
+
+  // verify tmux readback and both live proc birth times against one socket
+  private async readRestartPane(socket: SocketRef, paneId: string) {
+    const reply = await run(this.tmux, ['-S', socket.path, 'display-message', '-p', '-t', paneId, `${restartPaneBirthFormat}\t${restartGenerationFormat}\t${restartReleaseFormat}`]);
+    const [selector, generation, release = ''] = reply.stdout.trimEnd().split('\t');
+    const selected = restartSelectorPattern.exec(selector ?? '');
+    // reject an absent, rebound or reused pane
+    if (reply.code !== 0 || selected === null || selected[1] !== paneId) return undefined;
+    const [server, pane] = await Promise.all([terminalProcessBirth(Number(selected[2])), terminalProcessBirth(Number(selected[3]))]);
+    // ensure the socket still owns the readback after checking proc state
+    if (server === undefined || pane === undefined || !(await this.finder.find()).some(candidate => candidate.fingerprint === socket.fingerprint)) return undefined;
+    return { selector, generation, release, server, pane };
+  }
+
   // launch into a directory-Project or Scratch Place without modifying an idle shell's input
-  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef, generation?: string) => Promise<boolean> }): Promise<boolean> {
+  private async launchInPlace(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, birth: RestartPaneBirth, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
     // the structured owner retains its own admission across holder creation
     if (launchTransport(kind, this.config.adapters) === 'structured') return await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume);
     return await this.withMaintenanceAdmission(kind, false, async () => await this.launchInPlaceAdmitted(place, kind, model, sandboxed, prepared, spawnedBy, resume));
   }
 
   // perform one launch only while its owning admission remains live
-  private async launchInPlaceAdmitted(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, socket?: SocketRef, generation?: string) => Promise<boolean> }): Promise<boolean> {
+  private async launchInPlaceAdmitted(place: Place, kind: AgentKind, model?: ModelSetting, sandboxed?: boolean, prepared?: PreparedLaunchChoice, spawnedBy?: string, resume?: { conversationId: string; closeSource: () => Promise<boolean>; identify: (pane: string, birth: RestartPaneBirth, socket?: SocketRef) => Promise<boolean> }): Promise<boolean> {
     if (this.pending.has(place.id)) { console.warn(`[launch] ${place.home}: a launch is already in progress`); return false; }
     this.pending.add(place.id);
     try {
@@ -935,19 +985,20 @@ export class LaunchService implements HolderWindows {
       // an exact resume must not spawn a second writer if closure is refused
       if (resume !== undefined && !await resume.closeSource()) return false;
       const marks: PaneMarks = { sandboxed: false, ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(terminal === undefined ? {} : { terminal }) };
+      const birth: RestartPaneBirth | undefined = resume === undefined ? undefined : { generation: id };
       const joined = await this.placeSession(place);
       if (joined !== undefined) {
-        const pane = await this.launchInSessionWindow(site, command, id, marks, joined, place.home);
+        const pane = await this.launchInSessionWindow(site, command, id, marks, joined, place.home, birth);
         // the window failed or already rolled back
         if (pane === undefined) return false;
         // protect the pane until its label and restart identity are complete
-        return await this.finishTerminalPane(joined.socket.path, pane, place.home, marks, async () => await this.labelPane(joined.socket.path, pane, place.label) && (resume === undefined || await resume.identify(pane, joined.socket, terminal?.generation)));
+        return await this.finishTerminalPane(joined.socket.path, pane, place.home, marks, async () => await this.labelPane(joined.socket.path, pane, place.label) && (resume === undefined || await resume.identify(pane, birth!, joined.socket)), birth);
       }
       const session = await this.availableSessionName(placeSessionName(place));
-      const pane = await this.openLaunchPane(site, command, id, session, place.home);
+      const pane = await this.openLaunchPane(site, command, id, session, place.home, birth);
       if (pane === undefined) return false;
       // protect the pane until all place metadata and restart identity are complete
-      return await this.finishTerminalPane(this.hostSocket, pane, place.home, marks, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && (resume === undefined || await resume.identify(pane, undefined, terminal?.generation)));
+      return await this.finishTerminalPane(this.hostSocket, pane, place.home, marks, async () => await this.markSessionPlace(this.hostSocket, pane, place.id) && await this.labelPane(this.hostSocket, pane, place.label) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && (resume === undefined || await resume.identify(pane, birth!)), birth);
     } finally {
       this.pending.delete(place.id);
     }
@@ -956,28 +1007,46 @@ export class LaunchService implements HolderWindows {
   // Open a detached pane running the composed launch at the site — the host bootstrap on the
   // bridge socket, else the local runner, which keeps the command out of the process table — as a
   // window of the joined session, else as a new session of that name.
-  private async openLaunchPane(site: LaunchSite, command: string, id: string, at: TmuxSession | string, logName: string): Promise<string | undefined> {
-    if (this.hostSocket !== undefined) return await this.openPane(at, site.cwd, this.hostShellArgv(expandHomeCommand(command, site.cwd), site.home), logName);
-    const { descriptor, runner } = await this.writeLaunchDescriptor(id, command, site);
-    const pane = await this.openPane(at, undefined, terminalColorFallbackArgv(this.tmux, this.paneTheme, [process.execPath, runner, descriptor]), logName);
+  private async openLaunchPane(site: LaunchSite, command: string, id: string, at: TmuxSession | string, logName: string, birth?: RestartPaneBirth): Promise<string | undefined> {
+    // launch the bridge login shell only after an exact restart release
+    if (this.hostSocket !== undefined) {
+      const argv = this.hostShellArgv(expandHomeCommand(command, site.cwd), site.home);
+      return await this.openPane(at, site.cwd, birth === undefined ? argv : this.restartGateArgv(argv, 'tmux', birth.generation), logName, birth);
+    }
+    const { descriptor, runner } = await this.writeLaunchDescriptor(id, command, site, birth);
+    const pane = await this.openPane(at, undefined, terminalColorFallbackArgv(this.tmux, this.paneTheme, [process.execPath, runner, descriptor]), logName, birth);
     // clean failed launch descriptors
     if (pane === undefined) await unlink(descriptor).catch(() => {});
     return pane;
   }
 
+  // wait before any login shell or adapter setup can run
+  private restartGateArgv(argv: string[], tmux: string, generation: string): string[] {
+    // read field 22 after removing the parenthesized proc name
+    const startTime = `$(IFS= read -r stat < "/proc/$$/stat" && set -- \${stat##*) } && shift 19 && printf '%s' "$1")`;
+    const gate = `timeout 60 "$1" wait-for "$2" && [ "$("$1" display-message -p -t "$TMUX_PANE" '${restartReleaseFormat}')" = "$2:$$:${startTime}" ] || exit 1\nshift 2\nexec "$@"`;
+    return ['/bin/sh', '-c', gate, 'rac-restart', tmux, generation, ...argv];
+  }
+
   // Open a detached pane running `argv` as a new window of a joined session, else as a new session
   // of that name on the launch socket, and return its pane id, which later options target: a bare
   // session name can resolve to a window of the same name in another session.
-  private async openPane(at: TmuxSession | string, cwd: string | undefined, argv: readonly string[], logName: string): Promise<string | undefined> {
+  private async openPane(at: TmuxSession | string, cwd: string | undefined, argv: readonly string[], logName: string, birth?: RestartPaneBirth): Promise<string | undefined> {
     const create = typeof at === 'string'
       ? [...(this.hostSocket === undefined ? [] : ['-S', this.hostSocket]), 'new-session', '-d', '-s', tmuxFormatLiteral(at)]
       : ['-S', at.socket.path, 'new-window', '-d', '-t', at.session];
-    const created = await run(this.tmux, [...create, ...(cwd === undefined ? [] : ['-c', tmuxFormatLiteral(cwd)]), '-P', '-F', '#{pane_id}', '--', ...argv]);
+    const created = await run(this.tmux, [...create, ...(cwd === undefined ? [] : ['-c', tmuxFormatLiteral(cwd)]), '-P', '-F', birth === undefined ? '#{pane_id}' : restartPaneBirthFormat, '--', ...argv]);
     if (created.code !== 0) {
       console.error(`[launch] ${logName}: tmux ${typeof at === 'string' ? `new-session '${at}'` : `new-window in '${at.session}'`} failed (code ${created.code})${created.stderr.trim() === '' ? '' : `: ${created.stderr.trim()}`}`);
       return undefined;
     }
-    return created.stdout.trim();
+    const selector = created.stdout.trim();
+    // ordinary launches need only the pane id
+    if (birth === undefined) return selector;
+    // keep only a valid server and pane birth selector for restart
+    if (!restartSelectorPattern.test(selector)) return undefined;
+    birth.selector = selector;
+    return selector.split(':')[0];
   }
 
   // the bridge login shell exec'ing `command` through the interactive bootstrap with the account's
@@ -995,8 +1064,8 @@ export class LaunchService implements HolderWindows {
 
   // launch a fresh agent in a worktree, resolving the kind (or using the requested one); a
   // Conductor's worker names it as `spawnedBy` (ADR 0018), which only a pane launch records
-  async launch(worktreeId: string, kind?: AgentKind, model?: ModelSetting, sandboxed?: boolean, spawnedBy?: string, prepared?: PreparedLaunchChoice): Promise<boolean> {
-    return await this.launchWorktree(worktreeId, { mode: 'fresh', ...(kind === undefined ? {} : { kind }), ...(model === undefined ? {} : { model }), ...(sandboxed === undefined ? {} : { sandboxed }), ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(prepared === undefined ? {} : { prepared }) });
+  async launch(worktreeId: string, kind?: AgentKind, model?: ModelSetting, sandboxed?: boolean, spawnedBy?: string, prepared?: PreparedLaunchChoice, bindRestartAgent?: BindRestartAgent): Promise<boolean> {
+    return await this.launchWorktree(worktreeId, { mode: 'fresh', ...(kind === undefined ? {} : { kind }), ...(model === undefined ? {} : { model }), ...(sandboxed === undefined ? {} : { sandboxed }), ...(spawnedBy === undefined ? {} : { spawnedBy }), ...(prepared === undefined ? {} : { prepared }), bindRestartAgent });
   }
 
   // launch a Review run's Agent (ADR 0010): a `kind` pane in the Worktree's Workspace, fresh or
@@ -1054,18 +1123,18 @@ export class LaunchService implements HolderWindows {
 
   // resume the previous conversation (Codex: `codex resume --last`), no shell alias
   // (`kept` is the model a restart keeps, which a kind whose resume does not restore it is named)
-  async resume(worktreeId: string, kind?: AgentKind, prepared?: PreparedLaunchChoice, kept?: ModelSetting): Promise<boolean> {
-    return await this.launchWorktree(worktreeId, { mode: 'continue', ...(kind === undefined ? {} : { kind }), ...(prepared === undefined ? {} : { prepared, model: prepared.model }), ...(kept === undefined ? {} : { kept }) });
+  async resume(worktreeId: string, kind?: AgentKind, prepared?: PreparedLaunchChoice, kept?: ModelSetting, bindRestartAgent?: BindRestartAgent): Promise<boolean> {
+    return await this.launchWorktree(worktreeId, { mode: 'continue', ...(kind === undefined ? {} : { kind }), ...(prepared === undefined ? {} : { prepared, model: prepared.model }), ...(kept === undefined ? {} : { kept }), bindRestartAgent });
   }
 
   // resume one exact listed conversation by its id, through its Adapter kind
-  async resumeConversation(worktreeId: string, threadId: string, kind?: AgentKind, prepared?: PreparedLaunchChoice, kept?: ModelSetting): Promise<boolean> {
+  async resumeConversation(worktreeId: string, threadId: string, kind?: AgentKind, prepared?: PreparedLaunchChoice, kept?: ModelSetting, bindRestartAgent?: BindRestartAgent): Promise<boolean> {
     // validate the id through the resuming Adapter rather than a hard-coded UUID pattern, so a
     // kind whose ids are not UUIDs still resumes; a validated id also keeps the host command
     // free of shell input, whether the id is quoted or substituted
     const resumeKind = kind ?? await this.resolveLaunchKind(worktreeId);
     if (resumeKind === undefined || (adapterFor(resumeKind) ?? structuredAdapterFor(resumeKind))?.conversations?.validId(threadId) !== true) return false;
-    return await this.launchWorktree(worktreeId, { mode: 'resume', conversationId: threadId, kind: resumeKind, ...(prepared === undefined ? {} : { prepared, model: prepared.model }), ...(kept === undefined ? {} : { kept }) });
+    return await this.launchWorktree(worktreeId, { mode: 'resume', conversationId: threadId, kind: resumeKind, ...(prepared === undefined ? {} : { prepared, model: prepared.model }), ...(kept === undefined ? {} : { kept }), bindRestartAgent });
   }
 
   // expose exact-resume support before destructive lifecycle work: a known Worktree
@@ -1075,7 +1144,7 @@ export class LaunchService implements HolderWindows {
   }
 
   // start one worktree in the requested mode, composing its command from the Adapter
-  private async launchWorktree(worktreeId: string, input: { mode: LaunchMode; conversationId?: string; sandboxed?: boolean; kind?: AgentKind; model?: ModelSetting; kept?: ModelSetting; spawnedBy?: string; prepared?: PreparedLaunchChoice }): Promise<boolean> {
+  private async launchWorktree(worktreeId: string, input: WorktreeLaunch): Promise<boolean> {
     const worktree = this.worktreeById(worktreeId);
     // Every refusal below logs its reason. The web only ever sees a bare "couldn't
     // start", so without this the operator has nothing to diagnose from — the cause
@@ -1090,7 +1159,7 @@ export class LaunchService implements HolderWindows {
   }
 
   // perform one worktree launch only while its owning admission remains live
-  private async launchWorktreeAdmitted(worktree: Worktree, input: { mode: LaunchMode; conversationId?: string; sandboxed?: boolean; kind?: AgentKind; model?: ModelSetting; kept?: ModelSetting; spawnedBy?: string; prepared?: PreparedLaunchChoice }, kind: AgentKind): Promise<boolean> {
+  private async launchWorktreeAdmitted(worktree: Worktree, input: WorktreeLaunch, kind: AgentKind): Promise<boolean> {
     const worktreeId = worktree.id;
     // serialize each worktree launch
     if (this.pending.has(worktreeId)) { console.warn(`[launch] ${worktree.identity}: a launch is already in progress`); return false; }
@@ -1105,7 +1174,7 @@ export class LaunchService implements HolderWindows {
       let launched: boolean;
       // preserve the chosen structured provider rather than falling back to a pane
       if (structured) {
-        launched = await this.launchStructured(worktreePlace(worktree), kind, { ...(input.conversationId === undefined ? {} : { resume: input.conversationId }), ...(input.mode === 'continue' ? { continue: true as const } : {}), ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, input.prepared?.security.sandbox === 'off' ? false : input.prepared?.security.sandbox === 'on' ? true : input.sandboxed), ...(input.prepared === undefined ? {} : { security: input.prepared.security, nativeDefaultValidated: true as const }) });
+        launched = await this.launchStructured(worktreePlace(worktree), kind, { ...(input.conversationId === undefined ? {} : { resume: input.conversationId }), ...(input.mode === 'continue' ? { continue: true as const } : {}), ...(model === undefined ? {} : { model }), sandboxed: structuredSandboxed(kind, input.prepared?.security.sandbox === 'off' ? false : input.prepared?.security.sandbox === 'on' ? true : input.sandboxed), ...(input.prepared === undefined ? {} : { security: input.prepared.security, nativeDefaultValidated: true as const }), ...(input.bindRestartAgent === undefined ? {} : { bindRestartAgent: input.bindRestartAgent }) });
       } else {
         const id = randomBytes(18).toString('base64url');
         const terminal = terminalLaunch(kind, id);
@@ -1113,7 +1182,7 @@ export class LaunchService implements HolderWindows {
         const command = await this.worktreeCommand(worktree, kind, { mode: input.mode, ...(input.conversationId === undefined ? {} : { conversationId: input.conversationId }), sandboxed: false, ...(model === undefined ? {} : { model }), ...(input.prepared === undefined ? {} : { prepared: input.prepared }) }, terminal);
         // a worktree with no launch command (and no override) cannot start
         if (command === undefined) { console.warn(`[launch] ${worktree.identity}: agent kind ${kind} produced no launch command`); return false; }
-        launched = await this.dispatchWorktreeLaunch(worktree, command, id, { sandboxed: false, ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }), ...(terminal === undefined ? {} : { terminal }) });
+        launched = await this.dispatchWorktreeLaunch(worktree, command, id, { sandboxed: false, ...(input.spawnedBy === undefined ? {} : { spawnedBy: input.spawnedBy }), ...(terminal === undefined ? {} : { terminal }) }, input.bindRestartAgent);
       }
       // record the kind so it resolves first next time — for this Worktree and for its
       // Project (which seeds a fresh Worktree), but not the kind the Conductor chose for a
@@ -1129,41 +1198,46 @@ export class LaunchService implements HolderWindows {
   }
 
   // dispatch a composed worktree launch without modifying an idle shell's input
-  private async dispatchWorktreeLaunch(worktree: Worktree, command: string, id: string, marks: PaneMarks): Promise<boolean> {
+  private async dispatchWorktreeLaunch(worktree: Worktree, command: string, id: string, marks: PaneMarks, bindRestartAgent?: BindRestartAgent): Promise<boolean> {
     const site = this.worktreeSite(worktree);
+    const birth: RestartPaneBirth | undefined = bindRestartAgent === undefined ? undefined : { generation: id };
+    // require a durable exact destination before completing a replacement launch
+    const bind = async (pane: string, socket?: SocketRef): Promise<boolean> => {
+      if (bindRestartAgent === undefined) return true;
+      return await this.releaseRestartPane(pane, birth!, bindRestartAgent, socket) !== undefined;
+    };
     // join the marked Place session without modifying any existing pane
     const joined = await this.placeSession(worktree);
     // a joined launch binds only its successfully published pane
     if (joined !== undefined) {
-      const pane = await this.launchInSessionWindow(site, command, id, marks, joined, worktree.identity);
-      // avoid binding an incomplete launch
-      if (pane !== undefined) this.admitTerminalPane(joined.socket.path, pane, marks.terminal);
-      return pane !== undefined;
+      const pane = await this.launchInSessionWindow(site, command, id, marks, joined, worktree.identity, birth);
+      // an incomplete pane cannot inherit the source queue
+      return pane !== undefined && await this.finishTerminalPane(joined.socket.path, pane, worktree.identity, marks, () => bind(pane, joined.socket), birth);
     }
     const session = worktreeSessionName(worktreeHostRoot(worktree));
     // suffix past an unmarked name collision instead of displacing an unproven session
     const name = await this.availableSessionName(session);
-    const pane = await this.openLaunchPane(site, command, id, name, worktree.identity);
+    const pane = await this.openLaunchPane(site, command, id, name, worktree.identity, birth);
     // nothing was created to roll back
     if (pane === undefined) return false;
     // protect the pane until all worktree metadata is complete
-    return await this.finishTerminalPane(this.hostSocket, pane, worktree.identity, marks, async () => await this.markSessionPlace(this.hostSocket, pane, worktree.id) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks));
+    return await this.finishTerminalPane(this.hostSocket, pane, worktree.identity, marks, async () => await this.markSessionPlace(this.hostSocket, pane, worktree.id) && await this.markConsoleManaged(this.hostSocket, pane) && await this.markLaunch(this.hostSocket, pane, marks) && await bind(pane), birth);
   }
 
   // launch the agent in a new detached window of an existing session (the session holding the
   // place's console shells or live agent), mirroring the fresh-session dispatch but with
   // `new-window` — the same host bootstrap / local runner split. returns the new pane, marked
   // console-managed (and with its `marks`), or undefined; `logName` names the place in logs.
-  private async launchInSessionWindow(site: LaunchSite, command: string, id: string, marks: PaneMarks, joined: TmuxSession, logName: string): Promise<string | undefined> {
-    const pane = await this.openLaunchPane(site, command, id, joined, logName);
+  private async launchInSessionWindow(site: LaunchSite, command: string, id: string, marks: PaneMarks, joined: TmuxSession, logName: string, birth?: RestartPaneBirth): Promise<string | undefined> {
+    const pane = await this.openLaunchPane(site, command, id, joined, logName, birth);
     // nothing was created to roll back
     if (pane === undefined) return undefined;
     // protect the pane until all window metadata is complete
-    return await this.finishCreatedPane(joined.socket.path, pane, logName, async () => await this.markConsoleManaged(joined.socket.path, pane) && await this.markLaunch(joined.socket.path, pane, marks)) ? pane : undefined;
+    return await this.finishCreatedPane(joined.socket.path, pane, logName, async () => await this.markConsoleManaged(joined.socket.path, pane) && await this.markLaunch(joined.socket.path, pane, marks), birth) ? pane : undefined;
   }
 
   // keep only a fresh pane with all required metadata
-  private async finishCreatedPane(socketPath: string | undefined, pane: string, logName: string, configure: () => Promise<boolean>): Promise<boolean> {
+  private async finishCreatedPane(socketPath: string | undefined, pane: string, logName: string, configure: () => Promise<boolean>, birth?: RestartPaneBirth): Promise<boolean> {
     let configured = false;
     // treat metadata transport errors as incomplete launches
     try {
@@ -1174,7 +1248,11 @@ export class LaunchService implements HolderWindows {
     // close the exact pane created by this launch
     if (!configured) {
       console.error(`[launch] ${logName}: could not configure new pane ${pane}; closing it`);
-      await run(this.tmux, [...(socketPath === undefined ? [] : ['-S', socketPath]), 'kill-pane', '-t', pane]).catch(() => undefined);
+      const selection = socketPath === undefined ? [] : ['-S', socketPath];
+      const exact = birth?.selector;
+      // a restart rollback cannot kill a reused pane on a replacement server
+      if (exact !== undefined) await run(this.tmux, [...selection, 'if-shell', '-F', '-t', pane, `#{==:${restartPaneBirthFormat},${exact}}`, `kill-pane -t ${pane}`]).catch(() => undefined);
+      else await run(this.tmux, [...selection, 'kill-pane', '-t', pane]).catch(() => undefined);
     }
     return configured;
   }
@@ -1182,9 +1260,11 @@ export class LaunchService implements HolderWindows {
   // Write the local-runner launch descriptor (the composed command wrapped in the interactive
   // bootstrap, run out of the process table) and return the descriptor path plus the runner
   // entrypoint. Shared by every local launch: a fresh session or a window in an existing one.
-  private async writeLaunchDescriptor(id: string, command: string, site: LaunchSite): Promise<{ descriptor: string; runner: string }> {
+  private async writeLaunchDescriptor(id: string, command: string, site: LaunchSite, birth?: RestartPaneBirth): Promise<{ descriptor: string; runner: string }> {
     const descriptor = join(await this.privateDirectory(), `${id}.json`);
-    const payload = { program: this.localShell, args: ['-lc', interactiveShellBootstrap(expandHomeCommand(command, site.cwd), site.home, this.localShell)], cwd: site.cwd };
+    const shell = [this.localShell, '-lc', interactiveShellBootstrap(expandHomeCommand(command, site.cwd), site.home, this.localShell)];
+    const [program, ...args] = birth === undefined ? shell : this.restartGateArgv(shell, this.tmux, birth.generation);
+    const payload = { program, args, cwd: site.cwd };
     const handle = await open(descriptor, 'wx', 0o600);
     await handle.writeFile(JSON.stringify(payload));
     await handle.close();
@@ -1287,8 +1367,8 @@ export class LaunchService implements HolderWindows {
   }
 
   // leave managed input disabled until all pane metadata has committed
-  private async finishTerminalPane(socketPath: string | undefined, pane: string, logName: string, marks: PaneMarks, configure: () => Promise<boolean>): Promise<boolean> {
-    const started = await this.finishCreatedPane(socketPath, pane, logName, configure);
+  private async finishTerminalPane(socketPath: string | undefined, pane: string, logName: string, marks: PaneMarks, configure: () => Promise<boolean>, birth?: RestartPaneBirth): Promise<boolean> {
+    const started = await this.finishCreatedPane(socketPath, pane, logName, configure, birth);
     // incomplete starts roll back without authorizing input
     if (started) this.admitTerminalPane(socketPath, pane, marks.terminal);
     return started;

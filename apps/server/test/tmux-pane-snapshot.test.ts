@@ -16,8 +16,8 @@ import { testConfig, testWorktree } from './helpers/config.js';
 import { processInspector, socketFinder } from './helpers/discovery-stubs.js';
 
 const socket = { path: '/tmp/tmux-test', fingerprint: 'one', device: 1, inode: 2 };
-// include empty session and terminal proof columns before stack metadata
-const row = (dead = '0', status = '', cwd = '/worktree', keyBinding = '', reviewRun = '') => ['%1', '$1', 'main', '123', cwd, 'node', 'café ☕', '', '', '', '', '', '', '', '', 'process', '', '@1', '', 'project:/worktree', 'dev', reviewRun, dead, status, keyBinding, '', 'p42', '', '', '/worktree'].join('\t') + '\n';
+// include the empty restart-release column before the marked worktree
+const row = (dead = '0', status = '', cwd = '/worktree', keyBinding = '', reviewRun = '') => ['%1', '$1', 'main', '123', cwd, 'node', 'café ☕', '', '', '', '', '', '', '', '', 'process', '', '@1', '', 'project:/worktree', 'dev', reviewRun, dead, status, keyBinding, '', 'p42', '', '', '', '/worktree'].join('\t') + '\n';
 // isolate clock and command mocks
 afterEach(() => { vi.useRealTimers(); vi.clearAllMocks(); vi.unstubAllEnvs(); run.mockReset(); vi.mocked(socketIsCurrent).mockReset().mockResolvedValue(true); });
 

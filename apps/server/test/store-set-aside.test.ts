@@ -27,7 +27,7 @@ describe('a store file that does not parse', () => {
       expect(await watches.list('agent-1')).toEqual([]);
     }],
     ['dispatches', 'dispatches.json', async (file: string) => {
-      const dispatches = new Dispatches({ file, submit: async () => undefined, queued: async () => [], history: async () => [], inFlight: () => undefined, notify: () => undefined });
+      const dispatches = new Dispatches({ file, submit: async () => undefined, queued: async () => [], history: async () => undefined, inFlight: () => undefined, notify: () => undefined });
       await dispatches.queued('agent-1', 'prompt-1', { from: 'conductor-1' });
     }],
     ['structured Agents', 'structured-agents.json', async (file: string) => {

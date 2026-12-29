@@ -1,8 +1,9 @@
 import { resolve } from 'node:path';
-import { emptyCalendarCaptureFailures, type CalendarAdmission, type CalendarSignal, type CalendarSummary, type GoogleCalendarConfig } from './contracts.js';
-import { ActiveGoogleCalendarService, type GoogleCalendarService } from './service.js';
+import { emptyCalendarCaptureFailures, type CalendarAdmission, type CalendarAdmissionOwner, type CalendarAdmissionPointer, type CalendarSignal, type CalendarSummary, type GoogleCalendarConfig } from './contracts.js';
+import { ActiveGoogleCalendarService, suppressRetainedActivity, type GoogleCalendarService } from './service.js';
 import { GoogleCalendarError } from './provider-types.js';
 import { parseTokenKey } from './crypto.js';
+import { ActivityStore } from './store.js';
 import { renderCalendarTitle, validateTitleTemplate } from './title.js';
 
 type GoogleCalendarServiceOptions = {
@@ -20,8 +21,8 @@ export async function createGoogleCalendarService(options: GoogleCalendarService
   const redirectUri = `${options.publicOrigin.replace(/\/$/u, '')}/api/settings/google-calendar/oauth/callback`;
   const env = options.env ?? process.env;
   const setup = { clientId: present(env.RAC_GOOGLE_CALENDAR_CLIENT_ID), clientSecret: present(env.RAC_GOOGLE_CALENDAR_CLIENT_SECRET), tokenKey: validTokenKey(env.RAC_GOOGLE_CALENDAR_TOKEN_KEY) };
-  // keep disabled installations fully inert and file-free
-  if (!options.config.enabled) return new InertGoogleCalendarService(options.config, redirectUri, 'disabled', setup);
+  // defer local activity reads until an exact retained receipt needs settlement
+  if (!options.config.enabled) return new InertGoogleCalendarService(options.config, redirectUri, 'disabled', setup, new ActivityStore(resolve(options.activitiesPath ?? '.data/google-calendar-activities.json'), options.now), options.now);
   try {
     const clientId = required(env.RAC_GOOGLE_CALENDAR_CLIENT_ID, 'client_id_missing');
     const clientSecret = required(env.RAC_GOOGLE_CALENDAR_CLIENT_SECRET, 'client_secret_missing');
@@ -81,8 +82,34 @@ function safeBootReason(error: unknown): string {
 }
 
 class InertGoogleCalendarService implements GoogleCalendarService {
+  private activityLoad?: Promise<void>;
+
   // retain only public setup state in degraded mode
-  constructor(private readonly config: GoogleCalendarConfig, private readonly redirectUri: string, private readonly reason: string, private readonly setupState: { clientId: boolean; clientSecret: boolean; tokenKey: boolean }) {}
+  constructor(private readonly config: GoogleCalendarConfig, private readonly redirectUri: string, private readonly reason: string, private readonly setupState: { clientId: boolean; clientSecret: boolean; tokenKey: boolean }, private readonly retainedActivities?: ActivityStore, private readonly now: () => number = Date.now) {}
+
+  // read only the existing local activities and retry failed reads
+  private async recoveryActivities(): Promise<ActivityStore | undefined> {
+    const store = this.retainedActivities;
+    if (store === undefined) return undefined;
+    this.activityLoad ??= store.load(false).catch(error => {
+      this.activityLoad = undefined;
+      throw error;
+    });
+    await this.activityLoad;
+    return store;
+  }
+
+  // resolve only the admission matching both original coordinates
+  async retainedAdmission(input: CalendarAdmissionPointer): Promise<CalendarAdmissionOwner | undefined> {
+    const activity = (await this.recoveryActivities())?.get(input.id);
+    return activity?.submittedAt === input.submittedAt ? { agentId: activity.agentId, kind: activity.kind } : undefined;
+  }
+
+  // retire an open admission locally and preserve any finalized interval
+  async suppressRetained(input: CalendarAdmissionPointer & CalendarAdmissionOwner): Promise<boolean> {
+    const store = await this.recoveryActivities();
+    return store !== undefined && await suppressRetainedActivity(store, input, this.now);
+  }
 
   // expose a stable degraded or disabled status
   summary(): CalendarSummary {

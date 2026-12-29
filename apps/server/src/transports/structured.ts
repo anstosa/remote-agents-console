@@ -295,10 +295,13 @@ export type StructuredQuestion = { id: string; text: string; detail?: string; pe
 export type StructuredEvent =
   | { type: 'report'; report: LaunchReport }
   // a completed answer is present only when the native adapter proves it
-  | { type: 'turn'; turn: TurnEvent; previewAnswer?: string }
-  | { type: 'transcript'; item: TranscriptItem }
+  | { type: 'turn'; turn: TurnEvent; previewAnswer?: string; previewAnswerItemId?: string; nativeTurnId?: string }
+  | { type: 'transcript'; item: TranscriptItem; nativeTurnId?: string }
   // the Conversation's transcript as loaded from its history, replacing what was shown
-  | { type: 'history'; items: TranscriptItem[]; conversationId?: string; previewAnswer?: string; activePrompt?: boolean }
+  | { type: 'history'; items: TranscriptItem[]; conversationId?: string; previewAnswer?: string; activePrompt?: boolean; nativeDisplayOnly?: true }
+  // exact selected-thread occupancy without a turn identity or terminal outcome
+  | { type: 'native-thread-status'; conversationId: string; working: boolean; nativeTurnId?: string }
+  | { type: 'native-idle-invalidated'; conversationId: string }
   // a status line the Agent's extension set, or cleared (no `text`)
   | { type: 'status'; key: string; text?: string }
   | { type: 'usage'; usage: AgentUsage }
@@ -320,7 +323,8 @@ export type StructuredEvent =
   | { type: 'goal'; goal?: AgentGoal }
   | { type: 'capabilities'; capabilities: NativeAgentCapabilities }
   | { type: 'native-lifecycle'; lifecycle: NativeAgentLifecycle }
-  | { type: 'native-lifecycle-unavailable'; conversationId: string; turnId: string; reason: 'reattach-terminal-without-timestamp' }
+  | { type: 'native-lifecycle-unavailable'; conversationId: string; turnId: string; reason: 'reattach-terminal-without-timestamp' | 'retained-terminal-without-question-proof' }
+  | { type: 'native-response-unavailable'; conversationId: string; turnId: string; itemId: string }
   | { type: 'steers'; pending: string[] }
   | { type: 'question'; question: StructuredQuestion }
   | { type: 'question-closed'; id: string }
@@ -331,6 +335,12 @@ export type StructuredEvent =
  * is `busy` (already working, for now), or it was refused outright.
  */
 export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
+// private managed start correlation and its optional retained idle guard
+export type NativePromptCorrelation = Readonly<{
+  clientUserMessageId: string;
+  operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof;
+  retainedIdle?: Readonly<{ current(): boolean; attempted(): void }>;
+}>;
 /**
  * A protocol client's connection to one Agent process; closing it leaves the process running.
  * The Conversation and model operations run between Turns; each answers false when the Agent
@@ -339,8 +349,7 @@ export type PromptDisposition = 'started' | 'handled' | 'busy' | 'refused';
  */
 export interface StructuredConnection {
   /** Deliver a prompt as a Turn; an Agent already working answers `busy`. */
-  deliver(prompt: string, correlation?: Readonly<{ clientUserMessageId: string;
-    operatorPrompt?: import('./codex-conductor-prompt-provenance.js').CodexConductorQueuedPromptProof }>, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
+  deliver(prompt: string, correlation?: NativePromptCorrelation, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   newConversation(): Promise<boolean>;
   /**
    * Switch to a Conversation by the reference its kind's store located; absent when the process
@@ -389,6 +398,10 @@ export interface StructuredConnection {
   commitBackgroundTerminalStop?(operationId: string, confirmed: true): Promise<NativeBackgroundTerminalStopReceipt | undefined>;
   /** Confirm the exact saved thread and pending request have reconciled on a reattached native child. */
   reconcileNative?(conversationId: string): Promise<boolean>;
+  /** Prove the selected retained thread is idle and return a fence for that observation. */
+  confirmIdle?(conversationId: string): Promise<(() => boolean) | undefined>;
+  /** Read one exact durable managed turn without selecting, resuming, or mutating it. */
+  recoverOwnedTerminal?(conversationId: string, turnId: string, userItemId: string): Promise<Readonly<{ outcome: 'completed'; answer: string } | { outcome: 'failed' | 'interrupted' }> | undefined>;
   /** Read one proved native diagnostics surface without changing native or account state. */
   readNative?(kind: NativeReadKind): Promise<NativeReadResult | undefined>;
   /** List exact direct native children for server-private opaque-key minting. */
@@ -410,7 +423,7 @@ export interface StructuredConnection {
   /** The commands the Agent's process offers at its prompt, as typed there; absent when its protocol cannot list them. */
   commands?(): Promise<PromptCommand[]>;
   /** Revalidate an inferred short OMX alias against the same freshly selected skill. */
-  invokeSkill?(name: string, prompt?: string, correlation?: Readonly<{ clientUserMessageId: string }>, requestedAlias?: string, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
+  invokeSkill?(name: string, prompt?: string, correlation?: NativePromptCorrelation, requestedAlias?: string, observeAnalytics?: AnalyticsNativeObserver): Promise<PromptDisposition>;
   /** Redirect the working Agent with `prompt` (an idle one starts a Turn with it); false when refused. */
   steer(prompt: string): Promise<boolean>;
   /**
@@ -456,7 +469,7 @@ export interface LineChannel {
  */
 export type StockOmxForkBoundary = Readonly<{ sourceThreadId: string; lastTurnId: string }>;
 // the process owner supplies the mode that a sealed conductor client must verify
-export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; sandboxed?: boolean; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string } };
+export type ClientContext = { cwd: string; env?: NodeJS.ProcessEnv; model?: ModelSetting; role?: 'conductor'; sandboxed?: boolean; attached?: { dropped: number; conversation?: string }; tools?: ConsoleTools; nativeCodex?: { resume?: string; sandbox?: string; approvalPolicy?: string; kind: 'codex' | 'omx'; nonce?: string; runtimeVersion?: string; quietRecovery?: true } };
 /**
  * The console's tools an Agent may call, as the console decides them for that Agent: what the
  * Agent is told of them (its own identifiers), the MCP descriptors of those it may call now, and a
@@ -537,7 +550,7 @@ export const holderArgv = (socket: string, argv: readonly string[]): string[] =>
 export type HolderHello = { holder: 1; pid: number; startTime?: string; from: number; dropped: number };
 
 // options for opening a provisional holder data channel
-type HolderConnectOptions = { from?: number; attempts?: number; intervalMs?: number; timeoutMs?: number; signal?: AbortSignal };
+type HolderConnectOptions = { from?: number; attempts?: number; intervalMs?: number; timeoutMs?: number; signal?: AbortSignal; pauseUntilSubscribed?: boolean };
 
 /**
  * Connect to a holder's socket, retrying while the holder starts, having read `from` of its
@@ -545,14 +558,14 @@ type HolderConnectOptions = { from?: number; attempts?: number; intervalMs?: num
  * `timeoutMs` bounds each connect and hello together, without multiplying the retry window.
  * `signal` cancels queued retries and remains effective until the socket closes.
  */
-export async function connectHolder(path: string, { from = 0, attempts = 100, intervalMs = 100, timeoutMs = 1_000, signal }: HolderConnectOptions = {}): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
+export async function connectHolder(path: string, { from = 0, attempts = 100, intervalMs = 100, timeoutMs = 1_000, signal, pauseUntilSubscribed = false }: HolderConnectOptions = {}): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
   const deadline = performance.now() + attempts * intervalMs + timeoutMs;
   // a silent peer cannot reset the overall retry window
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     const remaining = Math.ceil(deadline - performance.now());
     // a cancelled attempt must not acquire a holder writer
     if (signal?.aborted || remaining <= 0) return undefined;
-    const connected = await holderChannel(connect(path), from, Math.min(timeoutMs, remaining), signal);
+    const connected = await holderChannel(connect(path), from, Math.min(timeoutMs, remaining), signal, pauseUntilSubscribed);
     // the socket abort listener has already detached a cancelled result
     if (signal?.aborted) return undefined;
     // a complete hello leaves the channel open for the protocol client
@@ -571,13 +584,14 @@ export async function connectHolder(path: string, { from = 0, attempts = 100, in
 }
 
 // start collecting lines before the socket connects
-function holderChannel(socket: Socket, from: number, timeoutMs: number, signal?: AbortSignal): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
+function holderChannel(socket: Socket, from: number, timeoutMs: number, signal: AbortSignal | undefined, pauseUntilSubscribed: boolean): Promise<{ channel: LineChannel; hello: HolderHello } | undefined> {
   return new Promise(resolve => {
     const lineListeners: Array<(line: string) => void> = [];
     const closeListeners: Array<() => void> = [];
     const early: string[] = [];
     let hello: HolderHello | undefined;
     let closed = false;
+    let pausedForSubscriber = false;
     // cancel the local transport without touching its holder
     const destroy = (): void => { socket.destroy(); };
     // cover both the socket connect and a missing hello
@@ -593,14 +607,22 @@ function holderChannel(socket: Socket, from: number, timeoutMs: number, signal?:
         lineListeners.push(listener);
         // drain the buffer once
         for (const line of early.splice(0)) listener(line);
+        // receive the remaining replay only after the current read has drained
+        if (pausedForSubscriber) {
+          pausedForSubscriber = false;
+          if (!socket.destroyed) socket.resume();
+        }
       },
       // proof verification can finish after the close event
       onClose(listener) {
         // notify late subscribers instead of retaining them forever
         if (closed) listener(); else closeListeners.push(listener);
       },
-      // flush any complete outgoing lines during intentional detach
-      close() { socket.end(); }
+      // detach an unused paused socket without waiting for unread data
+      close() {
+        if (pausedForSubscriber) destroy();
+        else socket.end();
+      }
     };
     // separate the initial holder frame from child output
     const lines = lineSplitter(line => {
@@ -612,6 +634,11 @@ function holderChannel(socket: Socket, from: number, timeoutMs: number, signal?:
         // a malformed hello cannot leave a live candidate behind
         if (hello?.holder !== 1) { hello = undefined; socket.destroy(); return; }
         clearTimeout(deadline);
+        // apply socket backpressure before a slow owner check can accumulate replay
+        if (pauseUntilSubscribed) {
+          pausedForSubscriber = true;
+          socket.pause();
+        }
         resolve({ channel, hello });
         return;
       }
