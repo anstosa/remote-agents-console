@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { askUser } from '../src/adapters/ask-user.js';
+import * as conversations from '../src/adapters/claude-conversations.js';
 import { claudeClient } from '../src/transports/claude.js';
 import type { ClientContext, LineChannel, StructuredEvent } from '../src/transports/structured.js';
 
@@ -20,6 +21,8 @@ const probePrompt = '60975d3b-ccfe-40c9-bc32-f5d59b27ee8f';
 const probeSteer = 'a7758563-2799-4d2e-992d-fa59e2d59099';
 const lifecycle = (command: string, state: 'queued' | 'started' | 'completed' | 'cancelled') => ({ type: 'command_lifecycle', command_uuid: command, state, uuid: `l-${Math.random()}`, session_id: session });
 const result = (fields: Record<string, unknown> = {}) => ({ type: 'result', subtype: 'success', is_error: false, result: '', total_cost_usd: 0.01, session_id: session, uuid: `r-${Math.random()}`, ...fields });
+// report measured context without adding a transcript message
+const assistantUsage = (sessionId: string, tokens: number) => ({ type: 'assistant', session_id: sessionId, message: { content: [], usage: { input_tokens: tokens, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } });
 
 type Sent = Record<string, any>;
 function claudeOverChannel(context: Partial<ClientContext> = {}) {
@@ -580,13 +583,17 @@ describe('the Claude client', () => {
     expect(items().at(-1)).toMatchObject({ id: '11111111-1111-4111-8111-111111111111:end', kind: 'settled' });
   });
 
+  // renaming the current session keeps its usage
   it('renames the Conversation with /rename, between Turns and as no Turn', async () => {
-    const { connection, sent, play, of, items } = await launched();
+    const { connection, sent, claude, play, of, items } = await launched();
+    claude(assistantUsage(session, 80_000));
+    claude(result({ modelUsage: { model: { contextWindow: 100_000 } } }));
     const renamed = connection.renameConversation('rac-probe');
     expect(sent.at(-1)).toMatchObject({ type: 'user', message: { content: '/rename rac-probe' } });
     play(fixture('rename.jsonl'));
     expect(await renamed).toBe(true);
     expect(of('conversation').at(-1)).toEqual({ type: 'conversation', id: session, name: 'rac-probe' });
+    expect(of('usage').at(-1)).toMatchObject({ usage: { contextTokens: 80_000, contextPercent: 80 } });
     expect(items()).toEqual([{ id: '09fbba19-f1d7-4377-84f4-6be3b2d7976b', kind: 'notice', text: 'Session renamed to: rac-probe', tone: 'info' }]);
     expect(of('turn')).toEqual([]);
   });
@@ -920,19 +927,91 @@ describe('the Claude client', () => {
     expect(await silent.connection.deliver('Go')).toBe('started');
   });
 
-  it('starts a new Conversation with /clear, on the session that follows its reset', async () => {
+  // exercise both orderings of session publication and the clear command's result
+  it.each(['before', 'after'] as const)('starts a new Conversation with /clear and publishes selection %s its result', async publication => {
     await sessionFrom('session-steer-compact.jsonl');
-    const { connection, sent, play, of } = await launched();
+    const { connection, sent, claude, play, of } = await launched();
     await vi.waitFor(() => expect(of('history')).toHaveLength(1));
+    claude(assistantUsage(session, 80_000));
+    claude(result({ modelUsage: { model: { contextWindow: 100_000 } } }));
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01, contextTokens: 80_000, contextPercent: 80 });
+
+    // a result without a reset keeps the current session and its usage
+    const refused = connection.newConversation();
+    claude(result({ is_error: true, total_cost_usd: undefined }));
+    expect(await refused).toBe(false);
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01, contextTokens: 80_000, contextPercent: 80 });
+
     const cleared = connection.newConversation();
     expect(sent.at(-1)).toMatchObject({ type: 'user', message: { content: '/clear' } });
-    play(sentAs(fixture('clear.jsonl'), { '512b0e65-6c8c-4de8-a29a-8bd2670a9c74': sent.at(-1)!.uuid }));
+    const records = sentAs(fixture('clear.jsonl'), { '512b0e65-6c8c-4de8-a29a-8bd2670a9c74': sent.at(-1)!.uuid });
+    const resultIndex = records.findIndex(record => record.type === 'result');
+    const newSession = 'e2614e20-a1a6-409c-b55a-f6e8e6d806ff';
+    play(records.slice(0, resultIndex));
+    // hold the result until the async history read publishes the selection
+    if (publication === 'before') await vi.waitFor(() => expect(of('history')).toHaveLength(2));
+    // an omitted total keeps the last reported process cost
+    claude({ ...records[resultIndex], total_cost_usd: undefined });
+    play(records.slice(resultIndex + 1));
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01 });
+    // a synchronous result can precede the history read
+    if (publication === 'after') expect(of('history')).toHaveLength(1);
     expect(await cleared).toBe(true);
     await vi.waitFor(() => expect(of('history')).toHaveLength(2));
     // the session the SessionStart hook and `init` name, not the reset's own id
-    expect(of('conversation').at(-1)).toEqual({ type: 'conversation', id: 'e2614e20-a1a6-409c-b55a-f6e8e6d806ff' });
-    expect(of('history').at(-1)).toEqual({ type: 'history', conversationId: 'e2614e20-a1a6-409c-b55a-f6e8e6d806ff', items: [] });
+    expect(of('conversation').at(-1)).toEqual({ type: 'conversation', id: newSession });
+    expect(of('history').at(-1)).toEqual({ type: 'history', conversationId: newSession, items: [] });
     expect(of('turn')).toEqual([]);
+
+    // later results cannot reuse the previous session's context or window
+    claude(result({ session_id: newSession, total_cost_usd: undefined }));
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01 });
+    claude(assistantUsage(newSession, 3_000));
+    claude(result({ session_id: newSession, total_cost_usd: 0.02 }));
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.02, contextTokens: 3_000 });
+    claude(result({ session_id: newSession, total_cost_usd: 0.02, modelUsage: { model: { contextWindow: 100_000 } } }));
+    expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.02, contextTokens: 3_000, contextPercent: 3 });
+  });
+
+  // retain fresh usage if the first turn finishes before history loads
+  it('reports the first post-clear turn usage after selecting the new session', async () => {
+    const { connection, sent, claude, play, of, events } = await launched();
+    await vi.waitFor(() => expect(of('history')).toHaveLength(1));
+    claude(assistantUsage(session, 80_000));
+    claude(result({ modelUsage: { model: { contextWindow: 100_000 } } }));
+    let releaseHistory!: () => void;
+    const pendingHistory = new Promise<undefined>(resolve => { releaseHistory = () => resolve(undefined); });
+    const readHistory = vi.spyOn(conversations, 'claudeTranscriptRecords').mockReturnValueOnce(pendingHistory);
+    const newSession = 'e2614e20-a1a6-409c-b55a-f6e8e6d806ff';
+    const usageBeforeClear = of('usage').length;
+    try {
+      const cleared = connection.newConversation();
+      const records = sentAs(fixture('clear.jsonl'), { '512b0e65-6c8c-4de8-a29a-8bd2670a9c74': sent.at(-1)!.uuid });
+      const resultIndex = records.findIndex(record => record.type === 'result');
+      play(records.slice(0, resultIndex));
+      // discard the old context when the new session is accepted
+      expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01 });
+      play(records.slice(resultIndex));
+      expect(await cleared).toBe(true);
+      expect(of('usage').at(-1)?.usage).toEqual({ cost: 0 });
+      expect(await connection.deliver('First prompt after clear')).toBe('started');
+      claude(assistantUsage(newSession, 3_000));
+      claude(result({ session_id: newSession, modelUsage: { model: { contextWindow: 100_000 } } }));
+      expect(of('turn').at(-1)?.turn.type).toBe('settled');
+      expect(of('conversation').at(-1)?.id).toBe(session);
+      // publish cost while fresh context waits for its selection
+      expect(of('usage').at(-1)?.usage).toEqual({ cost: 0.01 });
+      expect(of('usage').slice(usageBeforeClear).every(({ usage }) => usage.contextTokens === undefined && usage.contextPercent === undefined)).toBe(true);
+
+      releaseHistory();
+      await vi.waitFor(() => expect(of('history')).toHaveLength(2));
+      const selection = events.findIndex(event => event.type === 'conversation' && event.id === newSession);
+      expect(selection).toBeGreaterThan(0);
+      expect(events.slice(selection + 1)).toContainEqual({ type: 'usage', usage: { cost: 0.01, contextTokens: 3_000, contextPercent: 3 } });
+    } finally {
+      releaseHistory();
+      readHistory.mockRestore();
+    }
   });
 
   it('does not take a reset another prompt caused as its /clear', async () => {

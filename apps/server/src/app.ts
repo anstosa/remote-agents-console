@@ -2971,7 +2971,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (persistence.agent.transport === 'structured') {
       const conversationId = persistence.agent.conversationId;
       if (conversationId === undefined) return reply.code(409).send({ error: 'The current conversation is unknown.' });
-      const renamed = await prompts.withExternalActivity(id, async () => await structuredAgents.rename(id, name), result => result === 'ok');
+      const renamed = await prompts.withExternalActivity(id, async () => await structuredAgents.rename(id, name, undefined, conversationId), result => result === 'ok');
       if (renamed === 'unavailable') return reply.code(404).send({ error: 'agent unavailable' });
       if (renamed === 'busy') return reply.code(409).send({ error: 'The agent is working. Name the conversation once its turn ends.' });
       if (renamed === 'refused') return reply.code(409).send({ error: 'The agent refused the name.' });

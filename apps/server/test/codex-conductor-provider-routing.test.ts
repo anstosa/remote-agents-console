@@ -1,6 +1,6 @@
 import { AgentUpdateManagedGate } from '../src/agent-updates/managed-gate.js';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { adhocScratchPlace } from '../src/places/places.js';
@@ -662,6 +662,22 @@ describe('protected codex conductor provider routing', () => {
     await agents.saved();
   });
 
+  // only exact retirement makes a disconnected holder's context unavailable
+  it.each(['unknown', 'retired'] as const)('scopes disconnected context to confirmed ownership (%s)', async status => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.signal({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
+    f.provider.status.mockResolvedValueOnce(status);
+    f.signal({ type: 'exited' });
+    await vi.waitFor(async () => expect(await agents.agent(id)).toMatchObject({ structured: { lifecycle: status === 'retired' ? 'exited' : 'failed' } }));
+    const tokens = status === 'retired' ? undefined : 80_000;
+    expect(agents.contextTokens(id)).toBe(tokens);
+    expect((await agents.transcript(id, 100))?.status.contextTokens).toBe(tokens);
+    expect(f.provider.start).toHaveBeenCalledOnce();
+    await agents.saved();
+  });
+
   // failed attachment may replace only the exact positively restartable retained writer
   it.each(['safe', 'unresolved', 'stale', 'retirement-unknown'] as const)('bounds Reconnect restart and resume (%s)', async mode => {
     const f = await fixture();
@@ -739,6 +755,79 @@ describe('protected codex conductor provider routing', () => {
     expect(f.provider.start).toHaveBeenCalledTimes(2);
     expect(f.provider.prepareRetirement).toHaveBeenCalledTimes(2);
     noLegacy(f.processes);
+  });
+
+  // context survives refused admission but cannot outlive its retired writer
+  it('clears context before a replacement starts even when startup fails', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.signal({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
+    f.provider.prepareLiveRestart.mockResolvedValueOnce(false);
+    expect(await agents.newConversation(id)).toBe('refused');
+    expect(agents.contextTokens(id)).toBe(80_000);
+    expect((await agents.transcript(id, 100))?.status).toMatchObject({ contextTokens: 80_000, contextPercent: 80 });
+    // inspect the ownerless interval before refusing the successor allocation
+    f.provider.start.mockImplementationOnce(async () => {
+      expect(agents.contextTokens(id)).toBeUndefined();
+      expect((await agents.transcript(id, 100))?.status).toEqual({ extension: [] });
+      return undefined;
+    });
+    expect(await agents.newConversation(id)).toBe('refused');
+    expect(agents.contextTokens(id)).toBeUndefined();
+    expect((await agents.transcript(id, 100))?.status).toEqual({ extension: [] });
+    noLegacy(f.processes);
+  });
+
+  // confirmed retirement invalidates context even if durable settlement cannot finish
+  it.each(['direct', 'recovered'] as const)('does not restore retired context with protected settlement recovery selectors (%s)', async retirement => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.signal({ type: 'usage', usage: { cost: 1, contextTokens: 80_000, contextPercent: 80 } });
+    let retiredRevision = 0;
+    // inject the same settlement failure after either exact retirement proof
+    if (retirement === 'direct') {
+      // fail persistence only after the provider confirms physical retirement
+      f.provider.retire.mockImplementationOnce(async () => {
+        retiredRevision = (await agents.agent(id))?.structured?.revision ?? 0;
+        expect((await agents.transcript(id, 100))?.status).toMatchObject({ contextTokens: 80_000 });
+        await chmod(f.place.home, 0o500);
+        return true;
+      });
+    } else {
+      f.recoveryMode('unknown');
+      f.signal({ type: 'exited' });
+      await vi.waitFor(async () => expect(await agents.agent(id)).toMatchObject({ structured: { nativeHolderReconnect: true } }));
+      // drain disconnect persistence and its following revision before measuring settlement
+      await agents.saved();
+      await new Promise<void>(resolve => setImmediate(resolve));
+      f.recoveryMode('retired');
+      const recover = f.provider.recover.getMockImplementation()!;
+      // fail settlement only after recovery supplies exact retired ownership
+      f.provider.recover.mockImplementationOnce(async scope => {
+        const retired = await recover(scope);
+        retiredRevision = (await agents.agent(id))?.structured?.revision ?? 0;
+        expect((await agents.transcript(id, 100))?.status).toMatchObject({ contextTokens: 80_000 });
+        await chmod(f.place.home, 0o500);
+        return retired;
+      });
+    }
+    // suppress the expected failed durable settlement diagnostic
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      // both operations must retain their recovery selectors on failed settlement
+      if (retirement === 'direct') expect(await agents.newConversation(id)).toBe('refused');
+      else expect(await agents.restart(id)).toBe(false);
+      expect((await f.saved())[0]).toMatchObject({ conversationId: 'thread-1', holder: { generation: 'generation-1' } });
+      // direct retirement also preserves its durable terminal marker
+      if (retirement === 'direct') expect((await f.saved())[0]).toMatchObject({ conductorRetirement: { generation: 'generation-1' } });
+      expect(f.provider.start).toHaveBeenCalledOnce();
+      expect(agents.contextTokens(id)).toBeUndefined();
+      expect((await agents.transcript(id, 100))?.status).toEqual({ extension: [] });
+      expect((await agents.agent(id))?.structured?.revision).toBeGreaterThan(retiredRevision);
+      await agents.saved();
+    } finally { errors.mockRestore(); await chmod(f.place.home, 0o700); }
   });
 
   // corrupt discriminator and extra fields are retained as evidence, not normalized into an ordinary launch

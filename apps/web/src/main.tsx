@@ -10272,8 +10272,10 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
   // keep activity visible even before the next transcript event arrives
   const working = agent.attention === 'working' && (state?.lifecycle === 'live' || state?.lifecycle === 'starting');
   const [limit, setLimit] = useState(transcriptPageSize);
+  // revisiting a selection cannot revive its superseded usage
+  const selection = useMemo(() => ({ agentId, conversationId: agent.conversationId, processKey: agent.recoveryProcessKey }), [agentId, agent.conversationId, agent.recoveryProcessKey]);
   // bind empty-state evidence to the revision that supplied it while preserving stale history
-  const [transcript, setTranscript] = useState<TranscriptPage & { revision: number | undefined }>();
+  const [transcript, setTranscript] = useState<TranscriptPage & { revision: number | undefined; selection: typeof selection }>();
   const log = useRef<HTMLDivElement>(null);
   const following = useRef(true);
   const lastScrollTop = useRef(0);
@@ -10285,21 +10287,37 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
   // retry pending presentation reads even when the final dashboard revision does not move
   useEffect(() => {
     let cancelled = false;
+    let retries = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    // retry transient reads without depending on a later dashboard revision
+    const retryRefresh = () => {
+      // bound retries and keep only one scheduled read for this selection
+      if (cancelled || retries >= 3 || retry !== undefined) return;
+      retries += 1;
+      // clear the timer before issuing the next read
+      retry = setTimeout(() => { retry = undefined; void refresh(); }, retries * 1_000);
+    };
     // retain committed rows while a transient read is retried
     const refresh = async () => {
       try {
         const response = await request(`/api/agents/${encodeURIComponent(agentId)}/transcript?limit=${limit}`);
         const payload: Omit<TranscriptPage, 'agentId' | 'limit'> | undefined = response.ok ? await response.json() : undefined;
-        // stale or failed reads cannot replace the current transcript
-        if (cancelled || !Array.isArray(payload?.items)) return;
-        setTranscript({ agentId, limit, revision: state?.revision, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
-      } catch { /* keep the last transcript until revision refresh or confirmation retry */ }
+        // cancelled selections cannot replace the current transcript
+        if (cancelled) return;
+        // failed or malformed reads retain the last rows while retrying
+        if (!Array.isArray(payload?.items)) { retryRefresh(); return; }
+        clearTimeout(retry);
+        retry = undefined;
+        retries = 0;
+        setTranscript({ agentId, limit, selection, revision: state?.revision, items: payload.items, earlier: typeof payload.earlier === 'number' ? payload.earlier : 0, ...(payload.status === undefined ? {} : { status: payload.status }), ...(payload.latestAnswer === undefined ? {} : { latestAnswer: payload.latestAnswer }), ...(typeof payload.stderr === 'string' ? { stderr: payload.stderr } : {}) });
+      } catch { retryRefresh(); }
     };
     const stop = confirmingPrompt ? pollWhileVisible(refresh, 2_000, true, 15_000) : undefined;
     // idle transcripts need only their ordinary revision-driven read
     if (!confirmingPrompt) void refresh();
-    return () => { cancelled = true; stop?.(); };
-  }, [agentId, state?.revision, limit, confirmingPrompt]);
+    // cancel scheduled reads when the selection changes or the panel unmounts
+    return () => { cancelled = true; clearTimeout(retry); stop?.(); };
+  }, [agentId, selection, state?.revision, limit, confirmingPrompt]);
   // follow new output and activity changes without moving readers in history
   useLayoutEffect(() => {
     const list = log.current;
@@ -10396,7 +10414,8 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
     // native startup completions are not conversation history
     return group.head === undefined && group.lines.length === 0 && group.end?.outcome === 'done';
   });
-  const status = current?.status;
+  // retained transcript rows cannot lend usage to a different selection
+  const status = current?.selection === selection ? current.status : undefined;
   const background = agent.structured?.background;
   // distinguish unavailable usage from zero and bound the presentation to its track
   const contextPercent = status?.contextPercent === undefined || !Number.isFinite(status.contextPercent) ? undefined : Math.max(0, Math.min(100, status.contextPercent));

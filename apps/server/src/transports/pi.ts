@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
 import type { PromptCommand, QuestionField } from '../adapters/types.js';
 import { bounded, count, isObject, oneLine, outcome, strings, summary, text, thousands, waitingForAnswer, type Json, type LaunchReport, type ModelInfo, type ModelSetting, type ProtocolClient, type TranscriptItem, type TranscriptTool } from './structured.js';
 
@@ -199,8 +200,10 @@ const sessionModel = (entries: unknown): ModelSetting | undefined => {
 };
 // a session command Pi accepted and no extension cancelled
 const accepted = (response: Json): boolean => response.success === true && !(isObject(response.data) && response.data.cancelled === true);
+const selectionReadTimeoutMs = 2_000;
 
-export const piClient: ProtocolClient = (channel, emit, { attached }) => {
+// project pi rpc events onto the selected conversation
+export const piClient: ProtocolClient = (channel, emit, { attached, cwd }) => {
   const pending = new Map<string, (response: Json) => void>();
   // request ids no earlier client used, so a response replayed from before a reattach answers nothing
   const prefix = `rac-${randomUUID().slice(0, 8)}`;
@@ -221,9 +224,19 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
   const tools = new Map<string, { toolName: string; args: unknown; item: TranscriptTool; calls: number }>();
   // the open dialogs, by Pi's request id
   const dialogs = new Map<string, Dialog>();
-  const request = (command: Json): Promise<Json> => new Promise(resolve => {
+  let disconnected = false;
+  // bound session readback even if its response never arrives
+  const request = (command: Json, timeoutMs?: number): Promise<Json> => new Promise(resolve => {
+    // a closed channel cannot answer a retry
+    if (disconnected) { resolve({ success: false }); return; }
     const id = `${prefix}-${requests += 1}`;
-    pending.set(id, resolve);
+    // expire only reads given a deadline
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      pending.delete(id);
+      resolve({ success: false });
+    }, timeoutMs);
+    // cancel the deadline on a response or disconnect
+    pending.set(id, response => { clearTimeout(timer); resolve(response); });
     channel.send(JSON.stringify({ ...command, id }));
   });
   const transcript = (item: TranscriptItem) => emit({ type: 'transcript', item });
@@ -233,24 +246,33 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     if (tool !== undefined) tool.item = item;
     transcript(item);
   };
-  const usage = (): Promise<void> => request({ type: 'get_session_stats' }).then(response => {
+  let currentConversationId: string | undefined;
+  let conversationGeneration = 0;
+  let selecting: { kind: 'new'; previousId: string | undefined } | { kind: 'switch'; reference: string } | undefined;
+  let selectionNeedsRecovery = false;
+  // publish stats only for the selected conversation
+  const usage = async (): Promise<void> => {
+    const id = currentConversationId;
+    const generation = conversationGeneration;
+    // leave usage empty during an accepted session change
+    if (selecting !== undefined || id === undefined) return;
+    const response = await request({ type: 'get_session_stats' });
     const data = isObject(response.data) ? response.data : undefined;
-    if (typeof data?.cost !== 'number') return;
+    // ignore earlier requests and explicit mismatches in the rpc response
+    if (generation !== conversationGeneration || response.success !== true || typeof data?.cost !== 'number' || data.sessionId !== undefined && data.sessionId !== id) return;
     // both are null after a compaction until the next answer
     const context = isObject(data.contextUsage) ? data.contextUsage : {};
     emit({ type: 'usage', usage: { cost: data.cost, ...(typeof context.percent === 'number' ? { contextPercent: context.percent } : {}), ...(typeof context.tokens === 'number' ? { contextTokens: context.tokens } : {}) } });
-  });
+  };
   // the Conversation's transcript from its history: on a launch only when it has one, and after
   // a Conversation change always, so a new one starts empty
-  let currentConversationId: string | undefined;
-  let conversationGeneration = 0;
   let historyTurnGeneration = 0;
   let historyRequests = 0;
   let latestHistoryRequest = 0;
   const pendingHistoryRequests = new Set<number>();
   let historyRefreshNeeded = false;
   let historyHasActivePrompt = false;
-  const history = (ready: Promise<void> = Promise.resolve()) => {
+  const history = (ready: Promise<unknown> = Promise.resolve()) => {
     const requestId = latestHistoryRequest = historyRequests += 1;
     const requestedTurnGeneration = historyTurnGeneration;
     pendingHistoryRequests.add(requestId);
@@ -261,7 +283,7 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
       const received = await response;
       const messages = isObject(received.data) && Array.isArray(received.data.messages) ? received.data.messages : undefined;
       // ignore a superseded read or one overtaken by a Turn or Conversation change
-      if (requestId !== latestHistoryRequest || requestedTurnGeneration !== historyTurnGeneration || requestedConversationGeneration !== conversationGeneration || conversationId !== currentConversationId) return;
+      if (selecting !== undefined || requestId !== latestHistoryRequest || requestedTurnGeneration !== historyTurnGeneration || requestedConversationGeneration !== conversationGeneration || conversationId !== currentConversationId) return;
       // an invalid latest read retries after the current Turn settles
       if (conversationId === undefined || messages === undefined) { historyRefreshNeeded = true; return; }
       historyRefreshNeeded = false;
@@ -272,9 +294,16 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
   let current: ModelSetting | undefined;
   let consoleTaken = false;
   // report the Conversation and the model Pi is on now
-  const refresh = async (): Promise<void> => {
-    const state = (await request({ type: 'get_state' })).data;
-    if (!isObject(state)) return;
+  const refresh = async (timeoutMs?: number): Promise<boolean> => {
+    const generation = conversationGeneration;
+    const response = await request({ type: 'get_state' }, timeoutMs);
+    const state = response.data;
+    // ignore failed or superseded state reads
+    if (generation !== conversationGeneration || response.success !== true || !isObject(state)) return false;
+    const id = typeof state.sessionId === 'string' && state.sessionId !== '' ? state.sessionId : undefined;
+    // confirm a fresh id for new or the requested file for switch
+    if (selecting !== undefined && (id === undefined || (selecting.kind === 'new' ? id === selecting.previousId : state.sessionFile !== selecting.reference))) return false;
+    selecting = undefined;
     let activeHistoryNeeded = false;
     if (working === undefined) {
       historyHasActivePrompt = state.isStreaming === true;
@@ -286,11 +315,12 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
         emit({ type: 'turn', turn: { type: 'started' } });
       }
     }
-    if (typeof state.sessionId === 'string' && state.sessionId !== '') {
+    // publish the confirmed selection before its usage
+    if (id !== undefined) {
       // retire reads bound to another Conversation
-      if (currentConversationId !== state.sessionId) conversationGeneration += 1;
-      currentConversationId = state.sessionId;
-      emit({ type: 'conversation', id: state.sessionId, ...(typeof state.sessionName === 'string' ? { name: state.sessionName } : {}) });
+      if (currentConversationId !== id) conversationGeneration += 1;
+      currentConversationId = id;
+      emit({ type: 'conversation', id, ...(typeof state.sessionName === 'string' ? { name: state.sessionName } : {}) });
     }
     // do not wait for a long or blocked restored Turn to settle before proving its frontier
     if (activeHistoryNeeded) void history();
@@ -298,10 +328,32 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     // clear an earlier native route when Pi can no longer confirm its model
     if (model === undefined) {
       if (current !== undefined) emit({ type: 'model', current });
-      return;
+      return id !== undefined;
     }
     current = { model: model.id, ...(typeof state.thinkingLevel === 'string' ? { effort: state.thinkingLevel } : {}) };
     emit({ type: 'model', current, native: model });
+    return id !== undefined;
+  };
+  // retire stats only after the session command succeeds
+  const beginSelection = (selection: NonNullable<typeof selecting>): void => {
+    selecting = selection;
+    selectionNeedsRecovery = false;
+    conversationGeneration += 1;
+    emit({ type: 'usage', usage: { cost: 0 } });
+  };
+  // retry once before reporting an unconfirmed selection
+  const finishSelection = async (): Promise<boolean> => {
+    const selection = selecting;
+    selectionNeedsRecovery = false;
+    // an accepted operation still needs native readback
+    if (!await refresh(selectionReadTimeoutMs) && (selecting !== selection || !await refresh(selectionReadTimeoutMs))) {
+      // do not alter recovery for a newer selection
+      if (selecting === selection) selectionNeedsRecovery = true;
+      return false;
+    }
+    void history();
+    void usage();
+    return true;
   };
   // the model switched counts, whatever becomes of the Effort: the next `model` event says which it is on
   const apply = async ({ model, effort }: ModelSetting): Promise<boolean> => {
@@ -369,7 +421,7 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
         }
         const refreshed = refresh();
         void history(refreshed);
-        void usage();
+        void refreshed.then(usage);
         return;
       case 'queue_update':
         emit({ type: 'steers', pending: strings(record.steering) });
@@ -466,6 +518,7 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     }
   });
   channel.onClose(() => {
+    disconnected = true;
     for (const resolve of pending.values()) resolve({ success: false });
     pending.clear();
     for (const dialog of dialogs.values()) clearTimeout(dialog.timer);
@@ -477,39 +530,47 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
   if (attached !== undefined) {
     const refreshed = refresh();
     void history(refreshed);
-    void usage();
+    void refreshed.then(usage);
   }
 
   return {
+    // route prompts only after an accepted session change is confirmed
     async deliver(prompt) {
+      // the previous conversation may still be on the dashboard
+      if (selecting !== undefined) return 'busy';
       const response = await request({ type: 'prompt', message: prompt });
       // Pi refuses a prompt while it works, and outright when it has no model or no login
       if (response.success !== true) return typeof response.error === 'string' && response.error.startsWith('Agent is already processing') ? 'busy' : 'refused';
       // a prompt sent without `streamingBehavior` is refused while Pi works, never `queued`
       return isObject(response.data) && response.data.disposition === 'handled' ? 'handled' : 'started';
     },
+    // keep the selected model while confirming the new session
     async newConversation() {
       const keep = current;
+      const previousId = currentConversationId;
+      // do not clear usage when pi cancels the command
       if (!accepted(await request({ type: 'new_session' }))) return false;
+      beginSelection({ kind: 'new', previousId });
       // a new session starts on the launch's model at no thinking; keep the current ones
       if (keep !== undefined) await apply(keep);
-      await refresh();
-      void history();
-      void usage();
-      return true;
+      return await finishSelection();
     },
+    // confirm pi reopened the requested session file
     async switchConversation(reference) {
+      // do not clear usage when pi cancels the command
       if (!accepted(await request({ type: 'switch_session', sessionPath: reference }))) return false;
+      beginSelection({ kind: 'switch', reference: resolve(cwd, reference) });
       // Pi keeps the launch's `--model` across a switch; restore the Conversation's own
       const entries = (await request({ type: 'get_entries' })).data;
       const own = sessionModel(isObject(entries) ? entries.entries : undefined);
+      // apply the restored session's model before readback
       if (own !== undefined) await apply(own);
-      await refresh();
-      void history();
-      void usage();
-      return true;
+      return await finishSelection();
     },
+    // preserve the identity the rename was requested for
     async renameConversation(name) {
+      // refuse until the selected conversation can be verified
+      if (selecting !== undefined) return false;
       if (!accepted(await request({ type: 'set_session_name', name }))) return false;
       await refresh();
       return true;
@@ -517,6 +578,8 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     // a `state` goes to the RAC extension's compaction hook, which tells it from plain instructions
     // by this shape; Pi hands the instructions to that hook as given
     async compact({ instructions, state }) {
+      // compaction must not change an unconfirmed conversation
+      if (selecting !== undefined) return 'Pi has not confirmed the selected conversation.';
       const customInstructions = state === undefined ? instructions : JSON.stringify({ rac: 'compact', state, ...(instructions === undefined ? {} : { instructions }) });
       const response = await request({ type: 'compact', ...(customInstructions === undefined ? {} : { customInstructions }) });
       // read before the operation ends, so no one sees the context as full still
@@ -530,6 +593,8 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
     },
     // the skills and prompt templates Pi loaded; extension commands are the RAC extension's own
     async commands() {
+      // recover the accepted selection during a read-only catalog request
+      if (selecting !== undefined && selectionNeedsRecovery) await finishSelection();
       const data = (await request({ type: 'get_commands' })).data;
       if (!isObject(data) || !Array.isArray(data.commands)) return [];
       return data.commands.flatMap((command): PromptCommand[] => {
@@ -537,12 +602,18 @@ export const piClient: ProtocolClient = (channel, emit, { attached }) => {
         return [{ name: `/${command.name}`, ...(typeof command.description === 'string' ? { description: command.description.replace(/\s+/gu, ' ').slice(0, 500) } : {}) }];
       }).sort((left, right) => left.name.localeCompare(right.name));
     },
+    // model changes also belong to the selected session
     async setModel(setting) {
+      // leave the effective model alone during selection recovery
+      if (selecting !== undefined) return false;
       const applied = await apply(setting);
       await refresh();
       return applied;
     },
+    // hold follow-up input while the target session is unknown
     async steer(prompt) {
+      // refuse the steer before it reaches pi
+      if (selecting !== undefined) return false;
       return (await request({ type: 'prompt', message: prompt, streamingBehavior: 'steer' })).success === true;
     },
     // `clear_queue` first, so `abort` cannot run the steers it holds; the steers come back

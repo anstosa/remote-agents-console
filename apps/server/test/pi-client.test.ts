@@ -175,15 +175,142 @@ describe('the Pi client', () => {
     expect(answered).toBe(false);
   });
 
-  it('reattached, reads the Conversation, its history and usage afresh, without waiting for a launch report', () => {
+  // confirm the session before reading its stats on reattach
+  it('reattached, reads the Conversation, its history and usage afresh, without waiting for a launch report', async () => {
     const { sent, events, pi } = piOverChannel({ dropped: 0 });
-    expect(sent.map(record => record.type)).toEqual(expect.arrayContaining(['get_state', 'get_messages', 'get_session_stats']));
+    expect(sent.map(record => record.type)).toEqual(expect.arrayContaining(['get_state', 'get_messages']));
+    const state = sent.find(record => record.type === 'get_state')!;
+    pi({ type: 'response', id: state.id, command: 'get_state', success: true, data: { sessionId: 'retained' } });
+    await vi.waitFor(() => expect(sent.some(record => record.type === 'get_session_stats')).toBe(true));
     // the replay holds the rest of the Turn in flight, which settles as it would have
     pi({ type: 'agent_start' });
     pi({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'Done' }], stopReason: 'stop' } });
     pi({ type: 'agent_settled', aborted: false });
     expect(events.filter(event => event.type === 'turn')).toEqual([{ type: 'turn', turn: { type: 'started' } }, { type: 'turn', turn: { type: 'settled', message: 'Done' }, previewAnswer: 'Done' }]);
     expect(events.some(event => event.type === 'report')).toBe(false);
+  });
+
+  // session controls only settle after the replacement selection is visible
+  it.each(['new_session', 'switch_session'] as const)('clears stale usage after %s is accepted and retries failed selection readback', async command => {
+    const { connection, sent, events, pi } = piOverChannel({ dropped: 0 });
+    const reference = '/work/saved.jsonl';
+    // answer only the current request for the given command
+    const reply = (type: string, data?: object) => {
+      const request = sent.findLast(record => record.type === type)!;
+      pi({ type: 'response', id: request.id, command: type, success: data !== undefined, data });
+    };
+    // inspect usage at the adapter boundary
+    const usage = () => events.filter(event => event.type === 'usage').map(event => event.usage);
+    // run the selected session control in both the refusal and acceptance cases
+    const change = () => command === 'new_session' ? connection.newConversation() : connection.switchConversation!(reference);
+    reply('get_state', { sessionId: 'old' });
+    await vi.waitFor(() => expect(sent.some(record => record.type === 'get_session_stats')).toBe(true));
+    reply('get_session_stats', { sessionId: 'old', cost: 1, contextUsage: { tokens: 80_000, percent: 80 } });
+    await vi.waitFor(() => expect(usage()).toEqual([{ cost: 1, contextTokens: 80_000, contextPercent: 80 }]));
+
+    const cancelled = change();
+    reply(command, { cancelled: true });
+    expect(await cancelled).toBe(false);
+    expect(usage()).toEqual([{ cost: 1, contextTokens: 80_000, contextPercent: 80 }]);
+
+    pi({ type: 'message_end', message: { role: 'assistant' } });
+    const stale = sent.findLast(record => record.type === 'get_session_stats')!;
+    const changed = change();
+    reply(command, { cancelled: false });
+    // Pi reads the saved model before refreshing its selected conversation
+    if (command === 'switch_session') {
+      await vi.waitFor(() => expect(sent.some(record => record.type === 'get_entries')).toBe(true));
+      reply('get_entries', { entries: [] });
+    }
+    await vi.waitFor(() => expect(sent.filter(record => record.type === 'get_state')).toHaveLength(2));
+    expect(usage().at(-1)).toEqual({ cost: 0 });
+    reply('get_state');
+    await vi.waitFor(() => expect(sent.filter(record => record.type === 'get_state')).toHaveLength(3));
+    reply('get_state', { sessionId: 'new', sessionFile: reference });
+    expect(await changed).toBe(true);
+    pi({ type: 'response', id: stale.id, command: stale.type, success: true, data: { cost: 2, contextUsage: { tokens: 90_000, percent: 90 } } });
+    await Promise.resolve();
+    expect(usage().at(-1)).toEqual({ cost: 0 });
+    expect(events.filter(event => event.type === 'conversation').at(-1)).toEqual({ type: 'conversation', id: 'new' });
+    reply('get_session_stats', { sessionId: 'new', cost: 0.01, contextUsage: { tokens: 1_000, percent: 1 } });
+    await vi.waitFor(() => expect(usage().at(-1)).toEqual({ cost: 0.01, contextTokens: 1_000, contextPercent: 1 }));
+  });
+
+  // a lost response and a previous-session readback cannot confirm a reset
+  it.each(['new_session', 'switch_session'] as const)('holds session controls after unconfirmed %s until a read-only recovery', async type => {
+    vi.useFakeTimers();
+    const { connection, sent, events, pi } = piOverChannel({ dropped: 0 });
+    const reference = '/work/saved.jsonl';
+    const state = sent.find(record => record.type === 'get_state')!;
+    pi({ type: 'response', id: state.id, command: state.type, success: true, data: { sessionId: 'old' } });
+    await vi.advanceTimersByTimeAsync(0);
+    const changed = type === 'new_session' ? connection.newConversation() : connection.switchConversation!(reference);
+    const command = sent.at(-1)!;
+    pi({ type: 'response', id: command.id, command: command.type, success: true, data: { cancelled: false } });
+    await vi.advanceTimersByTimeAsync(0);
+    // switching reads the saved model before requesting selection readback
+    if (type === 'switch_session') {
+      const entries = sent.at(-1)!;
+      pi({ type: 'response', id: entries.id, command: entries.type, success: true, data: { entries: [] } });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    const lost = sent.at(-1)!;
+    expect(lost.type).toBe('get_state');
+    await vi.advanceTimersToNextTimerAsync();
+    const retried = sent.at(-1)!;
+    expect(retried.type).toBe('get_state');
+    expect(retried.id).not.toBe(lost.id);
+    pi({ type: 'response', id: lost.id, command: lost.type, success: true, data: { sessionId: 'late' } });
+    pi({ type: 'response', id: retried.id, command: retried.type, success: true, data: { sessionId: 'old' } });
+    expect(await changed).toBe(false);
+    expect(await connection.deliver('Hold while selection is unconfirmed')).toBe('busy');
+    const beforeControls = sent.length;
+    const heldRename = connection.renameConversation('Unconfirmed name');
+    const heldCompact = connection.compact({});
+    const heldModel = connection.setModel({ model: 'openai/gpt-test' });
+    const heldSteer = connection.steer('Hold this too');
+    expect(sent.slice(beforeControls)).toEqual([]);
+    expect(sent.some(record => record.type === 'prompt')).toBe(false);
+    expect(await heldRename).toBe(false);
+    expect(await heldCompact).toEqual(expect.any(String));
+    expect(await heldModel).toBe(false);
+    expect(await heldSteer).toBe(false);
+    expect(events.filter(event => event.type === 'conversation')).toEqual([{ type: 'conversation', id: 'old' }]);
+    expect(events.filter(event => event.type === 'usage')).toEqual([{ type: 'usage', usage: { cost: 0 } }]);
+
+    const catalog = connection.commands!();
+    const recovery = sent.at(-1)!;
+    expect(recovery.type).toBe('get_state');
+    pi({ type: 'response', id: recovery.id, command: recovery.type, success: true, data: { sessionId: 'fresh', sessionFile: reference } });
+    await vi.advanceTimersByTimeAsync(0);
+    // let the recovered selection publish its transcript, usage, and catalog
+    const recoveredReplies = { get_messages: { messages: [] }, get_session_stats: { sessionId: 'fresh', cost: 0.01, contextUsage: { percent: 3, tokens: 3_000 } }, get_commands: { commands: [] } };
+    for (const [command, data] of Object.entries(recoveredReplies)) {
+      const request = sent.findLast(record => record.type === command)!;
+      pi({ type: 'response', id: request.id, command, success: true, data });
+    }
+    expect(await catalog).toEqual([]);
+    expect(events.filter(event => event.type === 'conversation').at(-1)).toEqual({ type: 'conversation', id: 'fresh' });
+    expect(events).toContainEqual({ type: 'history', conversationId: 'fresh', items: [] });
+    expect(events).toContainEqual({ type: 'usage', usage: { cost: 0.01, contextPercent: 3, contextTokens: 3_000 } });
+
+    const renamed = connection.renameConversation('Fresh name');
+    const rename = sent.at(-1)!;
+    expect(rename).toMatchObject({ type: 'set_session_name', name: 'Fresh name' });
+    pi({ type: 'response', id: rename.id, command: rename.type, success: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const renamedState = sent.at(-1)!;
+    pi({ type: 'response', id: renamedState.id, command: renamedState.type, success: true, data: { sessionId: 'fresh', sessionName: 'Fresh name' } });
+    expect(await renamed).toBe(true);
+
+    const compacted = connection.compact({});
+    const compact = sent.at(-1)!;
+    expect(compact).toMatchObject({ type: 'compact' });
+    pi({ type: 'response', id: compact.id, command: compact.type, success: true });
+    await vi.advanceTimersByTimeAsync(0);
+    const stats = sent.at(-1)!;
+    pi({ type: 'response', id: stats.id, command: stats.type, success: true, data: { sessionId: 'fresh', cost: 0.02 } });
+    expect(await compacted).toBeUndefined();
   });
 
   it('marks a fresh Conversation history ready even when it is empty', async () => {
