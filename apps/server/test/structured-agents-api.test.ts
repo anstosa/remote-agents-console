@@ -5008,7 +5008,12 @@ describe('the Conductor\'s Watches', () => {
 
     await pane(true, '3');
     await dashboard();
-    await vi.waitFor(async () => expect(await told()).toEqual([expect.stringContaining(`[RAC event] Watch ${id} #1 "Stack process dev in `)]));
+    const firstExit = expect.stringContaining(`[RAC event] Watch ${id} #1 "Stack process dev in `);
+    // wait for the delivered event to leave the durable queue before counting both sources
+    await vi.waitFor(async () => {
+      expect(fake.delivered).toEqual([firstExit]);
+      expect(await told()).toEqual([firstExit]);
+    });
     expect((await told())[0]).toContain('the process exited with status 3.');
     expect((await told())[0]).toContain(join(repo, '.git', 'rac', 'processes', 'dev.log'));
     await dashboard();
