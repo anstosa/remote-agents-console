@@ -162,38 +162,25 @@ test('shows a timed fallback launch error after leaving its workspace', async ({
 test('clears and restarts an idle agent from the power menu', async ({ page }) => {
   let agentId = 'agent-1';
   let clearPrompt: unknown;
-  let clearAccepted = false;
-  let clearRefreshRequested = false;
   let restartRequests = 0;
   let finishClear!: () => void;
   let finishRestart!: () => void;
   const clearFinished = new Promise<void>(resolve => { finishClear = resolve; });
-  // hold prompt history while clear success appears
-  const { promise: clearRefreshFinished, resolve: finishClearRefresh } = Promise.withResolvers<void>();
   const restartFinished = new Promise<void>(resolve => { finishRestart = resolve; });
 
   await page.route('**/api/**', async route => {
     const request = route.request();
     const url = new URL(request.url());
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
-    if (url.pathname === '/api/dashboard') return route.fulfill({ json: { generation: agentId === 'agent-1' ? 1 : 2, adapters: { codex: tmuxAdapter({ launchable: true, program: '/bin/codex', stateSource: 'both', turnCapture: true, inlineQuestions: false, commands: true, sandbox: false }), claude: tmuxAdapter({ launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: false, inlineQuestions: false, commands: true, sandbox: false }) }, agents: [{ id: agentId, sessionId: agentId === 'agent-1' ? 'socket:$1' : 'socket:$2', home: '/worktrees/cora', worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', kind: 'codex', attention: 'finished', launch: { kind: 'codex', origin: 'worktree' } }], projects: [] } });
+    if (url.pathname === '/api/dashboard') return route.fulfill({ json: { generation: agentId === 'agent-1' ? 1 : 2, adapters: { codex: tmuxAdapter({ launchable: true, program: '/bin/codex', stateSource: 'both', turnCapture: true, inlineQuestions: false, commands: true, sandbox: false }), claude: tmuxAdapter({ launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: false, inlineQuestions: false, commands: true, sandbox: false }) }, agents: [{ id: agentId, sessionId: agentId === 'agent-1' ? 'socket:$1' : 'socket:$2', home: '/worktrees/cora', worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, title: 'Ready', kind: 'codex', attention: 'finished', launch: { kind: 'codex', origin: 'worktree' } }, { id: 'delta-agent', sessionId: 'socket:$3', home: '/worktrees/delta', worktreeId: 'delta', worktreeLabel: 'Delta', worktreeOrder: 1, title: 'Ready', kind: 'codex', attention: 'finished' }], projects: [] } });
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
     if (url.pathname === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'log-ticket' } });
     if (/^\/api\/agents\/agent-[12]\/saved-prompts$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
-    // keep initial prompt history independent of the clear refresh
-    if (/^\/api\/agents\/agent-[12]\/prompt-history$/u.test(url.pathname)) {
-      // stall the refresh triggered by a successful clear
-      if (clearAccepted) {
-        clearRefreshRequested = true;
-        await clearRefreshFinished;
-      }
-      return route.fulfill({ json: { prompts: [] } });
-    }
+    if (/^\/api\/agents\/agent-[12]\/prompt-history$/u.test(url.pathname)) return route.fulfill({ json: { prompts: [] } });
     // hold clear while its progress state is visible
     if (url.pathname === '/api/agents/agent-1/prompt' && request.method() === 'POST') {
       clearPrompt = request.postDataJSON();
       await clearFinished;
-      clearAccepted = true;
       return route.fulfill({ status: 204 });
     }
     // hold restart while its progress state is visible
@@ -209,6 +196,9 @@ test('clears and restarts an idle agent from the power menu', async ({ page }) =
   });
 
   await page.goto('/');
+  const draft = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  await draft.fill('Keep my draft');
+  await page.locator('.prompt input[type=file]').setInputFiles({ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('Keep my attachment') });
   await page.getByRole('button', { name: 'Agent power options' }).click();
   const powerMenu = page.getByRole('menu', { name: 'Agent power options' });
   await expect(powerMenu.getByRole('menuitem', { name: 'Restart', exact: true })).toBeVisible();
@@ -217,20 +207,18 @@ test('clears and restarts an idle agent from the power menu', async ({ page }) =
   await powerMenu.getByRole('menuitem', { name: 'Clear' }).click();
 
   await expect.poll(() => clearPrompt).toEqual({ prompt: '/clear', attachments: [] });
-  await expect(page.getByRole('status').filter({ hasText: 'Clearing Cora' })).toContainText('Sending /clear');
-  await expectProgressBorder(page.getByRole('tab', { name: 'Cora — Clearing' }), 'red');
+  await expect(page.getByRole('status').filter({ hasText: 'Submitting /clear to Cora' })).toBeVisible();
+  await expect(page.getByRole('tab', { name: 'Cora — Prompt done' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
+  // remount the selected agent while its admission is still pending
+  await page.getByRole('tab', { name: 'Delta — Prompt done' }).click();
+  await page.getByRole('tab', { name: 'Cora — Prompt done' }).click();
+  await expect(page.getByRole('button', { name: 'Agent power options' })).toBeDisabled();
+  await expect(draft).toHaveValue('Keep my draft');
+  await expect(page.getByRole('button', { name: 'Remove draft.txt' })).toBeVisible();
 
   finishClear();
-  try {
-    // finish the lifecycle action while history remains pending
-    await expect.poll(() => clearRefreshRequested).toBe(true);
-    await expect(page.getByRole('status').filter({ hasText: 'Cora cleared' })).toContainText('conversation is resetting');
-    await expect(page.getByRole('tab', { name: 'Cora — Prompt done' })).toBeVisible();
-    await expect(page.getByRole('button', { name: 'Agent power options' })).toBeEnabled();
-  } finally {
-    finishClearRefresh();
-  }
+  await expect(page.getByRole('status').filter({ hasText: '/clear submitted' })).toBeVisible();
 
   await page.getByRole('button', { name: 'Agent power options' }).click();
   await powerMenu.getByRole('menuitem', { name: 'Restart', exact: true }).click();

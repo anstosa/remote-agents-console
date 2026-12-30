@@ -12,7 +12,7 @@ const row = (id: string, promptId?: string): PromptRow => ({ id, text: promptTex
 async function mockSubmission(page: Page, structured = false) {
   await installDashboardSocket(page);
   const state = {
-    prompts: [] as unknown[], answers: [] as unknown[], clears: 0, cancellations: [] as string[],
+    prompts: [] as unknown[], answers: [] as unknown[], lifecycleRequests: [] as string[], cancellations: [] as string[],
     revision: 1, queue: [row('old-queue')], history: [row('old-history')], transcript: [row('old-message', 'old-prompt')],
     queueFailure: false, historyFailure: false, transcriptFailure: false,
     attention: 'finished' as 'working' | 'finished', question: undefined as 'choice' | 'native' | undefined,
@@ -84,7 +84,7 @@ async function mockSubmission(page: Page, structured = false) {
     }
     // record lifecycle contenders without changing the mocked dashboard
     if (path.endsWith('/conversations/new') && request.method() === 'POST') {
-      state.clears += 1;
+      state.lifecycleRequests.push(path);
       return route.fulfill({ status: 204 });
     }
     const canceled = /^\/api\/agents\/agent-1\/queued-prompts\/([^/]+)$/u.exec(path)?.[1];
@@ -428,7 +428,8 @@ for (const first of ['answer', 'transcript'] as const) {
       await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
     };
     await attemptClear();
-    expect(fixture.state.clears).toBe(0);
+    expect(fixture.state.prompts).toEqual([{ prompt: promptText, attachments: [] }]);
+    expect(fixture.state.lifecycleRequests).toEqual([]);
     await page.getByRole('button', { name: 'Minimize agent output' }).click();
     await expect(prompt).toHaveCount(0);
     await expect(update).toContainText(blocked);
@@ -453,7 +454,8 @@ for (const first of ['answer', 'transcript'] as const) {
     await prompt.fill('Next draft');
     await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
     await attemptClear();
-    await expect.poll(() => fixture.state.clears).toBe(1);
+    await expect.poll(() => fixture.state.prompts).toEqual([{ prompt: promptText, attachments: [] }, { prompt: '/clear', attachments: [] }]);
+    expect(fixture.state.lifecycleRequests).toEqual([]);
   });
 }
 
