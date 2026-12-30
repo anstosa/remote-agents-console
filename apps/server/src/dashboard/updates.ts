@@ -65,6 +65,10 @@ export type DashboardTrigger = 'http' | 'ws' | 'poll' | 'boot' | 'cleanup' | 'ot
 export type DashboardBuild = {
   callers: Array<{ trigger: DashboardTrigger; atMs: number }>;
   startedAt: number;
+  // fresh observations require a post-admission pane inventory
+  fresh?: boolean;
+  // established subscribers can skip unchanged qualifying snapshots
+  changed?: boolean;
   steps: Record<string, number>;
   counts: Record<string, number>;
   ms?: number;
@@ -87,7 +91,9 @@ export class DashboardUpdates<T = DashboardPayload> {
   private fingerprint = '';
   private refreshInFlight?: Promise<T>;
   private building?: DashboardBuild;
-  private readonly listeners = new Set<(value: T) => void>();
+  private readonly listeners = new Set<(value: T, build?: DashboardBuild) => void>();
+  // projection belongs to the same synchronous boundary as change detection
+  private project: (value: T) => T = value => value;
 
   // keep slow observation diagnostics optional
   constructor(private readonly identify: (value: T) => string = value => JSON.stringify(value), private readonly observation?: DashboardObservationOptions) {}
@@ -95,14 +101,25 @@ export class DashboardUpdates<T = DashboardPayload> {
   // `report` gets every settled build (its value undefined when the loader failed)
   setLoader(loader: (build: DashboardBuild) => Promise<T>, report?: (build: DashboardBuild, value: T | undefined) => void): void { this.loader = loader; this.report = report; }
 
+  // configure the public snapshot independently of loader replacements
+  setProjector(project: (value: T) => T): void { this.project = project; }
+
+  // retain each caller's admission time while waiting for a qualifying build
+  refresh(trigger: DashboardTrigger = 'other', fresh = false): Promise<T> {
+    return this.refreshAfter(trigger, fresh, performance.now());
+  }
+
   // coalesce builds while retaining timing and observation identities
-  refresh(trigger: DashboardTrigger = 'other'): Promise<T> {
+  private refreshAfter(trigger: DashboardTrigger, fresh: boolean, admittedAt: number): Promise<T> {
+    // ordinary intervening work cannot replace a qualifying post-admission scan
+    if (fresh && this.refreshInFlight !== undefined && (this.building?.fresh !== true || this.building.startedAt < admittedAt)) return this.refreshInFlight.catch(() => undefined).then(() => this.refreshAfter(trigger, fresh, admittedAt));
+    // ordinary callers share the current observation
     if (this.refreshInFlight !== undefined) {
       if (this.building !== undefined) this.building.callers.push({ trigger, atMs: msSince(this.building.startedAt) });
       return this.refreshInFlight;
     }
     if (this.loader === undefined) return Promise.reject(new Error('dashboard loader unavailable'));
-    const build: DashboardBuild = { callers: [{ trigger, atMs: 0 }], startedAt: performance.now(), steps: {}, counts: {} };
+    const build: DashboardBuild = { callers: [{ trigger, atMs: 0 }], startedAt: performance.now(), fresh, steps: {}, counts: {} };
     const delay = monitorEventLoopDelay({ resolution: 10 });
     delay.enable();
     const busy = performance.eventLoopUtilization();
@@ -127,19 +144,22 @@ export class DashboardUpdates<T = DashboardPayload> {
     });
     // publish the same instrumented build to every waiter
     const refresh = loaded.then(value => {
-      built = value;
       const publishing = performance.now();
-      const fingerprint = this.identify(value);
-      this.current = value;
-      if (fingerprint !== this.fingerprint) {
+      const published = this.project(value);
+      built = published;
+      const fingerprint = this.identify(published);
+      this.current = published;
+      build.changed = fingerprint !== this.fingerprint;
+      // qualifying subscribers also need a frame for unchanged snapshots
+      if (build.changed || build.fresh === true) {
         this.fingerprint = fingerprint;
         for (const listener of this.listeners) {
-          try { listener(value); }
+          try { listener(published, build); }
           catch { this.listeners.delete(listener); }
         }
       }
       build.steps.publish = msSince(publishing);
-      return value;
+      return published;
     }).finally(() => {
       // stop a fast observation before it can enter the journal
       if (slowTimer !== undefined) clearTimeout(slowTimer);
@@ -160,7 +180,7 @@ export class DashboardUpdates<T = DashboardPayload> {
     return refresh;
   }
 
-  subscribe(listener: (value: T) => void): () => void {
+  subscribe(listener: (value: T, build?: DashboardBuild) => void): () => void {
     this.listeners.add(listener);
     if (this.current !== undefined) {
       try { listener(this.current); }

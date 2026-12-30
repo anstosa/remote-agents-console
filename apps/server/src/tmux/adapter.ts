@@ -356,7 +356,16 @@ export class TmuxAdapter {
   }
 
   // bind completeness to this read, while retaining dead rows for stack display
-  async listPaneInventory(socket: SocketRef, fresh = false): Promise<PaneListingSnapshot> {
+  async listPaneInventory(socket: SocketRef, fresh: boolean | 'wait' = false): Promise<PaneListingSnapshot> {
+    // dashboards wait for earlier listings while launch censuses retain refusal semantics
+    while (fresh === 'wait' && !this.commandsClosed) {
+      const fallback = this.fallbackReads.get(socket.path);
+      const health = this.paneHealth.get(socket.path);
+      const pending = fallback?.fingerprint === socket.fingerprint ? fallback.value : health?.fingerprint === socket.fingerprint ? health.retry : undefined;
+      // no asynchronous gap remains before the new inventory starts
+      if (pending === undefined) break;
+      await pending.catch(() => undefined);
+    }
     // shutdown cannot spawn a fallback from a late refresh
     if (this.commandsClosed) return { status: 'unavailable' };
     const health = this.paneHealth.get(socket.path);

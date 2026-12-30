@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { PromptOperationLedger } from '../src/prompts/operations.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
@@ -163,7 +163,8 @@ describe('structured native turn frontier', () => {
     const restartedFixture = await nativeFixture({ file: fixture.file });
     await restartedFixture.agents.reattach();
     const restarted = new PromptService({} as never, {} as never, new PromptHistoryService(historyFile), new QueuedPromptService(queueFile), undefined, undefined, undefined, undefined, undefined, undefined, restartedFixture.agents.turns);
-    restarted.useOperations(new PromptOperationLedger(ledgerFile, { clock: () => new Date('2030-01-01T12:00:00.000Z') }));
+    const restartedLedger = new PromptOperationLedger(ledgerFile, { clock: () => new Date('2030-01-01T12:00:00.000Z') });
+    restarted.useOperations(restartedLedger);
     // native events must stay protected without a fresh watch admission
     await restarted.observe(await restartedFixture.agents.agent(id) as never);
     await expect(restarted.activitySnapshot(id)).resolves.toMatchObject({ epoch: 1, pending: false });
@@ -176,6 +177,10 @@ describe('structured native turn frontier', () => {
     restartedFixture.emit({ type: 'turn', turn: { type: 'settled', message: 'owned answer' } });
     await restarted.observe(await restartedFixture.agents.agent(id) as never);
     await expect(restarted.activitySnapshot(id)).resolves.toMatchObject({ epoch: 1, pending: false });
+    // drain the independent prompt ledger before removing its fixture directory
+    await vi.waitFor(async () => {
+      await expect(restartedLedger.lookup(input.operationKey)).resolves.toMatchObject({ lifecycle: { state: 'ended', outcome: 'completed' } });
+    }, { timeout: 5_000 });
     await restartedFixture.agents.saved();
   });
 });

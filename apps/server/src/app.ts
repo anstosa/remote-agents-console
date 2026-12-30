@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks';
 import { AnalyticsJournal } from './analytics/journal.js';
 import { AnalyticsService } from './analytics/service.js';
 import { GitAnalyticsObserver } from './analytics/git-observer.js';
@@ -410,6 +411,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         : await nativeReplyRuntime?.generate(source, signal, fingerprint) ?? []
     }))
     : undefined;
+  // revoke dashboard readers before logout waits on durable ownership writes
+  const retiredDashboardSessions = new Set<string>();
+  // resolve current readiness before fingerprinting and immediately before delivery
+  const currentDashboardReplies = (dashboard: DashboardPayload): DashboardPayload => ({
+    ...dashboard,
+    agents: dashboard.agents.map(agent => {
+      const { messageReplySuggestionKey: key, messageReplySuggestions: _captured, ...retained } = agent;
+      // only current eligible responses can promote a prepared result
+      if (key === undefined || agent.attention !== 'finished' || agent.question !== undefined || agent.manualInputOnly === true || agent.stale === true || !replySuggestions?.current(agent.id, key)) return retained;
+      const completed = replySuggestions.completed(agent.id, key);
+      return { ...retained, messageReplySuggestionKey: key, ...(completed === undefined ? {} : { messageReplySuggestions: completed }) };
+    })
+  });
   // publish source keys only while suggestions are enabled
   if (replySuggestions !== undefined) discovery.useReplySuggestions?.(replySuggestions);
   // only configured screensavers need unreported native preview identities
@@ -930,9 +944,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return published;
   };
   // publish current pane observations on each dashboard update
-  const dashboard = async ({ steps, counts, startedAt }: DashboardBuild): Promise<DashboardPayload> => {
+  const dashboard = async ({ steps, counts, startedAt, fresh }: DashboardBuild): Promise<DashboardPayload> => {
     const previewPublication = screensaverPreviewPublicationVersion += 1;
-    const discovered = await timed(steps, 'discovery', () => discovery.dashboard(false, true, steps));
+    const discovered = await timed(steps, 'discovery', () => discovery.dashboard(false, true, steps, fresh === true));
     observeAgentConnections(discovered, startedAt);
     // an incomplete pane inventory cannot retire prompts, dispatches or notifications
     if (discovered.tmuxOutage !== undefined) {
@@ -1000,6 +1014,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     events.emit(observedAgents(discovered, queuedCounts));
     return instanceAttention({ agents: discovered.agents.map(agent => ({ ...agent, unread: notifications.isUnread(agent) })) });
   };
+  // readiness and withdrawals participate in the same fingerprint as their delivery
+  if (replySuggestions !== undefined) dashboardUpdates.setProjector(currentDashboardReplies);
   dashboardUpdates.setLoader(dashboard, deps.dashboardTimingFile === undefined ? undefined : dashboardTimingReport(jsonlLog(deps.dashboardTimingFile)));
   // keep sensitive browser capabilities scoped to the console origin
   app.addHook('onSend', async (request, reply, payload) => {
@@ -1757,6 +1773,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // clear browser authentication even when durable ownership release fails
   app.post('/api/auth/logout', async (request, reply) => {
     const s = session(request, true);
+    retiredDashboardSessions.add(s.id);
     auth.logout(s.id);
     reply.clearCookie(cookieName, { path: '/', secure: secureOrigin, httpOnly: true, sameSite: 'lax' });
     await control.release(s.id);
@@ -1769,7 +1786,17 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     return authenticated; });
   // detach private observers before closing their durable sink
   app.addHook('onClose', async () => { stopAnalyticsInventory?.(); await analyticsGit.close(); await analyticsReady; await analytics.close(); });
-  app.get('/api/dashboard', async (request) => { controlled(request); return await dashboardUpdates.refresh('http'); });
+  // retain read authority across dashboard preparation without reacquiring control
+  app.get('/api/dashboard', async request => {
+    const admitted = controlled(request);
+    // a failed durable release cannot restore a departed reader
+    if (retiredDashboardSessions.has(admitted.id)) throw inactiveClient();
+    const reservation = control.reservationGeneration(admitted.id);
+    const dashboard = await dashboardUpdates.refresh('http');
+    // prepared drafts cannot escape after logout or a control takeover
+    if (retiredDashboardSessions.has(admitted.id) || reservation === undefined || auth.get(admitted)?.id !== admitted.id || control.reservationGeneration(admitted.id) !== reservation) throw inactiveClient();
+    return currentDashboardReplies(dashboard);
+  });
   // serve bounded passive previews without running dashboard lifecycle work
   app.get('/api/agents/:id/screensaver', async (request, reply) => {
     const admitted = controlled(request);
@@ -6481,10 +6508,14 @@ Tokens used: ${goal.tokensUsed}`;
   app.get('/ws/dashboard', { websocket: true }, async (socket, request) => {
     try {
       const s = controlled(request, false);
+      // logged-out readers cannot open another dashboard stream
+      if (retiredDashboardSessions.has(s.id)) throw new Error('inactive dashboard reader');
       const ticket = String(request.headers['sec-websocket-protocol'] ?? '').split(',').map(value => value.trim())[1];
       if (!tickets.consume(ticket, s.id, 'dashboard', 'dashboard')) throw new Error();
+      // check the signed session before publishing prepared drafts
       const send = (value: DashboardPayload) => {
-        if (!control.active(s.id)) return socket.close(1008);
+        // control continuity alone cannot extend a logged-out session
+        if (retiredDashboardSessions.has(s.id) || auth.get(s)?.id !== s.id || !control.active(s.id)) return socket.close(1008);
         if (socket.readyState === socket.OPEN) socket.send(JSON.stringify({ v: 1, type: 'dashboard', dashboard: value }));
       };
       // the browser reports whether it shows the console; while any does, GitHub is polled
@@ -6496,10 +6527,21 @@ Tokens used: ${goal.tokensUsed}`;
         if (frame.visible) releaseGithub ??= github.watch();
         else { releaseGithub?.(); releaseGithub = undefined; }
       });
-      const unsubscribe = dashboardUpdates.subscribe(send);
+      // ignore older publications until the post-admission observation settles
+      const admittedAt = performance.now();
+      let initialized = false;
+      const unsubscribe = dashboardUpdates.subscribe((value, build) => {
+        // first delivery uses the exact projected value that was fingerprinted
+        if (!initialized && (build?.fresh !== true || build.startedAt < admittedAt)) return;
+        // established sockets do not replay another tab's unchanged reconnect
+        if (initialized && build?.changed === false) return;
+        initialized = true;
+        send(value);
+      });
       const lease = leaseHeartbeat(socket, s.id, 5_000);
       socket.on('close', () => { clearInterval(lease); unsubscribe(); releaseGithub?.(); });
-      void dashboardUpdates.refresh('ws').catch(() => {});
+      // unchanged fingerprints still need exactly one qualifying initial frame
+      void dashboardUpdates.refresh('ws', true).catch(() => { /* reconnect after a failed qualifying observation */ socket.close(1011); });
     } catch { socket.close(1008); }
   });
   // The pane socket (ADR 0008, spec "The pane socket"): one WebSocket per page carries every

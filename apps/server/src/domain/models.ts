@@ -67,6 +67,8 @@ export type WorktreeOverride = { path: string; commands?: StackCommands; project
 export type PromptAction = { label: string; prompt: string };
 // editable drafts for a completed prose question
 export type ReplySuggestion = { label: string; text: string };
+// completed suggestions for one exact response
+export type ReplySuggestionSnapshot = { sourceKey: string; suggestions: ReplySuggestion[]; timedOut?: true };
 export type GitStatusChange = { code: string; path: string; originalPath?: string; additions?: number; deletions?: number; category?: 'implementation' | 'test' | 'doc' };
 export type GitStatusSummary = { files: number; staged: number; unstaged: number; untracked: number; conflicted: number; changes?: GitStatusChange[] };
 export type GitComparisonSummary = { base: string; files: number; changes?: GitStatusChange[] };
@@ -87,7 +89,7 @@ export type StructuredAgentState = { nativeActionCatalogRevision?: string; servi
 // A tmux Agent carries its pane details in `pane`, a structured one its process state in `structured`.
 // `spawnedBy` is the Conductor that spawned it as a worker (ADR 0018), of any kind.
 // `stale` marks a last-known tmux row for display only while its socket is unavailable.
-export type Agent = { id: string; transport: Transport; panel: AgentPanel; pane?: AgentPane; manualInputOnly?: true; structured?: StructuredAgentState; home: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind: AgentKind; attention: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; recoveryProcessKey?: string; sandboxed?: boolean; conversationId?: string; previewConversationId?: string; previewIdentity?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; newTaskConfigured?: boolean; push?: PromptAction; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: ShapedQuestion; reviewRun?: string; spawnedBy?: string; stale?: true };
+export type Agent = { id: string; transport: Transport; panel: AgentPanel; pane?: AgentPane; manualInputOnly?: true; structured?: StructuredAgentState; home: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind: AgentKind; attention: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; messageReplySuggestions?: ReplySuggestionSnapshot; recoveryProcessKey?: string; sandboxed?: boolean; conversationId?: string; previewConversationId?: string; previewIdentity?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; newTaskConfigured?: boolean; push?: PromptAction; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: ShapedQuestion; reviewRun?: string; spawnedBy?: string; stale?: true };
 // an Agent driven over tmux, which always has its pane part
 export type TmuxAgent = Agent & { pane: AgentPane };
 // whether an Agent is an interactive Review run's own (ADR 0010): it belongs to its run, so the

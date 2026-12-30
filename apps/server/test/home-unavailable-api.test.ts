@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
+import type { Agent } from '../src/domain/models.js';
+import type { DashboardPayload } from '../src/dashboard/updates.js';
 import type { LaunchOptionsContext } from '../src/launch/options.js';
 import * as nativeCatalog from '../src/launch/omx-catalog.js';
 import * as command from '../src/tmux/command.js';
@@ -40,7 +42,9 @@ describe('unavailable launch HOME API', () => {
     const contexts: LaunchOptionsContext[] = [];
     const close = vi.fn(async () => true);
     const add = vi.fn();
-    const agent = {
+    const agent: Agent = {
+      transport: 'tmux',
+      panel: 'terminal',
       id: 'agent-1',
       kind: 'codex',
       home: worktree.identity,
@@ -59,9 +63,21 @@ describe('unavailable launch HOME API', () => {
       dashboard: vi.fn(async () => ({ agents: [agent] })),
       useStructuredAgents: () => undefined
     };
+    const dashboardSnapshot: DashboardPayload = {
+      generation: 1,
+      adapters: {},
+      agents: [{ ...agent, unread: false, queuedPromptCount: 0 }],
+      projects: [],
+      places: [],
+      cleanupPending: 0,
+      reviewTour: { agent: 'codex', available: false, reason: 'generator_unavailable', efforts: [] },
+      codeReview: { defaultPreset: '', presets: [] },
+      reviews: [],
+      screensaver: { enabled: false, idleMinutes: 0 }
+    };
     const dashboardUpdates = {
       setLoader: vi.fn(),
-      refresh: vi.fn(async () => ({ ok: true })),
+      refresh: vi.fn(async () => dashboardSnapshot),
       close: vi.fn()
     };
     const settingsSnapshot = { version: 1, revisionId: 'home-unavailable', sources: [], status: { pending: false, targets: [], effective: 'running', restartAvailable: false } };
@@ -100,7 +116,7 @@ describe('unavailable launch HOME API', () => {
       });
 
       expect(dashboard.statusCode).toBe(200);
-      expect(dashboard.json()).toEqual({ ok: true });
+      expect(dashboard.json()).toEqual(dashboardSnapshot);
       expect(settingsResponse.statusCode).toBe(200);
       expect(settingsResponse.json()).toEqual(settingsSnapshot);
       expect(options.statusCode).toBe(200);

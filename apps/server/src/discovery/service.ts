@@ -233,6 +233,8 @@ export class DiscoveryService {
   private paneConversationProcessProofs = new Map<string, string>();
   // atomically published native reply targets never trigger dashboard refreshes
   private replyTargets = new Map<string, TmuxReplySuggestionTarget>();
+  // bind each captured row set to its own atomic target generations
+  private readonly replyTargetGenerations = new WeakMap<readonly Agent[], ReadonlyMap<string, number>>();
   private replyTargetCounter = 0;
   // resolve unreported writers only when passive previews are configured
   private screensaverPreviews = false;
@@ -455,7 +457,7 @@ export class DiscoveryService {
     return refresh;
   }
   // read agent state, optionally bypassing cache or forcing a separate scan
-  async refresh(force = false, fresh = false, separate = false): Promise<Agent[]> {
+  async refresh(force = false, fresh = false, separate: boolean | 'dashboard' = false): Promise<Agent[]> {
     // finish any older pane inventory before taking a launch census with new sockets
     while (separate && this.refreshInFlight !== undefined) await this.refreshInFlight.catch(() => undefined);
     // finish older scans before a forced or post-checkout read
@@ -500,11 +502,11 @@ export class DiscoveryService {
     return entry.value;
   }
   // discover agents while reusing sockets unless the caller forces discovery
-  private async discover(force = false, separate = false): Promise<Agent[]> {
+  private async discover(force = false, separate: boolean | 'dashboard' = false): Promise<Agent[]> {
     const epoch = this.worktreesEpoch;
     // lifecycle-sensitive reads still revalidate roots, once per forced scan
     if (force) this.workspaceRoots.clear();
-    const sockets = await this.sockets(force, separate);
+    const sockets = await this.sockets(force, separate !== false);
     // dashboard command connections follow the discovered socket inventory
     this.tmux.retainSockets?.(sockets);
     const listings = await Promise.all(sockets.map(async socket => ({
@@ -512,7 +514,7 @@ export class DiscoveryService {
       // legacy injected readers only model complete listings
       inventory: this.tmux.listPaneInventory === undefined
         ? { status: 'available' as const, panes: await this.tmux.listPanes(socket) }
-        : await this.tmux.listPaneInventory(socket, separate)
+        : await this.tmux.listPaneInventory(socket, separate === 'dashboard' ? 'wait' : separate)
     })));
     const health = this.tmux.socketHealthNow?.();
     const unavailable = new Set<string>();
@@ -621,11 +623,13 @@ export class DiscoveryService {
     // publish completeness with the pane inventory it describes
     this.observeTmuxHealth(sockets, health, unavailable);
     // retain the launch scan's own observations across subsequent refreshes and dashboard claims
-    if (separate) {
+    if (separate === true) {
       const outage = this.launchOutage();
       this.launchPaneObservations.set(agents, { sessionMarks: new Map(this.sessionMarks), sockets, reported: paneReported, questionPayloads: paneQuestionPayloads, ...(outage === undefined ? {} : { outage }) });
     }
     this.publishReplyTargets(replyCandidates);
+    // retain the scan binding even when a newer census replaces global targets
+    this.replyTargetGenerations.set(agents, new Map([...this.replyTargets].map(([id, target]) => [id, target.generation])));
     // discard removed panes so late transcript reads cannot restore their state
     for (const id of this.messageStates.keys()) {
       // detach absent panes from both cached and in-flight reads
@@ -751,6 +755,11 @@ export class DiscoveryService {
       const candidateKey = this.replyTargetKey(candidate);
       const generation = previousKey === candidateKey ? previous!.generation : ++this.replyTargetCounter;
       published.set(id, { ...candidate, process: { ...candidate.process }, generation });
+    }
+    // observed replacements and departures immediately retire their draft keys
+    for (const [id, previous] of this.replyTargets) {
+      // unchanged target generations preserve their one cached attempt
+      if (published.get(id)?.generation !== previous.generation) this.replySuggestions?.invalidate(id);
     }
     this.replyTargets = published;
   }
@@ -1148,14 +1157,14 @@ export class DiscoveryService {
 
   // build or reuse one dashboard view; freshAgents bypasses pane snapshots only. `steps` takes
   // the build's step timings (`discovery.*`) when this call builds
-  async dashboard(force = false, freshAgents = false, steps?: Record<string, number>): Promise<Dashboard> {
+  async dashboard(force = false, freshAgents = false, steps?: Record<string, number>, separate = false): Promise<Dashboard> {
     const cached = this.dashboardSnapshot;
     // bypass cached state for lifecycle checks
-    if (!force && !freshAgents && cached !== undefined && Date.now() - cached.refreshedAt < DiscoveryService.refreshCacheMs) return cached.value;
+    if (!force && !freshAgents && !separate && cached !== undefined && Date.now() - cached.refreshedAt < DiscoveryService.refreshCacheMs) return cached.value;
     // reuse only ordinary dashboard refreshes
-    if (!force && !freshAgents && this.dashboardRefreshInFlight !== undefined) return this.dashboardRefreshInFlight;
+    if (!force && !freshAgents && !separate && this.dashboardRefreshInFlight !== undefined) return this.dashboardRefreshInFlight;
     const startedAt = Date.now();
-    const value = this.buildDashboard(force, freshAgents, steps)
+    const value = this.buildDashboard(force, freshAgents, steps, separate)
       .then(dashboard => {
         // publish only the newest build without re-aging an older agent snapshot
         if (this.dashboardRefreshInFlight === value) {
@@ -1265,8 +1274,10 @@ export class DiscoveryService {
   }
 
   // enrich live agent state with independently cached worktree metadata
-  private async buildDashboard(force = false, freshAgents = false, steps?: Record<string, number>): Promise<Dashboard> {
-    const discovered = [...await timed(steps, 'discovery.paneScan', () => this.refresh(force, freshAgents)), ...await timed(steps, 'discovery.structuredAgents', () => this.structuredAgents())];
+  private async buildDashboard(force = false, freshAgents = false, steps?: Record<string, number>, separate = false): Promise<Dashboard> {
+    const paneAgents = await timed(steps, 'discovery.paneScan', () => this.refresh(force, freshAgents, separate ? 'dashboard' : false));
+    const capturedTargets = this.replyTargetGenerations.get(paneAgents);
+    const discovered = [...paneAgents, ...await timed(steps, 'discovery.structuredAgents', () => this.structuredAgents())];
     // do not make the recovery screen wait for git, question or place enrichment
     if (this.tmuxOutageSince !== undefined) {
       const previous = this.dashboardSnapshot?.value;
@@ -1401,19 +1412,22 @@ export class DiscoveryService {
       // this captured dashboard row can hide suggestions but cannot retire a newer source
       if (agent.attention !== 'finished' || agent.question !== undefined) return agent;
       const state = messageStates.get(agent.id);
+      // a same-pane replacement cannot lend its source to this captured row
+      const currentTarget = () => agent.transport === 'structured' || capturedTargets?.has(agent.id) === true && capturedTargets.get(agent.id) === this.replyTargets.get(agent.id)?.generation;
       // recheck the response after source lookup rather than freezing its eligibility
       const hasResponse = () => agent.transport === 'structured'
         ? agent.structured?.lifecycle === 'live' && this.structuredHasResponse(agent.id, agent.conversationId)
         : state?.hasResponse === true;
       // manual-only panes retain source discovery without spending on unusable drafts
-      const sourceKey = hasResponse() ? await (agent.manualInputOnly === true
+      const sourceKey = currentTarget() && hasResponse() ? await (agent.manualInputOnly === true
         ? this.replySuggestions?.observe(agent.id)
         : this.replySuggestions?.prepare(agent.id)) : undefined;
       // preserve the question badge independently of the suggestion source
       const withQuestion = state?.hasQuestion === true ? { ...agent, hasMessageQuestion: true as const } : agent;
       // a user message or an invalidated read cannot publish a response or key
-      if (!hasResponse()) return withQuestion;
-      return { ...withQuestion, ...(sourceKey === undefined ? {} : { messageReplySuggestionKey: sourceKey }) };
+      if (!currentTarget() || !hasResponse() || sourceKey === undefined) return withQuestion;
+      const completed = agent.manualInputOnly === true ? undefined : this.replySuggestions?.completed(agent.id, sourceKey);
+      return { ...withQuestion, messageReplySuggestionKey: sourceKey, ...(completed === undefined ? {} : { messageReplySuggestions: completed }) };
     }));
     return { generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: presentedAgents, projects, places: listed.map(place => this.placeView(place, shellCounts)) };
   }
@@ -1423,8 +1437,9 @@ export class DiscoveryService {
     this.lastKnownTmuxAgents.clear();
     // structured agents have independent lifetimes
     for (const agent of agents) {
-      // keep only exact pane identities
-      if (agent.transport === 'tmux' && agent.pane !== undefined) this.lastKnownTmuxAgents.set(agent.id, { ...agent, pane: agent.pane });
+      const { pane, messageReplySuggestionKey: _key, messageReplySuggestions: _suggestions, ...retained } = agent;
+      // retained panes cannot replay suggestions during an outage
+      if (agent.transport === 'tmux' && pane !== undefined) this.lastKnownTmuxAgents.set(agent.id, { ...retained, pane });
     }
   }
 

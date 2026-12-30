@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildApp } from '../src/app.js';
 import { TicketStore } from '../src/auth/tickets.js';
+import type { DashboardPayload } from '../src/dashboard/updates.js';
 import { GithubService } from '../src/github/service.js';
 import { testConfig, testProject } from './helpers/config.js';
 import { graphqlGithub, manualTimer, settled } from './helpers/github-graphql.js';
@@ -13,7 +14,14 @@ import { graphqlGithub, manualTimer, settled } from './helpers/github-graphql.js
 
 const auth = { unsign: () => 'session', get: () => ({ id: 'session', csrf: 'csrf' }), csrf: () => true } as never;
 const control = { connect: () => true, active: () => true } as never;
-const dashboardUpdates = { setLoader: () => {}, refresh: async () => undefined, subscribe: () => () => {}, close: () => {} } as never;
+// provide an initial dashboard while isolating the visibility-driven polls
+const dashboard: DashboardPayload = {
+  generation: 1, adapters: {}, agents: [], places: [], projects: [], cleanupPending: 0, reviews: [],
+  reviewTour: { agent: 'codex', available: false, reason: 'generator_unavailable', efforts: [] },
+  codeReview: { defaultPreset: '', presets: [] },
+  screensaver: { enabled: false, idleMinutes: 0 }
+};
+const dashboardUpdates = { setLoader: () => {}, refresh: async () => dashboard, subscribe: () => () => {}, close: () => {} } as never;
 const project = testProject({ id: 'proj', path: '/src/octo/repo' });
 const apps: FastifyInstance[] = [];
 

@@ -226,7 +226,7 @@ function CleanupSkeletons() {
 // `worktreeLabel`/`worktreeOrder` are no longer on the wire (the server carries them on the
 // Worktree); they remain as optional read-only fallbacks the tab bar consults when an Agent's
 // Worktree is not present in the payload, absent from the real server.
-type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; handoverPending?: boolean; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
+type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; handoverPending?: boolean; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; messageReplySuggestions?: ReplySuggestionSnapshot; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
 type Worktree = { id: string; analyticsScopeId?: string; projectId: string; label: string; customLabel?: boolean; path: string; main: boolean; detached: boolean; locked: boolean; branch?: string; sha?: string; consoleShells?: number; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; available: boolean; pinned: boolean; order: number; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; stack?: Stack; launch?: LaunchResolution };
 // `mode: 'directory'` marks a non-git Project the console launches in place (like Scratch);
 // `launch` is its resolved Launch profile for the Project-level Launch button. A git
@@ -995,6 +995,7 @@ const request = async (url: string, init: RequestInit = {}, observeReachability 
 // keep an isolated recovery error from replacing the recovery screen
 const requestRecovery = (url: string, init?: RequestInit) => request(url, init, false);
 type ReplySuggestionResult = { suggestions: readonly ReplySuggestion[]; timedOut?: true };
+type ReplySuggestionSnapshot = ReplySuggestionResult & { sourceKey: string };
 
 // accept only the bounded server reply shape before exposing model output to the composer
 function parseReplySuggestions(raw: string, sourceKey: string): ReplySuggestionResult | undefined {
@@ -1027,8 +1028,10 @@ function parseReplySuggestions(raw: string, sourceKey: string): ReplySuggestionR
   }
   return { suggestions, ...('timedOut' in value ? { timedOut: true as const } : {}) };
 }
-// request suggestions only for the current visible eligible composer
-function useReplySuggestions(agentId: string, sourceKey: string | undefined, eligible: boolean): ReplySuggestionResult | undefined {
+// render prepared replies before requesting pending work for the visible composer
+function useReplySuggestions(agentId: string, sourceKey: string | undefined, eligible: boolean, prepared?: ReplySuggestionSnapshot): ReplySuggestionResult | undefined {
+  // validate dashboard drafts with the same bounds and source fence as fetched replies
+  const preparedResult = useMemo(() => sourceKey === undefined || prepared === undefined ? undefined : parseReplySuggestions(JSON.stringify(prepared), sourceKey), [prepared, sourceKey]);
   const [visible, setVisible] = useState(() => document.visibilityState === 'visible');
   const [resolved, setResolved] = useState<{ agentId: string; sourceKey: string; result: ReplySuggestionResult }>();
   useEffect(() => {
@@ -1041,7 +1044,7 @@ function useReplySuggestions(agentId: string, sourceKey: string | undefined, eli
   useEffect(() => {
     setResolved(undefined);
     // hidden, stale, or unsupported composers make no background request
-    if (!admitted || sourceKey === undefined) return;
+    if (!admitted || sourceKey === undefined || preparedResult !== undefined) return;
     const controller = new AbortController();
     let current = true;
     let timedOut = false;
@@ -1057,9 +1060,11 @@ function useReplySuggestions(agentId: string, sourceKey: string | undefined, eli
       if (current) setResolved({ agentId, sourceKey, result: timedOut ? { suggestions: [], timedOut: true } : result });
     }).finally(() => { /* release the deadline after any terminal result */ window.clearTimeout(timer); });
     return () => { current = false; window.clearTimeout(timer); controller.abort(); };
-  }, [admitted, agentId, sourceKey]);
+  }, [admitted, agentId, sourceKey, preparedResult]);
   // no admitted request means unavailable rather than still generating
   if (!admitted) return { suggestions: [] };
+  // a completed server publication also supersedes a timed-out or pending browser read
+  if (preparedResult !== undefined) return preparedResult;
   // dependency mismatches hide old results synchronously before effect cleanup
   return resolved?.agentId === agentId && resolved.sourceKey === sourceKey ? resolved.result : undefined;
 }
@@ -3622,7 +3627,7 @@ function SuggestedReplyPill({ label, text, disabled, editDisabled = false, disab
 
 // render the agent panel's composer: prompt history above attach on the left, the prompt, and
 // queued prompts above send on the right; a detected question swaps in the answer layout
-function Prompt({ id, transcript = false, commandRevision, onLocalOperatorCommand, ready = true, preparing = false, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionEligible = false, retryPrepared }: { transcript?: boolean; onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionEligible?: boolean; submissionDisabled?: boolean; preparing?: boolean; retryPrepared?: (() => void) | false; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
+function Prompt({ id, transcript = false, commandRevision, onLocalOperatorCommand, ready = true, preparing = false, submissionDisabled = false, history, onHistoryChanged, onPromptFocus, onOperationFeedback, question, turnBlocked = false, worktreeId, placeId, historyControl, steering, offeredDraft, goalResumeAvailable = false, replySuggestionKey, replySuggestionSnapshot, replySuggestionEligible = false, retryPrepared }: { transcript?: boolean; onLocalOperatorCommand?: (text: string) => Promise<boolean>; commandRevision?: string; goalResumeAvailable?: boolean; replySuggestionKey?: string; replySuggestionSnapshot?: ReplySuggestionSnapshot; replySuggestionEligible?: boolean; submissionDisabled?: boolean; preparing?: boolean; retryPrepared?: (() => void) | false; turnBlocked?: boolean; steering?: { pending: string[] }; offeredDraft?: { id: number; text: string }; id: string; ready?: boolean; history: PromptHistoryEntry[]; onHistoryChanged: () => Promise<void>; onPromptFocus: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void; question?: ChoiceQuestion; worktreeId?: string; placeId?: string; historyControl?: ReactNode }) {
   // the notes this composer saves into, and the notes fly-out to refresh: the Place's (a Worktree's
   // Place id is its Worktree id), keyed as the Workspace's notes are
   const notesPlaceId = placeId ?? worktreeId;
@@ -3651,7 +3656,7 @@ function Prompt({ id, transcript = false, commandRevision, onLocalOperatorComman
   }, [replyRequestSignature]);
   // both carousel selection and sibling expansion hide mounted composers synchronously
   const panelVisible = promptInputMode && (panelExpansion === undefined || !panelExpansion.anyExpanded || panelExpansion.expanded) && composerInView;
-  const replySuggestionResult = useReplySuggestions(id, replySuggestionKey, replyRequestSignature !== undefined && settledReplyRequest === replyRequestSignature && panelVisible);
+  const replySuggestionResult = useReplySuggestions(id, replySuggestionKey, replyRequestSignature !== undefined && settledReplyRequest === replyRequestSignature && panelVisible, replySuggestionSnapshot);
   const replySuggestions = replySuggestionResult?.suggestions;
   const [draftCommandToken, setCommandToken] = useState<CommandToken>();
   const [activeCommand, setActiveCommand] = useState(0);
@@ -10121,7 +10126,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
   const switchInput = conversationSwitchInput(agent.worktreeId);
   // keep pending and failed switch input in its own composer
-  const prompt = switchInput !== undefined ? <ConversationSwitchPrompt input={switchInput} onOperationFeedback={onOperationFeedback} /> : <Prompt id={agent.id} preparing={agent.handoverPending === true || restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  const prompt = switchInput !== undefined ? <ConversationSwitchPrompt input={switchInput} onOperationFeedback={onOperationFeedback} /> : <Prompt id={agent.id} preparing={agent.handoverPending === true || restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionSnapshot={agent.messageReplySuggestions} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;

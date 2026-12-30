@@ -9,6 +9,7 @@ type MockAgent = {
   attention: 'working' | 'finished' | 'question';
   hasMessageQuestion?: true;
   messageReplySuggestionKey?: string;
+  messageReplySuggestions?: { sourceKey: string; suggestions: unknown; timedOut?: unknown };
 };
 type SuggestionResponse = { timedOut?: unknown; sourceKey?: string; suggestions?: unknown; status?: number; wait?: Promise<void>; abort?: true };
 type ConsoleState = {
@@ -57,6 +58,7 @@ async function mockConsole(page: Page, state: ConsoleState) {
         queuedPromptCount: 0,
         ...(agent.hasMessageQuestion === true ? { hasMessageQuestion: true } : {}),
         ...(agent.messageReplySuggestionKey === undefined ? {} : { messageReplySuggestionKey: agent.messageReplySuggestionKey }),
+        ...(agent.messageReplySuggestions === undefined ? {} : { messageReplySuggestions: agent.messageReplySuggestions }),
         ...(agent.panel === 'terminal'
           ? { sessionId: `socket:${agent.id}` }
           : { transport: 'structured', structured: { lifecycle: 'live', revision: 1 } })
@@ -74,7 +76,7 @@ async function mockConsole(page: Page, state: ConsoleState) {
     if (path === '/api/panes/ticket') return route.fulfill({ json: { ticket: 'pane-ticket' } });
     // disable unrelated push setup
     if (path === '/api/push/public-key') return route.fulfill({ json: {} });
-    // generate suggestions only after the visible composer requests its opaque key
+    // retrieve pending suggestions after the visible composer requests its opaque key
     if (/^\/api\/agents\/[^/]+\/reply-suggestions$/u.test(path) && request.method() === 'POST') {
       const agentId = decodeURIComponent(path.split('/')[3]!);
       const body = request.postDataJSON() as unknown;
@@ -948,3 +950,94 @@ for (const failure of failedSuggestionCases) {
     }
   });
 }
+
+// completed dashboard drafts bypass the request and preserve source boundaries
+test('prepared suggestions render without posts and follow source changes', async ({ page }) => {
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'prepared-1', messageReplySuggestions: { sourceKey: 'prepared-1', suggestions } }],
+    promptPosts: [],
+    suggestionResponses: { 'prepared-1': { status: 503 }, 'prepared-2': { status: 503 } }
+  };
+  await mockConsole(page, state);
+  await page.goto('/#agent=agent-1');
+  const group = page.getByRole('group', { name: 'Suggested replies' });
+  const pill = group.getByRole('button', { name: 'Use PostgreSQL', exact: true });
+  await expect(pill).toBeVisible();
+  const preview = await openSuggestedPrompt(pill, page);
+  await expect(preview).toContainText(longReply);
+
+  // a new prepared source replaces the pills and retires the open preview
+  state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: 'prepared-2', messageReplySuggestions: { sourceKey: 'prepared-2', suggestions: [{ label: 'Current reply', text: 'Use the current response.' }] } };
+  await refreshDashboard(page, state);
+  await expect(preview).toHaveCount(0);
+  await expect(group.getByRole('button', { name: 'Current reply', exact: true })).toBeVisible();
+  await expect(pill).toHaveCount(0);
+  expect(state.suggestionPosts ?? []).toEqual([]);
+  expect(state.promptPosts).toEqual([]);
+});
+
+// server completion replaces both a pending client read and its timed-out presentation
+test('prepared dashboard suggestions replace pending and timed-out client reads', async ({ page }) => {
+  const pending = deferred();
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'pending-source' }],
+    promptPosts: [],
+    suggestionResponses: {
+      'pending-source': { wait: pending.wait, suggestions: [{ label: 'Old request', text: 'Ignore the late request result.' }] },
+      'timed-source': { suggestions: [], timedOut: true }
+    }
+  };
+  await mockConsole(page, state);
+  try {
+    // observe cancellation while the previous response remains blocked
+    const cancelledRequest = page.waitForEvent('requestfailed', request => request.url().endsWith('/reply-suggestions'));
+    await page.goto('/#agent=agent-1');
+    const group = page.getByRole('group', { name: 'Suggested replies' });
+    await expect(group.getByRole('status')).toHaveText('Generating suggestions...');
+    await expect.poll(() => state.suggestionPosts?.length).toBe(1);
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestions: { sourceKey: 'pending-source', suggestions } };
+    await refreshDashboard(page, state);
+    await expect(group.getByRole('button', { name: 'Use PostgreSQL', exact: true })).toBeVisible();
+    await cancelledRequest;
+    pending.release();
+    await expect(group.getByRole('button', { name: 'Use PostgreSQL', exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Old request', exact: true })).toHaveCount(0);
+    expect(state.suggestionPosts).toHaveLength(1);
+
+    // a timed-out reader cannot prevent a later server completion from appearing
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: 'timed-source', messageReplySuggestions: undefined };
+    await refreshDashboard(page, state);
+    await expect(group.getByRole('status')).toHaveText('No suggestions');
+    state.agents[0] = { ...state.agents[0]!, messageReplySuggestions: { sourceKey: 'timed-source', suggestions: [{ label: 'Ready later', text: 'Use the completed background result.' }] } };
+    await refreshDashboard(page, state);
+    await expect(group.getByRole('button', { name: 'Ready later', exact: true })).toBeVisible();
+    expect(state.suggestionPosts).toHaveLength(2);
+    expect(state.promptPosts).toEqual([]);
+  } finally {
+    pending.release();
+  }
+});
+
+// dashboard transport cannot bypass source and output validation fences
+test('mismatched and malformed prepared suggestions never render stale drafts', async ({ page }) => {
+  const state: ConsoleState = {
+    generation: 1,
+    agents: [{ id: 'agent-1', kind: 'codex', panel: 'terminal', attention: 'finished', messageReplySuggestionKey: 'current-source', messageReplySuggestions: { sourceKey: 'old-source', suggestions: [{ label: 'Stale reply', text: 'This stale reply must not appear.' }] } }],
+    promptPosts: [],
+    suggestionResponses: { 'current-source': { suggestions: [] }, 'malformed-source': { suggestions: [] } }
+  };
+  await mockConsole(page, state);
+  await page.goto('/#agent=agent-1');
+  await expect.poll(() => state.suggestionPosts?.length).toBe(1);
+  await expect(page.getByRole('group', { name: 'Suggested replies' })).toHaveCount(0);
+
+  // a matching key cannot make an invalid draft envelope trusted
+  state.agents[0] = { ...state.agents[0]!, messageReplySuggestionKey: 'malformed-source', messageReplySuggestions: { sourceKey: 'malformed-source', suggestions: [{ label: 'Invalid four word label', text: 'Reject this malformed prepared draft.' }] } };
+  await refreshDashboard(page, state);
+  await expect.poll(() => state.suggestionPosts?.length).toBe(2);
+  await expect(page.getByRole('group', { name: 'Suggested replies' })).toHaveCount(0);
+  await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeEditable();
+  expect(state.promptPosts).toEqual([]);
+});

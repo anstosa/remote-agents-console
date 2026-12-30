@@ -57,6 +57,8 @@ describe('DiscoveryService reply source targets', () => {
       reportedAttention: 'finished', reportedSession: '11111111-2222-4333-8444-555555555555'
     }]);
     const service = new DiscoveryService(socketFinder(), tmux as never, processes);
+    const invalidate = vi.fn();
+    service.useReplySuggestions({ invalidate } as never);
     const [agent] = await service.refresh(true);
     const first = service.replySuggestionTarget(agent!.id)!;
     expect(first).toMatchObject({ panePid: 123, process: { pid: 456, startTime: '100' }, kind: 'codex' });
@@ -65,12 +67,20 @@ describe('DiscoveryService reply source targets', () => {
     expect(service.replySuggestionTarget(agent!.id)!.generation).toBe(first.generation);
     await expect(service.validateReplySuggestionTarget(first)).resolves.toBe(true);
 
+    expect(invalidate).not.toHaveBeenCalled();
+
     process = { ...process, startTime: '101' };
     await service.refresh(true);
     const replaced = service.replySuggestionTarget(agent!.id)!;
     expect(replaced.generation).toBeGreaterThan(first.generation);
     await expect(service.validateReplySuggestionTarget(first)).resolves.toBe(false);
     await expect(service.validateReplySuggestionTarget(replaced)).resolves.toBe(true);
+    expect(invalidate).toHaveBeenCalledExactlyOnceWith(agent!.id);
+    // removal retires the same physical pane without resurrecting its old generation
+    tmux.listPanes = async () => [];
+    await service.refresh(true);
+    expect(service.replySuggestionTarget(agent!.id)).toBeUndefined();
+    expect(invalidate).toHaveBeenCalledTimes(2);
   });
 
   it('keeps dashboard recognition while omitting an unproved process lifetime', async () => {
@@ -127,12 +137,19 @@ describe('DiscoveryService reply source targets', () => {
   it.each([
     { message: 'Should I deploy now?', question: true },
     { message: 'The local test is complete.', question: undefined }
-  ])('publishes tmux response keys for "$message"', async ({ message, question }) => {
+  ])('publishes tmux keys and completed suggestions for "$message"', async ({ message, question }) => {
     const latestMessage = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue(message);
-    const service = new DiscoveryService(socketFinder(), paneLister([{
+    const pane = {
       paneId: '%3', sessionId: '$0', pid: 333, path: '/tmp', title: 'Ready', reportedAttention: 'finished', reviewRun: 'smoke'
-    }]) as never, { recognizeAgent: async (pid: number) => ({ kind: 'codex' as const, pid, startTime: '300', wrapped: false }) });
-    const suggestions = { prepare: vi.fn(async (): Promise<string | undefined> => 'source-key').mockResolvedValueOnce(undefined), invalidate: vi.fn(), refresh: vi.fn() };
+    };
+    const service = new DiscoveryService(socketFinder(), paneLister([pane]) as never, { recognizeAgent: async (pid: number) => ({ kind: 'codex' as const, pid, startTime: '300', wrapped: false }) });
+    const ready = { sourceKey: 'source-key', suggestions: [{ label: 'Run test', text: 'Run the local test.' }] };
+    const suggestions = {
+      prepare: vi.fn(async (): Promise<string | undefined> => ready.sourceKey).mockResolvedValueOnce(undefined),
+      completed: vi.fn((): typeof ready | undefined => ready).mockReturnValueOnce(undefined),
+      invalidate: vi.fn(),
+      refresh: vi.fn()
+    };
     service.useReplySuggestions(suggestions as never);
     try {
       const [unavailable] = (await service.dashboard(false, true)).agents;
@@ -140,12 +157,74 @@ describe('DiscoveryService reply source targets', () => {
       expect(unavailable).not.toHaveProperty('messageReplySuggestionKey');
       expect(unavailable?.hasMessageQuestion).toBe(question);
 
+      const [pending] = (await service.dashboard(false, true)).agents;
+      expect(pending).toMatchObject({ messageReplySuggestionKey: ready.sourceKey });
+      expect(pending).not.toHaveProperty('messageReplySuggestions');
+
       const [agent] = (await service.dashboard(false, true)).agents;
-      expect(agent).toMatchObject({ messageReplySuggestionKey: 'source-key' });
+      expect(agent).toMatchObject({ messageReplySuggestionKey: ready.sourceKey, messageReplySuggestions: ready });
       expect(agent?.hasMessageQuestion).toBe(question);
       expect(suggestions.prepare).toHaveBeenCalledWith(agent!.id);
+
+      pane.reportedAttention = 'working';
+      const [working] = (await service.dashboard(false, true)).agents;
+      expect(working).toMatchObject({ attention: 'working' });
+      expect(working).not.toHaveProperty('messageReplySuggestions');
+      expect(suggestions.prepare).toHaveBeenCalledTimes(3);
     } finally {
       latestMessage.mockRestore();
+    }
+  });
+});
+
+// old rows cannot borrow replacement suggestions at either asynchronous lookup boundary
+describe('captured tmux reply generations', () => {
+  it.each(['before', 'during'] as const)('omits a same-pane replacement observed %s suggestion lookup', async timing => {
+    let process = { kind: 'codex' as const, pid: 456, startTime: '100', wrapped: false };
+    const pane = { paneId: '%1', sessionId: '$0', pid: 123, path: '/tmp', title: 'previous', reportedAttention: 'finished', reportedSession: 'previous', reviewRun: 'smoke' };
+    const discovery = new DiscoveryService(socketFinder(), paneLister([pane]) as never, { recognizeAgent: async () => ({ ...process }) });
+    const answer = Promise.withResolvers<string | undefined>();
+    const prepared = Promise.withResolvers<string>();
+    const lookup = Promise.withResolvers<void>();
+    const ready = { sourceKey: 'replacement-key', suggestions: [{ label: 'Current reply', text: 'Use the replacement response.' }] };
+    const suggestions = {
+      // pause source lookup separately from the preceding dashboard enrichment
+      prepare: vi.fn(async () => { lookup.resolve(); return await prepared.promise; }),
+      completed: vi.fn(() => ready), invalidate: vi.fn(), refresh: vi.fn()
+    };
+    discovery.useReplySuggestions(suggestions as never);
+    // an independent agent holds enrichment after the native response was captured
+    discovery.useStructuredAgents({
+      agents: async () => [{ id: 'held', kind: 'pi', transport: 'structured', panel: 'transcript', home: '/tmp', title: 'held', attention: 'finished', structured: { lifecycle: 'live', revision: 1 } }],
+      onChange: () => undefined,
+      turns: { latestAnswer: async () => await answer.promise },
+      hasMessageResponse: () => false
+    });
+    const latest = vi.spyOn(adapterFor('codex')!.conversations!, 'latestMessage').mockResolvedValue('The response is ready.');
+    const older = discovery.dashboard(false, true);
+    try {
+      await vi.waitFor(() => expect(latest).toHaveBeenCalled());
+      // the during case reaches the key lookup before replacement is observed
+      if (timing === 'during') { answer.resolve(undefined); await lookup.promise; }
+      process = { ...process, startTime: '101' };
+      pane.title = 'replacement';
+      pane.reportedSession = 'replacement';
+      await discovery.refresh(true);
+      answer.resolve(undefined);
+      prepared.resolve(ready.sourceKey);
+      const previous = (await older).agents.find(agent => agent.transport === 'tmux');
+      expect(previous?.title).toBe('previous');
+      expect(previous).not.toHaveProperty('messageReplySuggestionKey');
+      expect(previous).not.toHaveProperty('messageReplySuggestions');
+      expect(suggestions.prepare).toHaveBeenCalledTimes(timing === 'during' ? 1 : 0);
+      await vi.waitFor(async () => {
+        const current = (await discovery.dashboard(false, true)).agents.find(agent => agent.transport === 'tmux');
+        expect(current).toMatchObject({ title: 'replacement', messageReplySuggestionKey: ready.sourceKey, messageReplySuggestions: ready });
+      });
+    } finally {
+      answer.resolve(undefined);
+      prepared.resolve(ready.sourceKey);
+      latest.mockRestore();
     }
   });
 });
