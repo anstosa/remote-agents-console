@@ -3583,6 +3583,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
         // queue only the exact reset command without arguments or attachments
         if (args !== '') return reply.code(400).send({ error: 'Start a new conversation without arguments.' });
         const receipt = await prompts.submitClearWithReceipt(id);
+        // deferred resets never produce a user row and confirm through their durable queue receipt
+        if (receipt.accepted && receipt.handled !== true) reply.header('x-rac-prompt-confirmation', 'queue');
         return receipt.accepted ? acknowledge(receipt).code(204).send() : reply.code(409).send({ error: 'The clear command could not be queued.' });
       } else if (name === '/new') {
         // preserve the immediate new-conversation argument contract
