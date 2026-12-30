@@ -10471,10 +10471,21 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
   // add response markdown copying to the shared selection and link actions
   const openTranscriptSelection = (event: React.MouseEvent<HTMLDivElement>, responseItem?: Extract<TranscriptItem, { kind: 'message' }>) => {
     const element = log.current;
-    const selected = window.getSelection();
-    const selectedText = element !== null && selected?.anchorNode !== null && selected?.focusNode !== null && selected?.anchorNode !== undefined && selected.focusNode !== undefined && element.contains(selected.anchorNode) && element.contains(selected.focusNode) ? selected.toString() : '';
+    // read adjusted ranges only while this transcript still owns every range
+    const getSelectedText = () => {
+      const selected = window.getSelection();
+      // reject a replaced transcript or an empty browser selection
+      if (element === null || element !== log.current || !element.isConnected || selected === null) return '';
+      // firefox selections can include disjoint ranges outside their active endpoints
+      for (let index = 0; index < selected.rangeCount; index += 1) {
+        const range = selected.getRangeAt(index);
+        // preserve the clipboard if any selected range leaves this transcript
+        if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return '';
+      }
+      return selected.toString();
+    };
     const linkUrl = currentTranscriptLinkUrl(event.target);
-    openSelectionContextMenu(event, { label: 'Agent actions', selectedText, copyResponse: responseItem === undefined ? undefined : () => {
+    openSelectionContextMenu(event, { label: 'Agent actions', selectedText: getSelectedText(), copyResponse: responseItem === undefined ? undefined : () => {
       const source = responseSource.current;
       // retain the clicked item rather than substituting a newer response
       const response = source?.transcript?.items.find(item => item.id === responseItem.id);
@@ -10484,10 +10495,16 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
       if (agent.kind === 'pi' && response.text !== responseItem.text) throw new Error('Response is no longer available');
       return copyText(response.text);
     }, copyUrl: linkUrl === undefined ? undefined : () => copyText(linkUrl), selectAll: () => {
+      const selected = window.getSelection();
       // select only this transcript, not the entire browser document
       if (element === null || selected === null) return;
       const range = document.createRange(); range.selectNodeContents(element); selected.removeAllRanges(); selected.addRange(range);
-    }, copy: () => copyText(selectedText), selectionActions });
+    }, copy: () => {
+      // copy the current range rather than the menu's opening selection
+      const text = getSelectedText();
+      // leave the clipboard intact after selection clears or moves to another split
+      if (text) return copyText(text);
+    }, selectionActions });
   };
   // route configured project URLs through the existing workspace browser
   const openTranscriptUrl = (event: React.MouseEvent<HTMLDivElement>) => {
