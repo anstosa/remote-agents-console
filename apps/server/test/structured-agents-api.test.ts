@@ -2533,6 +2533,7 @@ describe('a structured Agent\'s queued prompts', () => {
       const clear = await send('  /clear\n', selection);
       expect(clear.statusCode).toBe(204);
       expect(clear.headers['x-rac-prompt-handled']).toBeUndefined();
+      expect(clear.headers['x-rac-prompt-confirmation']).toBe('queue');
       const clearId = clear.headers['x-rac-prompt-id'];
       expect(clearId).toEqual(expect.any(String));
       expect((await send('After clear')).statusCode).toBe(204);

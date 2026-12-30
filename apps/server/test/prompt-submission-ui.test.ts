@@ -8,7 +8,7 @@ describe('prompt submission presentation', () => {
     const tracker = new PromptSubmissionTracker();
     const complete = vi.fn();
     tracker.observe('agent', 'queue', [{ id: 'old', text: 'Repeat' }]);
-    const submission = tracker.begin('agent', 'Repeat', false, true, complete);
+    const submission = tracker.begin('agent', 'Repeat', false, false, complete);
     submission.accept('new');
     tracker.observe('agent', 'queue', [{ id: 'old', text: 'Repeat' }, { id: 'unrelated', text: 'Repeat' }]);
     expect(complete).not.toHaveBeenCalled();
@@ -28,13 +28,14 @@ describe('prompt submission presentation', () => {
     expect(complete).toHaveBeenCalledOnce();
   });
 
-  // a saved prompt is not proof that a native transcript has rendered its user row
-  it('requires the structured user receipt rather than fresh rac history', () => {
+  // queue and history receipts can arrive before the structured user row renders
+  it('requires the structured user receipt after queue and history acknowledgement', () => {
     const tracker = new PromptSubmissionTracker();
     const complete = vi.fn();
     const submission = tracker.begin('agent', 'Prompt', false, true, complete);
     submission.accept('receipt');
-    tracker.observe('agent', 'history', [{ id: 'history', text: 'Prompt' }]);
+    tracker.observe('agent', 'queue', [{ id: 'receipt', text: 'Prompt' }]);
+    tracker.observe('agent', 'history', [{ id: 'history', promptId: 'receipt', text: 'Prompt' }]);
     tracker.observe('agent', 'transcript', [{ id: 'other', promptId: 'unrelated', text: 'Prompt' }]);
     expect(complete).not.toHaveBeenCalled();
     tracker.observe('agent', 'transcript', [{ id: 'actual', promptId: 'receipt', text: '$typed-skill' }]);
@@ -114,6 +115,89 @@ describe('prompt submission presentation', () => {
       tracker.observe('agent', 'transcript', [{ id: 'late', promptId: 'receipt', text: 'Prompt' }]);
       expect(complete).toHaveBeenCalledOnce();
     } finally { vi.useRealTimers(); }
+  });
+
+  // a reset may consume its queue row before the browser's first successful read
+  it('confirms a queued operator receipt after its queue row has already been consumed', () => {
+    vi.useFakeTimers();
+    try {
+      const tracker = new PromptSubmissionTracker();
+      const complete = vi.fn();
+      const unconfirmed = vi.fn();
+      const submission = tracker.begin('agent', '/clear', false, true, complete, unconfirmed);
+      tracker.observe('agent', 'queue', []);
+      submission.accept('clear-receipt', true);
+      expect(tracker.awaitingTranscript('agent')).toBe(false);
+      expect(complete).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(60_001);
+      expect(unconfirmed).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  // explicit cancellation and note conversion must identify the accepted receipt
+  it('settles only an explicitly removed accepted receipt and preserves its successor', () => {
+    const tracker = new PromptSubmissionTracker();
+    const complete = vi.fn();
+    const submission = tracker.begin('agent', 'Prompt', false, true, complete);
+    tracker.remove('agent', 'unrelated-before-acceptance');
+    expect(complete).not.toHaveBeenCalled();
+    submission.accept('receipt');
+    tracker.remove('other-agent', 'receipt');
+    tracker.remove('agent', 'other-receipt');
+    expect(complete).not.toHaveBeenCalled();
+    tracker.remove('agent', 'receipt');
+    expect(complete).toHaveBeenCalledOnce();
+    const next = tracker.begin('agent', 'Prompt', false, true, complete);
+    next.accept('next-receipt');
+    tracker.remove('agent', 'receipt');
+    expect(complete).toHaveBeenCalledOnce();
+    next.cancel();
+  });
+
+  // a cancellation response can race ahead of the prompt's exact post receipt
+  it('retains pre-acceptance removals only for the current matching attempt', () => {
+    vi.useFakeTimers();
+    try {
+      const tracker = new PromptSubmissionTracker();
+      const complete = vi.fn();
+      const unconfirmed = vi.fn();
+      const submission = tracker.begin('agent', 'Prompt', false, true, complete, unconfirmed);
+      tracker.remove('agent', 'unrelated');
+      tracker.remove('agent', 'receipt');
+      expect(complete).not.toHaveBeenCalled();
+      submission.accept('receipt');
+      expect(complete).toHaveBeenCalledOnce();
+      vi.advanceTimersByTime(60_001);
+      expect(unconfirmed).not.toHaveBeenCalled();
+      const next = tracker.begin('agent', 'Prompt', false, true, complete);
+      tracker.remove('other-agent', 'next-receipt');
+      tracker.remove('agent', 'unrelated');
+      next.accept('next-receipt');
+      expect(complete).toHaveBeenCalledOnce();
+      next.cancel();
+      const successor = tracker.begin('agent', 'Prompt', false, true, complete);
+      successor.accept('unrelated');
+      expect(complete).toHaveBeenCalledOnce();
+      successor.cancel();
+    } finally { vi.useRealTimers(); }
+  });
+
+  // failed presentation reads cannot prevent acceptance from unlocking an older question
+  it('publishes structured acceptance and completion without a queue refresh', () => {
+    const tracker = new PromptSubmissionTracker();
+    const states: boolean[] = [];
+    const unsubscribe = tracker.subscribe('agent', () => { states.push(tracker.awaitingTranscript('agent')); });
+    const submission = tracker.begin('agent', 'Prompt', false, true, vi.fn());
+    expect(tracker.awaitingTranscript('agent')).toBe(false);
+    submission.accept('receipt');
+    expect(states).toEqual([true]);
+    tracker.observe('agent', 'transcript', [{ id: 'actual', promptId: 'receipt', text: 'Prompt' }]);
+    expect(states).toEqual([true, false]);
+    unsubscribe();
+    const terminal = tracker.begin('agent', 'Prompt', false, false, vi.fn());
+    terminal.accept('terminal-receipt');
+    expect(tracker.awaitingTranscript('agent')).toBe(false);
+    terminal.cancel();
   });
 
   // older servers can confirm only new matching rows without exact receipt headers
