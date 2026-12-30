@@ -14,6 +14,56 @@ const controlSchema = 'rac-stock-omx-holder-control/v1' as const;
 const requestSchema = 'rac-stock-omx-holder-retire/v1' as const;
 const maximumControlBytes = 64 * 1024;
 const defaultCloseTimeoutMs = 20_000;
+const retirementMessages = {
+  process_identity_changed: 'The selected agent process identity changed. Refresh before closing it.',
+  lifecycle_log_unavailable: 'The shutdown lifecycle log could not be read safely. Its recovery record was retained.',
+  lifecycle_log_corrupt: 'New shutdown lifecycle evidence is damaged. Its recovery record was retained.',
+  lifecycle_log_changed: 'The shutdown lifecycle log was replaced or changed unexpectedly. Its recovery record was retained.',
+  lifecycle_log_limit: 'New shutdown lifecycle evidence exceeded its safety limit. Its recovery record was retained.',
+  storage_failure: 'Shutdown state could not be saved. Check disk space and storage permissions before retrying Close.',
+  shutdown_incomplete: 'The agent shutdown could not be verified. Its recovery record has been retained.'
+} as const;
+type StockOmxHolderRetirementReason = keyof typeof retirementMessages;
+
+// expose only fixed shutdown reasons without private holder diagnostics
+export class StockOmxHolderRetirementError extends Error {
+  readonly reason: StockOmxHolderRetirementReason;
+
+  // retain a safe public reason across provider and http boundaries
+  constructor(reason: StockOmxHolderRetirementReason) {
+    super(retirementMessages[reason]);
+    this.name = 'StockOmxHolderRetirementError';
+    this.reason = reason;
+  }
+
+  // classify filesystem failures without exposing their paths or replacing other refusals
+  static fromStorage(error: unknown): StockOmxHolderRetirementError | undefined {
+    // already classified failures keep their exact public reason
+    if (error instanceof StockOmxHolderRetirementError) return error.reason === 'storage_failure' ? error : undefined;
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    return typeof code === 'string' && ['ENOSPC', 'EDQUOT', 'EIO', 'EROFS', 'EACCES', 'EPERM'].includes(code)
+      ? new StockOmxHolderRetirementError('storage_failure') : undefined;
+  }
+}
+
+// accept only known reasons from the typed holder error envelope
+function retirementFailure(response: unknown): StockOmxHolderRetirementError | undefined {
+  const row = response as { schema?: unknown; code?: unknown; reason?: unknown; diagnostic?: unknown } | null;
+  // untyped or foreign replies never become trusted public diagnostics
+  if (row === null || typeof row !== 'object' || row.schema !== 'rac-stock-omx-holder-retirement-error/v1'
+      || row.code !== 'retirement-unproved') return undefined;
+  const reason = row.reason ?? row.diagnostic;
+  // only literal allowlisted reasons reach the operator
+  if (typeof reason === 'string' && Object.hasOwn(retirementMessages, reason)) {
+    return new StockOmxHolderRetirementError(reason as StockOmxHolderRetirementReason);
+  }
+  // older holders report only a bounded terminal mask or timeout
+  if (typeof row.diagnostic === 'string'
+      && /^(?:settle_timeout|terminal_mask_[0-9a-f]{1,2}_exit_(?:nonzero|signal)_pointer_[0-9a-f]{1,2}_any_end_[01])$/u.test(row.diagnostic)) {
+    return new StockOmxHolderRetirementError('shutdown_incomplete');
+  }
+  return undefined;
+}
 const boundedIdPattern = /^[A-Za-z0-9._:-]{1,160}$/u;
 const bootIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u;
 const containedLaunchSchema = 'rac-stock-omx-contained-holder-launch/v1' as const;
@@ -507,6 +557,7 @@ export async function retireStockOmxForkCreator(
   };
   const response = await requestRetirement(control, request, timeoutMs);
   const retirement = decodeStockOmxHolderRetirement(response, control, identity);
+  const failure = retirementFailure(response);
   // emit only one fixed local holder failure class; receipt validation remains unchanged
   if (retirement === undefined) {
     const row = response as { schema?: unknown; code?: unknown; diagnostic?: unknown; wrapperDiagnostic?: unknown; phaseDiagnostic?: unknown } | null;
@@ -514,7 +565,7 @@ export async function retireStockOmxForkCreator(
       && row.schema === 'rac-stock-omx-holder-retirement-error/v1' && row.code === 'retirement-unproved'
       && typeof row.diagnostic === 'string'
       && /^(?:settle_timeout|terminal_mask_[0-9a-f]{1,2}_exit_(?:nonzero|signal)_pointer_[0-9a-f]{1,2}_any_end_[01])$/u.test(row.diagnostic)
-      ? row.diagnostic : response === undefined ? 'no_response' : 'invalid_response';
+      ? row.diagnostic : failure?.reason ?? (response === undefined ? 'no_response' : 'invalid_response');
     console.warn(`[native stock OMX retirement] ${diagnostic}`);
     // only a fixed wrapper-owned lifecycle class can supplement the terminal mask
     if (row !== null && typeof row === 'object' && typeof row.wrapperDiagnostic === 'string'
@@ -527,6 +578,8 @@ export async function retireStockOmxForkCreator(
       console.warn(`[native stock OMX retirement] ${row.phaseDiagnostic}`);
     }
   }
+  // a diagnostic never substitutes for a successful retirement receipt
+  if (retirement === undefined && failure !== undefined) throw failure;
   return retirement;
 }
 

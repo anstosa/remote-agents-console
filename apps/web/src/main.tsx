@@ -496,6 +496,8 @@ const actionRequired = (agent: Agent) => agent.attention === 'question' || agent
 const agentState = (agent: Agent): AgentState => actionRequired(agent) ? 'action-required' : agent.attention === 'working' ? 'working' : 'prompt-done';
 // distinguish unresolved disconnected work from a connected agent that must first be cancelled
 const hasDisconnectedNativeHolder = (agent: Agent): boolean => agent.structured?.lifecycle === 'failed' && agent.structured.nativeHolderReconnect === true;
+// require the displayed process key for either disconnected shutdown path
+const hasRecoverableNativeClose = (agent: Agent): boolean => hasDisconnectedNativeHolder(agent) || agent.structured?.pendingClearClose === true;
 const agentLabel = (agent: Agent) => (agent.displayLabel ?? (actionRequired(agent) ? agent.title.replace(/(?:\[\s*.\s*\]\s*)?action required\s*\|?\s*/i, '🚨 ') : agent.title)) || agent.home;
 // omit the repeated workspace suffix without rewriting actual conversation names
 const screensaverConversationLabel = (agent: Agent, workspace: Pick<DashboardItem, 'label' | 'worktree' | 'place'>): string => {
@@ -1127,7 +1129,7 @@ const emptyJsonMutation = (method: 'POST' | 'DELETE'): RequestInit => ({ method,
 const missingHolderIdentity = 'The holder identity is unavailable. Refresh before trying again.';
 // bind shutdown to the selected holder before any confirmation or async preflight
 const prepareAgentShutdown = (agent: Agent): (() => Promise<Response>) | undefined => {
-  const disconnected = hasDisconnectedNativeHolder(agent);
+  const disconnected = hasRecoverableNativeClose(agent);
   const recoveryProcessKey = agent.recoveryProcessKey;
   // never turn an unidentifiable disconnected holder into an ordinary close
   if (disconnected && recoveryProcessKey === undefined) return undefined;
@@ -9987,7 +9989,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   }, [browserDocumentTitle]);
   // Stop interrupts work in progress beside the hidden, disabled power control
   // cancellation requires a connected holder rather than unresolved cached attention
-  const cancelButton = active && !hasDisconnectedNativeHolder(agent) && <button type="button" className={`panel-header-action agent-cancel progress-icon-button${progressBorder(cancelling, 'red')}`} disabled={cancelling} aria-busy={cancelling || undefined} aria-label="Cancel agent" title="Cancel agent" onClick={() => void cancel()}><ProgressRing busy={cancelling} /><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" /></svg></button>;
+  const cancelButton = active && !hasRecoverableNativeClose(agent) && <button type="button" className={`panel-header-action agent-cancel progress-icon-button${progressBorder(cancelling, 'red')}`} disabled={cancelling} aria-busy={cancelling || undefined} aria-label="Cancel agent" title="Cancel agent" onClick={() => void cancel()}><ProgressRing busy={cancelling} /><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" /></svg></button>;
   // the Conductor restarts in place and is never turned off here: removing its configuration does that
   const conductor = agent.structured?.role === 'conductor';
   const restartConductor = async () => {
@@ -10009,7 +10011,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     // retain protection before dashboard updates and across panel remounts
     const targetCompacting = target.structured?.compacting === true || pendingOperations.has(compactOperationKey(target.id));
     // protect the target's work rather than unrelated work in the selected agent
-    if ((agentState(target) === 'working' && !hasDisconnectedNativeHolder(target)) || targetCompacting) {
+    if ((agentState(target) === 'working' && !hasRecoverableNativeClose(target)) || targetCompacting) {
       onOperationFeedback({ tone: 'error', message: `${displayLabel} could not be turned off`, detail: targetCompacting ? 'Wait for the agent to finish compacting before turning it off.' : 'Cancel the agent’s work before turning it off.', worktreeId: target.worktreeId });
       return;
     }
@@ -10023,7 +10025,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     }
     const label = target.structured?.conversationName || agentLabel(target);
     // preserve unresolved work until the operator confirms this exact agent
-    if (hasDisconnectedNativeHolder(target) && !window.confirm(`Close ${label}? This stops its disconnected holder, including any unfinished work.`)) return;
+    if (hasRecoverableNativeClose(target) && !window.confirm(`Close ${label}? This stops its disconnected holder, including any unfinished work.`)) return;
     void (target.worktreeId === undefined ? remove(target, shutdown) : deactivate(target, shutdown));
   };
   const title = conversationName ?? displayLabel;
@@ -10168,7 +10170,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     </>;
     const openDiff = agent.worktreeId === undefined ? undefined : (path: string) => workspace.code.openChanges('working', path.startsWith(`${agent.home}/`) ? path.slice(agent.home.length + 1) : path);
     // disconnected recovery owns any verified restart rather than exposing an unguarded resume
-    const disconnected = hasDisconnectedNativeHolder(agent) ? <DisconnectedNativeHolder agent={agent} closing={deleting || deactivating} {...(conductor ? {} : { onClose: turnOff })} onOpenHolder={openHolder} onOperationFeedback={onOperationFeedback} /> : undefined;
+    const disconnected = hasRecoverableNativeClose(agent) ? <DisconnectedNativeHolder agent={agent} closing={deleting || deactivating} {...(conductor ? {} : { onClose: turnOff })} onOpenHolder={openHolder} onOperationFeedback={onOperationFeedback} /> : undefined;
     // reserve the separate resume control for a positively exited agent
     const exited = disconnected === undefined && agent.structured?.lifecycle === 'exited' ? <ExitedAgent agent={agent} onOpenHolder={openHolder} {...(conductor ? {} : { onClose: turnOff })} onOperationFeedback={onOperationFeedback} /> : undefined;
     // keep background tasks and native question controls outside optional status preferences
@@ -10306,7 +10308,7 @@ function AgentPanelTitle({ kind, sandboxed, title, switcher, state, connection =
 // A structured Agent's process state (`revision` changes with its transcript). `questions` are
 // every open question (the first is the Agent's `question`), `steers` the steers its process holds
 // not yet taken, and `draft` text it offers for an empty composer
-type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; observedReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; nativeActionCatalogRevision?: string; nativeCapabilities?: { modelList: boolean; skillsList: boolean; skillsTypedInput: boolean; threadSetName: boolean; threadFork?: boolean; threadCompactStart: boolean; threadGoalGet: boolean; threadGoalSet: boolean; threadGoalClear: boolean; turnStartModel: boolean; turnStartServiceTier?: boolean; turnStartCollaborationMode?: boolean; threadRecap?: boolean; threadMemoryStateRead?: boolean; threadMemoryModeSet?: boolean; turnSteer: boolean; nativeChildrenRead?: boolean; backgroundTerminalList?: boolean; backgroundTerminalStopPreview?: boolean; backgroundTerminalStopCommit?: boolean }; pendingModel?: { model: string; effort?: string }; goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete' }; lifecycle: 'starting' | 'live' | 'exited' | 'failed'; nativeHolderReconnect?: true; resyncing?: true; preparing?: true; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
+type StructuredAgentState = { serviceTier?: string; pendingServiceTier?: string; pendingReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; observedReasoningSummary?: 'auto' | 'concise' | 'detailed' | 'none'; collaborationMode?: { conversationId: string; turnId?: string; status: 'available' | 'target-unavailable'; source?: 'active-turn' | 'settled-rollout' | 'settings-event' | 'selected-settings' | 'resumed-settings'; observationRevision?: string; mode?: 'plan' | 'default' }; pendingCollaborationMode?: string; nativeActionCatalogRevision?: string; nativeCapabilities?: { modelList: boolean; skillsList: boolean; skillsTypedInput: boolean; threadSetName: boolean; threadFork?: boolean; threadCompactStart: boolean; threadGoalGet: boolean; threadGoalSet: boolean; threadGoalClear: boolean; turnStartModel: boolean; turnStartServiceTier?: boolean; turnStartCollaborationMode?: boolean; threadRecap?: boolean; threadMemoryStateRead?: boolean; threadMemoryModeSet?: boolean; turnSteer: boolean; nativeChildrenRead?: boolean; backgroundTerminalList?: boolean; backgroundTerminalStopPreview?: boolean; backgroundTerminalStopCommit?: boolean }; pendingModel?: { model: string; effort?: string }; goal?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'usageLimited' | 'budgetLimited' | 'complete' }; lifecycle: 'starting' | 'live' | 'exited' | 'failed'; nativeHolderReconnect?: true; pendingClearClose?: true; resyncing?: true; preparing?: true; role?: 'conductor'; reason?: string; revision: number; conversationName?: string; model?: AgentModel; switchable?: boolean; questions?: InlineQuestion[]; steers?: string[]; draft?: { id: number; text: string }; compacting?: true; background?: BackgroundTask[] };
 // A tool call as the transcript lists it: one result (a short line, an edit's diff, or a command's
 // last lines with their count). Its full output and a script's source are read when it is opened.
 type TranscriptTool = { id: string; kind: 'tool'; name: string; summary: string; state: 'running' | 'done' | 'failed'; parentId?: string; durationMs?: number; result?: string; diff?: { path: string; patch: string; format?: 'native-add-content' | 'native-delete-content'; truncated?: true }; tail?: string; outputLines?: number; output?: string; source?: string; kept?: false };
@@ -10608,7 +10610,7 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
       })}
       {state?.lifecycle === 'starting' && <p className="transcript-status">Starting…</p>}
       {/* disconnected holders have their own recovery notice rather than a startup failure */}
-      {state?.lifecycle === 'failed' && !hasDisconnectedNativeHolder(agent) && <div className="transcript-failure" role="alert"><p>{state.reason ?? 'The agent failed to start.'}</p>{current?.stderr !== undefined && current.stderr !== '' && <pre>{current.stderr}</pre>}</div>}
+      {state?.lifecycle === 'failed' && !hasRecoverableNativeClose(agent) && <div className="transcript-failure" role="alert"><p>{state.reason ?? 'The agent failed to start.'}</p>{current?.stderr !== undefined && current.stderr !== '' && <pre>{current.stderr}</pre>}</div>}
       {/* keep one activity indicator after every feed entry while the agent works */}
       {working && <p className="transcript-working progress-border progress-peach" role="status" aria-label="Agent working"><ProgressRing busy />Working…</p>}
     </div>
@@ -10637,11 +10639,12 @@ function Transcript({ agent, idle, statusVisibility = defaultNativeTranscriptSta
 // reconnect a native holder or safely resume a protected conductor after exact retirement
 function DisconnectedNativeHolder({ agent, closing, onClose, onOpenHolder, onOperationFeedback }: { agent: Agent; closing: boolean; onClose?: () => void; onOpenHolder: () => void; onOperationFeedback: (feedback: Omit<OperationFeedback, 'id'>) => void }) {
   const [reconnecting, setReconnecting] = useState(false);
+  const pendingClear = agent.structured?.pendingClearClose === true;
   const protectedConductor = agent.kind === 'codex' && agent.structured?.role === 'conductor';
   // keep one recovery request bound to the displayed holder
   const reconnect = async () => {
     // one operator action owns the exact process-generation key at a time
-    if (reconnecting || closing) return;
+    if (pendingClear || reconnecting || closing) return;
     setReconnecting(true);
     try {
       const recoveryProcessKey = agent.recoveryProcessKey;
@@ -10655,10 +10658,10 @@ function DisconnectedNativeHolder({ agent, closing, onClose, onOpenHolder, onOpe
     } finally { setReconnecting(false); }
   };
   return <div className="transcript-exited transcript-disconnected" role="alert">
-    <p>{protectedConductor ? 'The console connection was lost. Reconnect tries the existing holder first, then safely restarts and resumes this conversation if needed. Unresolved effects block recovery.' : 'The native process is still running, but its console connection was lost. Reconnect keeps this exact holder and does not restart it.'}</p>
+    <p>{pendingClear ? (agent.structured?.reason ?? 'Clear could not finish. Close retries shutdown for this holder.') : protectedConductor ? 'The console connection was lost. Reconnect tries the existing holder first, then safely restarts and resumes this conversation if needed. Unresolved effects block recovery.' : 'The native process is still running, but its console connection was lost. Reconnect keeps this exact holder and does not restart it.'}</p>
     {onClose !== undefined && <p>Close stops this holder, including any unfinished work.</p>}
     <div className="transcript-exited-actions">
-      <button type="button" className={progressBorder(reconnecting, 'blue')} aria-busy={reconnecting || undefined} disabled={reconnecting || closing || agent.recoveryProcessKey === undefined} onClick={() => void reconnect()}><ProgressRing busy={reconnecting} />{reconnecting ? 'Reconnecting…' : 'Reconnect'}</button>
+      {!pendingClear && <button type="button" className={progressBorder(reconnecting, 'blue')} aria-busy={reconnecting || undefined} disabled={reconnecting || closing || agent.recoveryProcessKey === undefined} onClick={() => void reconnect()}><ProgressRing busy={reconnecting} />{reconnecting ? 'Reconnecting…' : 'Reconnect'}</button>}
       <button type="button" onClick={onOpenHolder}>Open holder window</button>
       {/* explicit close retires this exact holder rather than resuming unresolved work */}
       {onClose !== undefined && <button type="button" className={progressBorder(closing, 'red')} aria-busy={closing || undefined} disabled={closing || reconnecting} title="Stop this holder, including any unfinished work" onClick={() => { /* do not pass the click event as an agent target */ onClose(); }}><ProgressRing busy={closing} />{closing ? 'Closing…' : 'Close'}</button>}
@@ -14475,7 +14478,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       return;
     }
     // preserve connected work and compaction without stranding unresolved disconnected holders
-    if (agents.some(candidate => (agentState(candidate) === 'working' && !hasDisconnectedNativeHolder(candidate)) || candidate.structured?.compacting === true || pendingOperations.has(compactOperationKey(candidate.id)))) {
+    if (agents.some(candidate => (agentState(candidate) === 'working' && !hasRecoverableNativeClose(candidate)) || candidate.structured?.compacting === true || pendingOperations.has(compactOperationKey(candidate.id)))) {
       showOperationFeedback({ tone: 'error', message: `${entry.label} could not be turned off`, detail: 'Cancel the agents’ work before turning off this workspace.' });
       setPendingOperation(operationKey, false);
       return;
@@ -14485,7 +14488,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       // validate every holder before stopping any session
       if (!shutdowns.every(shutdown => shutdown !== undefined)) throw new Error(missingHolderIdentity);
       // confirm all disconnected holders together before any shutdown
-      if (agents.some(hasDisconnectedNativeHolder) && !window.confirm(`Turn off ${entry.label}? This stops its disconnected holders, including any unfinished work.`)) return;
+      if (agents.some(hasRecoverableNativeClose) && !window.confirm(`Turn off ${entry.label}? This stops its disconnected holders, including any unfinished work.`)) return;
       const panes = worktreeId === undefined ? [] : await listPlacePanes(worktreeId);
       // refuse an unverified shell scope
       if (panes === undefined) throw new Error('The console could not list this workspace’s terminals. Nothing was turned off.');

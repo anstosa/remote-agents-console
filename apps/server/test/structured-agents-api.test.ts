@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac } from 'node:crypto';
-import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildApp } from '../src/app.js';
@@ -39,6 +39,10 @@ import { screensaverRuntimeIdentity } from '../src/screensaver/identity.js';
 import { MaintenanceGate } from '../src/maintenance/gate.js';
 import * as privateFiles from '../src/settings/files.js';
 import { fakeReadyNativeOmxHolder } from './helpers/native-omx-owner.js';
+import { StockOmxHolderRetirementError } from '../src/transports/stock-omx-holder-control.js';
+import { StockOmxConversationStore } from '../src/transports/stock-omx-conversation-store.js';
+import type { StockOmxOwnerReceipt } from '../src/transports/stock-omx-owner.js';
+import { StockOmxProvider, type StockOmxProviderDependencies } from '../src/transports/stock-omx-provider.js';
 
 const dirs: string[] = [];
 const omxFixtureCloses: Array<() => void> = [];
@@ -1843,6 +1847,108 @@ describe('a structured Agent over HTTP', () => {
     expect(fake.closed()).toBe(true);
     expect(await dashboardAgent(id)).toBeUndefined();
     await app.close();
+  });
+
+  // both close routes preserve typed failures and retain the selected native holder
+  it.each([
+    ['DELETE', '', 'lifecycle_log_corrupt'],
+    ['DELETE', '', 'process_identity_changed'],
+    ['POST', '/deactivate', 'storage_failure']
+  ] as const)('reports %s close failure %s %s without deleting the holder', async (method, suffix, reason) => {
+    const fake = fakeAgent();
+    const failure = new StockOmxHolderRetirementError(reason);
+    const stop = vi.fn(async () => { throw failure; });
+    fake.processes.stop = stop;
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    try {
+      const id = await structuredAgents.launch(adhocScratchPlace(root), 'codex');
+      expect(id).toBeDefined();
+      const before = JSON.parse(await readFile(join(root, 'structured-agents.json'), 'utf8'));
+      const response = await app.inject({ method, url: `/api/agents/${id}${suffix}`, headers });
+      expect(response.statusCode).toBe(409);
+      expect(response.json()).toEqual({ error: failure.message, code: reason });
+      expect(await structuredAgents.has(id!)).toBe(true);
+      expect(JSON.parse(await readFile(join(root, 'structured-agents.json'), 'utf8'))).toEqual(before);
+      expect(fake.closed()).toBe(false);
+      // stale displayed keys report identity drift without contacting the holder
+      const stale = await app.inject({ method, url: `/api/agents/${id}${suffix}`, headers, payload: { recoveryProcessKey: 'A'.repeat(43) } });
+      expect(stale.statusCode).toBe(409);
+      expect(stale.json()).toEqual({ error: new StockOmxHolderRetirementError('process_identity_changed').message, code: 'process_identity_changed' });
+      expect(stop).toHaveBeenCalledOnce();
+      expect(await structuredAgents.has(id!)).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  // root bypasses permission denials but still encounters invalid required paths
+  const invalidStorePaths = ['missing', 'malformed-ancestor'] as const;
+  it.each(process.getuid?.() === 0 ? invalidStorePaths : ['denied', ...invalidStorePaths] as const)('reports stock OMX Close storage failure with a %s store before contacting the owner', async fault => {
+    const fake = fakeAgent();
+    const { app, headers, root, structuredAgents } = await consoleWith(fake);
+    const privateParent = join(root, 'private-stock');
+    try {
+      const base = join(privateParent, 'conversations');
+      await mkdir(base, { mode: 0o700, recursive: true });
+      const store = await StockOmxConversationStore.create(base, 2);
+      const { record: prepared, revision } = await store.prepareNew({ expectedRevision: 0 });
+      const birth = { startTime: '10', bootId: '00000000-0000-0000-0000-000000000000', uid: process.getuid!() };
+      const owner: StockOmxOwnerReceipt = {
+        schema: 'rac-stock-omx-owner-evidence/v1', ownerId: 'storage-test-owner', threadId: '019b0053-f4c5-7e19-8000-000000000003',
+        turnId: 'activation', wrapper: { ...birth, pid: 101 }, child: { ...birth, pid: 102 }, lineageToken: 'storage-test-lineage',
+        history: { startIndex: 0, reconciledIndex: 1 }
+      };
+      const { record: committed } = await store.commitPrepared({ reservationId: prepared.reservationId,
+        expectedGeneration: prepared.generation, expectedRevision: revision, owner });
+      const stockOmx = { schema: 'rac-stock-omx-holder/v1' as const, rootId: prepared.rootId,
+        rootPath: prepared.rootPath, reservationId: prepared.reservationId, generation: prepared.generation };
+      const close = vi.fn(async () => {});
+      const provider = new StockOmxProvider({ store, lifecycle: { close } } as unknown as StockOmxProviderDependencies);
+      const start = fake.processes.start;
+      // reuse the synthetic connection and attach the real committed stock store receipt
+      fake.processes.start = async (launch, emit) => {
+        const started = (await start({ ...launch, kind: 'codex' }, emit))!;
+        emit({ type: 'conversation', id: owner.threadId });
+        return { ...started, holder: { ...started.holder, host: true, tmuxSocket: '/fixture-tmux', socket: join(root, 'holder.sock'),
+          pid: owner.wrapper.pid, startTime: owner.wrapper.startTime, stockOmx,
+          stockOmxHolder: { schema: 'rac-stock-omx-holder-control/v1', socket: join(root, 'control.sock'),
+            stateRoot: join(prepared.rootPath, '.omx', 'state'), generation: 'fixture-generation' } } };
+      };
+      // confirm the same root generation that close must resolve from disk
+      fake.processes.stockOmxReady = async () => ({ ...stockOmx, generation: committed.generation, owner });
+      // exercise real provider lookup before any graceful retirement call
+      fake.processes.stop = async (holder, { home }) => await provider.stop(holder, home);
+      const id = await structuredAgents.launch(adhocScratchPlace(root), 'omx');
+      expect(id).toBeDefined();
+      expect(await structuredAgents.agent(id!)).toMatchObject({ structured: { lifecycle: 'live' } });
+      const file = join(root, 'structured-agents.json');
+      const before = JSON.parse(await readFile(file, 'utf8'));
+      const requiredPath = fault === 'malformed-ancestor' ? privateParent : join(base, 'stock-omx-conversations.json');
+      const displaced = join(root, 'displaced-stock-store');
+      // deny traversal or move the required path without altering its contents
+      if (fault === 'denied') await chmod(privateParent, 0o000);
+      else await rename(requiredPath, displaced);
+      try {
+        // lstat of either required child fails when its ancestor is a regular file
+        if (fault === 'malformed-ancestor') await writeFile(privateParent, 'unexpected ancestor', { flag: 'wx' });
+        const result = await app.inject({ method: 'POST', url: `/api/agents/${id}/deactivate`, headers });
+        expect(result.statusCode).toBe(409);
+        expect(result.json()).toEqual({ error: new StockOmxHolderRetirementError('storage_failure').message, code: 'storage_failure' });
+        expect(result.body).not.toContain(privateParent);
+        expect(close).not.toHaveBeenCalled();
+        expect(fake.closed()).toBe(false);
+        expect(JSON.parse(await readFile(file, 'utf8'))).toEqual(before);
+      } finally {
+        // restore the fixture and verify the provider never changed its records
+        if (fault === 'denied') await chmod(privateParent, 0o700);
+        else {
+          // remove only the fixture file before restoring the original inode
+          if (fault === 'malformed-ancestor') await rm(privateParent, { force: true });
+          await rename(displaced, requiredPath);
+        }
+      }
+      expect((await store.snapshot()).records).toEqual([committed]);
+    } finally { await app.close(); }
   });
 
   // both close routes distinguish a refused recovery from a missing agent

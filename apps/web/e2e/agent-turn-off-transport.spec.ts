@@ -8,7 +8,7 @@ const recoveryProcessKey = 'A'.repeat(43);
 test.describe.configure({ timeout: 60_000 });
 
 // mount one agent behind a json-enforcing transport
-const mountTurnOffTransport = async (page: Page, scope: TurnOffScope, { disconnected = false, missingKey = false, reconnectBeforeClose = false, managedShell = false } = {}) => {
+const mountTurnOffTransport = async (page: Page, scope: TurnOffScope, { disconnected = false, pendingClear = false, pendingClearReason = '', missingKey = false, reconnectBeforeClose = false, managedShell = false } = {}) => {
   let running = true;
   const requests: CapturedTransport[] = [];
   let shellStops = 0;
@@ -17,14 +17,15 @@ const mountTurnOffTransport = async (page: Page, scope: TurnOffScope, { disconne
   const label = configured ? 'Cora' : '~ Scratch';
   const endpoint = configured ? `/api/agents/${agentId}/deactivate` : `/api/agents/${agentId}`;
   const method = configured ? 'POST' : 'DELETE';
-  const expectedRequest = { method, contentType: 'application/json', body: JSON.stringify(disconnected ? { recoveryProcessKey } : {}) };
+  const requiresKey = disconnected || pendingClear;
+  const expectedRequest = { method, contentType: 'application/json', body: JSON.stringify(requiresKey ? { recoveryProcessKey } : {}) };
   const agent = {
     id: agentId,
     sessionId: 'socket:$synthetic',
     home: configured ? '/worktrees/cora' : '/tmp/scratch',
     title: 'Ready',
-    attention: disconnected ? 'working' : 'finished',
-    ...(disconnected ? { kind: 'omx', transport: 'structured', panel: 'transcript', ...(missingKey ? {} : { recoveryProcessKey }), structured: { lifecycle: 'failed', nativeHolderReconnect: true, revision: 1 } } : {}),
+    attention: requiresKey ? 'working' : 'finished',
+    ...(requiresKey ? { kind: 'omx', transport: 'structured', panel: 'transcript', ...(missingKey ? {} : { recoveryProcessKey }), structured: { lifecycle: 'failed', ...(pendingClear ? { pendingClearClose: true, ...(pendingClearReason === '' ? {} : { reason: pendingClearReason }) } : { nativeHolderReconnect: true }), revision: 1 } } : {}),
     queuedPromptCount: 0,
     displayLabel: label,
     ...(configured ? { worktreeId: 'cora', worktreeLabel: 'Cora', worktreeOrder: 0, projectId: 'proj', launch: { kind: 'codex', origin: 'worktree' } } : {})
@@ -130,6 +131,22 @@ for (const scope of ['worktree', 'scratch'] as const) {
     else await expect(page.getByRole('heading', { name: 'No sessions' })).toBeVisible();
   });
 }
+
+// an interrupted clear can retry retirement without offering reconnect or resume
+test('closes a holder after an interrupted clear', async ({ page }) => {
+  const pendingClearReason = 'New shutdown lifecycle evidence is damaged. Its recovery record was retained.';
+  const harness = await mountTurnOffTransport(page, 'worktree', { pendingClear: true, pendingClearReason });
+  const recovery = page.locator('.transcript-disconnected');
+  await expect(recovery).toContainText(pendingClearReason);
+  await expect(recovery.getByRole('button', { name: /reconnect|resume/iu })).toHaveCount(0);
+  const confirmations: string[] = [];
+  // approve the displayed holder before sending its close request
+  page.once('dialog', async dialog => { confirmations.push(dialog.message()); await dialog.accept(); });
+  await recovery.getByRole('button', { name: 'Close', exact: true }).click();
+  await expect.poll(harness.requests).toEqual([harness.expectedRequest]);
+  expect(confirmations).toEqual([expect.stringContaining('unfinished work')]);
+  await expect(page.getByRole('tab', { name: 'Cora — Agent closed' })).toBeVisible();
+});
 
 // the tab's shutdown action must share the disconnected holder exception
 test('turns off a workspace whose only agent lost its native connection', async ({ page }) => {

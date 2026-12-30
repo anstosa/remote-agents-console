@@ -7,7 +7,7 @@ import type { NativeStockOmxProcessSpec } from '../src/adapters/native-codex-lau
 import { adhocScratchPlace } from '../src/places/places.js';
 import type { StockOmxForkCreatorIdentity, StockOmxForkCreatorRetirement } from '../src/transports/stock-omx-activation.js';
 import type { StockOmxConversationRecord } from '../src/transports/stock-omx-conversation-store.js';
-import type { StockOmxHolderEndpoint } from '../src/transports/stock-omx-holder-control.js';
+import { StockOmxHolderRetirementError, type StockOmxHolderEndpoint } from '../src/transports/stock-omx-holder-control.js';
 import { StockOmxOwnerLifecycleService } from '../src/transports/stock-omx-owner-lifecycle.js';
 import type {
   StockOmxOwnerHostBaseline,
@@ -358,10 +358,37 @@ describe('stock OMX owner lifecycle', () => {
     const opened = await lifecycle.open(adhocScratchPlace(workspace), 'agent-1', spec());
     const committed = record({ phase: 'committed', operation: 'new', owner, generation: 2 });
     fx.setStored(committed);
-    await expect(lifecycle.close(opened!.holder, committed, workspace)).rejects.toThrow('retirement is unproved');
+    await expect(lifecycle.close(opened!.holder, committed, workspace)).rejects.toMatchObject({ reason: 'shutdown_incomplete' });
     expect(fx.closeHolder).not.toHaveBeenCalled();
     expect(fx.capture.exited).toHaveBeenCalledOnce();
     await expect(lifecycle.retired(committed)).resolves.toBeUndefined();
+  });
+
+  // classified failures remain actionable while preserving independent exit recovery
+  it.each([false, true])('preserves retirement diagnostics with verified exit %s', async exited => {
+    const fx = fixture();
+    const failure = new StockOmxHolderRetirementError('lifecycle_log_corrupt');
+    fx.retireOwner.mockRejectedValue(failure);
+    // only the independent host proof may recover a classified holder refusal
+    if (exited) fx.capture.exited.mockResolvedValueOnce(verifiedExit());
+    const committed = record({ phase: 'committed', operation: 'new', owner, generation: 2 });
+    fx.setStored(committed);
+    const lifecycle = new StockOmxOwnerLifecycleService({
+      windows: fx.windows, store: fx.store, evidence: fx.evidence, capture: fx.capture, specFor: spec,
+      connect: fx.connect, retireCreator: fx.retireCreator, retireOwner: fx.retireOwner
+    });
+    const holder = { ...fx.baseHolder, pid: wrapper.pid, startTime: wrapper.startTime };
+    // an unproved owner remains selected with its original classified failure
+    if (!exited) {
+      await expect(lifecycle.close(holder, committed, workspace)).rejects.toBe(failure);
+      expect(fx.closeHolder).not.toHaveBeenCalled();
+      expect(fx.recordRetirement).not.toHaveBeenCalled();
+    } else {
+      await expect(lifecycle.close(holder, committed, workspace)).resolves.toBeUndefined();
+      expect(fx.closeHolder).toHaveBeenCalledOnce();
+      expect(fx.recordRetirement).toHaveBeenCalledOnce();
+    }
+    expect(fx.capture.exited).toHaveBeenCalledOnce();
   });
 
   // a missing control socket can be recovered only through independently verified owner exit
@@ -401,7 +428,13 @@ describe('stock OMX owner lifecycle', () => {
       ...(changed === 'generation' ? { stockOmx: { schema: 'rac-stock-omx-holder/v1' as const,
         rootId, rootPath, reservationId, generation: committed.generation + 1, owner } } : {}),
     };
-    await expect(lifecycle.close(holder, committed, workspace)).rejects.toThrow();
+    // changed routing is classified before any independent process exit probe
+    if (changed === 'holder' || changed === 'generation') {
+      await expect(lifecycle.close(holder, committed, workspace)).rejects.toMatchObject({ reason: 'process_identity_changed' });
+      expect(fx.capture.exited).not.toHaveBeenCalled();
+    } else {
+      await expect(lifecycle.close(holder, committed, workspace)).rejects.toThrow();
+    }
     expect(fx.closeHolder).not.toHaveBeenCalled();
     expect(fx.recordRetirement).not.toHaveBeenCalled();
   });
@@ -411,7 +444,7 @@ describe('stock OMX owner lifecycle', () => {
     const fx = fixture();
     fx.retireOwner.mockResolvedValue(undefined);
     fx.capture.exited.mockResolvedValueOnce(verifiedExit());
-    fx.recordRetirement.mockRejectedValue(new Error('store unavailable'));
+    fx.recordRetirement.mockRejectedValue(Object.assign(new Error('ENOSPC: cannot write /private/stock-omx-conversations.json'), { code: 'ENOSPC' }));
     const committed = record({ phase: 'committed', operation: 'new', owner, generation: 2 });
     fx.setStored(committed);
     const lifecycle = new StockOmxOwnerLifecycleService({
@@ -419,7 +452,8 @@ describe('stock OMX owner lifecycle', () => {
       connect: fx.connect, retireCreator: fx.retireCreator, retireOwner: fx.retireOwner,
     });
     const holder = { ...fx.baseHolder, pid: wrapper.pid, startTime: wrapper.startTime };
-    await expect(lifecycle.close(holder, committed, workspace)).rejects.toThrow('store unavailable');
+    const failure = new StockOmxHolderRetirementError('storage_failure');
+    await expect(lifecycle.close(holder, committed, workspace)).rejects.toMatchObject({ reason: failure.reason, message: failure.message });
     expect(fx.closeHolder).not.toHaveBeenCalled();
     await expect(lifecycle.retired(committed)).resolves.toBeUndefined();
   });

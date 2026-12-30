@@ -14,7 +14,7 @@ import { DiscoveryService } from '../src/discovery/service.js';
 import type { LaunchService } from '../src/launch/service.js';
 import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { QueuedPromptService } from '../src/prompts/queue.js';
-import { StructuredAgents } from '../src/transports/structured-agents.js';
+import { StructuredAgents, type StructuredRecord } from '../src/transports/structured-agents.js';
 import { nativeReadinessFixture } from './helpers/native-compatibility.js';
 
 const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
@@ -257,6 +257,75 @@ describe('conversations switch API', () => {
       enrichment.resolve();
       releaseRefresh();
       await app.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 15_000);
+
+  // a restored clear may only retire through its own close confirmation
+  it('directs a worktree switch to close its interrupted stock OMX clear', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-switch-pending-clear-'));
+    const cora = testWorktree({ path: root, identity: root });
+    const file = join(root, 'agents.json');
+    const rootId = 'root-019b0053-f4c5-4e19-8000-000000000001';
+    const rootPath = join(root, 'stock-omx-roots', rootId);
+    const sourceThread = '0198c333-2222-7222-8222-222222222222';
+    const wrapper = { pid: 4242, startTime: '111', bootId: '00000000-0000-0000-0000-000000000000', uid: 1000 };
+    const record: StructuredRecord = {
+      id: 'pending-clear', kind: 'omx', placeId: cora.id, home: root, sandboxed: false,
+      conversationId: sourceThread, lifecycle: 'failed', origin: 'operator', launchedAt: 1, processGeneration: 2,
+      stockOmxClear: { conversationId: sourceThread, processGeneration: 2 },
+      holder: {
+        agentId: 'pending-clear', socket: join(root, 'holder.sock'), pane: '%9', host: true, tmuxSocket: join(root, 'tmux'),
+        pid: wrapper.pid, startTime: wrapper.startTime,
+        nativeProof: { kind: 'omx', processLaunchGeneration: 'a'.repeat(64), processProofId: 'proof_123456789012345678901234', contextClass: 'b'.repeat(64), admittedAt: new Date(0).toISOString() },
+        stockOmx: {
+          schema: 'rac-stock-omx-holder/v1', rootId, rootPath, reservationId: 'reservation-019b0053-f4c5-4e19-8000-000000000001', generation: 2,
+          owner: { schema: 'rac-stock-omx-owner-evidence/v1', ownerId: 'clear-owner', threadId: sourceThread, turnId: 'activation',
+            wrapper, child: { ...wrapper, pid: 4243, startTime: '112' }, lineageToken: 'fixture-lineage', history: { startIndex: 0, reconciledIndex: 1 } }
+        },
+        stockOmxHolder: { schema: 'rac-stock-omx-holder-control/v1', socket: join(root, 'control.sock'), stateRoot: join(rootPath, '.omx', 'state'), generation: 'fixture' }
+      }
+    };
+    const stop = vi.fn(async () => {});
+    const start = vi.fn(async () => undefined);
+    const resumeConversation = vi.fn(async () => false);
+    const queuedPrompts = new QueuedPromptService(join(root, 'queue.json'));
+    let app: Awaited<ReturnType<typeof buildApp>> | undefined;
+    try {
+      await writeFile(file, JSON.stringify([record]), { mode: 0o600 });
+      // a failed proof at boot retains the exact clear in a finished-looking record
+      stop.mockRejectedValueOnce(new Error('retirement unproved'));
+      const structuredAgents = new StructuredAgents({ start, stop, attach: async () => undefined, stderr: async () => undefined }, { file });
+      await structuredAgents.reattach();
+      const displayed = (await structuredAgents.agent(record.id))!;
+      expect(displayed).toMatchObject({ attention: 'finished', structured: { lifecycle: 'failed', pendingClearClose: true } });
+      const before = await readFile(file, 'utf8');
+      // include the retained agent in its home worktree's observed launch census
+      const census = async () => ({ generation: 1, agents: (await structuredAgents.agents()).map(agent => ({ ...agent, worktreeId: cora.id })), projects: [], places: [] });
+      const auth = new AuthService(await argon2.hash('synthetic-password', { type: argon2.argon2id }), Buffer.alloc(32, 47).toString('base64url'));
+      app = await buildApp(testConfig({ adapters: terminalSwitchAdapters() }), {
+        auth, structuredAgents, queuedPrompts,
+        launch: { canResumeConversation: () => true, resumeConversation } as never,
+        discovery: { worktreesNow: () => [cora], dashboard: census, launchAgents: census,
+          conversations: conversationsIn([{ kind: 'claude', id: conversationId, name: 'alpha', lastActiveAt: 100, directory: root }]) } as never
+      });
+      const headers = await authenticatedHeaders(app);
+      const switched = await app.inject({ method: 'POST', url: `/api/worktrees/${encodeURIComponent(cora.id)}/conversations/switch`, headers, payload: { kind: 'claude', id: conversationId } });
+      expect(switched.statusCode).toBe(409);
+      expect(switched.json()).toEqual({ error: 'Close the agent to finish its interrupted Clear before switching conversations.' });
+      expect(await readFile(file, 'utf8')).toBe(before);
+      expect(stop).toHaveBeenCalledOnce();
+      expect(resumeConversation).not.toHaveBeenCalled();
+
+      const closed = await app.inject({ method: 'POST', url: `/api/agents/${record.id}/deactivate`, headers, payload: { recoveryProcessKey: displayed.recoveryProcessKey } });
+      expect(closed.statusCode).toBe(204);
+      expect(stop).toHaveBeenCalledTimes(2);
+      expect(stop).toHaveBeenLastCalledWith(record.holder, expect.objectContaining({ id: record.id }));
+      expect(await structuredAgents.has(record.id)).toBe(false);
+      expect(start).not.toHaveBeenCalled();
+      expect(resumeConversation).not.toHaveBeenCalled();
+    } finally {
+      await app?.close();
       await rm(root, { recursive: true, force: true });
     }
   }, 15_000);
