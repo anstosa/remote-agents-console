@@ -569,6 +569,114 @@ test('structured response context menu copies the complete clicked response', as
   await expect(menu.getByRole('menuitem', { name: 'Copy response', exact: true })).toHaveCount(0);
 });
 
+// cover each agent kind and dom range changes in a phone layout
+for (const { kind, touch } of [
+  { kind: 'pi', touch: false },
+  { kind: 'codex', touch: false },
+  { kind: 'omx', touch: false },
+  { kind: 'omx', touch: true }
+] as const) {
+  // let playwright own each desktop or phone context and its cleanup
+  test.describe(`${kind} response selection (touch ${touch})`, () => {
+    test.use({ hasTouch: touch, isMobile: touch, viewport: { width: touch ? 390 : 1280, height: 844 } });
+    // keep the original menu open while its selected range changes
+    test('response copy follows an adjusted selection', async ({ page }) => {
+      // capture only the clipboard boundary while using real browser ranges and menus
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+          // retain each successful copy for stale-write assertions
+          writeText: async (text: string) => { (window as unknown as { copied?: string }).copied = text; }
+        } });
+      });
+      await mockPi(page, { items: [{ id: 'm1', kind: 'message', role: 'assistant', text: 'A **complete** answer.' }] }, { kind });
+      await page.goto('/');
+      const paragraph = log(page).getByText('A complete answer.', { exact: true });
+      const word = paragraph.locator('strong');
+      const menu = page.getByRole('menu', { name: 'Agent actions' });
+      await paragraph.evaluate(element => window.getSelection()!.selectAllChildren(element));
+      await word.click({ button: 'right' });
+      await expect(menu.getByRole('menuitem', { name: 'Copy', exact: true })).toBeEnabled();
+      // shrink the live range without reopening the menu
+      await word.evaluate(element => window.getSelection()!.selectAllChildren(element));
+      await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('complete');
+      await word.click({ button: 'right' });
+      // extend backwards across inline markdown nodes with the same menu still open
+      await paragraph.evaluate(element => window.getSelection()!.setBaseAndExtent(element.lastChild!, element.lastChild!.textContent!.length, element.firstChild!, 0));
+      await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+      await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('A complete answer.');
+      await word.click({ button: 'right' });
+      // a cleared selection must not copy the menu's original range
+      await page.evaluate(() => {
+        (window as unknown as { copied?: string }).copied = 'Clipboard before clearing';
+        window.getSelection()!.removeAllRanges();
+      });
+      await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+      expect(await page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('Clipboard before clearing');
+      await word.evaluate(element => window.getSelection()!.selectAllChildren(element));
+      await word.click({ button: 'right' });
+      // another split's selection must not be copied through a retained agent menu
+      await page.evaluate(() => {
+        const outside = document.createElement('span');
+        outside.textContent = 'Outside transcript';
+        document.body.append(outside);
+        window.getSelection()!.selectAllChildren(outside);
+      });
+      await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+      expect(await page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('Clipboard before clearing');
+    });
+  });
+}
+
+// reject mixed firefox ranges while preserving valid disjoint transcript selections
+test('response copy rejects a mixed multi-range selection', async ({ page, browserName }) => {
+  test.skip(browserName !== 'firefox', 'Firefox supports multiple disjoint native ranges');
+  await mockResponseLink(page, `A **complete** answer.\n\nSecond owned range.\n\n[Test locally](${responseLinkUrl})`);
+  const word = log(page).locator('strong');
+  const menu = page.getByRole('menu', { name: 'Agent actions' });
+  // check a foreign range first and then two wholly owned ranges
+  for (const foreign of [true, false]) {
+    await word.evaluate(element => window.getSelection()!.selectAllChildren(element));
+    await word.click({ button: 'right' });
+    const evidence = await log(page).evaluate((element, foreign) => {
+      (window as unknown as { copied?: string }).copied = 'Clipboard before mixed selection';
+      const other = foreign ? document.body.appendChild(document.createElement('span')) : element.querySelectorAll('p')[1]!;
+      // make the outside range distinct from every transcript row
+      if (foreign) other.textContent = 'Outside transcript';
+      const range = document.createRange();
+      range.selectNodeContents(other);
+      const active = document.createRange();
+      active.selectNodeContents(element.querySelector('strong')!);
+      const selection = window.getSelection()!;
+      selection.removeAllRanges();
+      selection.addRange(range);
+      selection.addRange(active);
+      return { count: selection.rangeCount, ownedEndpoints: element.contains(selection.anchorNode) && element.contains(selection.focusNode), text: selection.toString() };
+    }, foreign);
+    expect(evidence.count).toBe(2);
+    expect(evidence.ownedEndpoints).toBe(true);
+    await menu.getByRole('menuitem', { name: 'Copy', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe(foreign ? 'Clipboard before mixed selection' : evidence.text);
+  }
+});
+
+// preserve the clipboard when a live range extends beyond the transcript
+test('response copy rejects a range crossing the transcript boundary', async ({ page }) => {
+  await mockResponseLink(page, `A **complete** answer.\n\n[Test locally](${responseLinkUrl})`);
+  const word = log(page).locator('strong');
+  await word.evaluate(element => window.getSelection()!.selectAllChildren(element));
+  await word.click({ button: 'right' });
+  await word.evaluate(element => {
+    (window as unknown as { copied?: string }).copied = 'Clipboard before crossing selection';
+    const outside = document.createElement('span');
+    outside.textContent = 'Outside transcript';
+    document.body.append(outside);
+    window.getSelection()!.setBaseAndExtent(element.firstChild!, 0, outside.firstChild!, outside.textContent.length);
+  });
+  await page.getByRole('menu', { name: 'Agent actions' }).getByRole('menuitem', { name: 'Copy', exact: true }).click();
+  expect(await page.evaluate(() => (window as unknown as { copied?: string }).copied)).toBe('Clipboard before crossing selection');
+});
+
 // keep response identity while streaming updates or removes the targeted row
 test('structured response context menu follows streamed text and rejects a removed response', async ({ page }) => {
   await installDashboardSocket(page);
