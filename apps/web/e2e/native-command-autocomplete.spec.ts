@@ -53,7 +53,11 @@ async function mockCommands(page: Page, busy = false) {
       // ignore unrelated browser housekeeping posts
       if (path.endsWith('/prompt') || path.includes('/native-background-terminals/') || path.startsWith('/api/launch/hooks/')) posts.push({ path, body: request.postDataJSON() });
       // keep prompts queued while the mock agent works
-      if (busy && path.endsWith('/prompt')) queued.push({ id: `queued-prompt-${queued.length + 1}`, text: (request.postDataJSON() as { prompt: string }).prompt, createdAt: '2026-12-12T00:00:00Z' });
+      if (busy && path.endsWith('/prompt')) {
+        const prompt = { id: `queued-prompt-${queued.length + 1}`, text: (request.postDataJSON() as { prompt: string }).prompt, createdAt: '2026-12-12T00:00:00Z' };
+        queued.push(prompt);
+        return route.fulfill({ status: 204, headers: { 'x-rac-prompt-id': prompt.id, ...(prompt.text === '/clear' ? { 'x-rac-prompt-confirmation': 'queue' } : {}) } });
+      }
       // preview returns a reviewable scope rather than mutating it
       if (path === '/api/launch/hooks/review') return route.fulfill({ json: { reviewId: 'review-1', profile: '/profiles/current', hooks: [] } });
       // idle native controls report completion separately from queued prompts
@@ -89,10 +93,12 @@ test('queues /clear while the native agent is working', async ({ page }) => {
   await expect(prompt).toHaveValue('/clear');
   await prompt.press('Enter');
   await expect(page.getByRole('button', { name: 'Queued prompts (1)' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Queueing', exact: true })).toHaveCount(0);
   await expect(prompt).toHaveValue('');
   await prompt.fill('Follow-up');
   await prompt.press('Enter');
   await page.getByRole('button', { name: 'Queued prompts (2)' }).click();
+  await expect(page.getByRole('button', { name: 'Queueing', exact: true })).toHaveAttribute('aria-busy', 'true');
   await expect(page.getByLabel('Queued prompts', { exact: true }).locator('.queued-prompt-copy')).toHaveText(['/clear', 'Follow-up']);
   expect(posts.map(post => post.body)).toEqual([
     { prompt: '/clear', attachments: [], nativeAction: { actionId: 'action:/clear', actionRevision: 'revision:/clear' } },
