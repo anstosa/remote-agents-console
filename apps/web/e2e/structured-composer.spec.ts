@@ -1,10 +1,11 @@
 import { expect, test, type Page } from '@playwright/test';
+import { dashboardSocketReady, emitDashboard, installDashboardSocket } from './dashboard-socket-fixture.js';
 
 // A structured (Pi) Agent's composer: Steer while it works, its pending steers, the steers a cancel
 // gives back, its paged Inline questions, and text it offers for the draft.
 
 type Question = { id: string; text: string; permission?: true; detail?: string; field: { kind: 'choice'; choices: string[] } | { kind: 'text'; multiline: boolean; prefill?: string; placeholder?: string }; expiresAt?: number; nativeFields?: Array<{ id: string; header: string; question: string; options: Array<{ label: string; description: string }>; isOther: boolean; isSecret: boolean }> };
-type Structured = { questions?: Question[]; steers?: string[]; draft?: { id: number; text: string } };
+type Structured = { lifecycle?: 'starting' | 'live'; questions?: Question[]; steers?: string[]; draft?: { id: number; text: string } };
 
 // stub a console whose one Worktree runs a Pi Agent that can steer; steers, cancels and answers are recorded
 async function mockPi(page: Page, { attention = 'working', structured = {}, cancelled = [] }: { attention?: 'working' | 'finished' | 'question'; structured?: Structured; cancelled?: string[] } = {}) {
@@ -128,14 +129,22 @@ test('text the Agent offers never replaces a draft', async ({ page }) => {
   await expect(prompt(page)).toHaveValue('My own draft');
 });
 
-test('Clear starts a new Conversation, since a structured Agent takes no slash commands', async ({ page }) => {
-  const posts = await mockPi(page, { attention: 'finished' });
-  await page.goto('/');
-  await page.getByRole('button', { name: 'Agent power options' }).click();
-  await page.getByRole('menu', { name: 'Agent power options' }).getByRole('menuitem', { name: 'Clear' }).click();
-  await expect.poll(() => posts).toEqual([{ path: 'conversations/new', body: undefined }]);
-  await expect(page.getByRole('status').filter({ hasText: 'Cora cleared' })).toContainText('new conversation');
-});
+// clear submits only its command while preserving the current draft
+for (const attention of ['finished', 'working'] as const) {
+  // cover both immediate and queued admission from the power menu
+  test(`Clear submits only /clear while the agent is ${attention}`, async ({ page }) => {
+    const posts = await mockPi(page, { attention });
+    await page.goto('/');
+    await prompt(page).fill('Keep my draft');
+    await composer(page).locator('input[type="file"]').setInputFiles({ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('Draft attachment') });
+    await page.getByRole('button', { name: 'Agent power options' }).click();
+    await page.getByRole('menu', { name: 'Agent power options' }).getByRole('menuitem', { name: 'Clear' }).click();
+    await expect.poll(() => posts).toEqual([{ path: 'prompt', body: { prompt: '/clear', attachments: [] } }]);
+    await expect(page.getByRole('status').filter({ hasText: '/clear submitted' })).toBeVisible();
+    await expect(prompt(page)).toHaveValue('Keep my draft');
+    await expect(composer(page).getByRole('button', { name: 'Remove draft.txt' })).toBeVisible();
+  });
+}
 
 // intrinsic choice menus must not stretch the summary form's reading width
 for (const width of [1280, 390, 208]) {
@@ -203,55 +212,70 @@ for (const width of [1280, 390]) {
   });
 }
 
-// follow-ups wait for the clear receipt before entering the new conversation
+// clear admission preserves drafts and prepared queue ownership
 for (const clearSucceeds of [true, false]) {
-  test(`queues follow-ups during clear with success=${clearSucceeds}`, async ({ page }) => {
-    const posts = await mockPi(page, { attention: 'finished' });
-    let finishClear!: () => void;
-    const clearing = new Promise<void>(resolve => { /* hold the lifecycle receipt */ finishClear = resolve; });
-    await page.route('**/api/agents/agent-1/conversations/new', async route => {
+  // preserve input after either server admission outcome
+  test(`preserves drafts and prepared prompts during clear with success=${clearSucceeds}`, async ({ page }) => {
+    const posts = await mockPi(page, { attention: 'finished', structured: { lifecycle: 'starting' } });
+    const { promise: clearing, resolve: finishClear } = Promise.withResolvers<void>();
+    await page.route('**/api/agents/agent-1/prompt', async route => {
+      posts.push({ path: 'prompt', body: route.request().postDataJSON() });
       await clearing;
-      return route.fulfill({ status: clearSucceeds ? 204 : 409, ...(clearSucceeds ? {} : { json: { error: 'Clear failed' } }) });
+      return route.fulfill({ status: clearSucceeds ? 204 : 409, ...(clearSucceeds ? { headers: { 'x-rac-prompt-confirmation': 'queue' } } : { json: { error: 'Clear failed' } }) });
     });
     await page.goto('/');
-    await page.getByRole('button', { name: 'Agent power options' }).click();
-    await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Clearing Cora' })).toBeVisible();
-    // keep separate submissions in fifo order while the old conversation is reserved
-    for (const text of ['First follow-up', 'Second follow-up']) {
+    // keep an existing batch held by the unchanged startup state
+    for (const text of ['Prepared first', 'Prepared second']) {
       await prompt(page).fill(text);
       await composer(page).getByRole('button', { name: 'Queue', exact: true }).click();
-      await expect(prompt(page)).toHaveValue('');
     }
-    await expect(composer(page).getByRole('button', { name: 'Queued prompts (2)' })).toBeVisible();
-    expect(posts).toEqual([]);
+    await prompt(page).fill('Original draft');
+    await page.getByRole('button', { name: 'Agent power options' }).click();
+    await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
+    await expect(page.getByRole('status').filter({ hasText: 'Submitting /clear' })).toBeVisible();
+    await expect(prompt(page)).toHaveValue('Original draft');
+    await prompt(page).fill('Edited while submitting');
     finishClear();
-    // failed clears preserve the batch until the operator deliberately retries
-    if (!clearSucceeds) {
-      await expect(page.getByRole('alert').filter({ hasText: 'could not clear' })).toBeVisible();
-      await composer(page).getByRole('button', { name: 'Queued prompts (2)' }).click();
-      await expect(page.getByRole('status').filter({ hasText: 'Delivery paused' })).toBeVisible();
-      expect(posts).toEqual([]);
-      await page.getByRole('button', { name: 'Retry queued prompts' }).click();
-    }
-    await expect.poll(() => posts).toEqual([
-      { path: 'prompt', body: { prompt: 'First follow-up', attachments: [] } },
-      { path: 'prompt', body: { prompt: 'Second follow-up', attachments: [] } }
-    ]);
+    const feedback = page.getByRole(clearSucceeds ? 'status' : 'alert').filter({ hasText: clearSucceeds ? '/clear queued' : '/clear could not be submitted' });
+    await expect(feedback).toBeVisible();
+    await expect(prompt(page)).toHaveValue('Edited while submitting');
+    await composer(page).getByRole('button', { name: 'Queued prompts (2)' }).click();
+    const waiting = page.getByLabel('Queued prompts', { exact: true });
+    await expect(waiting.locator('.queued-prompt-copy')).toHaveText(['Prepared first', 'Prepared second']);
+    await expect(waiting.getByRole('status')).toHaveText('Waiting for the agent to be ready.');
+    await expect(waiting.getByRole('button', { name: 'Retry queued prompts' })).toHaveCount(0);
+    expect(posts).toEqual([{ path: 'prompt', body: { prompt: '/clear', attachments: [] } }]);
   });
 }
+
+// unavailable power pages cannot reappear after a working turn
+test('working transitions discard stale Compact instructions and return to the root', async ({ page }) => {
+  await installDashboardSocket(page);
+  await mockPi(page, { attention: 'finished' });
+  await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+  const initialDashboard = page.waitForResponse(response => new URL(response.url()).pathname === '/api/dashboard');
+  await page.goto('/');
+  const dashboard = await (await initialDashboard).json();
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await page.getByRole('button', { name: 'Agent power options' }).click();
+  await page.getByRole('menuitem', { name: 'Compact…', exact: true }).click();
+  const instructions = page.getByRole('textbox', { name: /Instructions for the summary/u });
+  await instructions.fill('Old instructions');
+  await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...dashboard.agents[0], attention: 'working' }] });
+  const menu = page.getByRole('menu', { name: 'Agent power options' });
+  await expect(menu.getByRole('menuitem')).toHaveText(['Clear']);
+  await emitDashboard(page, { ...dashboard, generation: 3 });
+  await expect(menu.getByRole('menuitem', { name: 'Compact…', exact: true })).toBeVisible();
+  await expect(page.getByRole('dialog', { name: 'Compact the conversation' })).toHaveCount(0);
+  await menu.getByRole('menuitem', { name: 'Compact…', exact: true }).click();
+  await expect(instructions).toHaveValue('');
+});
 
 // exercise held-row controls with and without already accepted server work
 for (const serverCount of [0, 2]) {
   test(`edits and cancels held prompts with ${serverCount} accepted rows`, async ({ page }) => {
-    const posts = await mockPi(page, { attention: 'finished' });
+    const posts = await mockPi(page, { attention: 'finished', structured: { lifecycle: 'starting' } });
     const accepted = Array.from({ length: serverCount }, (_, index) => ({ id: `accepted-${index}`, text: `Accepted ${index + 1}`, createdAt: '2026-12-27T00:00:00.000Z' }));
-    let finishClear!: () => void;
-    const clearing = new Promise<void>(resolve => { /* hold clear until follow-ups are queued */ finishClear = resolve; });
-    await page.route('**/api/agents/agent-1/conversations/new', async route => {
-      await clearing;
-      return route.fulfill({ status: 409, json: { error: 'Clear failed' } });
-    });
     await page.route('**/api/agents/agent-1/queued-prompts', route => route.fulfill({ json: { prompts: accepted } }));
     await page.route('**/api/agents/agent-1/queued-prompts/**', route => {
       const request = route.request();
@@ -270,16 +294,11 @@ for (const serverCount of [0, 2]) {
       return route.fulfill({ status: 404 });
     });
     await page.goto('/');
-    await page.getByRole('button', { name: 'Agent power options' }).click();
-    await page.getByRole('menuitem', { name: 'Clear', exact: true }).click();
-    await expect(page.getByRole('status').filter({ hasText: 'Clearing Cora' })).toBeVisible();
-    // retain separate local rows while clear reserves the conversation
+    // retain local rows while the agent is starting
     for (const text of ['Held first', 'Held second']) {
       await prompt(page).fill(text);
       await composer(page).getByRole('button', { name: 'Queue', exact: true }).click();
     }
-    finishClear();
-    await expect(page.getByRole('alert').filter({ hasText: 'could not clear' })).toBeVisible();
     await page.getByRole('button', { name: `Queued prompts (${serverCount + 2})` }).click();
     const menu = page.getByLabel('Queued prompts', { exact: true });
     const rows = menu.locator('.queued-prompt-copy');

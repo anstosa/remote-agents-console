@@ -136,15 +136,18 @@ test('the agent output is a panel with a floating header and the composer at its
   await expect(composer.getByRole('button', { name: 'More options' })).toHaveCount(0);
 });
 
-test('a working agent offers Cancel beside its hidden power menu', async ({ page }) => {
+// keep clear queueable while other power actions wait for idle
+test('a working agent offers Cancel beside a Clear-only power menu', async ({ page }) => {
   await mockConsole(page, { attention: 'working' });
   await page.goto('/');
   const actions = agentPanel(page).getByRole('toolbar', { name: 'Agent output actions' });
   const cancel = actions.getByRole('button', { name: 'Cancel agent' });
   await expect(cancel).toBeVisible();
   const power = actions.locator('.agent-power');
-  await expect(power).toBeDisabled();
-  await expect(power).toBeHidden();
+  await expect(power).toBeVisible();
+  await power.click();
+  await expect(page.getByRole('menu', { name: 'Agent power options' }).getByRole('menuitem')).toHaveText(['Clear']);
+  await page.keyboard.press('Escape');
   expect(await cancel.evaluate(element => element.nextElementSibling?.classList.contains('power-menu-wrap'))).toBe(true);
   const expand = await actions.getByRole('button', { name: 'Expand agent output' }).boundingBox();
   const stop = await cancel.boundingBox();

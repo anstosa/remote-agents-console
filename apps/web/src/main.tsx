@@ -346,7 +346,7 @@ const isBranchRemovalFacts = (value: unknown): value is BranchRemovalFacts => va
   && typeof (value as BranchRemovalFacts).merged === 'boolean'
   && typeof (value as BranchRemovalFacts).defaultBranch === 'boolean';
 type AgentState = 'working' | 'prompt-done' | 'action-required' | 'closed';
-type DashboardOperation = 'launching'|'restarting'|'clearing'|'deactivating'|'new-task';
+type DashboardOperation = 'launching'|'restarting'|'deactivating'|'new-task';
 type PendingSessionLaunch = { id: string; draftId: string; label: string; resolution?: LaunchResolution; choice?: LaunchChoice; kind?: AgentKind; sandboxed?: boolean; phase: 'launching'|'confirming'|'delayed'|'failed'; agentId?: string; error?: string; confirmationTimer?: number } & ({ scope: 'scratch' } | { scope: 'directory'; projectId: string });
 // One tab: a Place (its Agents, and its Worktree or directory-Project/Scratch Place when listed),
 // an Agent the dashboard placed nowhere, or a scratch/directory launch not yet discovered.
@@ -811,7 +811,7 @@ const launchOperationKey = (worktreeId: string) => `worktree-launch:${worktreeId
 const deactivateOperationKey = (worktreeId: string) => `deactivate:${worktreeId}`;
 // track restart transitions by place
 const restartOperationKey = (placeId: string) => `restart:${placeId}`;
-// track clear transitions by agent
+// retain clear admission feedback across panel remounts
 const clearOperationKey = (agentId: string) => `clear:${agentId}`;
 // retain compaction ownership across selected panel remounts
 const compactOperationKey = (agentId: string) => `compact:${agentId}`;
@@ -824,8 +824,6 @@ const agentPendingOperation = (agent: Agent): DashboardOperation | undefined => 
   if (pendingOperations.has(newTaskOperationKey(scope))) return 'new-task';
   // preserve restart handoff state
   if (pendingOperations.has(restartOperationKey(agent.worktreeId ?? agent.placeId ?? agent.id))) return 'restarting';
-  // expose conversation clearing
-  if (pendingOperations.has(clearOperationKey(agent.id))) return 'clearing';
   // expose permanent shutdown
   if (pendingOperations.has(deactivateOperationKey(scope))) return 'deactivating';
   return undefined;
@@ -842,7 +840,7 @@ const worktreePendingOperation = (worktree: Worktree): DashboardOperation | unde
   if (pendingOperations.has(launchOperationKey(worktree.id))) return 'launching';
   return undefined;
 };
-const dashboardOperationLabels: Record<DashboardOperation, string> = { launching: 'Starting agent', restarting: 'Restarting', clearing: 'Clearing', deactivating: 'Turning off', 'new-task': 'Starting new task' };
+const dashboardOperationLabels: Record<DashboardOperation, string> = { launching: 'Starting agent', restarting: 'Restarting', deactivating: 'Turning off', 'new-task': 'Starting new task' };
 // label one optional dashboard transition
 const dashboardOperationLabel = (operation: DashboardOperation | undefined) => operation === undefined ? undefined : dashboardOperationLabels[operation];
 const tabStateLabels: Record<AgentState, string> = { working: 'Working', 'prompt-done': 'Prompt done', 'action-required': 'Action required', closed: 'Agent closed' };
@@ -852,7 +850,7 @@ const tabStatus = (entry: DashboardItem) => {
   const label = `${transition ?? tabStateLabels[entry.state]}${entry.unread ? ' — Unread' : ''}`;
   // waiting states retain their colors without advertising active work
   const progress: ProgressColor | undefined = entry.operation === 'restarting' ? 'yellow'
-    : entry.operation === 'clearing' || entry.operation === 'deactivating' ? 'red'
+    : entry.operation === 'deactivating' ? 'red'
       : entry.operation === 'launching' || entry.operation === 'new-task' ? 'blue'
         : entry.state === 'working' ? 'peach' : undefined;
   const busy = entry.operation !== undefined || entry.state === 'working';
@@ -3480,6 +3478,14 @@ function AgentPowerMenu(props: AgentPowerMenuProps) {
   };
   // manual-only agents retain only the explicit Restart-as path
   const restartAs = configuredKinds(adapters).length > 0 ? props.restartAs : undefined;
+  // discard a submenu when its action becomes unavailable
+  useEffect(() => {
+    // keep the working menu on its clear-only root
+    if (view === 'compact' && props.onCompact === undefined || view === 'restart-as' && restartAs === undefined) {
+      setView('root');
+      setInstructions('');
+    }
+  }, [view, props.onCompact, restartAs]);
   // a held menu closes rather than stranding an open flyout
   useEffect(() => { if (disabledReason !== undefined) setOpen(false); }, [disabledReason]);
   // Restart as… sits between Restart and Clear
@@ -9719,7 +9725,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const [cancelling, setCancelling] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [restarting, setRestarting] = useState(false);
-  const [clearing, setClearing] = useState(false);
+  const clearing = usePendingOperation(clearOperationKey(agent.id));
   const [deactivating, setDeactivating] = useState(false);
   const [question, setQuestion] = useState<ChoiceQuestion>();
   const [goalResumeAvailable, setGoalResumeAvailable] = useState(false);
@@ -9756,7 +9762,6 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     try { localStorage.setItem(browserPetKey, next); } catch { /* current view remains usable */ }
   };
   const startingNewTask = usePendingOperation(newTaskOperationKey(agent.worktreeId ?? agent.id));
-  const clearPending = usePendingOperation(clearOperationKey(agent.id));
   const reportMetadata = useCallback((message: string | undefined, overflows: boolean) => onMetadata(agent.id, message, overflows), [onMetadata, agent.id]);
   useEffect(() => {
     mounted.current = true;
@@ -9909,40 +9914,26 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
       if (mounted.current) setRestarting(false);
     }
   };
-  // clear one configured agent conversation; a structured Agent takes no slash commands, so it
-  // starts a new Conversation instead
+  // submit only the standalone clear command through the prompt queue
   const clear = async () => {
-    const operationKey = clearOperationKey(agent.id);
-    // serialize clear requests
+    const operationKey = `prompt:${agent.id}`;
+    // share ordinary prompt admission and workspace guards
     if (clearing || !beginPendingOperation(operationKey, workspace.viewKey)) return;
-    setClearing(true);
+    setPendingOperation(clearOperationKey(agent.id), true);
     const label = displayLabel;
-    const structured = agent.structured !== undefined;
-    let cleared = false;
-    const feedbackId = onOperationFeedback({ tone: 'pending', message: `Clearing ${label}…`, detail: structured ? 'Starting a new conversation.' : 'Sending /clear to reset the current Codex conversation.', worktreeId: agent.worktreeId });
+    onOperationFeedback({ tone: 'pending', message: `Submitting /clear to ${label}…`, detail: 'Waiting for the command to be accepted.', worktreeId: agent.worktreeId });
     try {
-      const response = structured
-        ? await requestWithHookTrust({ type: 'agent', id: agent.id }, `/api/agents/${encodeURIComponent(agent.id)}/conversations/new`, { method: 'POST' })
-        : await request(`/api/agents/${encodeURIComponent(agent.id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: '/clear', attachments: [] }) });
-      // leave the current conversation unchanged on close
-      if (response === undefined) return operationFeedback?.dismiss(feedbackId);
-      // surface failed clears
-      if (!response.ok) return onOperationFeedback({ tone: 'error', message: `${label} could not clear`, detail: await launchError(response), worktreeId: agent.worktreeId });
-      cleared = true;
-      // history availability cannot delay or reverse a confirmed clear
-      void promptHistory.refresh().catch(() => undefined);
-      onOperationFeedback({ tone: 'success', message: `${label} cleared`, detail: structured ? 'It is on a new conversation.' : 'The /clear command was sent and the conversation is resetting.', worktreeId: agent.worktreeId });
+      const response = await request(`/api/agents/${encodeURIComponent(agent.id)}/prompt`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt: '/clear', attachments: [] }) });
+      // report admission failures without changing drafts or follow-ups
+      if (!response.ok) return onOperationFeedback({ tone: 'error', message: '/clear could not be submitted', detail: await launchError(response), worktreeId: agent.worktreeId });
+      const queued = response.headers.get('x-rac-prompt-confirmation') === 'queue';
+      onOperationFeedback({ tone: 'success', message: queued ? '/clear queued' : '/clear submitted', detail: queued ? 'The command will run after earlier queued work.' : 'The command was accepted.', worktreeId: agent.worktreeId });
     } catch {
-      onOperationFeedback({ tone: 'error', message: `${label} could not clear`, detail: 'The console could not be reached. The conversation was not cleared.', worktreeId: agent.worktreeId });
-    }
-    finally {
-      // failed clears retain follow-ups for an explicit retry
-      if (!cleared) preparingPrompts.pause(agent.id);
+      onOperationFeedback({ tone: 'error', message: '/clear could not be submitted', detail: 'The console could not be reached.', worktreeId: agent.worktreeId });
+    } finally {
+      // release this request's feedback and admission guards
+      setPendingOperation(clearOperationKey(agent.id), false);
       setPendingOperation(operationKey, false);
-      // avoid updating an unmounted agent panel
-      if (mounted.current) setClearing(false);
-      // the clear receipt releases follow-ups without waiting for another dashboard frame
-      if (cleared) void flushPreparingPrompts(agent);
     }
   };
   // compact a structured Agent's conversation between Turns; the Conductor's summary also carries the console's state
@@ -9987,7 +9978,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     // restore the static title only when this selected panel still owns it
     return () => { if (document.title === browserDocumentTitle) document.title = 'Remote Agent Console'; };
   }, [browserDocumentTitle]);
-  // Stop interrupts work in progress beside the hidden, disabled power control
+  // stop interrupts work while clear remains available to queue
   // cancellation requires a connected holder rather than unresolved cached attention
   const cancelButton = active && !hasRecoverableNativeClose(agent) && <button type="button" className={`panel-header-action agent-cancel progress-icon-button${progressBorder(cancelling, 'red')}`} disabled={cancelling} aria-busy={cancelling || undefined} aria-label="Cancel agent" title="Cancel agent" onClick={() => void cancel()}><ProgressRing busy={cancelling} /><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1" /></svg></button>;
   // the Conductor restarts in place and is never turned off here: removing its configuration does that
@@ -10003,7 +9994,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
     finally { if (mounted.current) setRestarting(false); }
   };
   const onCompact = agent.structured === undefined || (agent.kind === 'codex' || agent.kind === 'omx') && agent.structured.nativeCapabilities?.threadCompactStart !== true ? undefined : (instructions?: string) => void compact(instructions);
-  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restartPending || restarting || clearing || compacting || deactivating || deleting} progressColor={restartPending || restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active} {...(active ? { disabledReason: 'Cancel the agent’s work before restarting, clearing or turning it off' } : {})} {...(manualInputOnly ? {} : { onClear: () => void clear() })} onCompact={onCompact} compactInstructionsSupported={agent.kind !== 'codex' && agent.kind !== 'omx'} onTurnOff={() => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={agent.worktreeId !== undefined || agent.placeId === undefined ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} onRestart={manualInputOnly || restartPlaceId === undefined ? undefined : () => { /* restart in the same place */ void restart(); }} {...(agent.worktreeId === undefined ? {} : { restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
+  const power = conductor ? <AgentPowerMenu className="panel-header-action agent-power" pending={restarting || compacting} progressColor={compacting ? 'blue' : 'yellow'} hidden={active} {...(active ? { disabledReason: 'Cancel the Conductor’s work before restarting it' } : {})} onRestart={() => void restartConductor()} onCompact={onCompact} /> : <AgentPowerMenu className="panel-header-action agent-power" pending={restartPending || restarting || clearing || compacting || deactivating || deleting} progressColor={restartPending || restarting ? 'yellow' : compacting ? 'blue' : 'red'} hidden={active && manualInputOnly} {...(manualInputOnly ? {} : { onClear: () => void clear() })} onCompact={active ? undefined : onCompact} compactInstructionsSupported={agent.kind !== 'codex' && agent.kind !== 'omx'} onTurnOff={active ? undefined : () => { /* preserve the shared target shutdown guards */ turnOff(agent); }} newTask={!active && (agent.worktreeId !== undefined || agent.placeId === undefined) ? { agentId: agent.id, worktreeId: agent.worktreeId, configured: agent.newTaskConfigured === true, onOperationFeedback } : undefined} onRestart={active || manualInputOnly || restartPlaceId === undefined ? undefined : () => { /* restart in the same place */ void restart(); }} {...(active || agent.worktreeId === undefined ? {} : { restartAs: { label: displayLabel, resolution: agent.launch, target: { type: 'agent', id: agent.id }, onLaunch: choice => void restart(choice) } })} />;
   // reuse power actions for the requested agent without switching selection
   const turnOff = (target: Agent = agent) => {
     // keep the configured primary Conductor running
@@ -10154,7 +10145,7 @@ function AgentPanel({ agent, agents, onSelectAgent, active, displayLabel, worksp
   const nativeChildSelectionRevision = agent.structured?.nativeActionCatalogRevision ?? JSON.stringify([agent.recoveryProcessKey, agent.conversationId]);
   const switchInput = conversationSwitchInput(agent.worktreeId);
   // keep pending and failed switch input in its own composer
-  const prompt = switchInput !== undefined ? <ConversationSwitchPrompt input={switchInput} onOperationFeedback={onOperationFeedback} /> : <Prompt id={agent.id} preparing={agent.handoverPending === true || restarting || restartPending || clearing || clearPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionSnapshot={agent.messageReplySuggestions} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
+  const prompt = switchInput !== undefined ? <ConversationSwitchPrompt input={switchInput} onOperationFeedback={onOperationFeedback} /> : <Prompt id={agent.id} preparing={agent.handoverPending === true || restarting || restartPending || agent.structured?.lifecycle === 'starting' || pendingWorktreeLaunches.has(agent.worktreeId ?? agent.placeId ?? agent.id)} transcript={agent.panel === 'transcript'} onLocalOperatorCommand={nativeTranscriptAction} commandRevision={commandRevision} submissionDisabled={manualInputOnly && !restarting && !restartPending} goalResumeAvailable={!manualInputOnly && !startingNewTask && (agent.structured === undefined ? agent.kind === 'omx' && goalResumeAvailable : agent.structured.nativeCapabilities?.threadGoalSet === true && ['paused', 'blocked', 'usageLimited', 'budgetLimited'].includes(agent.structured.goal?.status ?? ''))} replySuggestionKey={agent.messageReplySuggestionKey} replySuggestionSnapshot={agent.messageReplySuggestions} replySuggestionEligible={replySuggestionEligible} steering={steering} offeredDraft={agent.structured?.draft} history={promptHistory.history} onHistoryChanged={promptHistory.refresh} onPromptFocus={onPromptFocus} onOperationFeedback={onOperationFeedback} question={managedQuestion} turnBlocked={agent.attention === 'question'} worktreeId={agent.worktreeId} placeId={workspace.place.id} historyControl={<PromptHistoryControl agentId={agent.id} history={promptHistory.history} refreshHistory={promptHistory.refresh} notes={workspace.notes} open={historyOpen} onOpenChange={onHistoryOpenChange} />} />;
   const paneMode = agent.pane?.paneMode;
   const manualInputNotice = manualInputOnly && (agent.kind === 'codex' || agent.kind === 'omx') ? <ManualInputNotice active={active} pending={restartPending || restarting} kind={agent.kind} label={displayLabel} resolution={agent.launch} target={{ type: 'agent', id: agent.id }} onRestart={restartPlaceId === undefined ? undefined : choice => { /* use the exact validated launch choice */ void restart(choice); }} /> : null;
   const composer = <>{manualInputNotice}{paneMode === undefined ? prompt : <><PaneModeNotice agentId={agent.id} mode={paneMode} worktreeId={agent.worktreeId} onOperationFeedback={onOperationFeedback} />{prompt}</>}</>;
