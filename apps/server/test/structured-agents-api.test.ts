@@ -4332,6 +4332,12 @@ describe('the Conductor\'s dispatches', () => {
     const worktree = (await app.inject({ method: 'GET', url: '/api/dashboard', headers })).json().projects.find((project: { id: string }) => project.id !== 'home').worktrees[0].id as string;
     const target = (await call('spawn_agent', { worktree_id: worktree })).data.agent_id as string;
     const finishes = () => pushed.filter(notification => notification.kind === 'finished').map(notification => notification.url);
+    // wait for delivery before simulating the conductor's report turn
+    const reportCount = () => fake.delivered.filter(prompt => prompt.startsWith('[RAC report]')).length;
+    // dashboard observations drive completion without assuming filesystem timing
+    const waitForReport = async (previous: number) => {
+      await vi.waitFor(async () => { await tick(); expect(reportCount()).toBeGreaterThan(previous); }, { timeout: 5_000 });
+    };
     const turn = async (id: string, message = 'done') => {
       fake.emitTo(id, { type: 'turn', turn: { type: 'started' } });
       await tick();
@@ -4346,7 +4352,9 @@ describe('the Conductor\'s dispatches', () => {
     expect(finishes()).toEqual([`/#agent=${target}`]);
     // the Conductor's does not, and nor does the report Turn it starts on the Conductor
     await call('queue_prompt', { agent_id: target, prompt: 'Conductor work' });
+    const beforeWorkerReport = reportCount();
     await turn(target);
+    await waitForReport(beforeWorkerReport);
     expect(fake.delivered.at(-1)).toMatch(/^\[RAC report\]/u);
     await turn(conductor);
     expect(finishes()).toEqual([`/#agent=${target}`]);
@@ -4357,12 +4365,16 @@ describe('the Conductor\'s dispatches', () => {
     // a Turn it dispatched to the operator's own Agent still pushes
     const operators = await worker();
     await call('queue_prompt', { agent_id: operators, prompt: 'Your work' });
+    const beforeOperatorReport = reportCount();
     await turn(operators);
+    await waitForReport(beforeOperatorReport);
     await turn(conductor);
     expect(finishes()).toEqual([`/#agent=${target}`, `/#agent=${operators}`]);
     // a self-started Turn that ends asking a question still reaches the operator
     await call('queue_prompt', { agent_id: target, prompt: 'More work' });
+    const beforeQuestionReport = reportCount();
     await turn(target);
+    await waitForReport(beforeQuestionReport);
     fake.emitTo(conductor, { type: 'turn', turn: { type: 'started' } });
     await tick();
     fake.emitTo(conductor, { type: 'question', question: { id: 'q1', text: 'Merge it?', field: { kind: 'choice', choices: ['Yes', 'No'] } } });
