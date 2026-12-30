@@ -12,7 +12,7 @@ afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recurs
 
 // a signed-session auth stub with CSRF always valid, so mutations pass the browser gate
 const auth = { unsign: () => 'session', get: () => ({ id: 'session', csrf: 'csrf' }), csrf: () => true } as never;
-const control = { connect: () => true } as never;
+const control = { connect: () => true, reservationGeneration: () => 'fixture-reservation' } as never;
 const host = 'agents.example.com';
 const mutationHeaders = { host, origin: `https://${host}`, cookie: `__Host-rac=x`, 'x-csrf-token': 'csrf' };
 

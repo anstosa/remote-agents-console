@@ -616,3 +616,34 @@ describe('shared pane snapshots', () => {
     expect(commands.retainSockets).toHaveBeenCalledWith([replacement]);
   });
 });
+
+// dashboard freshness waits for shared fallback work without inventing an outage
+describe('qualifying dashboard inventory', () => {
+  it('waits out a healthy external fallback and observes the panes again', async () => {
+    const pending = Promise.withResolvers<{ code: number; stdout: string; stderr: string }>();
+    const commands = { listPanes: vi.fn().mockResolvedValue(undefined), retainSockets: vi.fn(), closeAll: vi.fn() };
+    const adapter = new TmuxAdapter(commands);
+    const discovery = new DiscoveryService(socketFinder([socket]), adapter, processInspector());
+    run.mockReturnValueOnce(pending.promise);
+    run.mockResolvedValue({ code: 0, stdout: row('0', '', '/tmp').replace('café ☕', 'current'), stderr: '' });
+    const external = adapter.listPaneInventory(socket);
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    // launch absence proofs still refuse a listing started before admission
+    await expect(adapter.listPaneInventory(socket, true)).resolves.toEqual({ status: 'unavailable' });
+    const fresh = discovery.dashboard(false, true, undefined, true);
+    try {
+      await setImmediate();
+      expect(run).toHaveBeenCalledTimes(1);
+      pending.resolve({ code: 0, stdout: row('0', '', '/tmp').replace('café ☕', 'previous'), stderr: '' });
+      expect((await external).status).toBe('available');
+      const result = await fresh;
+      expect(result.tmuxOutage).toBeUndefined();
+      expect(result.agents).toMatchObject([{ title: 'current' }]);
+      expect(run.mock.calls.filter(call => call[1]?.includes('list-panes'))).toHaveLength(2);
+      expect(adapter.socketHealthNow().get(socket.path)?.status).toBe('healthy');
+    } finally {
+      pending.resolve({ code: 0, stdout: '', stderr: '' });
+      adapter.closeCommands();
+    }
+  });
+});

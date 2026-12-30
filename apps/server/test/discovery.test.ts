@@ -1015,8 +1015,8 @@ describe('DiscoveryService dashboard', () => {
     const checkout = await mkdtemp(join(tmpdir(), 'rac-dashboard-reply-'));
     execFileSync('git', ['init', '-q', '-b', 'main', checkout]);
     const pane = { paneId: '%1', sessionId: '$0', pid: 123, path: checkout, title: prior === 'working' ? '⠋ Working' : 'Ready', reportedSession: 'old' };
-    const service = new DiscoveryService(socketFinder(), paneLister([pane]) as never, processInspector(), github);
-    const suggestions = { observe: vi.fn(async () => 'current-source'), invalidate: vi.fn(), refresh: vi.fn() };
+    const service = new DiscoveryService(socketFinder(), paneLister([pane]) as never, { recognizeAgent: async pid => ({ kind: 'codex', pid, wrapped: false, startTime: '100' }) }, github);
+    const suggestions = { observe: vi.fn(async () => 'current-source'), completed: vi.fn(), invalidate: vi.fn(), refresh: vi.fn() };
     service.useReplySuggestions(suggestions as never);
     const older = service.dashboard(true);
     try {
@@ -1025,6 +1025,7 @@ describe('DiscoveryService dashboard', () => {
       pane.reportedSession = 'current';
       latestMessage.mockResolvedValue('The local test is complete.');
       expect((await service.dashboard(true)).agents[0]).toMatchObject({ attention: 'finished', messageReplySuggestionKey: 'current-source' });
+      expect(suggestions.completed).not.toHaveBeenCalled();
       suggestions.invalidate.mockClear();
 
       releaseOlder();
@@ -1222,7 +1223,7 @@ describe('DiscoveryService dashboard', () => {
     }
   });
 
-  it('forces discovery after an older scan already in flight', async () => {
+  it.each([false, true])('starts a qualifying pane scan after older work, separate=%s', async separate => {
     const socket: SocketRef = { fingerprint: 'socket', path: '/host-tmux/default', device: 1, inode: 2 };
     let title = 'Ready';
     let listings = 0;
@@ -1247,7 +1248,8 @@ describe('DiscoveryService dashboard', () => {
     const stale = service.dashboard();
     await listingStarted;
     title = '⠋ Working';
-    const fresh = service.dashboard(true);
+    // socket admission also waits for a separate post-admission pane inventory
+    const fresh = separate ? service.dashboard(false, true, undefined, true) : service.dashboard(true);
     releaseListing();
 
     await expect(stale).resolves.toMatchObject({ agents: [{ title: 'Ready' }] });

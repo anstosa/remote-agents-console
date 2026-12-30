@@ -26,6 +26,73 @@ afterEach(() => { vi.useRealTimers(); });
 
 // server preparation depends on a current response and not a viewing client
 describe('reply suggestion preparation', () => {
+  // dashboard reads share only the settled current result
+  it('publishes completed preparations without a client request or extra inference', async () => {
+    const held = deferred<typeof replies>();
+    let current = source();
+    let route = 'own-login-1';
+    const generate = vi.fn(() => held.promise);
+    const service = new ReplySuggestionService({ source: async () => current, routeFingerprint: async () => route, generate });
+    try {
+      const key = (await service.prepare('pi-1'))!;
+      expect(service.completed('pi-1', key)).toBeUndefined();
+      held.resolve(replies);
+      await vi.waitFor(() => expect(service.completed('pi-1', key)).toEqual({ sourceKey: key, suggestions: replies }));
+      const completed = service.completed('pi-1', key)!;
+      completed.suggestions[0]!.text = 'Edited in the browser.';
+      expect(service.completed('pi-1', key)?.suggestions).toEqual(replies);
+      expect(service.completed('pi-2', key)).toBeUndefined();
+      expect(generate).toHaveBeenCalledTimes(1);
+
+      route = 'own-login-2';
+      const changedLogin = (await service.prepare('pi-1'))!;
+      expect(service.completed('pi-1', key)).toBeUndefined();
+      await vi.waitFor(() => expect(service.completed('pi-1', changedLogin)).toEqual({ sourceKey: changedLogin, suggestions: replies }));
+
+      current = source('pi-1', 'turn-2');
+      const changedTurn = (await service.prepare('pi-1'))!;
+      expect(service.completed('pi-1', changedLogin)).toBeUndefined();
+      await vi.waitFor(() => expect(service.completed('pi-1', changedTurn)).toEqual({ sourceKey: changedTurn, suggestions: replies }));
+      service.invalidate('pi-1');
+      expect(service.completed('pi-1', changedTurn)).toBeUndefined();
+    } finally {
+      service.stop();
+    }
+  });
+
+  // uncertain source evidence cannot publish cached drafts or spend another attempt
+  it.each(['source', 'route', 'unchanged'] as const)('withholds completed replies during %s revalidation', async change => {
+    let current = source();
+    let route = 'own-login-1';
+    let hold = false;
+    const checked = deferred<string>();
+    const generate = vi.fn(async () => replies);
+    const service = new ReplySuggestionService({ source: async () => current, routeFingerprint: async () => hold ? await checked.promise : route, generate });
+    try {
+      const key = (await service.prepare('pi-1'))!;
+      await vi.waitFor(() => expect(service.completed('pi-1', key)?.suggestions).toEqual(replies));
+      // source identity includes native model and target generation changes
+      if (change === 'source') current = source('pi-1', 'turn-2');
+      // credential changes retire an otherwise equal conversation
+      if (change === 'route') route = 'own-login-2';
+      hold = true;
+      service.refresh();
+      expect(service.current('pi-1', key)).toBe(false);
+      expect(service.completed('pi-1', key)).toBeUndefined();
+      const observed = service.observe('pi-1');
+      hold = false;
+      checked.resolve(route);
+      const next = await observed;
+      expect(service.current('pi-1', next!)).toBe(true);
+      expect(next === key).toBe(change === 'unchanged');
+      expect(service.completed('pi-1', key)?.suggestions).toEqual(change === 'unchanged' ? replies : undefined);
+      expect(generate).toHaveBeenCalledTimes(1);
+    } finally {
+      checked.resolve(route);
+      service.stop();
+    }
+  });
+
   // clients share the result without controlling or repeating background work
   it('prepares the current response without a client and shares it across authorized requests', async () => {
     const began = deferred<void>();

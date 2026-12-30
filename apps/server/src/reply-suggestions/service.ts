@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import type { ReplySuggestion } from '../domain/models.js';
+import type { ReplySuggestion, ReplySuggestionSnapshot } from '../domain/models.js';
 import type { ReplySuggestionSource } from './types.js';
 import { replySuggestionDiagnostics } from './diagnostics.js';
 
@@ -76,6 +76,24 @@ export class ReplySuggestionService {
     void this.start(id, entry, () => /* stop retires all in-flight preparations */ !this.stopped, true);
     // clients cannot wait on a preparation that had no queue slot
     return entry.task === undefined && entry.result === undefined ? undefined : key;
+  }
+
+  // expose only keys whose source and route checks have finished
+  current(id: string, key: string): boolean {
+    return !this.stopped && !this.reads.has(id) && this.entries.get(id)?.key === key;
+  }
+
+  // read a settled result for a key already checked by the caller
+  completed(id: string, key: string): ReplySuggestionSnapshot | undefined {
+    const entry = this.entries.get(id);
+    // pending or replaced sources have no publishable result
+    if (!this.current(id, key) || entry?.result === undefined) return undefined;
+    return {
+      sourceKey: key,
+      // detach each editable draft from the cache
+      suggestions: entry.result.map(suggestion => ({ ...suggestion })),
+      ...(entry.timedOut === true ? { timedOut: true } : {})
+    };
   }
 
   // reject snapshots that changed while the credential route was inspected

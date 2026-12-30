@@ -36,6 +36,76 @@ describe('dashboard updates', () => {
     updates.close();
   });
 
+  // socket admission waits out older work and shares the qualifying new observation
+  it('starts a fresh observation after the pre-admission build finishes', async () => {
+    const older = Promise.withResolvers<{ revision: number }>();
+    const newer = Promise.withResolvers<{ revision: number }>();
+    let loads = 0;
+    const updates = new DashboardUpdates<{ revision: number }>();
+    // expose which observation each reader is allowed to consume
+    updates.setLoader(() => { loads += 1; return loads === 1 ? older.promise : newer.promise; });
+    const poll = updates.refresh('poll');
+    const first = updates.refresh('ws', true);
+    const second = updates.refresh('ws', true);
+    expect(loads).toBe(1);
+    older.resolve({ revision: 1 });
+    await poll;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(loads).toBe(2);
+    newer.resolve({ revision: 2 });
+    expect(await Promise.all([first, second])).toEqual([{ revision: 2 }, { revision: 2 }]);
+    expect(loads).toBe(2);
+    updates.close();
+  });
+
+  // an intervening ordinary refresh cannot drop the socket inventory requirement
+  it('waits through an ordinary follow-up and coalesces qualifying socket readers', async () => {
+    const old = Promise.withResolvers<{ revision: number }>();
+    const ordinary = Promise.withResolvers<{ revision: number }>();
+    const fresh = Promise.withResolvers<{ revision: number }>();
+    const updates = new DashboardUpdates<{ revision: number }>();
+    const observed: Array<{ fresh?: boolean }> = [];
+    let loads = 0;
+    // expose the ordinary continuation that runs ahead of both socket waiters
+    updates.setLoader(build => { observed.push(build); loads += 1; return loads === 1 ? old.promise : loads === 2 ? ordinary.promise : fresh.promise; });
+    const poll = updates.refresh('poll');
+    const follow = poll.then(() => updates.refresh('other'));
+    const one = updates.refresh('ws', true);
+    const two = updates.refresh('ws', true);
+    old.resolve({ revision: 1 });
+    await poll;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(loads).toBe(2);
+    expect(observed[1]?.fresh).toBe(false);
+    ordinary.resolve({ revision: 2 });
+    await follow;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(loads).toBe(3);
+    expect(observed[2]?.fresh).toBe(true);
+    fresh.resolve({ revision: 3 });
+    expect(await Promise.all([one, two])).toEqual([{ revision: 3 }, { revision: 3 }]);
+    updates.close();
+  });
+
+  // projection and unchanged first-frame delivery share one publication boundary
+  it('fingerprints and delivers the same projected snapshot for qualifying refreshes', async () => {
+    const updates = new DashboardUpdates<{ ready: boolean }>();
+    let ready = true;
+    updates.setLoader(async () => ({ ready: true }));
+    // model revalidation that begins as soon as the publication turn is complete
+    updates.setProjector(() => ({ ready }));
+    const seen: Array<{ ready: boolean }> = [];
+    updates.subscribe(value => { seen.push(value); queueMicrotask(() => { ready = false; }); });
+    await updates.refresh('ws', true);
+    expect(seen).toEqual([{ ready: true }]);
+    await updates.refresh('poll');
+    expect(seen).toEqual([{ ready: true }, { ready: false }]);
+    ready = true;
+    await updates.refresh('poll');
+    expect(seen.at(-1)).toEqual({ ready: true });
+    updates.close();
+  });
+
   it('isolates failed listeners and does not retain a failed replay subscription', async () => {
     let value = { agents: [{ id: 'agent-1' }], worktrees: [] as never[] };
     const updates = new DashboardUpdates<typeof value>();
