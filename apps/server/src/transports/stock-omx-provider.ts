@@ -27,6 +27,7 @@ import type { StockOmxHostCapture } from './stock-omx-host-capture.js';
 import { StockOmxConversationSnapshotChanged, StockOmxConversationWriteConflict, type StockOmxConversationRecord, type StockOmxConversationStore, type StockOmxRetirementProof } from './stock-omx-conversation-store.js';
 import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxLaunchChoice, type StockOmxRuntimeProvider, type StockOmxStartupCloseResult, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
 import { NativeStructuredLaunchError } from './native-launch-error.js';
+import { StockOmxHolderRetirementError } from './stock-omx-holder-control.js';
 import { stockOmxActiveReceiptBinding, type StockOmxLaunchAttempt, type StockOmxLaunchAttemptSnapshot } from './stock-omx-launch-attempt.js';
 import type { StockOmxLifecycleObservation } from './stock-omx-observation.js';
 import type { StockOmxOwnerReceipt } from './stock-omx-owner.js';
@@ -637,7 +638,12 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     // require one exact ownerless attempt before asking the host to retire it
     if (root.phase !== 'prepared' || root.owner !== null || attempt === undefined || claimId !== attempt.claimId
         || attempt.agentId !== agentId || this.deps.lifecycle.recoverPrepared === undefined) return false;
-    const observed = await this.deps.lifecycle.recoverPrepared(root, workspace, holder).catch(() => undefined);
+    const observed = await this.deps.lifecycle.recoverPrepared(root, workspace, holder).catch(error => {
+      const storage = StockOmxHolderRetirementError.fromStorage(error);
+      // a failed storage operation cannot look like missing process evidence
+      if (storage !== undefined) throw storage;
+      return undefined;
+    });
     // no write is authorized without the exact independent retirement receipt
     if (observed === undefined || !isDeepStrictEqual(observed.attempt, attempt)) return false;
     // snapshot and settle together so concurrent local recovery cannot reuse a stale revision
@@ -843,17 +849,28 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
   // retain the committed lineage for cold Resume; exact holder closure is delegated only to its host owner
   async stop(holder: HolderRef, workspace: string): Promise<void> {
     // reject invalid workspaces before any host operation
-    if (!workspace.startsWith('/')) throw new Error('Stock OMX owner retirement is unavailable');
-    const provisional = holder.stockOmx;
-    // a started but uncommitted contained holder must also release its durable preparation claim
-    if (this.deps.containedLaunches === true && provisional !== undefined && provisional.owner === undefined) {
-      await this.stopStagedPreparation(holder, workspace);
-      return;
+    if (!workspace.startsWith('/')) throw new StockOmxHolderRetirementError('process_identity_changed');
+    try {
+      const provisional = holder.stockOmx;
+      // a started but uncommitted contained holder must also release its durable preparation claim
+      if (this.deps.containedLaunches === true && provisional !== undefined && provisional.owner === undefined) {
+        await this.stopStagedPreparation(holder, workspace);
+        return;
+      }
+      const root = await this.exactRoot(holder);
+      // committed or legacy stops retain their existing retirement path
+      if (root === undefined) throw new StockOmxHolderRetirementError('process_identity_changed');
+      await this.deps.lifecycle.close(holder, root, workspace);
+    } catch (error) {
+      const filesystem = error as NodeJS.ErrnoException | undefined;
+      // hide malformed or missing required paths and filesystem errors that name a private path
+      if (filesystem?.code === 'ENOENT' || filesystem?.code === 'ENOTDIR'
+          || (typeof filesystem?.errno === 'number' && typeof filesystem.syscall === 'string' && typeof filesystem.path === 'string')) {
+        throw new StockOmxHolderRetirementError('storage_failure');
+      }
+      // redact storage failures even when the first snapshot read failed
+      throw StockOmxHolderRetirementError.fromStorage(error) ?? error;
     }
-    const root = await this.exactRoot(holder);
-    // committed or legacy stops retain their existing retirement path
-    if (root === undefined) throw new Error('Stock OMX owner retirement is unavailable');
-    await this.deps.lifecycle.close(holder, root, workspace);
   }
 
   // settle one staged claim before allowing the controller to forget its exact holder
@@ -864,6 +881,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
     if (holder.host !== true || holder.nativeOmx !== undefined || attempt === undefined || !validStockOmxHolderControl(provisional, holder)
         || provisional.owner !== undefined) throw new Error('Stock OMX prepared holder retirement is unavailable');
     let selected: StockOmxConversationRecord | undefined;
+    let gracefulFailure: StockOmxHolderRetirementError | undefined;
     // retry snapshot publication only for the same prepared attempt
     const settled = await this.retryStartupRecovery(async () => {
       const { records } = await this.runRecoveryStoreOperation(() => this.deps.store.snapshot());
@@ -878,8 +896,9 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
         selected = root;
         try {
           await this.deps.lifecycle.close(holder, root, workspace);
-        } catch {
+        } catch (error) {
           // a lost graceful receipt is resolved only by exact contained recovery below
+          gracefulFailure = error instanceof StockOmxHolderRetirementError ? error : StockOmxHolderRetirementError.fromStorage(error);
         }
         // even failed graceful retirement must release this controller's attempt lease
         await this.deps.lifecycle.releaseAttempt?.(attempt);
@@ -891,7 +910,7 @@ export class StockOmxProvider implements StockOmxRuntimeProvider {
       return await this.recoverPreparation(root, holder.agentId, workspace, holder) ? { state: 'settled-preparation' } : undefined;
     });
     // pane loss or a disconnected protocol cannot authorize removal of the durable selector
-    if (settled?.state !== 'settled-preparation') throw new Error('Stock OMX prepared holder retirement is unproved');
+    if (settled?.state !== 'settled-preparation') throw gracefulFailure ?? new StockOmxHolderRetirementError('shutdown_incomplete');
   }
 
   // create, retire and bind the exact fork creator before a new child owner can resume it

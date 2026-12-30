@@ -907,6 +907,15 @@ test('stock provider passes the exact owner and workspace to Close recovery', as
         rootId: record.rootId, rootPath: record.rootPath, reservationId: record.reservationId, generation: record.generation, owner } };
     await expect(provider.stop(holder, root)).resolves.toBeUndefined();
     expect(close).toHaveBeenCalledWith(holder, record, root);
+    // changed routing and births cannot reach the lifecycle stop implementation
+    for (const changed of [
+      { ...holder, stockOmx: { ...holder.stockOmx!, rootId: 'root-changed' } },
+      { ...holder, pid: wrapper.pid + 1 },
+      { ...holder, startTime: '999' }
+    ]) {
+      await expect(provider.stop(changed, root)).rejects.toMatchObject({ reason: 'process_identity_changed' });
+      expect(close).toHaveBeenCalledOnce();
+    }
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -109,16 +109,20 @@ it.each([['DELETE', ''], ['POST', '/deactivate']] as const)('fences disconnected
   const nativeApp = await buildApp(config, { auth: await testAuthService(), nativeCodexRuntime: nativeReadinessFixture() });
   const close = vi.spyOn(PromptService.prototype, 'close').mockResolvedValueOnce(false).mockResolvedValueOnce(true);
   try {
+    const recoveryProcessKey = 'A'.repeat(43);
     vi.spyOn(nativeApp.structuredAgents, 'has').mockResolvedValue(true);
-    vi.spyOn(nativeApp.structuredAgents, 'agent').mockResolvedValue({ id: 'native', structured: { lifecycle: 'failed', nativeHolderReconnect: true } } as never);
+    vi.spyOn(nativeApp.structuredAgents, 'agent').mockResolvedValue({ id: 'native', recoveryProcessKey, structured: { lifecycle: 'failed', nativeHolderReconnect: true } } as never);
     const headers = await authenticatedHeaders(nativeApp);
     const url = `/api/agents/native${suffix}`;
     const invalid = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey: 'invalid' } });
     expect(invalid.statusCode).toBe(400);
     expect(close).not.toHaveBeenCalled();
-    const recoveryProcessKey = 'A'.repeat(43);
-    const stale = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey } });
+    const stale = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey: 'B'.repeat(43) } });
     expect(stale.statusCode).toBe(409);
+    expect(stale.json()).toEqual({ error: 'The selected agent process identity changed. Refresh before closing it.', code: 'process_identity_changed' });
+    expect(close).not.toHaveBeenCalled();
+    const refused = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey } });
+    expect(refused.statusCode).toBe(409);
     expect(close).toHaveBeenLastCalledWith('native', undefined, { recoveryProcessKey });
     const accepted = await nativeApp.inject({ method, url, headers, payload: { recoveryProcessKey } });
     expect(accepted.statusCode).toBe(204);

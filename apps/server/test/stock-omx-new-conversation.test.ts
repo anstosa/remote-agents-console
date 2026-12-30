@@ -6,8 +6,10 @@ import { GoogleCalendarLifecycle } from '../src/google-calendar/lifecycle.js';
 import type { CalendarSignal } from '../src/google-calendar/contracts.js';
 import { adhocScratchPlace } from '../src/places/places.js';
 import { QueuedPromptService, promptScope } from '../src/prompts/queue.js';
+import { PromptService } from '../src/prompts/service.js';
 import { NativeStructuredLaunchError } from '../src/transports/native-launch-error.js';
 import { NativeQuestionAdmissionError } from '../src/agent-compatibility/service.js';
+import { StockOmxHolderRetirementError } from '../src/transports/stock-omx-holder-control.js';
 import { StructuredAgents, holderProcesses, type HolderWindows, type NativeCodexRuntime, type StructuredLaunch, type StructuredRecord, type StructuredProcesses } from '../src/transports/structured-agents.js';
 import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 import type { StockOmxHolderControl, StockOmxLaunchAttempt } from '../src/transports/stock-omx-provider-contract.js';
@@ -106,7 +108,7 @@ async function fixture({ resumePreflight = true, retainedAttach = false } = {}) 
     if (threadId === external) throw new NativeStructuredLaunchError('omx_stock_resume_unowned');
   });
   // retire successfully unless the scenario injects uncertainty
-  const stop = vi.fn(async () => {});
+  const stop = vi.fn<StructuredProcesses['stop']>(async () => {});
   let fail = false;
   let hookTrustDrift = false;
   let firstRetired = false;
@@ -833,6 +835,256 @@ test('stock OMX clear fences a failed owner retirement', async () => {
     expect((await f.read()).stockOmxClear).toMatchObject({ conversationId: original });
     await recovered.saved();
   } finally { await f.cleanup(); }
+});
+
+// retain the public shutdown cause when clear loses its native connection
+test('stock OMX clear reports damaged fresh shutdown evidence and retains its holder', async () => {
+  const f = await fixture();
+  const error = new StockOmxHolderRetirementError('lifecycle_log_corrupt');
+  try {
+    const before = await f.read();
+    f.stop.mockRejectedValueOnce(error);
+    await expect(f.agents.newConversation(f.id)).resolves.toBe('refused');
+    expect(await f.read()).toMatchObject({
+      holder: before.holder, lifecycle: 'failed', reason: error.message,
+      stockOmxClear: { conversationId: original, processGeneration: before.processGeneration }
+    });
+    expect((await f.agents.agent(f.id))?.structured).toMatchObject({ pendingClearClose: true, reason: error.message });
+    expect(f.launches).toHaveLength(1);
+  } finally { await f.cleanup(); }
+});
+
+// a failure classified for the old holder cannot replace the new selection's reason
+test('stock OMX clear leaves a displaced source reason intact after loss classification', async () => {
+  const f = await fixture();
+  const error = new StockOmxHolderRetirementError('lifecycle_log_corrupt');
+  const replacementReason = 'The selected holder changed.';
+  faults.directory = f.root;
+  // displace the selector while the original loss classification is saving
+  f.stop.mockImplementationOnce(async (_holder, selected) => {
+    const record = selected as StructuredRecord;
+    // switch the holder and its notice after the generic loss record has been written
+    faults.onSync = () => {
+      record.holder = { ...record.holder!, pane: '%other' };
+      record.reason = replacementReason;
+    };
+    throw error;
+  });
+  try {
+    await expect(f.agents.newConversation(f.id)).resolves.toBe('refused');
+    expect((await f.agents.agent(f.id))?.structured?.reason).toBe(replacementReason);
+    expect((await f.read()).reason).not.toBe(error.message);
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(f.launches).toHaveLength(1);
+  } finally { faults.directory = ''; faults.onSync = undefined; await f.cleanup(); }
+});
+
+// finish a pending clear without resuming the old thread or launching a fresh one
+test('stock OMX closes an interrupted clear using only the current holder key', async () => {
+  const f = await fixture();
+  try {
+    const priorKey = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    f.stop.mockRejectedValue(new Error('retirement unproved'));
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const failed = await f.read();
+    const agent = await f.agents.agent(f.id);
+    const key = agent?.recoveryProcessKey;
+    expect(key).toBeDefined();
+    expect(key).not.toBe(priorKey);
+    expect(agent?.structured).toMatchObject({ lifecycle: 'failed', pendingClearClose: true });
+    expect(agent?.structured?.nativeHolderReconnect).toBeUndefined();
+    await expect(f.agents.reconnectHolder(f.id, key!)).resolves.toBe(false);
+    await expect(f.agents.turns.closeOperator?.(f.id)).resolves.toBe(false);
+    await expect(f.agents.turns.closeOperator?.(f.id, priorKey)).rejects.toMatchObject({ reason: 'process_identity_changed' });
+    expect(f.stop).toHaveBeenCalledTimes(1);
+
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).rejects.toThrow('retirement unproved');
+    expect(await f.read()).toMatchObject({ holder: failed.holder, stockOmxClear: failed.stockOmxClear });
+    expect((await f.agents.agent(f.id))?.recoveryProcessKey).toBe(key);
+
+    f.stop.mockResolvedValue(undefined);
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).resolves.toBe(true);
+    expect(f.stop).toHaveBeenCalledTimes(3);
+    expect(f.stop).toHaveBeenLastCalledWith(failed.holder, expect.objectContaining({ id: f.id }));
+    expect(f.launches).toHaveLength(1);
+    expect(await f.read()).toBeUndefined();
+  } finally { await f.cleanup(); }
+});
+
+// keep the original retirement selector if deletion fails after the process stops
+test('stock OMX retries an interrupted clear close after record removal cannot be saved', async () => {
+  const f = await fixture();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    f.stop.mockRejectedValueOnce(new Error('retirement unproved'));
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const failed = await f.read();
+    const key = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    expect(key).toBeDefined();
+    // fail persistence only after successful provider retirement
+    f.stop.mockImplementationOnce(async () => await f.writable(false));
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).rejects.toMatchObject({ reason: 'storage_failure' });
+    expect(await f.read()).toMatchObject({ holder: failed.holder, stockOmxClear: failed.stockOmxClear });
+    expect(await f.agents.agent(f.id)).toMatchObject({ recoveryProcessKey: key, structured: { pendingClearClose: true } });
+
+    await f.writable(true);
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).resolves.toBe(true);
+    expect(f.stop).toHaveBeenLastCalledWith(failed.holder, expect.objectContaining({ id: f.id }));
+    expect(f.launches).toHaveLength(1);
+    expect(await f.read()).toBeUndefined();
+  } finally { log.mockRestore(); await f.writable(true); await f.cleanup(); }
+});
+
+// a retained clear and its queue survive an ambiguous removal and controller reload
+test('stock OMX restores a clear record after deletion renames but directory sync fails', async () => {
+  const f = await fixture();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const queueFile = join(f.root, 'queue.json');
+  const scope = promptScope(f.id);
+  const queued = new QueuedPromptService(queueFile);
+  const drain = vi.fn(async () => true);
+  const prompts = new PromptService({} as never, {} as never, undefined, queued, drain, undefined, undefined, undefined, undefined, undefined, f.agents.turns);
+  try {
+    f.stop.mockRejectedValueOnce(new Error('retirement unproved'));
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const failed = await f.read();
+    const key = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    const prompt = await queued.enqueue(scope, 'Keep this queued work');
+    expect(prompt).toBeDefined();
+    // fail after deletion reaches the directory entry and keep the provider result successful
+    let visibleAfterRename: StructuredRecord | undefined = failed;
+    f.stop.mockImplementationOnce(async () => {
+      faults.directory = f.root;
+      faults.failSync = true;
+      // capture the state visible to a concurrent read before the failed directory sync
+      faults.waitSync = async () => { visibleAfterRename = await f.read(); };
+    });
+    await expect(prompts.close(f.id, undefined, { recoveryProcessKey: key })).rejects.toMatchObject({ reason: 'storage_failure' });
+    expect(visibleAfterRename).toBeUndefined();
+    expect(await f.read()).toMatchObject({ holder: failed.holder, stockOmxClear: failed.stockOmxClear });
+    expect(await queued.list(scope)).toEqual([prompt]);
+    expect(drain).not.toHaveBeenCalled();
+
+    const recovered = f.recreate();
+    // hold boot retirement until an explicit close retry can observe the restored selector
+    f.stop.mockRejectedValueOnce(new Error('retirement temporarily unavailable'));
+    await recovered.reattach();
+    const displayed = await recovered.agent(f.id);
+    expect(displayed?.structured?.pendingClearClose).toBe(true);
+    const reopenedQueue = new QueuedPromptService(queueFile);
+    const retry = new PromptService({} as never, {} as never, undefined, reopenedQueue, drain, undefined, undefined, undefined, undefined, undefined, recovered.turns);
+    await expect(retry.close(f.id, undefined, { recoveryProcessKey: displayed?.recoveryProcessKey })).resolves.toBe(true);
+    expect(f.stop).toHaveBeenLastCalledWith(failed.holder, expect.objectContaining({ id: f.id }));
+    expect(await f.read()).toBeUndefined();
+    expect(await reopenedQueue.list(scope)).toEqual([]);
+    expect(drain).toHaveBeenCalledExactlyOnceWith(scope, expect.objectContaining({ id: prompt!.id }));
+    expect(f.launches).toHaveLength(1);
+  } finally { faults.directory = ''; faults.failSync = false; faults.waitSync = undefined; log.mockRestore(); await f.cleanup(); }
+});
+
+// a restored pending clear cannot supply the source for a conversation switch
+test('stock OMX requires exact operator close before replacing a restored pending clear', async () => {
+  const f = await fixture();
+  try {
+    f.stop.mockRejectedValue(new Error('retirement unproved'));
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const recovered = f.recreate();
+    await recovered.reattach();
+    const displayed = await recovered.agent(f.id);
+    const key = displayed?.recoveryProcessKey;
+    expect(key).toBeDefined();
+    expect(displayed).toMatchObject({ attention: 'finished', structured: { lifecycle: 'failed', pendingClearClose: true } });
+    expect(displayed?.structured?.nativeHolderReconnect).toBeUndefined();
+    const failed = await f.read();
+    // a valid current key still does not authorize an automatic replacement
+    await expect(recovered.turns.closeReplacement?.(f.id, { lifecycle: 'failed', conversationId: original, recoveryProcessKey: key! })).resolves.toBe(false);
+    expect(f.stop).toHaveBeenCalledTimes(2);
+    expect(await f.read()).toEqual(failed);
+    f.stop.mockResolvedValue(undefined);
+    await expect(recovered.turns.closeOperator?.(f.id, key)).resolves.toBe(true);
+    expect(f.stop).toHaveBeenLastCalledWith(failed.holder, expect.objectContaining({ id: f.id }));
+    expect(f.launches).toHaveLength(1);
+    expect(await f.read()).toBeUndefined();
+  } finally { await f.cleanup(); }
+});
+
+// a displayed key cannot authorize a displaced holder before or across an await
+test.each(['admission', 'before', 'after'] as const)('stock OMX preserves a clear whose holder changes at %s', async phase => {
+  const f = await fixture();
+  let record: StructuredRecord | undefined;
+  // capture the live selector so a fixture callback can displace it at the async boundary
+  f.stop.mockImplementationOnce(async (_holder, selected) => {
+    record = selected as StructuredRecord;
+    throw new Error('retirement unproved');
+  });
+  try {
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const failed = await f.read();
+    const key = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    expect(key).toBeDefined();
+    // change the pane selector without changing the process birth
+    const displace = () => { record!.holder = { ...record!.holder!, pane: '%other' }; };
+    // inject the change before admission or at an async boundary
+    if (phase === 'admission') {
+      displace();
+    } else if (phase === 'before') {
+      faults.directory = f.root;
+      faults.onSync = displace;
+    } else {
+      f.stop.mockImplementationOnce(async () => displace());
+    }
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).rejects.toMatchObject({ reason: 'process_identity_changed' });
+    expect(f.stop).toHaveBeenCalledTimes(phase === 'after' ? 2 : 1);
+    expect(f.stop).toHaveBeenLastCalledWith(failed.holder, expect.objectContaining({ id: f.id }));
+    expect(await f.read()).toMatchObject({ holder: failed.holder, stockOmxClear: failed.stockOmxClear });
+    expect(record?.holder).toMatchObject({ pane: '%other' });
+    expect((await f.agents.agent(f.id))?.recoveryProcessKey).not.toBe(key);
+    expect(f.launches).toHaveLength(1);
+  } finally { faults.directory = ''; faults.onSync = undefined; await f.cleanup(); }
+});
+
+// replay bookkeeping keeps the same displayed close authority
+test('stock OMX can close a pending clear after its replay cursor advances', async () => {
+  const f = await fixture();
+  let record: StructuredRecord | undefined;
+  // retain the live holder reference without changing its routing
+  f.stop.mockImplementationOnce(async (_holder, selected) => {
+    record = selected as StructuredRecord;
+    throw new Error('retirement unproved');
+  });
+  try {
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const key = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    record!.holder = { ...record!.holder!, read: 10 };
+    expect((await f.agents.agent(f.id))?.recoveryProcessKey).toBe(key);
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).resolves.toBe(true);
+    expect(f.stop).toHaveBeenLastCalledWith(record!.holder, expect.objectContaining({ id: f.id }));
+    expect(await f.read()).toBeUndefined();
+  } finally { await f.cleanup(); }
+});
+
+// a retained prompt receipt blocks shutdown even with the exact clear holder key
+test('stock OMX preserves a guarded send that appears while saving a pending clear close', async () => {
+  const f = await fixture();
+  let record: StructuredRecord | undefined;
+  // retain the exact record used by the original clear retirement
+  f.stop.mockImplementationOnce(async (_holder, selected) => {
+    record = selected as StructuredRecord;
+    throw new Error('retirement unproved');
+  });
+  try {
+    expect(await f.agents.newConversation(f.id)).toBe('refused');
+    const failed = await f.read();
+    const key = (await f.agents.agent(f.id))?.recoveryProcessKey;
+    expect(key).toBeDefined();
+    faults.directory = f.root;
+    // even an unreadable retained receipt stays fenced until reconciled
+    faults.onSync = () => { record!.retainedIdleAttempt = {}; };
+    await expect(f.agents.turns.closeOperator?.(f.id, key)).resolves.toBe(false);
+    expect(f.stop).toHaveBeenCalledOnce();
+    expect(await f.read()).toMatchObject({ holder: failed.holder, stockOmxClear: failed.stockOmxClear });
+    expect((await f.agents.agent(f.id))?.structured?.pendingClearClose).toBeUndefined();
+  } finally { faults.directory = ''; faults.onSync = undefined; await f.cleanup(); }
 });
 
 // a new native turn during asynchronous preflight invalidates the original idle selection

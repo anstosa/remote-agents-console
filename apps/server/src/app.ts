@@ -52,6 +52,7 @@ import { buildProductionNativeRuntime } from './transports/production-native-run
 import { NativeQuestionAdmissionError } from './agent-compatibility/service.js';
 import { NativeHookTrustError } from './agent-compatibility/hook-trust.js';
 import { NativeStructuredLaunchError } from './transports/native-launch-error.js';
+import { StockOmxHolderRetirementError } from './transports/stock-omx-holder-control.js';
 import { nativeCodexBackgroundTerminalSelection } from './transports/native-codex-contracts.js';
 import { nativeCodexLaunchContext, nativeCodexProcessSpec } from './adapters/native-codex-launch.js';
 import { Conductor, handoffStateText, type HandoffState } from './conductor/service.js';
@@ -652,6 +653,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   await app.register(websocket, { options: { maxPayload: 98_304, perMessageDeflate: true } });
   app.setErrorHandler((error, request, reply) => {
     const failure = error as { code?: unknown; statusCode?: number; message?: string };
+    // return bounded shutdown reasons while retaining the exact recovery record
+    if (error instanceof StockOmxHolderRetirementError) return reply.code(409).send({ error: error.message, code: error.reason });
+    // failed pre-stop persistence must remain distinguishable from a changed process
+    if (error instanceof NativeCloseBeforeStopError) {
+      const storage = new StockOmxHolderRetirementError('storage_failure');
+      return reply.code(409).send({ error: storage.message, code: storage.reason });
+    }
     // expose only fixed launch validation codes
     if (error instanceof LaunchOptionsError) return reply.code(error.statusCode).send({ error: error.code });
     // expose only fixed hook review and trust outcomes
@@ -4162,12 +4170,22 @@ Tokens used: ${goal.tokensUsed}`;
     const agent = await structuredAgents.agent(id);
     // do not switch transports if the selected structured agent disappears
     if (agent === undefined) return reply.code(404).send({ error: 'target unavailable' });
+    // a stale displayed key cannot target a newer holder or lifecycle
+    if (recoveryProcessKey !== undefined && recoveryProcessKey !== agent.recoveryProcessKey) {
+      throw new StockOmxHolderRetirementError('process_identity_changed');
+    }
     // the conductor only turns off when its configuration is removed
     if (agent.structured?.role === 'conductor') return reply.code(409).send({ error: 'The Conductor turns off when its configuration is removed.' });
     // preserve queue settlement through the normal prompt close path
     if (await prompts.close(id, undefined, recoveryProcessKey === undefined ? {} : { recoveryProcessKey })) return reply.code(204).send();
     // a concurrent close can remove the agent while this request is refused
-    if (!await structuredAgents.has(id)) return reply.code(404).send({ error: 'target unavailable' });
+    const current = await structuredAgents.agent(id);
+    // only a retained agent can report why close was refused
+    if (current === undefined) return reply.code(404).send({ error: 'target unavailable' });
+    // the prompt lock may have observed a newer selection than the initial request
+    if (recoveryProcessKey !== undefined && recoveryProcessKey !== current.recoveryProcessKey) {
+      throw new StockOmxHolderRetirementError('process_identity_changed');
+    }
     return reply.code(409).send({ error: 'The agent is still present, but could not be safely closed. Try closing it again.' });
   };
   // scratch shutdown preserves a disconnected precondition rather than switching transport
@@ -5582,6 +5600,9 @@ Tokens used: ${goal.tokensUsed}`;
     // incomplete or unclaimed observations cannot establish the only worktree agent
     if (current.tmuxOutage !== undefined || current.agents.some(agent => !isReviewRun(agent) && unplacedWorktreeAgent(agent, worktree))) return reply.code(409).send({ error: 'The worktree agents could not be verified. Try again after discovery refreshes.' });
     const open = worktreeAgents(current.agents, worktree.id);
+    const pendingClearSwitchError = 'Close the agent to finish its interrupted Clear before switching conversations.';
+    // a pending clear needs its own exact operator confirmation before a switch
+    if (open.some(agent => agent.structured?.pendingClearClose === true)) return reply.code(409).send({ error: pendingClearSwitchError });
     // retained native records use their actual provider even when future launches use terminal
     const retainedNative = open.length === 1 && open[0]?.kind === resumeKind && open[0].transport === 'structured' && (!withoutProcess(open[0]) || open[0].structured?.lifecycle === 'exited');
     const homed = await listedConversationAvailable(resumeKind, conversationId, homeDirectory, nativeHome(worktree.projectId), retainedNative || launchTransport(resumeKind, config.adapters) === 'structured');
@@ -5620,6 +5641,8 @@ Tokens used: ${goal.tokensUsed}`;
       try {
         const queued = await queuedPrompts.list(promptScope(source.id)).catch(() => undefined);
         const refreshed = await structuredAgents.agent(source.id);
+        // the pending clear may have appeared while the switch acquired its lock
+        if (refreshed?.structured?.pendingClearClose === true) return reply.code(409).send({ error: pendingClearSwitchError });
         // retain the exact failed source while its work or lifecycle has changed
         if (queued === undefined || queued.length > 0 || refreshed === undefined || !withoutProcess(refreshed) || refreshed.recoveryProcessKey !== source.recoveryProcessKey || agentAttentionState(refreshed) !== 'finished') return reply.code(409).send({ error: 'The worktree agent has pending work or has changed.' });
         if (!await prompts.close(source.id, undefined, { replacement: { recoveryProcessKey: source.recoveryProcessKey!, conversationId: source.conversationId, lifecycle: source.structured!.lifecycle as 'failed' | 'exited' } })) return reply.code(409).send({ error: 'The worktree agent could not be closed.' });

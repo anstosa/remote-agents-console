@@ -21,9 +21,10 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, readSync, rmSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, lstatSync, readFileSync, readdirSync, rmSync, type BigIntStats } from 'node:fs';
+import { lstat, mkdir, open, type FileHandle } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import type { StockOmxActiveContainment, StockOmxContainment, StockOmxContainmentExitProof } from './stock-omx-containment.js';
 import type { StockOmxForkRequestReceipt, StockOmxForkResultReceipt, StockOmxLaunchAttempt } from './stock-omx-launch-attempt.js';
@@ -99,9 +100,24 @@ let wrapperEaccesOperation: 'open' | 'fstat' | 'lstat' | 'stat' | 'scandir' | 'r
   | 'mkdir' | 'rmdir' | 'rename' | 'access' | 'cwd' | 'spawn' | 'other' = 'other';
 let wrapperEaccesShape = 0;
 let wrapperEaccesTiming: 'pre_eof' | 'post_eof' = 'pre_eof';
+let wrapperStorageFailure = false;
+let shutdownStderr = '';
+
+// recognize bounded post-eof error headers without trusting incidental stderr text
+const observeShutdownStderr = (chunk: Buffer | string): void => {
+  // startup failures cannot explain a later shutdown attempt
+  if (!retiring) return;
+  shutdownStderr = `${shutdownStderr}${chunk.toString()}`.slice(-8_192);
+  wrapperStorageFailure ||= /(?:^|\n)Error: (?:ENOSPC|EDQUOT|EROFS|EIO|EACCES|EPERM):[^\n]+(?:\n|$)/u.test(shutdownStderr);
+};
 // initialize either the unchanged direct child or the exact blocked namespace path
 if (containedDescriptor === undefined) {
-  child = spawn(program, args, { stdio: ['pipe', 'pipe', 'inherit'], ...(stockOmxHolder === undefined ? {} : { detached: true }) });
+  child = spawn(program, args, { stdio: ['pipe', 'pipe', stockOmxHolder === undefined ? 'inherit' : 'pipe'], ...(stockOmxHolder === undefined ? {} : { detached: true }) });
+  // stock wrappers retain visible stderr while supplying bounded shutdown diagnostics
+  if (stockOmxHolder !== undefined) {
+    child.stderr?.on('data', observeShutdownStderr);
+    child.stderr?.pipe(process.stderr, { end: false });
+  }
   if (child.stdin === null || child.stdout === null) throw new Error('holder child pipes are unavailable');
   childStdin = child.stdin;
   childStdout = child.stdout;
@@ -156,6 +172,7 @@ if (containedDescriptor === undefined) {
   let stderrTail = '';
   // classify only reviewed wrapper lifecycle failures while forwarding original stderr unchanged
   contained.stderr.on('data', (chunk: Buffer | string) => {
+    observeShutdownStderr(chunk);
     stderrTail = `${stderrTail}${chunk.toString()}`.slice(-8_192);
     const errorIndex = stderrTail.lastIndexOf('Error:');
     const mainErrorTail = errorIndex < 0 ? '' : stderrTail.slice(errorIndex);
@@ -287,6 +304,7 @@ const bootId = (() => {
   try { return readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim(); } catch { return undefined; }
 })();
 const maximumLifecycleBytes = 1024 * 1024;
+const maximumDailyPrefixBytes = 64 * 1024 * 1024;
 const retirementSettleMs = 15_000;
 
 // read one exact live Linux birth with its current direct parent
@@ -385,77 +403,335 @@ const removeOwnedSocket = (path: string, identity: SocketIdentity | undefined): 
 };
 
 // read one bounded no-follow lifecycle file without accepting a changing inode
-const readLifecycleFile = (path: string, remaining: number): string | undefined => {
-  let before: ReturnType<typeof lstatSync>;
-  try { before = lstatSync(path); } catch { return undefined; }
+const readLifecycleFile = async (path: string, remaining: number, ensureActive: () => void = () => {}): Promise<string | undefined> => {
+  let before;
+  try { before = await lstat(path); } catch { return undefined; }
+  ensureActive();
   // lifecycle evidence is a regular owned file inside the fixed aggregate ceiling
   if (!before.isFile() || before.isSymbolicLink() || before.size < 0 || before.size > remaining
       || (process.getuid?.() !== undefined && before.uid !== process.getuid?.())) return undefined;
-  let descriptor: number;
-  try { descriptor = openSync(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch { return undefined; }
+  let descriptor: FileHandle;
+  try { descriptor = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW); } catch { return undefined; }
   try {
-    const opened = fstatSync(descriptor);
+    ensureActive();
+    const opened = await descriptor.stat();
+    ensureActive();
     // the opened file must remain the selected frozen inode
     if (!opened.isFile() || opened.dev !== before.dev || opened.ino !== before.ino || opened.size !== before.size) return undefined;
     const output = Buffer.alloc(opened.size);
     let offset = 0;
     // fill exactly the frozen file length
     while (offset < output.length) {
-      const count = readSync(descriptor, output, offset, output.length - offset, offset);
+      ensureActive();
+      const { bytesRead: count } = await descriptor.read( output, offset, output.length - offset, offset);
+      ensureActive();
       // early EOF cannot prove the frozen snapshot
       if (count === 0) return undefined;
       offset += count;
     }
-    const after = lstatSync(path);
+    const after = await lstat(path);
+    ensureActive();
     // an append, replacement, or metadata transition is retried by the settlement loop
     if (!after.isFile() || after.isSymbolicLink() || after.dev !== opened.dev || after.ino !== opened.ino
         || after.size !== opened.size || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) return undefined;
     return output.toString('utf8');
-  } catch { return undefined; } finally { closeSync(descriptor); }
+  } catch { return undefined; } finally { await descriptor.close(); }
 };
 
-// count exact SessionEnd records under the launch-fixed private state root
-const sessionEndCount = (stateRoot: string, ownerId?: string): number | undefined => {
-  const logs = join(dirname(stateRoot), 'logs');
-  let names: string[];
+type LifecycleLogFailure = 'lifecycle_log_unavailable' | 'lifecycle_log_changed' | 'lifecycle_log_corrupt'
+  | 'lifecycle_log_limit' | 'storage_failure';
+type RetirementFailure = LifecycleLogFailure | 'process_identity_changed' | 'shutdown_incomplete';
+type DailyLogBoundary = Readonly<{ stat: BigIntStats; digest: string; lineBoundary: boolean }>;
+type DailyLogObservation = Readonly<{ boundary: DailyLogBoundary; appended: Buffer }>;
+type LogDirectoryBoundary = Readonly<{ parent: BigIntStats; logs: BigIntStats; state: BigIntStats }>;
+type SessionEndBaseline = LogDirectoryBoundary & Readonly<{
+  files: ReadonlyMap<string, DailyLogBoundary>;
+  observations: Map<string, DailyLogObservation>
+}>;
+
+// carry only fixed lifecycle failure codes across the holder boundary
+class LifecycleLogError extends Error {
+  readonly reason: LifecycleLogFailure;
+
+  // retain one category without recording log values
+  constructor(reason: LifecycleLogFailure) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+// classify filesystem failures without exposing a path or log contents
+const lifecycleLogFailure = (error: unknown): LifecycleLogFailure => error instanceof LifecycleLogError ? error.reason
+  : ['ENOSPC', 'EDQUOT', 'EROFS', 'EIO', 'EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException | undefined)?.code ?? '') ? 'storage_failure' : 'lifecycle_log_unavailable';
+
+// compare a private filesystem object's birth without treating appends as replacements
+const sameLifecycleObject = (left: BigIntStats, right: BigIntStats): boolean => left.dev === right.dev && left.ino === right.ino
+  && left.uid === right.uid && left.birthtimeNs === right.birthtimeNs && left.mode === right.mode;
+
+// require the selected process uid to own every lifecycle coordinate
+const ownsLifecycleObject = (value: BigIntStats): boolean => process.getuid?.() !== undefined && value.uid === BigInt(process.getuid!());
+
+// detect incomplete reads and concurrent changes to the exact file snapshot
+const sameLifecycleFileSnapshot = (left: BigIntStats, right: BigIntStats): boolean => sameLifecycleObject(left, right)
+  && left.size === right.size && left.nlink === right.nlink && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
+
+// preserve real storage failures while representing only absent private coordinates as missing
+const lifecycleStat = async (path: string): Promise<BigIntStats | undefined> => {
+  try { return await lstat(path, { bigint: true }); }
+  catch (error) {
+    // a missing entry is the sole optional filesystem outcome
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+    throw error;
+  }
+};
+
+// open only the owned, regular directory named by the supplied coordinate
+const openLifecycleDirectory = async (path: string, known: BigIntStats): Promise<FileHandle> => {
+  // a symlink, foreign uid or non-directory never supplies evidence
+  if (!known.isDirectory() || !ownsLifecycleObject(known)) throw new LifecycleLogError('lifecycle_log_unavailable');
+  const descriptor = await open(path, fsConstants.O_RDONLY | fsConstants.O_DIRECTORY | fsConstants.O_NOFOLLOW);
   try {
-    const directory = lstatSync(logs);
-    // a redirected or foreign lifecycle directory never supplies proof
-    if (!directory.isDirectory() || directory.isSymbolicLink()
-        || (process.getuid?.() !== undefined && directory.uid !== process.getuid?.())) return undefined;
-    names = readdirSync(logs).filter(name => /^omx-\d{4}-\d{2}-\d{2}\.jsonl$/u.test(name)).sort();
-  } catch (error) {
-    // no log directory before the first event is a valid empty baseline
-    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined;
-  }
-  // an unbounded file fanout cannot be treated as lifecycle evidence
-  if (names.length > 64) return undefined;
-  let totalBytes = 0;
-  let count = 0;
-  // every daily file participates in the exact private lifecycle history
-  for (const name of names) {
-    const raw = readLifecycleFile(join(logs, name), maximumLifecycleBytes - totalBytes);
-    // a changing, malformed, or oversized file invalidates this observation
-    if (raw === undefined) return undefined;
-    totalBytes += Buffer.byteLength(raw);
-    // every non-empty record must be one bounded JSON object
-    for (const line of raw.split('\n')) {
-      // a final newline produces one empty suffix only
-      if (line === '') continue;
-      let value: unknown;
-      try { value = JSON.parse(line); } catch { return undefined; }
-      // only the exact owner SessionEnd increments the proof count
-      if (typeof value === 'object' && value !== null && !Array.isArray(value)
-          && (value as { event?: unknown }).event === 'session_end'
-          && (ownerId === undefined || (value as { session_id?: unknown }).session_id === ownerId)) count += 1;
+    // the descriptor must name the same directory selected immediately before open
+    if (!sameLifecycleObject(known, await descriptor.stat({ bigint: true }))) throw new LifecycleLogError('lifecycle_log_changed');
+    return descriptor;
+  } catch (error) { await descriptor.close(); throw error; }
+};
+
+// anchor log reads to owned descriptors and recheck their live paths before accepting evidence
+const sampleLifecycleLogs = async <T>(stateRoot: string, baseline: LogDirectoryBoundary | undefined, sample: (logs: string, observed: Map<string, DailyLogObservation>, state: string) => Promise<T>, ensureActive: () => void = () => {}): Promise<LogDirectoryBoundary & { value: T }> => {
+  const parentPath = dirname(stateRoot);
+  const parent = await lstat(parentPath, { bigint: true });
+  // replacing the private parent cannot establish a new lifecycle history
+  if (baseline !== undefined && !sameLifecycleObject(baseline.parent, parent)) throw new LifecycleLogError('lifecycle_log_changed');
+  const parentFd = await openLifecycleDirectory(parentPath, parent);
+  let logsFd: FileHandle | undefined;
+  let stateFd: FileHandle | undefined;
+  try {
+    ensureActive();
+    const statePath = `/proc/self/fd/${parentFd.fd}/${basename(stateRoot)}`;
+    const state = await lstat(statePath, { bigint: true });
+    ensureActive();
+    // the state directory must retain the birth selected before eof
+    if (baseline !== undefined && !sameLifecycleObject(baseline.state, state)) throw new LifecycleLogError('lifecycle_log_changed');
+    stateFd = await openLifecycleDirectory(statePath, state);
+    ensureActive();
+    const logsPath = `/proc/self/fd/${parentFd.fd}/logs`;
+    let logs = await lifecycleStat(logsPath);
+    ensureActive();
+    // establish a private log directory before any shutdown event can be written
+    if (logs === undefined && baseline === undefined) {
+      try { await mkdir(logsPath, { mode: 0o700 }); }
+      catch (error) {
+        // a concurrent creation is acceptable only after the same ownership checks
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      }
+      logs = await lifecycleStat(logsPath);
     }
+    // a previously selected log directory cannot disappear or be substituted
+    if (logs === undefined || baseline !== undefined && !sameLifecycleObject(baseline.logs, logs)) throw new LifecycleLogError('lifecycle_log_changed');
+    ensureActive();
+    logsFd = await openLifecycleDirectory(logsPath, logs);
+    ensureActive();
+    const observed = new Map<string, DailyLogObservation>();
+    const value = await sample(`/proc/self/fd/${logsFd.fd}`, observed, `/proc/self/fd/${stateFd.fd}`);
+    ensureActive();
+    let growing = false;
+    // inspect every selected identity before treating append drift as retryable
+    for (const [path, observation] of observed) {
+      ensureActive();
+      const selected = observation.boundary.stat;
+      const current = await lifecycleStat(path);
+      // replacement and truncation invalidate the complete multi-file observation
+      if (current === undefined || !sameLifecycleObject(selected, current) || current.size < selected.size) {
+        throw new LifecycleLogError('lifecycle_log_changed');
+      }
+      // equal-size metadata drift cannot be an ordinary append
+      if (!sameLifecycleFileSnapshot(selected, current)) {
+        // growth must not hide a replacement in the other file
+        if (current.size > selected.size) growing = true;
+        else throw new LifecycleLogError('lifecycle_log_changed');
+      }
+    }
+    ensureActive();
+    const finalLogs = await lifecycleStat(logsPath);
+    const finalParent = await lifecycleStat(parentPath);
+    const finalState = await lifecycleStat(statePath);
+    const openedState = await stateFd.stat({ bigint: true });
+    ensureActive();
+    // the original directory chain must still name the sampled evidence
+    if (finalParent === undefined || !sameLifecycleObject(parent, finalParent)
+        || finalLogs === undefined || !sameLifecycleObject(logs, finalLogs)
+        || finalState === undefined || !sameLifecycleObject(state, finalState)
+        || !sameLifecycleObject(state, openedState)) {
+      throw new LifecycleLogError('lifecycle_log_changed');
+    }
+    // pointer publication or removal invalidates the entire terminal observation
+    if (baseline !== undefined && (!sameLifecycleFileSnapshot(state, finalState) || !sameLifecycleFileSnapshot(state, openedState))) {
+      throw new LifecycleLogError('lifecycle_log_changed');
+    }
+    // request a new observation only after all selected identities survived
+    if (growing) throw new LifecycleLogError('lifecycle_log_unavailable');
+    return { parent, logs, state, value };
+  } finally {
+    // release both pinned directories on every outcome
+    if (logsFd !== undefined) await logsFd.close();
+    if (stateFd !== undefined) await stateFd.close();
+    await parentFd.close();
   }
-  return count;
+};
+
+// read an exact byte interval without accepting a short or torn sample
+const readLifecycleBytes = async (descriptor: FileHandle, target: Buffer, length: number, position: number, ensureActive: () => void): Promise<void> => {
+  let offset = 0;
+  // fill the bounded interval before returning it to the verifier
+  while (offset < length) {
+    ensureActive();
+    const { bytesRead: read } = await descriptor.read(target, offset, length - offset, position + offset);
+    ensureActive();
+    // truncation during the sample invalidates this observation
+    if (read === 0) throw new LifecycleLogError('lifecycle_log_changed');
+    offset += read;
+  }
+};
+
+// capture or verify one day's byte boundary without parsing its existing history
+const sampleDailyLog = async (path: string, baseline: DailyLogBoundary | undefined, remaining: number, cached?: DailyLogObservation, ensureActive: () => void = () => {}): Promise<DailyLogObservation> => {
+  let before = await lifecycleStat(path);
+  ensureActive();
+  // reserve an empty file so no later rename of old history can look like a new daily log
+  if (before === undefined && baseline === undefined) {
+    let created: BigIntStats | undefined;
+    try {
+      const descriptor = await open(path, fsConstants.O_RDONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_NOFOLLOW, 0o600);
+      try { created = await descriptor.stat({ bigint: true }); } finally { await descriptor.close(); }
+    } catch (error) {
+      // a concurrent writer can supply the baseline if its file passes the same checks
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+    }
+    before = await lifecycleStat(path);
+    ensureActive();
+    // the reserved file must still occupy its original name
+    if (created !== undefined && (before === undefined || !sameLifecycleObject(created, before))) throw new LifecycleLogError('lifecycle_log_changed');
+  }
+  // the selected file must retain its birth and the full extent of its prefix
+  if (before === undefined || baseline !== undefined && (!sameLifecycleObject(baseline.stat, before) || before.size < baseline.stat.size)) {
+    throw new LifecycleLogError('lifecycle_log_changed');
+  }
+  // only a private regular file can supply an appended record
+  if (!before.isFile() || !ownsLifecycleObject(before) || before.nlink !== 1n) throw new LifecycleLogError('lifecycle_log_unavailable');
+  const prefixSize = baseline === undefined ? before.size : baseline.stat.size;
+  const appendedSize = before.size - prefixSize;
+  // bound both prefix verification work and returned new bytes
+  if (prefixSize > BigInt(maximumDailyPrefixBytes) || appendedSize > BigInt(remaining)) throw new LifecycleLogError('lifecycle_log_limit');
+  // reuse only a fully verified suffix under its unchanged complete file snapshot
+  if (cached !== undefined && sameLifecycleFileSnapshot(cached.boundary.stat, before)) return cached;
+  // an unchanged metadata snapshot contains no appended evidence
+  if (baseline !== undefined && sameLifecycleFileSnapshot(baseline.stat, before)) return { boundary: baseline, appended: Buffer.alloc(0) };
+  const descriptor = await open(path, fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK);
+  try {
+    const opened = await descriptor.stat({ bigint: true });
+    ensureActive();
+    // detected replacements and truncation cannot become a new baseline on retry
+    if (!sameLifecycleObject(before, opened) || opened.size < before.size) throw new LifecycleLogError('lifecycle_log_changed');
+    // only append drift may retry within the original request budget
+    if (!sameLifecycleFileSnapshot(before, opened)) throw new LifecycleLogError(opened.size > before.size ? 'lifecycle_log_unavailable' : 'lifecycle_log_changed');
+    const hash = createHash('sha256');
+    const scratch = Buffer.alloc(Math.min(Number(prefixSize), 64 * 1024));
+    let lineBoundary = true;
+    // stream the full prefix with a fixed working buffer and no JSON parsing
+    for (let offset = 0; offset < Number(prefixSize); offset += scratch.length) {
+      const length = Math.min(scratch.length, Number(prefixSize) - offset);
+      await readLifecycleBytes(descriptor, scratch, length, offset, ensureActive);
+      hash.update(scratch.subarray(0, length));
+      lineBoundary = scratch[length - 1] === 0x0a;
+    }
+    const digest = hash.digest('hex');
+    // rewriting old bytes cannot manufacture fresh shutdown evidence
+    if (baseline !== undefined && digest !== baseline.digest) throw new LifecycleLogError('lifecycle_log_changed');
+    const appended = Buffer.alloc(Number(appendedSize));
+    await readLifecycleBytes(descriptor, appended, appended.length, Number(prefixSize), ensureActive);
+    const after = await lifecycleStat(path);
+    const finalOpened = await descriptor.stat({ bigint: true });
+    // require one stable read of the exact still-named file
+    if (after === undefined || !sameLifecycleObject(before, after) || after.size < before.size
+        || !sameLifecycleObject(before, finalOpened) || finalOpened.size < before.size) throw new LifecycleLogError('lifecycle_log_changed');
+    // allow the existing settlement loop to retry a concurrent write
+    if (!sameLifecycleFileSnapshot(before, after) || !sameLifecycleFileSnapshot(before, finalOpened)) {
+      throw new LifecycleLogError(after.size > before.size && finalOpened.size > before.size ? 'lifecycle_log_unavailable' : 'lifecycle_log_changed');
+    }
+    return { boundary: { stat: before, digest, lineBoundary }, appended };
+  } finally { await descriptor.close(); }
+};
+
+// freeze both possible utc log dates before closing the child's input
+const sessionEndBaseline = async (stateRoot: string, ensureActive: () => void): Promise<SessionEndBaseline> => {
+  const now = Date.now();
+  const sampled = await sampleLifecycleLogs(stateRoot, undefined, async (logs, observed) => {
+    const files = new Map<string, DailyLogBoundary>();
+    // include tomorrow's preexisting file so a midnight rollover cannot replay it
+    for (const offset of [0, 86_400_000]) {
+      ensureActive();
+      const name = `omx-${new Date(now + offset).toISOString().slice(0, 10)}.jsonl`;
+      const path = join(logs, name);
+      const observation = await sampleDailyLog(path, undefined, 0, undefined, ensureActive);
+      observed.set(path, observation);
+      files.set(name, observation.boundary);
+    }
+    return files;
+  }, ensureActive);
+  // unstable admission requires a fresh request instead of adopting another history
+  return { parent: sampled.parent, logs: sampled.logs, state: sampled.state, files: sampled.value, observations: new Map() };
+};
+
+// require a complete owner end record whose first byte follows the frozen cutoff
+const freshSessionEnd = async (stateRoot: string, baseline: SessionEndBaseline, ownerId: string): Promise<{ exact: boolean; any: boolean; pointerAbsent: boolean }> => {
+  return (await sampleLifecycleLogs(stateRoot, baseline, async (logs, observed, state) => {
+    let exact = false;
+    let any = false;
+    let remaining = maximumLifecycleBytes;
+    // a valid record in one file cannot mask changed or malformed evidence in the other
+    for (const [name, boundary] of baseline.files) {
+      const path = join(logs, name);
+      const observation = await sampleDailyLog(path, boundary, remaining, baseline.observations.get(name));
+      observed.set(path, observation);
+      baseline.observations.set(name, observation);
+      const bytes = observation.appended;
+      // an unchanged file contributes no newly observed events
+      if (bytes.length === 0) continue;
+      remaining -= bytes.length;
+      const start = boundary.lineBoundary ? 0 : bytes.indexOf(0x0a) + 1;
+      // a record started before retirement cannot become new by completing its line
+      if (!boundary.lineBoundary && start === 0 || start === bytes.length) continue;
+      // incomplete new records cannot attest a completed shutdown
+      if (bytes[bytes.length - 1] !== 0x0a) throw new LifecycleLogError('lifecycle_log_corrupt');
+      try {
+        const rows = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(start)).split('\n');
+        // parse only complete newly appended rows
+        for (const line of rows) {
+          // the final newline and empty separators carry no record
+          if (line === '') continue;
+          const row = JSON.parse(line) as { event?: unknown; session_id?: unknown } | null;
+          // scalar values and arrays cannot be lifecycle records
+          if (row === null || typeof row !== 'object' || Array.isArray(row)) throw new LifecycleLogError('lifecycle_log_corrupt');
+          // an unrelated SessionEnd is diagnostic evidence only
+          if (row.event === 'session_end') { any = true; exact ||= row.session_id === ownerId; }
+        }
+      } catch { throw new LifecycleLogError('lifecycle_log_corrupt'); }
+    }
+    let pointerAbsent = false;
+    try { await lstat(join(state, 'session.json')); }
+    catch (error) {
+      // check the pointer while both log descriptors still anchor final revalidation
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      pointerAbsent = true;
+    }
+    return { exact, any, pointerAbsent };
+  })).value;
 };
 
 // classify only fixed pointer relationships after a failed graceful retirement
-const retirementPointerMask = (stateRoot: string, request: RetireRequest): number => {
-  const raw = readLifecycleFile(join(stateRoot, 'session.json'), 64 * 1024);
+const retirementPointerMask = async (stateRoot: string, request: RetireRequest): Promise<number> => {
+  const raw = await readLifecycleFile(join(stateRoot, 'session.json'), 64 * 1024);
   if (raw === undefined) return 0;
   let value: unknown;
   try { value = JSON.parse(raw); } catch { return 0; }
@@ -472,13 +748,14 @@ const retirementPointerMask = (stateRoot: string, request: RetireRequest): numbe
 };
 
 // count complete wrapper history rows without interpreting their private fields
-const wrapperHistoryCount = (stateRoot: string): number | undefined => {
+const wrapperHistoryCount = async (stateRoot: string, ensureActive: () => void): Promise<number | undefined> => {
   const path = join(dirname(stateRoot), 'logs', 'session-history.jsonl');
   let raw: string;
   try {
-    raw = readLifecycleFile(path, maximumLifecycleBytes) ?? '';
+    raw = await readLifecycleFile(path, maximumLifecycleBytes, ensureActive) ?? '';
+    ensureActive();
     // an existing unreadable history file never becomes phase evidence
-    if (raw === '' && lstatSync(path).size > 0) return undefined;
+    if (raw === '' && (await lstat(path)).size > 0) return undefined;
   } catch (error) {
     // no prior wrapper history is the normal fresh-session baseline
     return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined;
@@ -494,6 +771,40 @@ const wrapperHistoryCount = (stateRoot: string): number | undefined => {
     count += 1;
   }
   return count;
+};
+
+let pendingHistorySample: Promise<number | undefined> | undefined;
+
+// keep optional history reads single-flight even after their waiting budget expires
+const sampleWrapperHistory = async (stateRoot: string, budgetMs: number, ensureController: () => void = () => {}): Promise<number | undefined> => {
+  // a pending filesystem operation cannot be duplicated by another controller
+  if (pendingHistorySample !== undefined) return undefined;
+  const deadline = performance.now() + budgetMs;
+  // stop further diagnostic reads after either the budget or controller expires
+  const ensureActive = (): void => {
+    ensureController();
+    // optional diagnostics never gain authority by completing late
+    if (performance.now() >= deadline) throw new Error('diagnostic_expired');
+  };
+  const pending = wrapperHistoryCount(stateRoot, ensureActive);
+  pendingHistorySample = pending;
+  try { return await pending; }
+  finally {
+    // retain exclusivity through descriptor cleanup rather than only the wait timeout
+    if (pendingHistorySample === pending) pendingHistorySample = undefined;
+  }
+};
+
+// optional diagnostics never delay the required control response
+const boundedDiagnostics = async <T>(read: Promise<T>, timeoutMs: number): Promise<T | undefined> => {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([read, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeoutMs); })]);
+  } catch { return undefined; }
+  finally {
+    // completed optional reads release their timer immediately
+    if (timer !== undefined) clearTimeout(timer);
+  }
 };
 
 const nativeThreadIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -643,17 +954,20 @@ let retiring = false;
 let dataSocketIdentity: SocketIdentity | undefined;
 let controlSocketIdentity: SocketIdentity | undefined;
 let controlClient: Socket | undefined;
+let admissionWork: Socket | undefined;
 type RetirementState = {
   request: RetireRequest;
   wrapper: ProcessBirth;
   observed: Map<string, ProcessBirth>;
-  baselineSessionEnds: number;
-  baselineAnySessionEnds: number;
-  baselineWrapperHistory: number;
+  sessionEndBaseline: SessionEndBaseline;
+  baselineWrapperHistory: number | undefined;
   socket: Socket;
   sampler: NodeJS.Timeout;
   timeout: NodeJS.Timeout;
+  deadline: number;
   expired: boolean;
+  failureReason?: RetirementFailure;
+  failureDelivery?: Promise<void>;
 };
 let retirement: RetirementState | undefined;
 
@@ -727,17 +1041,29 @@ const sendControlResponse = async (socket: Socket, value: unknown): Promise<void
   });
 };
 
-// expose only a generic failure shape when exact retirement cannot be proved
-const failRetirement = (state: RetirementState, diagnostic = 'settle_timeout', phaseDiagnostic?: string): void => {
+// expose only fixed categories when exact retirement cannot be proved
+const sendRetirementFailure = (socket: Socket, reason: RetirementFailure, diagnostic: string = reason, phaseDiagnostic?: string): Promise<void> => {
+  return sendControlResponse(socket, {
+    schema: 'rac-stock-omx-holder-retirement-error/v1', code: 'retirement-unproved', reason, diagnostic,
+    ...(wrapperRetirementDiagnostic === undefined ? {} : { wrapperDiagnostic: wrapperRetirementDiagnostic }),
+    ...(phaseDiagnostic === undefined ? {} : { phaseDiagnostic })
+  });
+};
+
+// reject admission without leaving the one-shot retirement request armed
+const refuseRetirement = (socket: Socket, reason: RetirementFailure): void => {
+  process.stderr.write(`[native stock OMX retirement] ${reason}\n`);
+  void sendRetirementFailure(socket, reason);
+};
+
+// settle a failed terminal attempt while retaining the exact owned process evidence
+const failRetirement = async (state: RetirementState, diagnostic = 'settle_timeout', phaseDiagnostic?: string, reason?: RetirementFailure): Promise<void> => {
   // the first failure settles the controller while the already-issued EOF remains final
   if (state.expired) return;
   state.expired = true;
   clearInterval(state.sampler);
-  void sendControlResponse(state.socket, {
-    schema: 'rac-stock-omx-holder-retirement-error/v1', code: 'retirement-unproved', diagnostic,
-    ...(wrapperRetirementDiagnostic === undefined ? {} : { wrapperDiagnostic: wrapperRetirementDiagnostic }),
-    ...(phaseDiagnostic === undefined ? {} : { phaseDiagnostic }),
-  });
+  state.failureDelivery = sendRetirementFailure(state.socket, reason ?? state.failureReason ?? (wrapperStorageFailure ? 'storage_failure' : 'shutdown_incomplete'), diagnostic, phaseDiagnostic);
+  await state.failureDelivery;
 };
 
 const server = createServer(socket => {
@@ -803,15 +1129,17 @@ server.listen(socketPath, () => {
 });
 
 const controlServer = stockOmxHolder === undefined ? undefined : createServer(socket => {
+  socket.on('error', () => {});
+  // abandoned evidence work must settle before another request starts reads
+  if (admissionWork !== undefined) { refuseRetirement(socket, 'shutdown_incomplete'); return; }
   // exactly one live control connection may hold the one-shot retirement capability
   if (controlClient !== undefined || retirement !== undefined) { socket.destroy(); return; }
   controlClient = socket;
   socket.setEncoding('utf8');
-  socket.on('error', () => {});
   let input = '';
   let submitted = false;
   const admissionTimeout = setTimeout(() => socket.destroy(), 5_000);
-  socket.on('data', (chunk: string) => {
+  socket.on('data', async (chunk: string) => {
     // one accepted action consumes this connection permanently
     if (submitted) { socket.destroy(); return; }
     input += chunk;
@@ -824,54 +1152,104 @@ const controlServer = stockOmxHolder === undefined ? undefined : createServer(so
     if (input.slice(newline + 1) !== '') { socket.destroy(); return; }
     submitted = true;
     clearTimeout(admissionTimeout);
-    const request = decodeRetireRequest(input.slice(0, newline));
-    const wrapper = request === undefined ? undefined : processBirth(request.wrapper.pid);
-    const nativeChild = request === undefined ? undefined : processBirth(request.child.pid);
-    const baseline = request === undefined ? undefined : sessionEndCount(stockOmxHolder!.stateRoot, request.ownerId);
-    const baselineAny = request === undefined ? undefined : sessionEndCount(stockOmxHolder!.stateRoot);
-    const baselineHistory = request === undefined ? undefined : wrapperHistoryCount(stockOmxHolder!.stateRoot);
-    const wrapperParent = containedActive === undefined ? process.pid : containedActive.prepared.namespaceInit.pid;
-    const retainedWrapper = containedActive?.wrapper;
-    // the launch generation, root, exact wrapper, native child edge, and births must all agree
-    if (request === undefined || request.generation !== stockOmxHolder!.generation
-        || request.stateRoot !== stockOmxHolder!.stateRoot || reportedPid !== request.wrapper.pid
-        || childStartTime !== request.wrapper.startTime || !sameBirth(request.wrapper, wrapper)
-        || wrapper?.parentPid !== wrapperParent || wrapper.processGroup !== wrapper.pid || wrapper.session !== wrapper.pid
-        || retainedWrapper !== undefined && !sameBirth(retainedWrapper, wrapper)
-        || !sameBirth(request.child, nativeChild)
-        || nativeChild?.parentPid !== wrapper.pid || baseline === undefined || baselineAny === undefined
-        || baselineHistory === undefined) {
-      process.stderr.write('[native stock OMX retirement] control_identity\n');
-      socket.destroy();
-      return;
-    }
-    const observed = new Map<string, ProcessBirth>();
-    observeDescendants(wrapper, observed);
-    observeSession(wrapper.session, wrapper.pid, observed);
-    // the independently captured native child must be present in the live owned tree
-    if (![...observed.values()].some(birth => sameBirth(request.child, birth))) {
-      process.stderr.write('[native stock OMX retirement] child_tree\n');
-      socket.destroy();
-      return;
-    }
-    retiring = true;
-    // disconnect the sole data controller before closing the child's stdin
-    if (client !== undefined) { client.destroy(); client = undefined; resume(); }
-    server.close();
-    controlServer?.close();
-    const sampler = setInterval(() => {
+    admissionWork = socket;
+    const deadline = performance.now() + retirementSettleMs;
+    let pendingState: RetirementState | undefined;
+    let expired = false;
+    // the response deadline remains live while filesystem requests wait off the event loop
+    const responseTimer = setTimeout(() => {
+      expired = true;
+      // admitted eof and pre-eof admission share one terminal response budget
+      if (pendingState !== undefined) void failRetirement(pendingState);
+      else refuseRetirement(socket, 'shutdown_incomplete');
+    }, Math.max(0, deadline - performance.now()));
+    // failed or abandoned admission can never issue eof after its deadline
+    const cancelAdmission = (reason?: RetirementFailure): void => {
+      clearTimeout(responseTimer);
+      // a completed refusal releases the controller before its client can retry
+      if (controlClient === socket) controlClient = undefined;
+      // the timeout already owns the only reply when admission has expired
+      if (reason !== undefined && !expired && !socket.destroyed) refuseRetirement(socket, reason);
+      expired = true;
+    };
+    socket.once('close', () => {
+      // a disconnected controller cannot authorize a later asynchronous admission
+      if (pendingState === undefined) { expired = true; cancelAdmission(); }
+    });
+    // keep cancelled work from scheduling more reads or recovering eof authority
+    const ensureActive = (): void => {
+      // only this live controller within its original budget can continue admission
+      if (expired || socket.destroyed || controlClient !== socket || performance.now() >= deadline) throw new LifecycleLogError('lifecycle_log_unavailable');
+    };
+    try {
+      const request = decodeRetireRequest(input.slice(0, newline));
+      const wrapper = request === undefined ? undefined : processBirth(request.wrapper.pid);
+      const nativeChild = request === undefined ? undefined : processBirth(request.child.pid);
+      const wrapperParent = containedActive === undefined ? process.pid : containedActive.prepared.namespaceInit.pid;
+      const retainedWrapper = containedActive?.wrapper;
+      // the launch generation, root, exact wrapper, native child edge, and births must all agree
+      if (request === undefined || request.generation !== stockOmxHolder!.generation
+          || request.stateRoot !== stockOmxHolder!.stateRoot || reportedPid !== request.wrapper.pid
+          || childStartTime !== request.wrapper.startTime || !sameBirth(request.wrapper, wrapper)
+          || wrapper?.parentPid !== wrapperParent || wrapper.processGroup !== wrapper.pid || wrapper.session !== wrapper.pid
+          || retainedWrapper !== undefined && !sameBirth(retainedWrapper, wrapper)
+          || !sameBirth(request.child, nativeChild)
+          || nativeChild?.parentPid !== wrapper.pid) {
+        // malformed frames receive no response and valid refusals carry a fixed reason
+        if (request === undefined) { cancelAdmission(); socket.destroy(); }
+        else cancelAdmission('process_identity_changed');
+        return;
+      }
+      let baseline: SessionEndBaseline;
+      try { baseline = await sessionEndBaseline(stockOmxHolder!.stateRoot, ensureActive); }
+      catch (error) { cancelAdmission(lifecycleLogFailure(error)); return; }
+      // a completed late read cannot revive an expired or displaced controller
+      if (expired || socket.destroyed || controlClient !== socket) { cancelAdmission(); return; }
+      // wrapper history supports diagnostics without blocking retirement admission
+      const baselineHistory = await boundedDiagnostics(sampleWrapperHistory(stockOmxHolder!.stateRoot, 200, ensureActive), 200);
+      const currentWrapper = processBirth(request.wrapper.pid);
+      const currentChild = processBirth(request.child.pid);
+      // reprove the process births and edges after capturing log offsets
+      if (!sameBirth(request.wrapper, currentWrapper) || currentWrapper?.parentPid !== wrapperParent
+          || currentWrapper.processGroup !== wrapper.pid || currentWrapper.session !== wrapper.pid
+          || !sameBirth(request.child, currentChild) || currentChild?.parentPid !== wrapper.pid) {
+        cancelAdmission('process_identity_changed');
+        return;
+      }
+      const observed = new Map<string, ProcessBirth>();
       observeDescendants(wrapper, observed);
       observeSession(wrapper.session, wrapper.pid, observed);
-    }, 25);
-    const state: RetirementState = {
-      request, wrapper, observed, baselineSessionEnds: baseline, baselineAnySessionEnds: baselineAny,
-      baselineWrapperHistory: baselineHistory, socket, sampler,
-      timeout: undefined as unknown as NodeJS.Timeout, expired: false,
-    };
-    state.timeout = setTimeout(() => failRetirement(state), retirementSettleMs);
-    retirement = state;
-    // stdin EOF is the only lifecycle action exposed by this protocol
-    childStdin.end();
+      // the independently captured native child must be present in the live owned tree
+      if (![...observed.values()].some(birth => sameBirth(request.child, birth))) {
+        cancelAdmission('process_identity_changed');
+        return;
+      }
+      // admission work shares the same budget as process and evidence settlement
+      if (expired || socket.destroyed || controlClient !== socket || performance.now() >= deadline) {
+        cancelAdmission('shutdown_incomplete');
+        return;
+      }
+      retiring = true;
+      // disconnect the sole data controller before closing the child's stdin
+      if (client !== undefined) { client.destroy(); client = undefined; resume(); }
+      server.close();
+      controlServer?.close();
+      const sampler = setInterval(() => {
+        observeDescendants(wrapper, observed);
+        observeSession(wrapper.session, wrapper.pid, observed);
+      }, 25);
+      const state: RetirementState = {
+        request, wrapper, observed, sessionEndBaseline: baseline,
+        baselineWrapperHistory: baselineHistory, socket, sampler,
+        timeout: responseTimer, deadline, expired: false
+      };
+      retirement = pendingState = state;
+      // stdin EOF is the only lifecycle action exposed by this protocol
+      childStdin.end();
+    } finally {
+      // socket lifetime does not release the separate evidence-work lease
+      if (admissionWork === socket) admissionWork = undefined;
+    }
   });
   socket.on('close', () => {
     clearTimeout(admissionTimeout);
@@ -895,38 +1273,58 @@ child.on('error', error => {
   process.exit(127);
 });
 child.on('close', async (code, signal) => {
+  const state = retirement;
+  let terminalFailure: RetirementFailure | undefined;
+  // flush the last native line before settling its receipt
   if (output.rest() !== '') output.push('\n');
   // a final native response cannot be truncated between receipt fsync and holder exit
-  await forkResultPersistence?.catch(() => undefined);
+  await forkResultPersistence?.catch(error => {
+    terminalFailure = lifecycleLogFailure(error) === 'storage_failure' ? 'storage_failure' : 'shutdown_incomplete';
+    // terminal publication errors cannot become a successful shutdown receipt
+    if (state !== undefined) state.failureReason = terminalFailure;
+  });
   process.stderr.write(`\n[holder] ${program} exited ${signal === null ? `with status ${code}` : `on ${signal}`}\n`);
   server.close();
   controlServer?.close();
-  const namespaceTerminal = await settleContained(false)?.catch(() => undefined);
+  const namespaceTerminal = await settleContained(false)?.catch(error => {
+    terminalFailure = lifecycleLogFailure(error) === 'storage_failure' ? 'storage_failure' : 'shutdown_incomplete';
+    // retain proof-persistence failure while the end-to-end deadline remains active
+    if (state !== undefined) state.failureReason = terminalFailure;
+    return undefined;
+  });
   let receipt: unknown;
-  const state = retirement;
   // a stock retirement receipt requires bounded post-exit process and SessionEnd settlement
   if (state !== undefined && !state.expired) {
-    clearTimeout(state.timeout);
     clearInterval(state.sampler);
-    const deadline = Date.now() + retirementSettleMs;
     let terminalMask = 0;
+    let anyEnd = false;
+    let logFailure: RetirementFailure | undefined = terminalFailure;
     // wait for the captured tree and wrapper lifecycle artifacts to reach one terminal state
-    while (Date.now() < deadline) {
+    while (!state.expired && performance.now() < state.deadline) {
       observeSession(state.wrapper.session, state.wrapper.pid, state.observed);
       const wrapperExited = !birthIsLive(state.wrapper);
       const childBirth = [...state.observed.values()].find(birth => sameBirth(state.request.child, birth));
       const childExited = childBirth !== undefined && !birthIsLive(childBirth);
       const remaining = [...state.observed.values()].filter(birthIsLive);
-      const ends = sessionEndCount(stockOmxHolder!.stateRoot, state.request.ownerId);
+      let endObserved = false;
       let pointerAbsent = false;
-      try { lstatSync(join(stockOmxHolder!.stateRoot, 'session.json')); } catch (error) { pointerAbsent = (error as NodeJS.ErrnoException).code === 'ENOENT'; }
+      try {
+        const fresh = await freshSessionEnd(stockOmxHolder!.stateRoot, state.sessionEndBaseline, state.request.ownerId);
+        anyEnd = fresh.any;
+        endObserved = fresh.exact;
+        pointerAbsent = fresh.pointerAbsent;
+        logFailure = terminalFailure;
+      } catch (error) { logFailure = lifecycleLogFailure(error); }
+      // a late filesystem completion can never turn an expired attempt into success
+      if (state.expired || performance.now() >= state.deadline) break;
+      state.failureReason = logFailure;
       terminalMask = (code === 0 && signal === null ? 1 : 0)
         | (wrapperExited ? 2 : 0) | (childExited ? 4 : 0) | (remaining.length === 0 ? 8 : 0)
         | (contained === undefined || namespaceTerminal?.monitorExited === true
           && namespaceTerminal.namespaceInitExited === true && namespaceTerminal.remainingNamespaceProcesses === 0 ? 16 : 0)
-        | (ends !== undefined && ends > state.baselineSessionEnds ? 32 : 0) | (pointerAbsent ? 64 : 0);
+        | (endObserved ? 32 : 0) | (pointerAbsent ? 64 : 0);
       // only an exact successful EOF shutdown with new SessionEnd and no owned birth earns a receipt
-      if (terminalMask === 0x7f) {
+      if (terminalMask === 0x7f && logFailure === undefined && !state.expired && performance.now() < state.deadline) {
         receipt = {
           schema: 'rac-stock-omx-fork-creator-retirement/v1', stateRoot: stockOmxHolder!.stateRoot,
           ownerId: state.request.ownerId, wrapper: state.request.wrapper, child: state.request.child,
@@ -935,27 +1333,41 @@ child.on('close', async (code, signal) => {
         };
         break;
       }
+      // permanent evidence failures cannot be repaired by waiting for the writer to exit
+      if (logFailure !== undefined && logFailure !== 'lifecycle_log_unavailable') break;
       await new Promise(resolveWait => setTimeout(resolveWait, 25));
     }
     // an incomplete postcondition returns no success-shaped fields
     if (receipt === undefined) {
+      // publish the fixed refusal before optional diagnostic filesystem reads
+      await failRetirement(state, logFailure ?? 'shutdown_incomplete', undefined, logFailure);
       const exit = signal === null ? 'nonzero' : 'signal';
-      const pointerMask = retirementPointerMask(stockOmxHolder!.stateRoot, state.request);
-      const anyEnds = sessionEndCount(stockOmxHolder!.stateRoot);
-      const anyEnd = anyEnds !== undefined && anyEnds > state.baselineAnySessionEnds ? 1 : 0;
-      const finalHistory = wrapperHistoryCount(stockOmxHolder!.stateRoot);
-      let lockPresent = false;
-      try { lstatSync(join(stockOmxHolder!.stateRoot, 'session.json.lock')); lockPresent = true; } catch { /* absence is expected after a released transaction */ }
-      const historyAdvanced = finalHistory !== undefined && finalHistory > state.baselineWrapperHistory;
-      const finalizationPhase = !historyAdvanced && !lockPresent ? 'pretransaction'
-        : !historyAdvanced ? 'transaction_pre_history'
-          : pointerMask !== 0 ? 'transaction_post_history' : 'postfinalization';
-      const diagnostic = `terminal_mask_${terminalMask.toString(16)}_exit_${exit}_pointer_${pointerMask.toString(16)}_any_end_${anyEnd}`;
-      process.stderr.write(`[native stock OMX retirement] ${diagnostic}\n`);
-      failRetirement(state, diagnostic, `phase_${finalizationPhase}_op_${wrapperEaccesOperation}_target_${wrapperEaccesTarget}_access_${wrapperEaccesAccess}_shape_${wrapperEaccesShape.toString(16)}_${wrapperEaccesTiming}`);
+      const diagnostics = await boundedDiagnostics(Promise.all([
+        retirementPointerMask(stockOmxHolder!.stateRoot, state.request),
+        sampleWrapperHistory(stockOmxHolder!.stateRoot, 1_000),
+        lstat(join(stockOmxHolder!.stateRoot, 'session.json.lock')).then(() => true, () => false)
+      ]), 1_000);
+      // responsive diagnostics preserve their existing fixed console formats
+      if (diagnostics !== undefined) {
+        const [pointerMask, finalHistory, lockPresent] = diagnostics;
+        const historyAdvanced = state.baselineWrapperHistory !== undefined && finalHistory !== undefined
+          && finalHistory > state.baselineWrapperHistory;
+        const finalizationPhase = !historyAdvanced && !lockPresent ? 'pretransaction'
+          : !historyAdvanced ? 'transaction_pre_history'
+            : pointerMask !== 0 ? 'transaction_post_history' : 'postfinalization';
+        process.stderr.write(`[native stock OMX retirement] terminal_mask_${terminalMask.toString(16)}_exit_${exit}_pointer_${pointerMask.toString(16)}_any_end_${Number(anyEnd)}\n`);
+        process.stderr.write(`[native stock OMX retirement] phase_${finalizationPhase}_op_${wrapperEaccesOperation}_target_${wrapperEaccesTarget}_access_${wrapperEaccesAccess}_shape_${wrapperEaccesShape.toString(16)}_${wrapperEaccesTiming}\n`);
+      }
     }
-    else await sendControlResponse(state.socket, receipt);
+    else {
+      clearTimeout(state.timeout);
+      await sendControlResponse(state.socket, receipt);
+    }
   }
+  // a timeout may have started a bounded failure response just before the child closed
+  if (state?.failureDelivery !== undefined) await state.failureDelivery;
+  // a terminal holder no longer owns the shared response deadline
+  if (state !== undefined) clearTimeout(state.timeout);
   // stock sockets are removed only when their frozen inode still occupies the path
   if (stockOmxHolder === undefined) rmSync(socketPath, { force: true });
   else {

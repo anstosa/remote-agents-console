@@ -17,6 +17,7 @@ import {
   decodeStockOmxHolderEndpoint,
   retireStockOmxForkCreator,
   retireStockOmxHolder,
+  StockOmxHolderRetirementError,
   type StockOmxHolderEndpoint,
 } from './stock-omx-holder-control.js';
 import type { StockOmxHostCapture } from './stock-omx-host-capture.js';
@@ -424,7 +425,14 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
       // a retained proof skips EOF retries after an interrupted pane cleanup
       if (durable === undefined) {
         stage = 'holder_retire';
-        const receipt = await this.retire(holder, root);
+        let receipt: StockOmxForkCreatorRetirement | undefined;
+        let failure: StockOmxHolderRetirementError | undefined;
+        try { receipt = await this.retire(holder, root); }
+        catch (error) {
+          // preserve independent exit recovery after a classified holder refusal
+          if (!(error instanceof StockOmxHolderRetirementError)) throw error;
+          failure = error;
+        }
         // graceful retirement already persisted its proof and removed the exact pane
         if (receipt !== undefined) return;
         stage = 'verified_exit';
@@ -433,12 +441,12 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
         // no boolean or process disappearance alone substitutes for independently verified exit
         if (durable === undefined) {
           stage = 'receipt_unproved';
-          throw new Error('Stock OMX owner retirement is unproved');
+          throw failure ?? new StockOmxHolderRetirementError('shutdown_incomplete');
         }
       }
       // a durable proof authorizes cleanup only for the same retained wrapper birth
       if (holder.pid !== durable.wrapper.pid || holder.startTime !== durable.wrapper.startTime) {
-        throw new Error('Stock OMX durable retirement holder changed');
+        throw new StockOmxHolderRetirementError('process_identity_changed');
       }
       // a recovered durable proof also retires any same-process provisional cache entry
       if (holder.stockOmxHolder !== undefined) this.pending.delete(decodeStockOmxHolderEndpoint(holder.stockOmxHolder).generation);
@@ -446,13 +454,14 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
       await this.dependencies.windows.closeHolder(holder);
     } catch (error) {
       console.warn(`[native stock OMX close] ${stage}`);
-      throw error;
+      // storage failures retain the same recovery record and a fixed public reason
+      throw StockOmxHolderRetirementError.fromStorage(error) ?? error;
     } finally {
       // an abandoned provisional controller must not indefinitely hold a recoverable launch lease
       if (root.launchAttempt !== undefined) {
         try { await this.releaseAttempt(root.launchAttempt); } catch (error) {
           console.warn('[native stock OMX close] attempt_release');
-          throw error;
+          throw StockOmxHolderRetirementError.fromStorage(error) ?? error;
         }
       }
     }
@@ -667,7 +676,7 @@ export class StockOmxOwnerLifecycleService implements StockOmxOwnerLifecycle {
     const pending = this.pendingOwner(holder, root);
     const endpoint = this.retirementEndpoint(holder, root);
     // prepared roots still require the original frozen preLaunch baseline
-    if (endpoint === undefined) return undefined;
+    if (endpoint === undefined) throw new StockOmxHolderRetirementError('process_identity_changed');
     let receipt: StockOmxForkCreatorRetirement | undefined;
     if (root.phase === 'committed' && root.owner !== null) {
       try { receipt = await this.retireOwner(endpoint, root.owner); } catch (error) {

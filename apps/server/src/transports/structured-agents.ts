@@ -54,7 +54,7 @@ import type { NativeOmxHolderControl, NativeOmxLaunchDescriptor } from '../adapt
 import { readNativeOmxReady, retireNativeOmxHolder, terminateNativeOmxHolder, validNativeOmxHolderControl } from './native-omx-host-client.js';
 import type { MaintenanceGate } from '../maintenance/gate.js';
 import { validStockOmxHolderControl, type StockOmxHolderControl, type StockOmxRuntimeProvider, type StockOmxStartupCloseResult, type StockOmxStartupIntent, type StockOmxStartupRecovery } from './stock-omx-provider-contract.js';
-import { decodeStockOmxHolderEndpoint, type StockOmxHolderEndpoint } from './stock-omx-holder-control.js';
+import { decodeStockOmxHolderEndpoint, StockOmxHolderRetirementError, type StockOmxHolderEndpoint } from './stock-omx-holder-control.js';
 import type { NativeStockOmxProcessSpec } from '../adapters/native-codex-launch.js';
 import { decodeStockOmxLaunchAttempt, type StockOmxContainedHolderRoute, type StockOmxLaunchAttempt } from './stock-omx-launch-attempt.js';
 
@@ -1440,10 +1440,27 @@ export class StructuredAgents {
   private nativeHolderReceipt(record: StructuredRecord): HolderRef | undefined {
     // a requested clear must not reconnect its source as the selected conversation
     if (record.stockOmxClear !== undefined) return undefined;
+    return this.nativeHolderIdentity(record);
+  }
+
+  // validate the retained holder independently of its available recovery actions
+  private nativeHolderIdentity(record: StructuredRecord): HolderRef | undefined {
     const holder = legacyHolder(record.holder);
-    // a stock reconnect is eligible only with a committed exact selected owner
+    // stock recovery requires a committed exact selected owner
     if (holder?.stockOmx !== undefined && (holder.stockOmxHolder === undefined || record.conversationId === undefined || !validStockOmxHolderControl(holder.stockOmx, holder, record.conversationId))) return undefined;
     return codexFamily(record.kind) && record.role === undefined && record.conversationId !== undefined && holder?.agentId === record.id && holder.pid !== undefined && holder.startTime !== undefined && holder.nativeProof?.kind === record.kind ? holder : undefined;
+  }
+
+  // permit only retirement of the disconnected owner selected by the clear marker
+  private pendingClearCloseHolder(record: StructuredRecord, live: Live | undefined): HolderRef | undefined {
+    const marker = record.stockOmxClear;
+    // connected work and unsettled sends keep their existing lifecycle guards
+    if (marker === undefined || record.kind !== 'omx' || (record.lifecycle !== 'failed' && record.lifecycle !== 'exited')
+        || live === undefined || live.connection !== undefined || live.working || live.compacting || live.questions.length > 0
+        || guardedRetainedOwner(record, live) || record.stockOmxIntent !== undefined
+        || marker.conversationId !== record.conversationId || marker.processGeneration !== (record.processGeneration ?? 0)) return undefined;
+    const holder = this.nativeHolderIdentity(record);
+    return holder?.stockOmx?.owner?.threadId === marker.conversationId ? holder : undefined;
   }
 
   // compare immutable holder and process proof identity, ignoring the replay cursor
@@ -1726,7 +1743,7 @@ export class StructuredAgents {
     live.connection = undefined;
     this.endScripts(live);
     // every awaited phase must retain this exact source and controller generation
-    const selected = (): boolean => this.live.get(record.id) === live && live.generation === generation
+    const selected = (expectedGeneration = generation): boolean => this.live.get(record.id) === live && live.generation === expectedGeneration
       && record.stockOmxClear === marker && record.holder === holder
       && !guardedRetainedOwner(record, live)
       && record.conversationId === marker.conversationId && (record.processGeneration ?? 0) === marker.processGeneration;
@@ -1741,9 +1758,19 @@ export class StructuredAgents {
       // a durable retry cannot retire an owner replaced while its marker was syncing
       if (!selected()) return false;
       try { await this.processes.stop(holder, record); }
-      catch {
+      catch (error) {
+        // a stop failure belongs only to the source that attempted retirement
+        if (!selected()) return false;
+        const lossGeneration = record.lifecycle === 'live' ? generation + 1 : generation;
         // retain the marker even if retirement is uncertain so restart cannot resume the old thread
         await this.classifyNativeConnectionLoss(record, live, generation);
+        // keep the bounded failure cause after the exact source has been classified
+        if (error instanceof StockOmxHolderRetirementError && selected(lossGeneration)) {
+          record.reason = error.message;
+          await this.save();
+          // avoid publishing a notice for a source displaced during persistence
+          if (selected(lossGeneration)) this.changed(live);
+        }
         return false;
       }
       // a provider receipt for a changed selection cannot advance this clear
@@ -4819,6 +4846,7 @@ export class StructuredAgents {
     // replacement binds the exact idle conversation and process, never reconnect shutdown
     const replacementAllowed = (): boolean => records.includes(record) && this.live.get(id) === selected
       && record.lifecycle === replacement?.lifecycle && record.conversationId === replacement.conversationId
+      && record.stockOmxClear === undefined
       && (record.lifecycle !== 'live' || selected?.connection !== undefined)
       && selected?.nativeHolderReconnect !== true && selected?.working !== true && selected?.resyncing !== true
       && selected?.compacting !== true && (selected?.questions.length ?? 0) === 0
@@ -4826,11 +4854,33 @@ export class StructuredAgents {
       && this.projectAgent(record).recoveryProcessKey === replacement?.recoveryProcessKey;
     // a stale replacement cannot stop a newer holder or remove its queued work
     if (replacement !== undefined && !replacementAllowed()) return false;
-    // native operator closes preserve connected work while explicit recovery closes bind its exact key
-    const operatorCloseAllowed = (): boolean => selected?.compacting !== true && (recoveryProcessKey === undefined
-      ? selected?.nativeHolderReconnect !== true && (!codexFamily(record.kind) || !selected?.working && !selected?.resyncing && (selected?.questions.length ?? 0) === 0)
-      : selected?.nativeHolderReconnect === true && selected.connection === undefined && record.lifecycle !== 'live' && record.lifecycle !== 'starting'
-        && this.nativeHolderReceipt(record) !== undefined && this.projectAgent(record).recoveryProcessKey === recoveryProcessKey);
+    const clearMarker = record.stockOmxClear;
+    // a pending clear may be removed only through explicit operator recovery
+    if (clearMarker !== undefined && !operator) return false;
+    // bind each operator close to the holder and lifecycle selected before persistence
+    const sameSelection = (): boolean => records.includes(record) && this.live.get(id) === selected
+      && record.stockOmxClear === clearMarker
+      && (recoveryProcessKey === undefined || this.recoveryProcessKey(record, selected) === recoveryProcessKey);
+    // preserve connected work and guarded sends even for an exact recovery key
+    const operatorActivityAllowsClose = (): boolean => {
+      // the clear marker permits exact retirement without making its source reconnectable
+      if (clearMarker !== undefined) return recoveryProcessKey !== undefined
+        && this.pendingClearCloseHolder(record, selected) !== undefined;
+      return selected?.compacting !== true && (recoveryProcessKey === undefined
+        ? selected?.nativeHolderReconnect !== true && (!codexFamily(record.kind) || !selected?.working && !selected?.resyncing && (selected?.questions.length ?? 0) === 0)
+        : selected?.nativeHolderReconnect === true && selected.connection === undefined && record.lifecycle !== 'live' && record.lifecycle !== 'starting'
+          && this.nativeHolderReceipt(record) !== undefined);
+    };
+    // distinguish a stale operator selection from activity that still prevents close
+    const operatorCloseAllowed = (): boolean => {
+      // the exact selection still needs ordinary activity admission
+      if (sameSelection()) return operatorActivityAllowsClose();
+      // even post-persistence drift is reported as a changed process identity
+      if (recoveryProcessKey !== undefined && (clearMarker !== undefined || record.stockOmxClear !== undefined)) {
+        throw new StockOmxHolderRetirementError('process_identity_changed');
+      }
+      return false;
+    };
     // no awaited write or process contact occurs before the displayed precondition is checked
     if (operator && !operatorCloseAllowed()) return false;
     // settle an ownerless provider reservation before removing its only RAC retry identity
@@ -4900,19 +4950,32 @@ export class StructuredAgents {
         // persistence cannot release the exact inactive replacement fence
         if (replacement !== undefined && !replacementAllowed()) return false;
         // recheck the operator fence after persistence without releasing its busy admission
-        if (operator && (this.live.get(id) !== selected || !operatorCloseAllowed())) return false;
+        if (operator && !operatorCloseAllowed()) return false;
         // recheck the idle task fence after the durable write
         if (expectedGeneration !== undefined && (record.processGeneration ?? 0) !== expectedGeneration || requireIdle && (record.lifecycle !== 'live' || live?.working || live?.resyncing || (live?.questions.length ?? 0) > 0)) return false;
         // retain the connection and visible question on a failed exact-holder stop
         if (guardedRetainedOwner(record, live)) return false;
         await this.processes.stop(nativeHolder, record);
-        live?.connection?.close();
-        record.lifecycle = 'exited';
-        const index = records.indexOf(record);
-        records.splice(index, 1);
-        if (!await this.save()) {
-          records.splice(index, 0, record);
-          throw new Error('The native holder stopped, but its closed record could not be written.');
+        // a settled clear retains its exact selector until deletion is durable
+        if (clearMarker !== undefined) {
+          // provider completion cannot authorize removal of a newer owner
+          if (!operatorCloseAllowed()) return false;
+          // keep verification inside the serialized writer through publication
+          if (!await this.removeRetiredClear(record, () => sameSelection() && operatorActivityAllowsClose())) {
+            // report a displaced selection separately from a failed write
+            if (!operatorCloseAllowed()) return false;
+            throw new StockOmxHolderRetirementError('storage_failure');
+          }
+        } else {
+          live?.connection?.close();
+          record.lifecycle = 'exited';
+          const index = records.indexOf(record);
+          records.splice(index, 1);
+          // a verified stop can retry record removal after storage recovers
+          if (!await this.save()) {
+            records.splice(index, 0, record);
+            throw new StockOmxHolderRetirementError('storage_failure');
+          }
         }
         this.live.delete(id);
         // a closed native holder cannot keep an adopted report wait alive
@@ -5001,6 +5064,21 @@ export class StructuredAgents {
     return { original, recovery: original === undefined ? undefined : this.projectAgent(record).recoveryProcessKey };
   }
 
+  // bind a pending clear key to its complete holder selection without replay position
+  private recoveryProcessKey(record: StructuredRecord, live: Live | undefined): string {
+    const roleHolder = codexConductorHolderRef(record.holder);
+    const holder = legacyHolder(record.holder);
+    const selector = [record.processGeneration ?? 0, live?.generation ?? 0,
+      roleHolder?.native.pid ?? holder?.pid ?? null, roleHolder?.native.startTime ?? holder?.startTime ?? null,
+      ...(roleHolder === undefined ? [] : [roleHolder.holderId, roleHolder.generation])];
+    // close authority follows any change to the marker or immutable holder routing
+    if (record.stockOmxClear !== undefined) {
+      const { read: _cursor, ...identity } = holder ?? {};
+      selector.push(JSON.stringify([record.id, record.stockOmxClear, record.conversationId, identity]));
+    }
+    return tokenHash(JSON.stringify(selector));
+  }
+
   // project the same process identity for dashboard tokens and transport reads
   private projectAgent(record: StructuredRecord): Agent {
     const live = this.live.get(record.id);
@@ -5014,14 +5092,11 @@ export class StructuredAgents {
     const model = current === undefined ? undefined : { id: current.model, ...(name === undefined ? {} : { name }), ...(current.effort === undefined ? {} : { effort: current.effort }) };
     // publish a content-free catalog revision so the browser can discard stale selections
     const nativeActionCatalogRevision = this.nativeRevision(record, live);
-    const roleHolder = codexConductorHolderRef(record.holder);
-    const holder = legacyHolder(record.holder);
-    const recoveryProcessKey = tokenHash(JSON.stringify([record.processGeneration ?? 0, live?.generation ?? 0,
-      roleHolder?.native.pid ?? holder?.pid ?? null, roleHolder?.native.startTime ?? holder?.startTime ?? null,
-      ...(roleHolder === undefined ? [] : [roleHolder.holderId, roleHolder.generation]) ]));
+    const recoveryProcessKey = this.recoveryProcessKey(record, live);
     // distinguish reconnect uncertainty from an observed native turn
     const resyncing = live?.resyncing === true && !live.working;
-    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(resyncing ? { resyncing: true as const } : {}), ...(nativeActionCatalogRevision === undefined ? {} : { nativeActionCatalogRevision }), ...(live?.nativeHolderReconnect === true ? { nativeHolderReconnect: true as const } : {}), ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), ...(live?.nativeCapabilities === undefined ? {} : { nativeCapabilities: live.nativeCapabilities }), ...(live?.pendingModel === undefined ? {} : { pendingModel: live.pendingModel }), ...(live?.serviceTier === undefined ? {} : { serviceTier: live.serviceTier }), ...(live?.pendingServiceTier === undefined ? {} : { pendingServiceTier: live.pendingServiceTier }), ...(live?.pendingReasoningSummary === undefined ? {} : { pendingReasoningSummary: live.pendingReasoningSummary }), ...(live?.observedReasoningSummary === undefined ? {} : { observedReasoningSummary: live.observedReasoningSummary }), ...(live?.collaborationMode === undefined ? {} : { collaborationMode: live.collaborationMode }), ...(live?.pendingCollaborationMode === undefined ? {} : { pendingCollaborationMode: live.pendingCollaborationMode }), ...(live?.goal === undefined ? {} : { goal: live.goal }), switchable: record.role === undefined && (!codexFamily(record.kind) || live?.nativeCapabilities?.modelList === true && live.nativeCapabilities.turnStartModel) && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
+    const pendingClearClose = this.pendingClearCloseHolder(record, live) !== undefined;
+    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(pendingClearClose ? { pendingClearClose: true as const } : {}), ...(resyncing ? { resyncing: true as const } : {}), ...(nativeActionCatalogRevision === undefined ? {} : { nativeActionCatalogRevision }), ...(live?.nativeHolderReconnect === true ? { nativeHolderReconnect: true as const } : {}), ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), ...(live?.nativeCapabilities === undefined ? {} : { nativeCapabilities: live.nativeCapabilities }), ...(live?.pendingModel === undefined ? {} : { pendingModel: live.pendingModel }), ...(live?.serviceTier === undefined ? {} : { serviceTier: live.serviceTier }), ...(live?.pendingServiceTier === undefined ? {} : { pendingServiceTier: live.pendingServiceTier }), ...(live?.pendingReasoningSummary === undefined ? {} : { pendingReasoningSummary: live.pendingReasoningSummary }), ...(live?.observedReasoningSummary === undefined ? {} : { observedReasoningSummary: live.observedReasoningSummary }), ...(live?.collaborationMode === undefined ? {} : { collaborationMode: live.collaborationMode }), ...(live?.pendingCollaborationMode === undefined ? {} : { pendingCollaborationMode: live.pendingCollaborationMode }), ...(live?.goal === undefined ? {} : { goal: live.goal }), switchable: record.role === undefined && (!codexFamily(record.kind) || live?.nativeCapabilities?.modelList === true && live.nativeCapabilities.turnStartModel) && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
   }
 
   async agent(id: string): Promise<Agent | undefined> {
@@ -6496,6 +6571,25 @@ export class StructuredAgents {
       // a staged owner or selection must survive controller and filesystem crash boundaries
       await writePrivate(this.file, JSON.stringify([...records, ...this.quarantinedRows]));
       return true;
+    });
+  }
+
+  // publish deletion while keeping the exact clear retry record available for rollback
+  private removeRetiredClear(record: StructuredRecord, selected: () => boolean): Promise<boolean> {
+    return this.writeRecords(async records => {
+      // the queued write may have waited behind a newer selection
+      if (!selected()) return false;
+      let committed = false;
+      try {
+        await writePrivate(this.file, JSON.stringify([...records.filter(entry => entry !== record), ...this.quarantinedRows]));
+        committed = selected();
+        // only a synced deletion of the exact selection removes the in-memory record
+        if (committed) records.splice(records.indexOf(record), 1);
+        return committed;
+      } finally {
+        // a rejected write can still have renamed the file before its directory sync failed
+        if (!committed) await writePrivate(this.file, JSON.stringify([...records, ...this.quarantinedRows]));
+      }
     });
   }
 
