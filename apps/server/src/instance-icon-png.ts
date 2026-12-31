@@ -1,10 +1,26 @@
+import { createRequire } from 'node:module';
 import type { ResvgRenderOptions } from '@resvg/resvg-js';
 import { validateSvg } from './instance-icon-svg.js';
 import { loadInstanceIconSvg } from './instance-icon.js';
 
 const size = 256;
+const requireRenderer = createRequire(import.meta.url);
 const renderOptions = { font: { loadSystemFonts: false }, logLevel: 'off' } satisfies ResvgRenderOptions;
 let cached: { svg: string; png: Buffer } | undefined;
+
+// skip blocking reverse dns while the native binding identifies libc
+function loadRenderer(): typeof import('@resvg/resvg-js') {
+  const report = process.report as typeof process.report & { excludeNetwork?: boolean };
+  const previous = report?.excludeNetwork;
+  try {
+    // older runtimes retain their existing report behavior
+    if (typeof previous === 'boolean') report.excludeNetwork = true;
+    return requireRenderer('@resvg/resvg-js') as typeof import('@resvg/resvg-js');
+  } finally {
+    // restore the process setting before returning to request handling
+    if (typeof previous === 'boolean') report.excludeNetwork = previous;
+  }
+}
 
 // rasterize the current server artwork for clients that need a png
 export async function loadInstanceIconPng(icon?: string): Promise<Buffer> {
@@ -13,8 +29,8 @@ export async function loadInstanceIconPng(icon?: string): Promise<Buffer> {
   if (cached?.svg === svg) return cached.png;
   try {
     validateSvg(svg);
-    // load the native renderer only when a png is requested
-    const { Resvg } = await import('@resvg/resvg-js');
+    // load commonjs exports lazily without esm named-export inference
+    const { Resvg } = loadRenderer();
     // resolve root offsets and percentage dimensions as standalone artwork
     const normalized = new Resvg(svg, renderOptions).toString();
     const root = normalized.slice(0, normalized.indexOf('>'));
