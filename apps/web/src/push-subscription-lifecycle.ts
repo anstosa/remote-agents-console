@@ -68,8 +68,10 @@ export class PushSubscriptionLifecycle {
   private health: PushEnrollmentHealth = 'idle';
   private needsAttention = false;
   private listeners = new Set<(health: PushEnrollmentHealth) => void>();
+  private signingListeners = new Set<() => void>();
   private running: { generation: number; promise: Promise<void> } | undefined;
   private queued = false;
+  private queuedForce = false;
   private stopped = true;
   private generation = 0;
   private lastSuccessAt = 0;
@@ -89,6 +91,12 @@ export class PushSubscriptionLifecycle {
   onHealthChange = (listener: (health: PushEnrollmentHealth) => void): (() => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
+  };
+
+  // subscribe to a successful server signing probe separately from device enrollment
+  onSigningReady = (listener: () => void): (() => void) => {
+    this.signingListeners.add(listener);
+    return () => { this.signingListeners.delete(listener); };
   };
 
   // publish only actual health transitions
@@ -193,6 +201,7 @@ export class PushSubscriptionLifecycle {
     this.stopped = false;
     this.generation += 1;
     this.queued = false;
+    this.queuedForce = false;
     this.listen(window, 'pageshow', () => { this.dependencies.onResume(); void this.trigger('pageshow'); });
     this.listen(window, 'online', () => { this.dependencies.onResume(); void this.trigger('online'); });
     this.listen(document, 'visibilitychange', () => {
@@ -201,7 +210,14 @@ export class PushSubscriptionLifecycle {
     });
     // recover after the active worker changes
     if ('serviceWorker' in navigator) {
-      this.listen(navigator.serviceWorker, 'controllerchange', () => void this.trigger('controllerchange'));
+      const workers = navigator.serviceWorker;
+      let controller = workers.controller;
+      // a real replacement must refresh proof even inside the healthy cooldown
+      this.listen(workers, 'controllerchange', () => {
+        const changed = workers.controller !== controller;
+        controller = workers.controller;
+        void this.trigger('controllerchange', changed);
+      });
       this.listen(navigator.serviceWorker, 'message', event => {
         const value = (event as MessageEvent).data as { type?: unknown; protocolVersion?: unknown } | undefined;
         // treat the optional worker hint as additive only
@@ -216,6 +232,7 @@ export class PushSubscriptionLifecycle {
     this.stopped = true;
     this.generation += 1;
     this.queued = false;
+    this.queuedForce = false;
     this.running = undefined;
     // release every registered listener
     for (const remove of this.removers.splice(0)) remove();
@@ -254,7 +271,7 @@ export class PushSubscriptionLifecycle {
     if (!force && this.health === 'healthy' && Date.now() - this.lastSuccessAt < successCooldownMs) return;
     // coalesce with the active synchronization
     const generation = this.generation;
-    if (this.running?.generation === generation) { this.queued = true; return this.running.promise; }
+    if (this.running?.generation === generation) { this.queued = true; this.queuedForce ||= force; return this.running.promise; }
     const promise = this.synchronize(generation);
     this.running = { generation, promise };
     await promise;
@@ -264,14 +281,53 @@ export class PushSubscriptionLifecycle {
     // retry a queued lifecycle edge only after a failed run
     if (this.queued) {
       this.queued = false;
+      const forced = this.queuedForce;
+      this.queuedForce = false;
       // a healthy cooldown already covers coalesced edges
-      if (this.health !== 'healthy') await this.trigger(_reason);
+      if (forced || this.health !== 'healthy') await this.trigger(_reason, forced);
     }
+  };
+
+  // prove the active worker supports ordered updates for this exact subscription
+  private systemUpdateProtocol = async (subscription: PushSubscription, generation: number): Promise<boolean> => {
+    const registration = await this.currentRegistration(generation);
+    const worker = registration?.active;
+    // an older or absent worker must remain eligible for ordinary alerts only
+    if (registration === undefined || worker === undefined || worker === null || typeof worker.postMessage !== 'function' || typeof MessageChannel !== 'function') return false;
+    const supported = await this.boundedOperation(async signal => {
+      const current = await registration.pushManager.getSubscription();
+      // never attach proof from another credential generation
+      if (!sameSubscription(current, subscription) || signal.aborted) return false;
+      return await new Promise<boolean>(resolve => {
+        const channel = new MessageChannel();
+        const requestId = crypto.randomUUID();
+        // release the channel on completion or lifecycle cancellation
+        const finish = (value: boolean) => { signal.removeEventListener('abort', aborted); channel.port1.close(); resolve(value); };
+        // an expired proof cannot authorize a later enrollment
+        const aborted = () => { finish(false); };
+        signal.addEventListener('abort', aborted, { once: true });
+        // accept only the correlated capability reply from this active worker
+        channel.port1.onmessage = event => {
+          const value = event.data;
+          // unrelated acknowledgements cannot establish update support
+          if (value?.protocolVersion !== 1 || value.requestId !== requestId) return;
+          finish(value.outcome === 'capable' && value.systemUpdateProtocol === 1 && registration.active === worker);
+        };
+        try { worker.postMessage({ protocolVersion: 1, requestId, operation: 'capabilities' }, [channel.port2]); }
+        catch { finish(false); }
+      });
+    }, registrationTimeoutMs, generation);
+    return supported === true && this.isCurrent(generation);
   };
 
   // post one generation with one bounded auth refresh
   private postSubscription = async (subscription: PushSubscription, repair: { authRefreshed: boolean }, generation: number): Promise<SubscriptionPostResult | undefined> => {
-    const post = () => this.enrollmentRequest('/api/push/subscriptions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(subscription) }, generation);
+    const protocol = await this.systemUpdateProtocol(subscription, generation);
+    // disposal during worker proof cannot admit a later subscription write
+    if (!this.isCurrent(generation)) return undefined;
+    const headers = { 'content-type': 'application/json', ...(protocol ? { 'x-rac-system-update-protocol': '1' } : {}) };
+    // reuse this exact proof through the bounded authentication retry
+    const post = () => this.enrollmentRequest('/api/push/subscriptions', { method: 'POST', headers, body: JSON.stringify(subscription) }, generation);
     const response = await post();
     // stop before classifying a superseded request
     if (!this.isCurrent(generation)) return undefined;
@@ -368,10 +424,17 @@ export class PushSubscriptionLifecycle {
       }
       // classify key fetches under the same bounded transient policy
       if (!keyResponse.ok) return keyResponse.status === 408 || keyResponse.status === 429 || keyResponse.status >= 500 ? 'transient' : keyResponse.status === 401 || keyResponse.status === 403 ? 'auth' : 'failed';
-      const payload = keyResponse.payload as { publicKey?: unknown } | undefined;
+      const payload = keyResponse.payload as { publicKey?: unknown; notificationChannel?: unknown } | undefined;
+      // retain browser subscriptions while another channel is effective
+      if (payload?.notificationChannel === 'apprise') return 'unsupported';
       const key = typeof payload?.publicKey === 'string' ? decodePublicKey(payload.publicKey) : undefined;
       // reject malformed key responses without rotating a valid identity
       if (key === undefined) return 'failed';
+      // signing can recover independently of the device's registration
+      if (payload?.notificationChannel === 'browser') {
+        // ask the authenticated view to refresh its channel capability
+        for (const listener of this.signingListeners) listener();
+      }
       let subscription = await pushManager.getSubscription();
       // fence disposal after browser subscription lookup
       if (!this.isCurrent(generation)) return undefined;

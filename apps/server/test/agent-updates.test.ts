@@ -8,6 +8,7 @@ import type { InstallerResult } from '../src/agent-updates/installer.js';
 import type { ValidatedConfig } from '../src/config/schema.js';
 import * as command from '../src/tmux/command.js';
 import * as diagnostics from '../src/agent-updates/diagnostics.js';
+import { UpdateNotificationObserver } from '../src/update-notifications.js';
 
 // build one minimal update-capable configuration
 const configured = (): ValidatedConfig => ({
@@ -289,8 +290,19 @@ describe('agent updates', () => {
       return { code: 0, output: command === 'current' ? current : '0.153.2' };
     });
     const service = new AgentUpdateService(configured(), '/home/test', runner, testCheckout);
-    await service.statuses();
+    const observer = new UpdateNotificationObserver({
+      file: join(testCheckout, 'update-notifications.json'), channel: 'apprise', autoUpdate: false,
+      statuses: () => service.statuses(), updatePreview: async () => undefined,
+      // accept the first synthetic update without using an external provider
+      deliver: async () => ({ outcome: 'accepted' })
+    });
+    // reconcile immediately without polling for another job or version result
+    service.onVerifiedInstall(status => observer.observeInstalled(status));
+    await observer.tick();
+    expect(observer.snapshot()?.slots).toEqual([{ slot: 'agent:codex', revision: 1, targetId: expect.any(String) }]);
     expect(await service.update('codex')).toEqual({ outcome: 'updated', status: { kind: 'codex', currentVersion: '0.153.2', latestVersion: '0.153.2', updateAvailable: false } });
+    expect(observer.snapshot()?.slots).toEqual([{ slot: 'agent:codex', revision: 2 }]);
+    await observer.close();
     expect(runner.mock.calls.map(call => call[0])).toEqual(['current', 'latest', 'current', 'latest', 'update', 'current']);
   });
 

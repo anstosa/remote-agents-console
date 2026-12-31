@@ -64,9 +64,12 @@ export async function validateApplication(value: unknown, env: Record<string, st
   const parsed = sourceSchema.safeParse(value);
   // return field identities without rejected values
   if (!parsed.success) return parsed.error.issues.map(issue => {
+    const field = { sourceId: 'app', path: issue.path.map(String), code: issue.code };
+    // notification refinements use fixed messages without authored values
+    if (issue.code === 'custom' && issue.path[0] === 'notifications') return { ...field, message: issue.message };
     // explain the reserved-name rule only after a rejected project id
     const reservedProjectId = issue.code === 'custom' && issue.path.length === 3 && issue.path[0] === 'projects' && typeof issue.path[1] === 'number' && issue.path[2] === 'id';
-    return { sourceId: 'app', path: issue.path.map(String), code: issue.code, message: reservedProjectId ? 'Project IDs “agent” and “scratch” are reserved. Choose another ID.' : 'Choose a valid value for this setting.' };
+    return { ...field, message: reservedProjectId ? 'Project IDs “agent” and “scratch” are reserved. Choose another ID.' : 'Choose a valid value for this setting.' };
   });
   try { await validateConfig(applyListenOverrides(value, env), { checkExecutables: false }); return []; }
   catch { return [{ sourceId: 'app', path: [], code: 'invalid_configuration', message: 'These settings conflict with a configuration rule. Check listener, origins, projects, bindings and review references.' }]; }

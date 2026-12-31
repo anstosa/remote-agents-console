@@ -19,6 +19,92 @@ describe('settings redacted editor sources', () => {
     expect(JSON.parse(restoreEditorSource(edited, original, 'json', revision))).toEqual({ command: 'echo changed', privateKey: 'private credential sentinel', privateKeyPath: '/safe/key.pem', nested: { token: 'token credential sentinel' } });
   });
 
+  // protect credentials even when an invalid app source needs repair
+  it('masks Apprise credentials in malformed JSON', () => {
+    const original = '{"notifications":{"apprise":{"configKey":"FixtureKey_789","username":"fixture-auth-user","password":"fixture-auth-pass"},}}';
+    const redacted = redactEditorSource(original, 'json', revision);
+
+    expect(redacted.hasProtectedContent).toBe(true);
+    expect(redacted.content).not.toMatch(/FixtureKey_789|fixture-auth-(?:user|pass)/u);
+  });
+
+  // retain escaped credential keys and bytes while repairing an unrelated syntax error
+  it('decodes escaped Apprise keys in line and inline mappings during repair', () => {
+    const original = [
+      '{"notifications": {"apprise": {',
+      String.raw`  "config\u004bey": "FixtureKey_789", "\u0075sername": "fixture-auth-user",`,
+      String.raw`  "pa\u0073sword": "fixture-auth-\u0070ass"`,
+      '}}, "name": "visible console",}',
+      ''
+    ].join('\n');
+    const values = credentialValues(original, 'json');
+    const redacted = redactEditorSource(original, 'json', revision, values);
+
+    expect(values).toEqual(expect.arrayContaining(['FixtureKey_789', 'fixture-auth-user', 'fixture-auth-pass']));
+    expect(redacted.content).not.toMatch(/FixtureKey_789|fixture-auth-/u);
+    expect(redacted.content).toContain('"name": "visible console"');
+    expect(redacted.content.match(/__RAC_PROTECTED_/gu)).toHaveLength(3);
+    expect(restoreEditorSource(redacted.content.replace('console",}', 'console"}'), original, 'json', revision, values))
+      .toBe(original.replace('console",}', 'console"}'));
+  });
+
+  // protect a property even when the preceding comma is missing
+  it('masks escaped credentials after a missing inline separator', () => {
+    const original = '{"apprise":{"visible":true "config\\u004bey":"private sentinel"}}\n';
+    const redacted = redactEditorSource(original, 'json', revision);
+
+    expect(redacted.content).not.toContain('private sentinel');
+    expect(restoreEditorSource(redacted.content.replace('true "', 'true, "'), original, 'json', revision))
+      .toBe(original.replace('true "', 'true, "'));
+  });
+
+  // withhold a source whose damaged quotes obscure a credential boundary
+  it.each(['"', '"unfinished,'])('withholds ambiguous json with a stray quote prefix %j', prefix => {
+    const repaired = '{"apprise":{"config\\u004bey":"ambiguous-secret-sentinel"}}\n';
+    const damaged = repaired.replace('"config', prefix + '"config');
+    const values = credentialValues(damaged, 'json');
+    const redacted = redactEditorSource(damaged, 'json', revision, values);
+
+    expect(redacted).toEqual({ hasProtectedContent: true, content: expect.stringMatching(/^__RAC_PROTECTED_[A-Za-z0-9_-]{43}__$/u) });
+    expect(() => restoreEditorSource(repaired, damaged, 'json', revision, values)).toThrowError('settings_reveal_required');
+  });
+
+  // require disclosure when an invalid escape prevents identification of a key
+  it('withholds JSON containing an undecodable quoted property', () => {
+    const original = '{"visible":"ordinary","pass\\uZ000word":"private sentinel","tail":true}\n';
+    const redacted = redactEditorSource(original, 'json', revision);
+
+    expect(redacted).toEqual({ hasProtectedContent: true, content: expect.stringMatching(/^__RAC_PROTECTED_[A-Za-z0-9_-]{43}__$/u) });
+    expect(() => restoreEditorSource(original.replace('\\uZ000', ''), original, 'json', revision)).toThrowError('settings_reveal_required');
+  });
+
+  // hide the entire credential value without consuming a neighboring repair
+  it('protects nested credential values in a malformed JSON document', () => {
+    const original = '{"token": {"parts": ["first private part", {"value":"second private part"},]},\n"visible":true,}\n';
+    const credentials = credentialValues(original, 'json');
+    const redacted = redactEditorSource(original, 'json', revision, credentials);
+
+    expect(credentials).toEqual(expect.arrayContaining(['first private part', 'second private part']));
+    expect(redacted.content).not.toContain('private part');
+    expect(redacted.content).toContain('"visible":true');
+    expect(restoreEditorSource(redacted.content.replace('true,}', 'true}'), original, 'json', revision, credentials))
+      .toBe(original.replace('true,}', 'true}'));
+  });
+
+  // restore repeated decoded aliases as complete original json scalars
+  it('protects mixed escape spellings of a credential in a masked repair', () => {
+    const original = '{"token":"fixture/secret","commands":["prefix fixture\\u002fsecret suffix","fixture\\/secret"],"visible":true,}\n';
+    const redacted = redactEditorSource(original, 'json', revision);
+    const markers = redacted.content.match(/__RAC_PROTECTED_[A-Za-z0-9_-]{43}__/gu);
+    const repaired = redacted.content.replace('true,}', 'true}');
+
+    expect(markers).toHaveLength(3);
+    expect(redacted.content).not.toContain('fixture');
+    expect(restoreEditorSource(repaired, original, 'json', revision)).toBe(original.replace('true,}', 'true}'));
+    const embedded = repaired.replace(markers![1]!, JSON.stringify('prefix ' + markers![1]!));
+    expect(() => restoreEditorSource(embedded, original, 'json', revision)).toThrowError('settings_protected_content_changed');
+  });
+
   // leave empty and null credential leaves visible without manufacturing protected content
   it('preserves JSON bytes when every credential leaf is unset', () => {
     const json = `${JSON.stringify({ command: 'echo visible', privateKey: '', nested: { token: null } }, null, 2)}\n`;
@@ -176,7 +262,7 @@ describe('settings redacted editor sources', () => {
 
   // fail closed around credential properties in invalid JSON and YAML flow mappings
   it('redacts and restores inline credential mappings outside valid structured JSON', () => {
-    const invalidJson = '{"token":"secret-value","broken":}\n';
+    const invalidJson = '{"token":"secret-value","visible":true,}\n';
     const yamlFlow = 'environment: {RAC_OPENAI_API_KEY: "flow-secret", SAFE_COMMAND: "echo visible"}\n';
     const redactedJson = redactEditorSource(invalidJson, 'json', revision);
     const redactedYaml = redactEditorSource(yamlFlow, 'wrapper', revision);

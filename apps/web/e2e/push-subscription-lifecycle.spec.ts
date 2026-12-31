@@ -6,16 +6,19 @@ const encodedCurrentKey = 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnK
 
 type BrowserSetup = {
   permission?: NotificationPermission;
+  grantOnRequest?: boolean;
   existingKey?: number[];
   withPushManager?: boolean;
   online?: boolean;
   registration?: 'available' | 'missing' | 'never-ready' | 'reject';
   stall?: 'public-key' | 'subscriptions' | 'auth-refresh';
+  workerProof?: 'current' | 'legacy' | 'wrong-request';
 };
 
 type PushStats = {
   permissionRequests: number;
   getSubscription: number;
+  displays: number;
   subscribe: number;
   unsubscribe: number;
   registrations: number;
@@ -25,8 +28,8 @@ type PushStats = {
 
 // install one controllable browser push surface
 async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
-  await page.addInitScript(({ currentKey, existingKey, permission, withPushManager, online, registrationState, initialStall }) => {
-    const stats: PushStats = { permissionRequests: 0, getSubscription: 0, subscribe: 0, unsubscribe: 0, registrations: 0, stalledRequests: 0, aborts: 0 };
+  await page.addInitScript(({ currentKey, existingKey, permission, grantOnRequest, withPushManager, online, registrationState, initialStall, workerProof }) => {
+    const stats: PushStats = { permissionRequests: 0, getSubscription: 0, displays: 0, subscribe: 0, unsubscribe: 0, registrations: 0, stalledRequests: 0, aborts: 0 };
     let stalledPath = initialStall === 'public-key' ? '/api/push/public-key' : initialStall === 'subscriptions' ? '/api/push/subscriptions' : initialStall === 'auth-refresh' ? '/api/auth/session' : undefined;
     let authSessionReads = 0;
     const nativeFetch = window.fetch.bind(window);
@@ -74,14 +77,25 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
         return currentSubscription;
       }
     };
+    // mirror either a correlated modern reply or an incapable old worker
+    const makeWorker = (proof: NonNullable<BrowserSetup['workerProof']>) => ({
+      // return only the requested worker capability
+      postMessage: (message: { operation?: string; requestId?: string }, ports: MessagePort[]) => {
+        // unrelated worker operations do not prove update support
+        if (message.operation !== 'capabilities') return;
+        ports[0]?.postMessage({ protocolVersion: 1, requestId: proof === 'wrong-request' ? 'unrelated-request' : message.requestId, outcome: proof === 'legacy' ? 'invalid' : 'capable', systemUpdateProtocol: 1 });
+      }
+    });
     const registration = {
       ...(withPushManager === false ? {} : { pushManager }),
-      active: null,
+      active: workerProof === undefined ? null : makeWorker(workerProof),
       getNotifications: async () => [],
-      showNotification: async () => undefined
+      // count any obsolete os enrollment confirmation
+      showNotification: async () => { stats.displays += 1; }
     };
     let activeRegistration = registrationState === 'available' ? registration : undefined;
-    const serviceWorkers = new EventTarget() as EventTarget & { ready: Promise<typeof registration>; register: () => Promise<typeof registration>; getRegistration: () => Promise<typeof registration | undefined> };
+    const serviceWorkers = new EventTarget() as EventTarget & { controller: typeof registration.active; ready: Promise<typeof registration>; register: () => Promise<typeof registration>; getRegistration: () => Promise<typeof registration | undefined> };
+    serviceWorkers.controller = registration.active;
     serviceWorkers.ready = activeRegistration === undefined ? new Promise(() => { /* remain unresolved */ }) : Promise.resolve(activeRegistration);
     serviceWorkers.getRegistration = registrationState === 'never-ready' ? undefined as unknown as () => Promise<typeof registration | undefined> : async () => activeRegistration;
     serviceWorkers.register = async () => {
@@ -93,7 +107,12 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
     class NotificationFixture {
       static permission: NotificationPermission = permission;
       // count explicit prompts without changing the fixture permission
-      static requestPermission = async () => { stats.permissionRequests += 1; return NotificationFixture.permission; };
+      static requestPermission = async () => {
+        stats.permissionRequests += 1;
+        // grant permission only when the scenario permits it
+        if (grantOnRequest) NotificationFixture.permission = 'granted';
+        return NotificationFixture.permission;
+      };
     }
     Object.defineProperty(window, 'Notification', { configurable: true, value: NotificationFixture });
     Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: serviceWorkers });
@@ -104,6 +123,8 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
       value: {
         // emit one service-worker controller replacement
         controllerchange: () => serviceWorkers.dispatchEvent(new Event('controllerchange')),
+        // activate a genuinely different worker and request fresh server proof
+        activate: () => { registration.active = makeWorker('current'); serviceWorkers.controller = registration.active; serviceWorkers.dispatchEvent(new Event('controllerchange')); },
         // emit one network recovery edge
         online: () => { Object.defineProperty(navigator, 'onLine', { configurable: true, value: true }); window.dispatchEvent(new Event('online')); },
         // emit one page-cache restoration edge
@@ -122,7 +143,7 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
         recover: () => { stalledPath = undefined; window.dispatchEvent(new Event('pageshow')); }
       }
     });
-  }, { currentKey, existingKey: setup.existingKey, permission: setup.permission ?? 'granted', withPushManager: setup.withPushManager ?? true, online: setup.online ?? true, registrationState: setup.registration ?? 'available', initialStall: setup.stall });
+  }, { currentKey, existingKey: setup.existingKey, permission: setup.permission ?? 'granted', grantOnRequest: setup.grantOnRequest ?? false, withPushManager: setup.withPushManager ?? true, online: setup.online ?? true, registrationState: setup.registration ?? 'available', initialStall: setup.stall, workerProof: setup.workerProof });
 }
 
 // serve the minimum authenticated console and checked push endpoints
@@ -130,11 +151,13 @@ async function serveLifecycle(page: Page, options: {
   subscriptionResponses?: Array<{ status: number; error?: string }>;
   publicKeyResponses?: Array<{ status: number; publicKey?: string }>;
   active?: boolean;
+  notificationChannel?: 'browser' | 'apprise';
   deviceName?: string | null;
   agents?: unknown[];
   onSubscriptionRequest?: (count: number) => Promise<void>;
 } = {}) {
   const subscriptionBodies: unknown[] = [];
+  const systemUpdateProtocols: (string | undefined)[] = [];
   let sessionRequests = 0;
   let publicKeyRequests = 0;
   let subscriptionRequests = 0;
@@ -144,7 +167,7 @@ async function serveLifecycle(page: Page, options: {
     const request = route.request();
     const path = new URL(request.url()).pathname;
     // restore one signed active or inactive session
-    if (path === '/api/auth/session') { sessionRequests += 1; return route.fulfill({ json: { csrfToken: `csrf-${sessionRequests}`, active, deviceName: options.deviceName === null ? undefined : options.deviceName ?? 'Lifecycle fixture' } }); }
+    if (path === '/api/auth/session') { sessionRequests += 1; return route.fulfill({ json: { csrfToken: `csrf-${sessionRequests}`, active, notificationChannel: options.notificationChannel, deviceName: options.deviceName === null ? undefined : options.deviceName ?? 'Lifecycle fixture' } }); }
     // render an empty authenticated console
     if (path === '/api/dashboard') return route.fulfill({ json: { generation: 1, serverStartedAt: 100, agents: options.agents ?? [], projects: [] } });
     // return each configured fresh key result
@@ -157,6 +180,7 @@ async function serveLifecycle(page: Page, options: {
     if (path === '/api/push/subscriptions') {
       subscriptionRequests += 1;
       subscriptionBodies.push(request.postDataJSON());
+      systemUpdateProtocols.push(request.headers()['x-rac-system-update-protocol']);
       // allow one controlled exact-generation race
       if (options.onSubscriptionRequest !== undefined) await options.onSubscriptionRequest(subscriptionRequests);
       const response = options.subscriptionResponses?.[Math.min(subscriptionRequests - 1, options.subscriptionResponses.length - 1)] ?? { status: 204 };
@@ -174,6 +198,7 @@ async function serveLifecycle(page: Page, options: {
   await page.route('**/api/**', respond);
   return {
     subscriptionBodies,
+    systemUpdateProtocols,
     // change control state without taking over another session
     setActive: (next: boolean) => { active = next; },
     // expose exact request counters
@@ -185,7 +210,7 @@ async function serveLifecycle(page: Page, options: {
 const pushStats = (page: Page): Promise<PushStats> => page.evaluate(() => (window as typeof window & { __pushStats: PushStats }).__pushStats);
 
 // emit one named lifecycle trigger
-const trigger = (page: Page, name: 'controllerchange' | 'online' | 'pageshow' | 'visible' | 'register' | 'recover' | 'deny' | 'unsupported') => page.evaluate(name => (window as typeof window & { __pushLifecycle: Record<string, () => void> }).__pushLifecycle[name]!(), name);
+const trigger = (page: Page, name: 'controllerchange' | 'activate' | 'online' | 'pageshow' | 'visible' | 'register' | 'recover' | 'deny' | 'unsupported') => page.evaluate(name => (window as typeof window & { __pushLifecycle: Record<string, () => void> }).__pushLifecycle[name]!(), name);
 
 // switching dashboard workspaces must not cancel or restart the authenticated enrollment
 test('keeps a pending push enrollment alive across workspace switches', async ({ page }) => {
@@ -216,6 +241,52 @@ test('checks and reuses a matching subscription without cooldown churn', async (
   await page.waitForTimeout(100);
   expect(server.counters().subscriptionRequests).toBe(1);
   await expect(page.getByText('Alerts need attention')).toHaveCount(0);
+});
+
+// only a current correlated worker reply can authorize ordered update delivery
+for (const workerProof of ['current', 'legacy', 'wrong-request'] as const) {
+  // every proof variant reuses the already registered browser credentials
+  test(`posts worker capability proof only for a modern correlated worker (${workerProof})`, async ({ page }) => {
+    await installPushBrowser(page, { existingKey: currentKey, workerProof });
+    const server = await serveLifecycle(page);
+    await page.goto('/');
+    await expect.poll(() => server.counters().subscriptionRequests).toBe(1);
+    expect(server.systemUpdateProtocols).toEqual([workerProof === 'current' ? '1' : undefined]);
+    expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
+    expect(server.subscriptionBodies).toHaveLength(1);
+  });
+}
+
+// a real activation refreshes ordered-update eligibility without waiting for cooldown
+test('refreshes worker capability after a new controller replaces a healthy old worker', async ({ page }) => {
+  await installPushBrowser(page, { permission: 'default', grantOnRequest: true, existingKey: currentKey, workerProof: 'legacy' });
+  const server = await serveLifecycle(page);
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Enable alerts' }).click();
+  await expect(page.getByText('Alerts enabled', { exact: true })).toBeVisible();
+  expect(server.systemUpdateProtocols).toEqual([undefined]);
+  await trigger(page, 'activate');
+  await expect.poll(() => server.counters().subscriptionRequests).toBe(2);
+  expect(server.systemUpdateProtocols).toEqual([undefined, '1']);
+  expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
+});
+
+// activation during an active post keeps its forced proof refresh queued
+test('keeps a forced worker capability refresh behind an in-flight enrollment', async ({ page }) => {
+  await installPushBrowser(page, { existingKey: currentKey, workerProof: 'legacy' });
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const server = await serveLifecycle(page, { onSubscriptionRequest: async count => {
+    // hold only the original proofless enrollment
+    if (count === 1) await gate;
+  } });
+  await page.goto('/');
+  await expect.poll(() => server.counters().subscriptionRequests).toBe(1);
+  await trigger(page, 'activate');
+  release();
+  await expect.poll(() => server.counters().subscriptionRequests).toBe(2);
+  expect(server.systemUpdateProtocols).toEqual([undefined, '1']);
+  expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
 });
 
 test('replaces a proved application-server-key mismatch once', async ({ page }) => {
@@ -567,3 +638,31 @@ test('fences a stopped request generation and restarts cleanly after session rec
   await expect.poll(() => pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
   expect(server.counters().controlRequests).toBe(0);
 });
+
+
+// acknowledge browser enrollment with local control feedback only
+test('confirms browser enrollment inline without sending an OS notice', async ({ page }) => {
+  await installPushBrowser(page, { permission: 'default', grantOnRequest: true });
+  const server = await serveLifecycle(page, { notificationChannel: 'browser' });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Enable alerts' }).click();
+  await expect(page.getByText('Alerts enabled', { exact: true })).toBeVisible();
+  expect(await pushStats(page)).toMatchObject({ permissionRequests: 1, subscribe: 1, displays: 0 });
+  expect(server.counters().subscriptionRequests).toBe(1);
+});
+
+// leave existing subscriptions alone on the dashboard and recovery screen
+for (const active of [true, false]) {
+  test(`hides browser enrollment and repair when Apprise is active (controller: ${active})`, async ({ page }) => {
+    await installPushBrowser(page, { existingKey: oldKey });
+    const server = await serveLifecycle(page, { active, notificationChannel: 'apprise' });
+    await page.goto('/');
+    // wait for the actual active or recovery surface
+    await expect(active ? page.getByRole('button', { name: 'Global settings' }) : page.getByRole('button', { name: 'Take control' })).toBeVisible();
+    await trigger(page, 'visible');
+    await expect(page.getByRole('button', { name: 'Enable alerts' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Retry alerts' })).toHaveCount(0);
+    expect(await pushStats(page)).toMatchObject({ permissionRequests: 0, getSubscription: 0, subscribe: 0, unsubscribe: 0, displays: 0 });
+    expect(server.counters()).toMatchObject({ publicKeyRequests: 0, subscriptionRequests: 0 });
+  });
+}

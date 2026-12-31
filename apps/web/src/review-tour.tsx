@@ -455,7 +455,7 @@ export function ReviewPanelColumn({ onSlot }: { onSlot: (slot: ReviewPanelSlot |
 // (and a Since my review tour's replies to my earlier threads) there as a draft review;
 // `projectId`, the reviewed Worktree's github.com Project, is where the overview reads its description.
 // `onError` raises a failure the panel has no place to show, such as a diff's lines not expanding.
-export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTour, tourAgent, initialCodeReview, initialCodeReviewJob, codeReviewCapability, pullRequest, projectId, onMinimize, onDismiss, onNewReview, onIndicatorChange, onReady, onOpenInEditor, onOpenAgent, onError }: { launch: ReviewLaunch; sendAgentId?: string; request: ReviewRequest; slot?: ReviewPanelSlot; initialTour?: ReviewTour; tourAgent?: ReviewAgentKind; initialCodeReview?: CodeReview; initialCodeReviewJob?: ReviewJob; codeReviewCapability?: CodeReviewCapability; pullRequest?: ReviewPullRequest; projectId?: string; onMinimize: () => void; onDismiss: () => Promise<boolean>; onNewReview?: (confirmation?: string) => void; onIndicatorChange: (indicator: ReviewTourIndicator) => void; onReady: (tour: ReviewTour) => void; onOpenInEditor?: (target: EditorTarget) => void; onOpenAgent?: (agentId: string) => void; onError?: (message: string, detail: string) => void }) {
+export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTour, tourAgent, initialCodeReview, initialCodeReviewJob, codeReviewCapability, pullRequest, projectId, onMinimize, onDismiss, onNewReview, onIndicatorChange, onOpenInEditor, onOpenAgent, onError }: { launch: ReviewLaunch; sendAgentId?: string; request: ReviewRequest; slot?: ReviewPanelSlot; initialTour?: ReviewTour; tourAgent?: ReviewAgentKind; initialCodeReview?: CodeReview; initialCodeReviewJob?: ReviewJob; codeReviewCapability?: CodeReviewCapability; pullRequest?: ReviewPullRequest; projectId?: string; onMinimize: () => void; onDismiss: () => Promise<boolean>; onNewReview?: (confirmation?: string) => void; onIndicatorChange: (indicator: ReviewTourIndicator) => void; onOpenInEditor?: (target: EditorTarget) => void; onOpenAgent?: (agentId: string) => void; onError?: (message: string, detail: string) => void }) {
   // the tour's prose reads at the terminal font size, as its diffs do
   const fontSize = useTerminalFontSize();
   // the Comparison is fixed for the review's lifetime: changing it means starting again
@@ -546,7 +546,6 @@ export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTou
   const generation = useRef(0);
   const dispatchError = useRef<HTMLParagraphElement | null>(null);
   const postErrorRef = useRef<HTMLDivElement | null>(null);
-  const onReadyRef = useRef(onReady);
   // How far the step's narration and diffs are scrolled. Their DOM goes with the slot, so this carries
   // the place across a Workspace switch or a minimize.
   const scrolled = useRef({ narration: 0, diffs: 0 });
@@ -554,9 +553,6 @@ export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTou
   // step and state, made as they change rather than after, so the next step's diffs never replay this one's.
   const expandedLines = useMemo<ExpandedLines>(() => new Map(), [current, state]);
   const keepNarrationScroll = (event: UIEvent<HTMLElement>) => { scrolled.current.narration = event.currentTarget.scrollTop; };
-
-  // retain the latest notification callback
-  useEffect(() => { onReadyRef.current = onReady; }, [onReady]);
 
   // read the pull request's description from the GitHub module's detail of it; without one the
   // overview is only the tour's
@@ -708,7 +704,6 @@ export function ReviewTourPanel({ launch, sendAgentId, request, slot, initialTou
         setCurrent(0);
         setState('overview');
         tourSettled = true;
-        onReadyRef.current(ready);
         return;
       }
       // publish an empty selection

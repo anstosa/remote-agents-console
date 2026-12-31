@@ -7,6 +7,26 @@ type Span = { start: number; end: number; identity: string; original: string; ma
 type CandidateSpan = { start: number; end: number; original: string; base: string };
 type EditorSource = { content: string; hasProtectedContent: boolean };
 const markerPattern = /__RAC_PROTECTED_[A-Za-z0-9_-]{43}__/gu;
+const jsonStringToken = /"(?:[^"\\\r\n]|\\[^\r\n])*"/u.source;
+const mappingKeyToken = /[A-Za-z_][A-Za-z0-9_.-]*/u.source + '|' + jsonStringToken + "|'[^']+'";
+const lineMapping = new RegExp('^\\s*(?:-\\s*)?(' + mappingKeyToken + ')\\s*:\\s*', 'u');
+const inlineMapping = new RegExp('(?:^|[{,])\\s*(' + mappingKeyToken + ')\\s*:\\s*', 'gmu');
+const jsonRepairString = /"(?:[^"\\\u0000-\u001f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"/u.source;
+const jsonRepairLexeme = new RegExp(jsonRepairString + '|' + markerPattern.source + '|true|false|null|-?(?:0|[1-9]\\d*)(?:\\.\\d+)?(?:[eE][+-]?\\d+)?|[ \\t\\r\\n]+|[{}\\[\\],:]', 'gu');
+type JsonRepairFrame = {
+  kind: 'root' | 'object' | 'array';
+  step: 'item' | 'colon' | 'value' | 'separator';
+  protectsValues: boolean;
+  containerKey?: string;
+  key?: string;
+  protectedSpan?: { start: number; base: string };
+};
+type JsonRepair = {
+  spans: CandidateSpan[];
+  values: string[];
+  strings: { start: number; end: number; value: string }[];
+  markerValues: Map<string, { start: number; end: number }>;
+};
 
 // keep longer credential literals first so overlapping values redact as one span
 function normalizedCredentialValues(values: readonly string[]): string[] {
@@ -29,6 +49,120 @@ function rejectMarkerCollision(content: string): void {
 function protectedJsonPath(path: string[], format: SettingsFormat): boolean {
   const key = path.at(-1) ?? '';
   return protectedPath(path) || format === 'credentials' && key === 'TunnelSecret';
+}
+
+// recognize the sources that use json string escapes
+function jsonSource(format: SettingsFormat): boolean {
+  return format === 'json' || format === 'installation' || format === 'credentials';
+}
+
+// only valid json provides a complete credential inventory for other sources
+export function malformedSettingsJson(content: string, format: SettingsFormat): boolean {
+  // text-backed sources have their own credential rules
+  if (!jsonSource(format)) return false;
+  try { JSON.parse(content); return false; }
+  catch { return true; }
+}
+
+// use the property name shared by the text redaction and restoration paths
+function protectedTextMappingIdentity(token: string, format: SettingsFormat): string | undefined {
+  const quote = token[0];
+  const key = quote === '"' || quote === "'" ? token.slice(1, -1) : token;
+  return protectedJsonPath([key], format) ? 'mapping:' + key.toUpperCase() : undefined;
+}
+
+// prove credential boundaries, tolerating only trailing commas and missing object commas
+function scanJsonRepair(content: string, format: SettingsFormat, allowMarkers = false): JsonRepair | undefined {
+  const result: JsonRepair = { spans: [], values: [], strings: [], markerValues: new Map() };
+  const frames: JsonRepairFrame[] = [{ kind: 'root', step: 'value', protectsValues: false }];
+  let end = 0;
+  // follow nested containers without recursing on operator input
+  for (const match of content.matchAll(jsonRepairLexeme)) {
+    // bare key text or an unmatched quote cannot support safe projection
+    if (match.index !== end) return undefined;
+    const token = match[0];
+    end += token.length;
+    // whitespace does not change the frame
+    if (/^\s/u.test(token)) continue;
+    const frame = frames.at(-1)!;
+    const closes = frame.kind === 'object' && token === '}' || frame.kind === 'array' && token === ']';
+    // a trailing comma may close a container, but an unfinished property never may
+    if (closes && (frame.step === 'item' || frame.step === 'separator')) {
+      const span = frame.protectedSpan;
+      // mask the entire protected container as one value
+      if (span !== undefined) result.spans.push({ ...span, end, original: content.slice(span.start, end) });
+      frames.pop();
+      continue;
+    }
+    // only a following quoted object key can stand after a missing comma
+    if (frame.step === 'separator') {
+      // never accept material after a complete root value
+      if (frame.kind === 'root') return undefined;
+      frame.step = 'item';
+      // accept one comma between complete items
+      if (token === ',') continue;
+      // arrays require their separators and objects still require a quoted key
+      if (frame.kind !== 'object' || !token.startsWith('"')) return undefined;
+    }
+    // require each property key to have valid json quoting
+    if (frame.kind === 'object' && frame.step === 'item') {
+      // reject damaged property keys before examining their values
+      if (!token.startsWith('"')) return undefined;
+      frame.key = JSON.parse(token) as string;
+      frame.step = 'colon';
+      continue;
+    }
+    // an actual colon must separate the property name from its complete value
+    if (frame.step === 'colon') {
+      if (token !== ':') return undefined;
+      frame.step = 'value';
+      continue;
+    }
+    // reject missing values and mismatched closers
+    if (',:]}'.includes(token)) return undefined;
+    const isMarker = token.startsWith('__RAC_PROTECTED_');
+    // placeholders are accepted only in a submitted masked repair
+    if (isMarker && !allowMarkers) return undefined;
+    const key = frame.key;
+    // distinguish the apprise username from ordinary usernames elsewhere
+    const apprise = frames.length === 4 && frames[1]?.kind === 'object' && frames[2]?.containerKey === 'notifications' && frame.containerKey === 'apprise';
+    const base = key !== undefined && protectedJsonPath(apprise ? ['notifications', 'apprise', key] : [key], format) ? 'mapping:' + key.toUpperCase() : undefined;
+    const span = base === undefined || frame.protectsValues ? undefined : { start: match.index, base };
+    const protectsValues = frame.protectsValues || base !== undefined;
+    frame.key = undefined;
+    frame.step = 'separator';
+    // retain the start of a container until its matching close
+    if (token === '{' || token === '[') {
+      frames.push({ kind: token === '{' ? 'object' : 'array', step: 'item', protectsValues, containerKey: key, protectedSpan: span });
+      continue;
+    }
+    // bind each protected scalar to its proved property span
+    if (span !== undefined) result.spans.push({ ...span, end, original: token });
+    // retain decoded strings and their exact value boundaries
+    if (token.startsWith('"')) {
+      const value = JSON.parse(token) as string;
+      // collect credentials even inside a container with repairable punctuation
+      if (protectsValues) result.values.push(value);
+      else result.strings.push({ start: match.index, end, value });
+    }
+    // an alias marker can restore only as its own scalar outside a protected container
+    if (isMarker && !protectsValues) result.markerValues.set(token, { start: match.index, end });
+  }
+  return end === content.length && frames.length === 1 && frames[0]!.step === 'separator' ? result : undefined;
+}
+
+// mask aliases against decoded values and retain their original spelling for restoration
+function scanJsonRepairWithAliases(content: string, format: SettingsFormat, protectedValues: readonly string[]): JsonRepair | undefined {
+  const repair = scanJsonRepair(content, format);
+  // never guess where to replace a value in an ambiguous source
+  if (repair === undefined) return undefined;
+  const credentials = normalizedCredentialValues([...repair.values, ...protectedValues]);
+  // compare complete decoded values so mixed escape spellings cannot bypass masking
+  for (const { start, end, value } of repair.strings) {
+    // mask the complete scalar so restoration preserves every original escape byte
+    if (credentials.some(credential => value.includes(credential))) repair.spans.push({ start, end, original: content.slice(start, end), base: 'json-alias' });
+  }
+  return repair;
 }
 
 // locate authorization credential portions without assuming a fixed auth scheme
@@ -105,10 +239,13 @@ export function credentialValues(content: string, format: SettingsFormat): strin
     return normalizedCredentialValues(result);
   }
   // parse JSON-backed sources without treating formatting as semantics
-  if (format === 'json' || format === 'installation' || format === 'credentials') {
+  if (jsonSource(format)) {
+    // retain all credential occurrences before parsing collapses duplicate keys
+    for (const value of scanJsonRepair(content, format)?.values ?? []) result.push(value);
     let parsed: unknown;
     // distinguish invalid syntax from later traversal failures
-    try { parsed = JSON.parse(content); } catch { return normalizedCredentialValues(result); }
+    try { parsed = JSON.parse(content); }
+    catch { return normalizedCredentialValues(result); }
     const visit = (value: unknown, path: string[] = []): void => {
       // discover credential syntax inside ordinary JSON string settings
       if (typeof value === 'string') result.push(...embeddedCredentialValues(value));
@@ -241,7 +378,7 @@ function literalSpans(content: string, protectedValues: readonly string[], revis
 }
 
 // discover credential values in dotenv, YAML, Compose, and trusted wrapper text
-function textSpans(content: string, format: SettingsFormat, revisionId: string, protectedValues: readonly string[] = []): Span[] {
+function textSpans(content: string, format: SettingsFormat, revisionId: string, protectedValues: readonly string[] = [], repair?: JsonRepair): Span[] {
   const candidates: CandidateSpan[] = [];
   const lines = physicalLines(content);
   // protect complete PEM private-key blocks before line-oriented recognizers
@@ -278,13 +415,13 @@ function textSpans(content: string, format: SettingsFormat, revisionId: string, 
       candidates.push({ start: valueStart, end: valueEnd, original: content.slice(valueStart, valueEnd), base: `assignment:${assignment[2]!.toUpperCase()}` });
       continue;
     }
-    const mapping = /^(\s*(?:-\s*)?)(?:([A-Za-z_][A-Za-z0-9_.-]*)|["']([^"']+)["'])(\s*:\s*)(.*)$/u.exec(line.text);
-    const mappingKey = mapping?.[2] ?? mapping?.[3];
+    const mapping = repair === undefined ? lineMapping.exec(line.text) : null;
+    const mappingIdentity = mapping === null ? undefined : protectedTextMappingIdentity(mapping[1]!, format);
     // hide credential-named YAML or JSON-like mapping values
-    if (mapping !== null && mappingKey !== undefined && protectedSettingIdentity(mappingKey)) {
-      const valueStart = line.start + mapping[1]!.length + (mapping[2] === undefined ? mapping[3]!.length + 2 : mapping[2]!.length) + mapping[4]!.length;
+    if (mapping !== null && mappingIdentity !== undefined && mapping[0].length < line.text.length) {
+      const valueStart = line.start + mapping[0].length;
       let valueEnd = line.contentEnd;
-      const scalar = mapping[5]!.trim();
+      const scalar = line.text.slice(mapping[0].length).trim();
       // include every indented line owned by a YAML block scalar
       if (/^[>|][+-]?(?:\s+#.*)?$/u.test(scalar)) {
         const indent = /^\s*/u.exec(line.text)![0].length;
@@ -295,7 +432,8 @@ function textSpans(content: string, format: SettingsFormat, revisionId: string, 
           valueEnd = child.contentEnd;
         }
       }
-      candidates.push({ start: valueStart, end: valueEnd, original: content.slice(valueStart, valueEnd), base: `mapping:${mappingKey.toUpperCase()}` });
+      // leave empty repair values available for correction
+      if (valueEnd > valueStart) candidates.push({ start: valueStart, end: valueEnd, original: content.slice(valueStart, valueEnd), base: mappingIdentity });
     }
     // hide credential-bearing long-option arguments on this line
     for (const option of line.text.matchAll(/--([A-Za-z][A-Za-z0-9_-]*)(\s*=\s*|\s+)(?:"([^"]*)"|'([^']*)'|([^\s#"',}\]]+))/gu)) {
@@ -311,16 +449,16 @@ function textSpans(content: string, format: SettingsFormat, revisionId: string, 
       candidates.push({ start, end: start + url[1]!.length, original: url[1]!, base: 'url:PASSWORD' });
     }
   }
-  // inspect inline JSON properties and YAML flow mappings even when the document is invalid
-  for (const mapping of content.matchAll(/(?:^|[{,])\s*(?:([A-Za-z_][A-Za-z0-9_.-]*)|"([^"]+)"|'([^']+)')\s*:\s*/gmu)) {
-    const mappingKey = mapping[1] ?? mapping[2] ?? mapping[3];
+  // recognize yaml flow mappings only for text-backed sources
+  for (const mapping of repair === undefined ? content.matchAll(inlineMapping) : []) {
+    const mappingIdentity = protectedTextMappingIdentity(mapping[1]!, format);
     // retain ordinary inline fields unchanged
-    if (mappingKey === undefined || !protectedSettingIdentity(mappingKey)) continue;
+    if (mappingIdentity === undefined) continue;
     const valueStart = mapping.index + mapping[0].length;
     const valueEnd = inlineScalarEnd(content, valueStart);
     // ignore empty malformed values rather than creating zero-byte markers
     if (valueEnd <= valueStart) continue;
-    candidates.push({ start: valueStart, end: valueEnd, original: content.slice(valueStart, valueEnd), base: `mapping:${mappingKey.toUpperCase()}` });
+    candidates.push({ start: valueStart, end: valueEnd, original: content.slice(valueStart, valueEnd), base: mappingIdentity });
   }
   // hide authorization credentials across arbitrary schemes and quoted header syntax
   for (const range of headerCredentialRanges(content)) candidates.push({ start: range.start, end: range.end, original: content.slice(range.start, range.end), base: 'header:AUTHORIZATION' });
@@ -335,7 +473,11 @@ function textSpans(content: string, format: SettingsFormat, revisionId: string, 
   }
   // mask known credential literals even when they appear under an ordinary field name
   candidates.push(...literalSpans(content, protectedValues, revisionId).map(span => ({ start: span.start, end: span.end, original: span.original, base: span.identity.slice(0, span.identity.lastIndexOf(':')) })));
-  return finalizeSpans(content, candidates, revisionId);
+  // exact json value and marker spans take precedence over overlapping text guesses
+  const exact = repair?.spans ?? [];
+  const reserved = [...exact, ...(repair?.markerValues.values() ?? [])];
+  const remaining = candidates.filter(candidate => !reserved.some(span => candidate.start < span.end && candidate.end > span.start));
+  return finalizeSpans(content, [...exact, ...remaining], revisionId);
 }
 
 // apply nonoverlapping replacements from the end so earlier offsets remain stable
@@ -349,8 +491,9 @@ function replaceSpans(content: string, spans: Span[], replacements: Map<string, 
 // build a pretty or line-preserving editor document with only credentials masked
 export function redactEditorSource(content: string, format: SettingsFormat, revisionId: string, protectedValues: readonly string[] = []): EditorSource {
   rejectMarkerCollision(content);
+  let repair: JsonRepair | undefined;
   // pretty-print valid JSON sources while replacing credential leaves
-  if (format === 'json' || format === 'installation' || format === 'credentials') {
+  if (jsonSource(format)) {
     let value: unknown = undefined;
     let valid = true;
     // use text repair mode only for invalid JSON syntax
@@ -363,16 +506,20 @@ export function redactEditorSource(content: string, format: SettingsFormat, revi
       const literals = literalSpans(structured, encodedValues, revisionId);
       return { content: replaceSpans(structured, literals, new Map()), hasProtectedContent: found.size > 0 || literals.length > 0 };
     }
+    repair = scanJsonRepairWithAliases(content, format, protectedValues);
+    // mask the whole source when a credential boundary cannot be proved
+    if (repair === undefined) return { content: marker(revisionId, 'ambiguous-json'), hasProtectedContent: true };
   }
-  const spans = textSpans(content, format, revisionId, protectedValues);
+  const spans = textSpans(content, format, revisionId, protectedValues, repair);
   return { content: replaceSpans(content, spans, new Map()), hasProtectedContent: spans.length > 0 };
 }
 
 // restore unchanged markers from the fresh revision-bound original before persistence
 export function restoreEditorSource(candidate: string, original: string, format: SettingsFormat, revisionId: string, protectedValues: readonly string[] = []): string {
   rejectMarkerCollision(original);
+  let repair: JsonRepair | undefined;
   // restore structured credential leaves and retain pretty JSON output
-  if (format === 'json' || format === 'installation' || format === 'credentials') {
+  if (jsonSource(format)) {
     try {
       const originalValue: unknown = JSON.parse(original);
       const expected = new Map<string, unknown>();
@@ -400,11 +547,17 @@ export function restoreEditorSource(candidate: string, original: string, format:
       let originalValid = true;
       try { JSON.parse(original); } catch { originalValid = false; }
       if (originalValid) throw new SettingsError('invalid_settings_value');
+      // require the existing controller disclosure to repair an opaque source
+      repair = scanJsonRepairWithAliases(original, format, protectedValues);
+      if (repair === undefined) throw new SettingsError('settings_reveal_required', 403);
     }
   }
-  const expected = textSpans(original, format, revisionId, protectedValues);
+  const expected = textSpans(original, format, revisionId, protectedValues, repair);
   const expectedByIdentity = new Map(expected.map(span => [span.identity, span]));
-  const candidateSpans = textSpans(candidate, format, revisionId, protectedValues);
+  const candidateRepair = repair === undefined ? undefined : scanJsonRepair(candidate, format, true);
+  // only restore markers in a candidate with provable boundaries
+  if (repair !== undefined && candidateRepair === undefined) throw new SettingsError('invalid_settings_value');
+  const candidateSpans = textSpans(candidate, format, revisionId, protectedValues, candidateRepair);
   const seen = new Set<string>();
   const replacements = new Map<string, string>();
   const restorable = candidateSpans.filter(span => expectedByIdentity.has(span.identity));
@@ -415,6 +568,15 @@ export function restoreEditorSource(candidate: string, original: string, format:
     if (span.original !== originalSpan.marker || seen.has(span.identity)) throw new SettingsError('settings_protected_content_changed');
     seen.add(span.identity);
     replacements.set(span.identity, originalSpan.original);
+  }
+  // restore decoded aliases only at intact scalar markers in the candidate
+  for (const originalSpan of expected.filter(span => span.identity.startsWith('json-alias:'))) {
+    const location = candidateRepair?.markerValues.get(originalSpan.marker);
+    // treat edited or embedded markers as missing
+    if (location === undefined) continue;
+    seen.add(originalSpan.identity);
+    replacements.set(originalSpan.identity, originalSpan.original);
+    restorable.push({ ...originalSpan, ...location, original: originalSpan.marker });
   }
   // recognize removed PEM blocks and known literals through their exact opaque marker
   for (const originalSpan of expected.filter(span => (span.identity.startsWith('pem:') || span.identity.startsWith('literal:')) && !seen.has(span.identity))) {

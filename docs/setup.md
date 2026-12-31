@@ -1401,23 +1401,29 @@ follows the origin if different project content later uses the same origin.
 
 ### Console alerts
 
-The console can be installed as a browser app. Select **Enable alerts** in the
-console to grant notification access; mobile browsers require that permission
-request to come from a tap. Alerts cover agent questions and completed prompts,
+The server generates alerts and delivers them through the one server-wide channel
+selected in **Settings → Notifications**: browser push or an external Apprise API.
+Save and restart RAC to apply channel or connection changes. See
+[Notification delivery](notifications.md) for Apprise configuration and Join icons
+and click targets. **Send test notification** exercises the active channel.
+
+With browser push selected, the console can be installed as a browser app. Select
+**Enable alerts** to grant notification access; mobile browsers require that
+permission request to come from a tap. Alerts cover agent questions and completed prompts,
 completed guided reviews, cleanup targets, configured agent updates, and
 Remote Agent Console commits waiting on `origin/main`. Agent-update alerts open
-global settings; console-update alerts open the reviewed update screen. Voice input is
+the launcher; console-update alerts open the reviewed update screen. Voice input is
 shown only in browsers that implement the Web Speech API; microphone access is
 restricted by the console's permissions policy and is never required to use
 the prompt field.
 
-Agent questions, completed prompts, guided reviews, and cleanup targets are also
-sent through server push, so they can arrive while the console is suspended.
-Agent and Remote Agent Console update alerts depend on the browser's periodic
-authenticated checks. For iOS, install the console to the Home Screen and use
+Server alerts, including agent and RAC update availability, do not require an open
+console page. Browser push needs enrollment on each receiving device; Apprise uses
+the destinations configured in the external service. For iOS, install the console to the Home Screen and use
 iOS 16.4 or later before enabling alerts.
 
-RAC automatically generates its Web Push (VAPID) signing keys on first startup.
+With browser push selected, RAC generates its Web Push (VAPID) signing keys at
+startup or enrollment. Apprise does not require browser signing keys.
 The private key is stored with owner-only permissions in `push-vapid.json`,
 next to `RAC_PUSH_SUBSCRIPTIONS_FILE` (by default `.data/push-subscriptions.json`).
 Compose keeps both files in the mounted checkout's `.data` directory so restarts

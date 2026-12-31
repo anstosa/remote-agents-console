@@ -45,6 +45,7 @@ export type AgentUpdateServiceLike = Pick<AgentUpdateService, 'statuses' | 'upda
   updateStatus(kind: AgentKind, id: string): AgentUpdateJob | undefined | Promise<AgentUpdateJob | undefined>;
   automaticInstallerOutcome?: (id: string) => Promise<'settled' | 'unconfirmed' | 'unknown'>;
   scopedStatus?: (kind: AgentKind) => Promise<AgentUpdateStatus | undefined>;
+  onVerifiedInstall?: (listener: (status: AgentUpdateStatus) => void | Promise<void>) => void;
   startAutomaticUpdate?: (kind: AgentKind, id: string, check: () => Promise<boolean>, admit: () => Promise<boolean>) => Promise<AgentUpdateStart>;
   cancelAutomaticPreparation?: (kind: AgentKind, id: string, allowMissing: boolean) => Promise<boolean>;
 };
@@ -103,6 +104,8 @@ export class AgentUpdateService {
   private readonly installer: Installer;
   private readonly monitors = new Map<string, Promise<TerminalJob | undefined>>();
   private readonly latestTerminal = new Map<AgentKind, TerminalAgentUpdateRecord>();
+  private verifiedInstallListener?: (status: AgentUpdateStatus) => void | Promise<void>;
+  private readonly installReconciliations = new Map<AgentKind, { id: string; done: Promise<void> }>();
   private failedMonitorId: string | undefined;
   private recoveryScanUnavailable = false;
 
@@ -125,6 +128,11 @@ export class AgentUpdateService {
           }),
           prepareLock: async () => '1:1', observe: async () => undefined, cleanup: async () => {}, isIdle: async () => true
         });
+  }
+
+  // publish newly observed installer evidence after it is durable
+  onVerifiedInstall(listener: (status: AgentUpdateStatus) => void | Promise<void>): void {
+    this.verifiedInstallListener = listener;
   }
 
   // publish every configured update-capable or pinned agent in registry order
@@ -251,7 +259,8 @@ export class AgentUpdateService {
       if (this.failedMonitorId === job.id) throw new Error(unavailableStatus);
       return publicJob(job);
     }
-    return this.acceptTerminal(job);
+    // terminal reads of a live job share its notification reconciliation
+    return this.monitors.has(id) ? await this.acceptLiveTerminal(job) : this.acceptTerminal(job);
   }
 
   // distinguish physical quiescence from knowledge of the installer result
@@ -301,7 +310,7 @@ export class AgentUpdateService {
   private async recordMonitorFailure(job: RunningJob, error: unknown): Promise<TerminalJob | undefined> {
     const current = await this.store.read(job.id).catch(() => job);
     // another observer may already have settled the operation
-    if (current !== undefined && current.state !== 'running') return this.acceptTerminal(current);
+    if (current !== undefined && current.state !== 'running') return await this.acceptLiveTerminal(current);
     // keep one warning per active job until durable status recovers
     if (this.failedMonitorId === job.id) return undefined;
     this.failedMonitorId = job.id;
@@ -327,7 +336,7 @@ export class AgentUpdateService {
       await wait(jobPollMs, undefined, { ref: false });
       const current = await this.store.read(job.id);
       // respect terminal state written by another observer
-      if (current?.state !== 'running') return current === undefined ? undefined : this.acceptTerminal(current);
+      if (current?.state !== 'running') return current === undefined ? undefined : await this.acceptLiveTerminal(current);
       job = current;
     }
     return await this.followInstaller(job);
@@ -405,7 +414,7 @@ registry probe (exit ${targetProbe.code}): ${targetProbe.output}`
       await wait(jobPollMs, undefined, { ref: false });
       const current = await this.store.read(job.id);
       // stop if another console already reconciled this job
-      if (current?.state !== 'running') return current === undefined ? undefined : this.acceptTerminal(current);
+      if (current?.state !== 'running') return current === undefined ? undefined : await this.acceptLiveTerminal(current);
       result = await observe() ?? result;
     }
     // a missing or corrupt receipt is not proof that the host stopped mutating
@@ -476,9 +485,28 @@ ${verificationOutput}`
     // leave a newer running stage for its own monitor
     if (settled === undefined || settled.state === 'running') return undefined;
     // reconcile the winner's evidence rather than publishing a losing observation
-    const terminal = this.acceptTerminal(settled, false);
+    const terminal = await this.acceptLiveTerminal(settled, false);
     await this.cleanupTerminal(settled).catch(() => { console.warn('Agent update artifact cleanup remains pending.'); });
     void this.store.prune(settled.id, record => this.cleanupTerminal(record, true)).catch(() => { console.warn('Agent update history cleanup remains pending.'); });
+    return terminal;
+  }
+
+  // await journal reconciliation before returning verified terminal evidence to clients
+  private async acceptLiveTerminal(record: TerminalAgentUpdateRecord, scheduleCleanup = true): Promise<TerminalJob> {
+    const terminal = this.acceptTerminal(record, scheduleCleanup);
+    const status = record.agent;
+    const listener = this.verifiedInstallListener;
+    // only the latest verified record from the current installer authority may reconcile
+    if (listener === undefined || status === undefined || this.latestTerminal.get(record.kind)?.id !== record.id || record.authority !== this.updateAuthority(record.kind)) return terminal;
+    let reconciliation = this.installReconciliations.get(record.kind);
+    // share the same completion barrier between the monitor and concurrent clients
+    if (reconciliation?.id !== record.id) {
+      // keep notification-state errors independent of the durable installer result
+      const done = Promise.resolve().then(() => listener(status)).catch(() => { console.warn('Agent update notification reconciliation failed.'); });
+      reconciliation = { id: record.id, done };
+      this.installReconciliations.set(record.kind, reconciliation);
+    }
+    await reconciliation.done;
     return terminal;
   }
 

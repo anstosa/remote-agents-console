@@ -13,7 +13,7 @@ import { iconSourceLabel, iconSourceName, newIconRevision } from '../instance-ic
 import { serverCheckout } from '../workspaces/server-checkout.js';
 import { readPlaceholderRuntime, resolvedEnvironmentFallback, type EnvironmentFallbackContext, type PlaceholderRuntime } from './fallbacks.js';
 import { SettingsError, settingsRestartProgress, type CloudflareStatus, type HostReceipt, type HostRequest, type Installation, type InstallationSource, type SettingsFallback, type SettingsInput, type SettingsIssue, type SettingsOperation, type SettingsSnapshot, type SettingsSource, type SettingsStatus, type SettingsTarget, type SettingsValidation, type ServerPowerAction, type ServerPowerOperation, type ServerPowerStatus, type TunnelHealth } from './contracts.js';
-import { credentialValues, hasEditorMarker, redactEditorSource, restoreEditorSource } from './editor-source.js';
+import { credentialValues, hasEditorMarker, malformedSettingsJson, redactEditorSource, restoreEditorSource } from './editor-source.js';
 import { environment, partitionEnvironment, patchEnvironment, restoreManagedEnvironment } from './env.js';
 import { readBounded, writePrivate } from './files.js';
 import { applyPatch, atPath, safePath, validPatchValue } from './patches.js';
@@ -28,6 +28,24 @@ import { installationSettingsSchema, validateApplication, validateEnvironment, v
 type Live = { name?: (name: string) => Promise<void> | void; defaultAgent?: (kind: AgentKind | undefined) => Promise<void> | void; davo?: (settings: DavoSettings) => Promise<void> | void };
 type Options = { controlRoot?: string; transport?: SettingsTransport; configPath?: string; checkout?: string; live?: Live; placeholderRuntime?: () => Promise<PlaceholderRuntime>; tunnelMonitor?: TunnelHealthMonitor };
 type Document = { source: InstallationSource; content?: string; value?: unknown; revisionId: string; hash: string; existed: boolean };
+
+// identify sources that cannot account for every possible credential alias
+function damagedJsonSources(documents: ReadonlyMap<string, Document>, contents: ReadonlyMap<string, string>): Set<string> {
+  const damaged = new Set<string>();
+  // only inspected source bytes can establish a malformed document
+  for (const [id, content] of contents) {
+    const doc = documents.get(id);
+    // text sources use their existing value recognizers
+    if (doc !== undefined && malformedSettingsJson(content, doc.source.kind)) damaged.add(id);
+  }
+  return damaged;
+}
+
+// keep a single damaged source repairable without exposing dependent source values
+function canProjectSource(id: string, damaged: ReadonlySet<string>): boolean {
+  return damaged.size === 0 || damaged.size === 1 && damaged.has(id);
+}
+
 // retain helper operation kinds independently of the narrower browser contract
 type StoredOperation = Omit<SettingsOperation, 'kind'> & { kind?: HostRequest['kind']; cloudflareAction?: 'connect' | 'activate' | 'reconnect' };
 const patchSchema = z.object({ op: z.enum(['set', 'remove', 'insert', 'move']), path: z.array(z.string()).max(16), value: z.unknown().optional(), index: z.number().int().optional(), from: z.number().int().optional(), to: z.number().int().optional(), revisionId: z.string().max(128).optional() }).strict();
@@ -366,30 +384,36 @@ export class SettingsService {
       if (content !== undefined) contents.set(id, content);
     }
     const protectedValues = [...contents].flatMap(([id, content]) => credentialValues(content, documents.get(id)!.source.kind));
+    const damaged = damagedJsonSources(documents, contents);
+    // explain why dependent values are hidden while preserving an explicit repair path
+    if (controller && damaged.size > 0) warnings.push('Some Settings values are hidden until the malformed JSON source is repaired.');
     let application: unknown;
     try { application = JSON.parse(contents.get('app') ?? 'null'); } catch { /* invalid sources have no provable dependent defaults */ }
     const fallbackContext: EnvironmentFallbackContext = { application, environment: environment(contents.get('env') ?? ''), installation, configPath: this.options.configPath, checkout: this.options.checkout ?? serverCheckout(), home: process.env.HOME ?? homedir(), ...(controller ? { runtime: await this.placeholderRuntime() } : {}) };
     // dynamic schema guidance must obey the same cross-source credential boundary
-    const safePlaceholderPath = (value: string | undefined): string | undefined => value !== undefined && protectedValues.some(secret => secret.length > 0 && value.includes(secret)) ? undefined : value;
-    const scratchDirectory = controller ? safePlaceholderPath(await scratchHome(undefined, this.config.projects, this.config.launchHome)) : undefined;
+    const safePlaceholderPath = (value: string | undefined): string | undefined => damaged.size > 0 || value !== undefined && protectedValues.some(secret => secret.length > 0 && value.includes(secret)) ? undefined : value;
+    const scratchDirectory = controller && damaged.size === 0 ? safePlaceholderPath(await scratchHome(undefined, this.config.projects, this.config.launchHome)) : undefined;
     const sources: SettingsSource[] = [];
     // describe each current authoritative source
     for (const [id, doc] of documents) {
       const currentContent = contents.get(id);
+      const canProject = canProjectSource(id, damaged);
       let currentValue = doc.value;
       // parse controller-disclosed host JSON for the structured editor only
       if (currentValue === undefined && currentContent !== undefined && ['json', 'installation'].includes(doc.source.kind)) {
         try { currentValue = JSON.parse(currentContent); } catch { currentValue = undefined; }
       }
       const editorContent = currentContent !== undefined && doc.source.kind === 'env' ? partitionEnvironment(currentContent, managedEnvironmentKeys).visible : currentContent;
-      const editor = editorContent === undefined ? undefined : redactEditorSource(editorContent, doc.source.kind, doc.revisionId, protectedValues);
-      const hasProtectedContent = editor?.hasProtectedContent ?? (doc.source.serverPath === undefined && doc.existed);
+      const editor = !canProject || editorContent === undefined ? undefined : redactEditorSource(editorContent, doc.source.kind, doc.revisionId, protectedValues);
+      const hasProtectedContent = editor?.hasProtectedContent ?? ((!canProject || doc.source.serverPath === undefined) && doc.existed);
       const source: SettingsSource = { id, label: labels[id] ?? (iconSourceName(id) === undefined ? id : iconSourceLabel(iconSourceName(id)!)), ...(controller ? { path: doc.source.path } : {}), format: doc.source.kind, exists: doc.existed, writable: controller && installation !== undefined, protected: hasProtectedContent, tracked: id === 'compose', revisionId: doc.revisionId, apply: id === 'installation' ? 'source-migration' : doc.source.apply, ...(controller && editor !== undefined ? { content: editor.content } : {}), hasProtectedContent, origin: 'Current installation file' };
       // derive strict recursive controls from the actual source schema
       if (doc.source.kind === 'json' || doc.source.kind === 'installation') {
-        if (controller) source.value = redact(currentValue, [], protectedValues);
+        // withhold structured values when another source may contain an unidentified alias
+        if (controller && canProject) source.value = redact(currentValue, [], protectedValues);
         source.schema = doc.source.kind === 'installation' ? installationSettingsPresentationSchema(installationSettingsSchema, controller ? safePlaceholderPath(installation?.hostCheckout) : undefined) : applicationSettingsSchema({ scratchDirectory });
-        if (controller) source.pathRevisions = this.pathRevisions(id, currentValue);
+        // issue property revisions only for a visible structured source
+        if (controller && canProject) source.pathRevisions = this.pathRevisions(id, currentValue);
       }
       // enumerate known and unknown dotenv entries without adjacent disclosure
       if (doc.source.kind === 'env') {
@@ -397,18 +421,18 @@ export class SettingsService {
         source.fields = [...new Set([...knownEnvironmentKeys, ...Object.keys(values).filter(key => !managedEnvironment(key))])].map(key => {
           const value = values[key];
           const present = Object.hasOwn(values, key);
-          const protectedValue = protectedEnvironment(key) || value !== undefined && protectedValues.some(secret => secret.length > 0 && value.includes(secret));
+          const protectedValue = protectedEnvironment(key) || present && !canProject || value !== undefined && protectedValues.some(secret => secret.length > 0 && value.includes(secret));
           // distinguish confirmed conflicts from equal values or pending file edits
           const composeOwned = confirmedComposeOwnership && shadowedEnvironment.has(key);
           const winningSource = composeOwned && present && process.env[key] !== undefined && value !== process.env[key] ? 'Compose environment' : undefined;
-          const fallback = controller ? safeEnvironmentFallback(key, protectedValue, protectedValues, composeOwned, fallbackContext) : undefined;
+          const fallback = controller && canProject ? safeEnvironmentFallback(key, protectedValue, protectedValues, composeOwned, fallbackContext) : undefined;
           // retain configured-empty semantics separately from the omitted-value hint
           const emptyValueHint = controller && !composeOwned && present && value === '' && key !== 'RAC_HOST_NODE_BIN' ? 'Empty (from explicit environment assignment)' : undefined;
           return { key, ...(emptyValueHint === undefined ? {} : { emptyValueHint }), description: environmentDescription(key), protected: protectedValue, present, ...(protectedValue && present && value === '' ? { hasValue: false } : {}), apply: shadowedEnvironment.has(key) ? 'saved-only' : envApply(key), ...(controller && !protectedValue && value !== undefined ? { value } : {}), ...(fallback === undefined ? {} : { fallback }), origin: 'Environment file', ...(winningSource === undefined ? {} : { winningSource }), ...(shadowedEnvironment.has(key) ? { overriddenBy: 'Compose owns this value. Editing this environment entry has no current effect; edit its Compose source instead.' } : present && process.env[key] !== undefined && values[key] !== process.env[key] ? { overriddenBy: 'The running process differs: this file may be pending or overridden by Compose/inherited environment.' } : {}) };
         });
       }
       // retain the legacy structured icon value for controller previews
-      if (controller && doc.source.kind === 'svg') source.value = currentContent ?? '';
+      if (controller && canProject && doc.source.kind === 'svg') source.value = currentContent ?? '';
       sources.push(source);
     }
     // expose only the installed mode, never infer it from editable desired branches
@@ -736,6 +760,7 @@ export class SettingsService {
     // retain already-local bytes as validation baselines
     for (const [sourceId, document] of documents) if (document.content !== undefined) sourceContents.set(sourceId, document.content);
     let editorProtectedValues: string[] = [];
+    let damaged = new Set<string>();
     // load one complete credential context only for whole-source editor submissions
     if (parsed.data.changes.some(change => change.content !== undefined)) {
       for (const [sourceId, document] of documents) {
@@ -743,6 +768,7 @@ export class SettingsService {
         if (content !== undefined) sourceContents.set(sourceId, content);
       }
       editorProtectedValues = [...sourceContents].flatMap(([sourceId, content]) => credentialValues(content, documents.get(sourceId)!.source.kind));
+      damaged = damagedJsonSources(documents, sourceContents);
     }
     // load complete application and environment truth for cross-source validation
     for (const sourceId of ['app', 'env']) {
@@ -797,8 +823,12 @@ export class SettingsService {
             // never persist editor protocol text from a revealed document
             if (hasEditorMarker(submittedEditorContent)) throw new SettingsError('settings_protected_content_changed');
             content = submittedEditorContent;
-          } else if (originalEditorContent !== undefined) content = restoreEditorSource(submittedEditorContent, originalEditorContent, doc.source.kind, doc.revisionId, editorProtectedValues);
-          else if (doc.existed) throw new SettingsError('settings_reveal_required', 403);
+          } else {
+            // require disclosure before replacing a source whose aliases cannot be proved safe
+            if (doc.existed && (!canProjectSource(change.sourceId, damaged) || originalEditorContent === undefined)) throw new SettingsError('settings_reveal_required', 403);
+            // restore saved credentials only against their revision-bound source
+            if (originalEditorContent !== undefined) content = restoreEditorSource(submittedEditorContent, originalEditorContent, doc.source.kind, doc.revisionId, editorProtectedValues);
+          }
           // reattach only the original managed records after validating the editable projection
           if (originalEnvironment !== undefined) content = restoreManagedEnvironment(content, originalEnvironment.hidden);
         }

@@ -33,6 +33,58 @@ async function gitRepo(name = 'work'): Promise<string> {
 // a config over one Project at `path`, with a valid origin
 const withProject = async (path: string, extra: Record<string, unknown> = {}) => ({ publicOrigin: 'https://agents.example.com', projects: [{ id: 'a', path, ...extra }] });
 
+// exercise the same notification schema used at boot and on settings save
+describe('notification channel configuration', () => {
+  const input = { publicOrigin: 'https://agents.example.com' };
+  const apprise = { url: 'http://apprise.example.test:8000/services/notify-base/', configKey: 'Team_42-RAC' };
+
+  // adopt the existing browser channel when the installation has no policy yet
+  it('defaults to browser and carries dormant Apprise settings through a channel switch', async () => {
+    expect((await validateConfig(input)).notifications).toEqual({ channel: 'browser' });
+    expect((await validateConfig({ ...input, notifications: { apprise } })).notifications).toEqual({ channel: 'browser', apprise });
+    const authenticated = { ...apprise, tag: ' team,ops ', username: 'rac-example', password: 'example:fixture' };
+    expect((await validateConfig({ ...input, notifications: { channel: 'apprise', apprise: authenticated } })).notifications).toEqual({
+      channel: 'apprise', apprise: { ...authenticated, tag: 'team,ops' }
+    });
+  });
+
+  // reject malformed connections before any runtime attempt or config disclosure
+  it.each([
+    ['wrong scheme', 'ftp://example.test'],
+    ['missing authority', 'https:///example.test'],
+    ['credentials', 'https://user:apprise-secret-sentinel@example.test'],
+    ['empty userinfo', 'https://@example.test'],
+    ['query', 'https://example.test/mount?'],
+    ['fragment', 'https://example.test/mount#'],
+    ['dot segment', 'https://example.test/a/../b'],
+    ['encoded dot segment', 'https://example.test/a/%2e./b'],
+    ['encoded slash', 'https://example.test/a%2fb'],
+    ['repeated slash', 'https://example.test/a//b'],
+    ['backslash', 'https://example.test/a\\b']
+  ])('rejects an Apprise URL with %s', async (_label, url) => {
+    await expect(validateConfig({ ...input, notifications: { channel: 'apprise', apprise: { ...apprise, url } } })).rejects.toMatchObject({
+      issues: [expect.objectContaining({
+        path: ['notifications', 'apprise', 'url'],
+        message: 'Choose an HTTP or HTTPS service URL without credentials, query, fragment, or ambiguous path segments.'
+      })]
+    });
+  });
+
+  // require a saved key and complete authentication without accepting destination URLs
+  it.each([
+    { channel: 'apprise' },
+    { channel: 'both', apprise },
+    { channel: 'apprise', apprise: { url: apprise.url } },
+    { channel: 'apprise', apprise: { ...apprise, configKey: '%2F' } },
+    { channel: 'apprise', apprise: { ...apprise, configKey: 'a'.repeat(129) } },
+    { channel: 'apprise', apprise: { ...apprise, username: 'username-only' } },
+    { channel: 'apprise', apprise: { ...apprise, username: 'colon:username', password: 'test' } },
+    { channel: 'apprise', apprise: { ...apprise, urls: ['https://destination.example.test'] } }
+  ])('rejects an unsupported notification configuration %#', async notifications => {
+    await expect(validateConfig({ ...input, notifications })).rejects.toBeInstanceOf(ZodError);
+  });
+});
+
 describe('project configuration', () => {
   // inherited host paths must not export the container account home
   it('inherits each project path on the host bridge for project and scratch launches', async () => {

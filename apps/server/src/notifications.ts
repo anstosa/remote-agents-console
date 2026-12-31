@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { SystemUpdateNotification } from './system-update-events.js';
 import { isReviewRun, type Agent } from './domain/models.js';
 import type { AttentionState } from './adapters/types.js';
 import type { ConsoleEvents } from './events.js';
@@ -45,7 +46,8 @@ export type ScheduleNotification = {
 };
 export type ConductorNotification = { kind: 'conductor'; title: string; body: string; tag: string; url: string };
 export type DavoNotification = { kind: 'davo'; title: 'Davo update'; body: 'Your request is complete' | 'Your input is needed'; tag: string; url: '/#davo' };
-export type PushMessage = AgentNotification | CleanupNotification | ReviewNotification | ScheduleNotification | ConductorNotification | DavoNotification | AgentConnectionNotification;
+export type TestNotification = { kind: 'test'; title: string; body: string; tag: string; url: '/#settings' };
+export type PushMessage = TestNotification | SystemUpdateNotification | AgentNotification | CleanupNotification | ReviewNotification | ScheduleNotification | ConductorNotification | DavoNotification | AgentConnectionNotification;
 
 type NotificationDelivery = (notification: AgentNotification) => void | Promise<void>;
 // retain current ordinary-delivery authority per agent
