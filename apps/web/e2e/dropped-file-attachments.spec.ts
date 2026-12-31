@@ -187,7 +187,8 @@ test('accepts exactly 25 MiB and rejects a larger total without replacing the ac
     { name: 'overflow-a.txt', body: 'a' },
     { name: 'overflow-b.txt', body: 'b' }
   ]);
-  await expect(page.getByRole('alert')).toHaveText('Attachments must total 25 MB or less.');
+  await expect(page.locator('.toast-region').getByRole('alert')).toContainText('Attachments must total 25 MB or less.');
+  await expect(composer.getByRole('alert')).toHaveCount(0);
   await expect(attachments.getByRole('button')).toHaveCount(1);
   await expect(attachments).toContainText('exact-limit.bin');
   await expect(attachments).not.toContainText('overflow-a.txt');
@@ -246,7 +247,8 @@ test('rejects folders visibly without losing earlier files', async ({ page }) =>
   await dispatchFileDrag(composer, 'drop', [{ name: 'keep.txt', body: 'keep this file' }]);
   const directoryDrop = await dispatchFileDrag(composer, 'drop', [{ name: 'screenshots', directory: true }]);
   expect(directoryDrop.defaultAllowed).toBe(false);
-  await expect(page.getByRole('alert')).toHaveText('Folders cannot be attached. Drop individual files instead.');
+  await expect(page.locator('.toast-region').getByRole('alert')).toContainText('Folders cannot be attached. Drop individual files instead.');
+  await expect(composer.getByRole('alert')).toHaveCount(0);
   await expect(page.getByLabel('Selected attachments').getByRole('button')).toHaveCount(1);
   await expect(page.getByLabel('Selected attachments')).toContainText('keep.txt');
   await expect(page.getByLabel('Selected attachments')).not.toContainText('screenshots');

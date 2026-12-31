@@ -457,7 +457,8 @@ test('failed suggestion Send closes the preview, reports the queue error, and ca
   await prompt.fill('Keep this retry draft.');
   let preview = await openSuggestedPrompt(pill, page);
   await preview.getByRole('button', { name: 'Send', exact: true }).click();
-  await expect(page.getByRole('alert')).toHaveText('Unable to queue the prompt.');
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await expect(toast).toContainText('Unable to queue the prompt.');
   await expect(preview).toHaveCount(0);
   await expect(prompt).toHaveValue('Keep this retry draft.');
 

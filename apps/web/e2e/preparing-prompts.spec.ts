@@ -117,17 +117,102 @@ const restart = async (page: Page) => {
   await page.getByRole('menuitem', { name: 'Restart', exact: true }).click();
 };
 
+// keep a preparing composer refusal separate from lifecycle progress
+test('preserves startup progress when a preparing command error is dismissed', async ({ page }) => {
+  const harness = await mountPreparingPrompts(page, 'startup');
+  await launch(page);
+  await harness.launchStarted.promise;
+  const region = page.locator('.toast-region');
+  const starting = region.getByRole('status');
+  await expect(starting).toContainText('Starting Cora');
+  await draft(page).fill('/clear');
+  await draft(page).press('Enter');
+  await expect(region.getByRole('alert')).toContainText(startupActionWait);
+  await draft(page).press('Escape');
+  await region.getByRole('button', { name: 'Dismiss operation status' }).click();
+  await expect(starting).toContainText('Starting Cora');
+  expect(harness.sent).toEqual([]);
+});
+
+// retain the source composer through a worktree restart discovery gap
+test('shows a restart command refusal after the last worktree agent disappears', async ({ page }) => {
+  const harness = await mountPreparingPrompts(page, 'worktree');
+  await restart(page);
+  await harness.restartStarted.promise;
+  await harness.refresh([], true);
+  await expect(draft(page)).toHaveAttribute('data-prompt-id', 'source');
+  await draft(page).fill('/clear');
+  await draft(page).press('Enter');
+  const error = page.locator('.toast-region').getByRole('alert').filter({ hasText: startupActionWait });
+  await expect(error).toBeVisible();
+  await draft(page).press('Escape');
+  harness.restartReceipt.resolve('placed');
+  await harness.refresh([harness.agent(harness.replacementId)], true);
+  await expect(draft(page)).toHaveAttribute('data-prompt-id', harness.replacementId);
+  await expect(draft(page)).toHaveValue('/clear');
+  await expect(error).toHaveCount(0);
+  expect(harness.sent).toEqual([]);
+});
+
+// surface an actual delivery refusal while retaining the entire startup batch
+test('toasts a held startup delivery failure and retries its attached batch in order', async ({ page }) => {
+  const harness = await mountPreparingPrompts(page, 'startup');
+  await launch(page);
+  await harness.launchStarted.promise;
+  await attach(page, 'held.txt', 'held attachment');
+  await queue(page, 'First held prompt');
+  await queue(page, 'Second held prompt');
+  const attempts: Array<{ prompt: string; attachments: Array<{ name: string; data: string }> }> = [];
+  let refuse = true;
+  // reject only the head until the operator explicitly retries
+  await page.route(`**/api/agents/${harness.replacementId}/prompt`, async route => {
+    attempts.push(route.request().postDataJSON());
+    // leave successful admission to the fixture's real queue projection
+    if (!refuse) return route.fallback();
+    return route.fulfill({ status: 503 });
+  });
+  harness.launchReceipt.resolve();
+  await harness.refresh([harness.agent(harness.replacementId)], true);
+  await expect(draft(page)).toHaveAttribute('data-prompt-id', harness.replacementId);
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await expect(toast).toContainText('Unable to deliver queued prompts.');
+  await expect(page.getByLabel('Queued prompts', { exact: true })).toHaveCount(0);
+  expect(attempts.map(attempt => attempt.prompt)).toEqual(['First held prompt']);
+  // cover the delivery error with a newer independently owned operation error
+  await page.route('**/api/worktrees/cora/notes', route => route.fulfill({ status: 503 }));
+  await draft(page).fill('A separate note draft');
+  await draft(page).press('Control+s');
+  await expect(toast).toContainText('Unable to save draft as a note');
+  await composer(page).getByRole('button', { name: 'Queued prompts (2)' }).click();
+  const waiting = page.getByLabel('Queued prompts', { exact: true });
+  await expect(waiting.locator('.queued-prompt-copy > span')).toHaveText(['First held prompt', 'Second held prompt']);
+  await expect(waiting).toContainText('held.txt');
+  refuse = false;
+  await waiting.getByRole('button', { name: 'Retry queued prompts' }).click();
+  await expect.poll(() => attempts.map(attempt => attempt.prompt)).toEqual(['First held prompt', 'First held prompt', 'Second held prompt']);
+  expect(attempts[1]?.attachments).toEqual(attempts[0]?.attachments);
+  expect(attempts[1]?.attachments).toEqual([{ name: 'held.txt', data: Buffer.from('held attachment').toString('base64') }]);
+  // successful retry must preserve the newer error and retire the hidden older one
+  await expect(toast).toContainText('Unable to save draft as a note');
+  await toast.getByRole('button', { name: 'Dismiss operation status' }).click();
+  await expect(toast).toHaveCount(0);
+});
+
 // keep native action intent outside the startup queue
 test('keeps command drafts local until startup has a live command owner', async ({ page }) => {
   const harness = await mountPreparingPrompts(page, 'startup');
   await launch(page);
   await harness.launchStarted.promise;
+  const toast = page.locator('.toast-region').getByRole('alert');
   // submit every supported command-shaped draft through the same control
   for (const command of ['/new', '/clear', '/model', '!echo example', '/quit', '/hooks trust']) {
     await draft(page).fill(command);
     await draft(page).press('Enter');
     await expect(draft(page)).toHaveValue(command);
-    await expect(composer(page).getByRole('alert')).toContainText(startupActionWait);
+    await expect(toast).toContainText(startupActionWait);
+    await expect(composer(page).getByRole('alert')).toHaveCount(0);
+    await draft(page).press('Escape');
+    await toast.getByRole('button', { name: 'Dismiss operation status' }).click();
   }
   await queue(page, 'Summarize the startup diagnostics.');
   await composer(page).getByRole('button', { name: 'Queued prompts (1)' }).click();
@@ -137,7 +222,8 @@ test('keeps command drafts local until startup has a live command owner', async 
   const editor = waiting.getByRole('textbox', { name: 'Edit queued prompt: Summarize the startup diagnostics.' });
   await editor.fill('/clear');
   await waiting.getByRole('button', { name: 'Save queued prompt changes: Summarize the startup diagnostics.' }).click();
-  await expect(waiting.getByRole('alert')).toContainText(startupActionWait);
+  await expect(toast).toContainText(startupActionWait);
+  await expect(waiting.getByRole('alert')).toHaveCount(0);
   await waiting.getByRole('button', { name: 'Stop editing queued prompt: Summarize the startup diagnostics.' }).click();
   await expect(waiting.getByRole('button', { name: 'Summarize the startup diagnostics.', exact: true })).toBeVisible();
   await page.keyboard.press('Escape');
@@ -169,10 +255,19 @@ for (const mode of ['worktree', 'scratch'] as const) {
     await expect(page.getByText(recoveryNotice)).toBeVisible();
     await expect(draft(page)).toHaveValue('Unsent draft');
     await expect(page.getByLabel('Selected attachments')).toContainText('draft.txt');
+    // a recovery composer owns its command refusal independently of a live sibling
+    await draft(page).fill('/clear');
+    await draft(page).press('Enter');
+    const commandError = page.locator('.toast-region').getByRole('alert').filter({ hasText: startupActionWait });
+    await expect(commandError).toBeVisible();
+    await draft(page).press('Escape');
     await page.getByRole('button', { name: 'View Sibling' }).click();
+    await expect(commandError).toHaveCount(0);
     await expect(draft(page)).toHaveAttribute('data-prompt-id', 'sibling');
     await expect(draft(page)).toHaveValue('');
     await page.getByRole('button', { name: 'Review waiting prompts' }).click();
+    await expect(commandError).toBeVisible();
+    await draft(page).fill('Unsent draft');
     // drop the entire workspace from successive snapshots
     for (let snapshot = 0; snapshot < 2; snapshot += 1) {
       await harness.refresh([], false);
@@ -196,6 +291,7 @@ for (const mode of ['worktree', 'scratch'] as const) {
     harness.launchReceipt.resolve();
     await harness.refresh([harness.agent('unrelated'), harness.agent(harness.replacementId)], true);
     await expect(draft(page)).toHaveAttribute('data-prompt-id', harness.replacementId);
+    await expect(commandError).toHaveCount(0);
     await expect(draft(page)).toHaveValue('Unsent draft');
     await expect(page.getByLabel('Selected attachments')).toContainText('draft.txt');
     const paused = await openWaiting(page, 2);

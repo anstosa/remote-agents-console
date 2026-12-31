@@ -37,6 +37,8 @@ type SelectionContextMenuOptions = {
   paste?: (contents: ClipboardContents) => void | Promise<void>;
   pasteAcceptsFiles?: boolean;
   pasteDisabled?: boolean;
+  onClipboardError?: () => void;
+  onPasteStart?: () => void;
   pastePlain?: (text: string) => void | Promise<void>;
   selectionActions?: SelectionActions;
   allowAddToPrompt?: boolean;
@@ -70,10 +72,10 @@ function clipboardFile(blob: Blob, index: number): File {
 }
 
 // read the clipboard only once Paste is chosen: Firefox asks for confirmation with its own popup on every read
-async function readClipboard(): Promise<ClipboardContents | undefined> {
+async function readClipboard(onError?: () => void): Promise<ClipboardContents | undefined> {
   const clipboard = navigator.clipboard;
   // paste nothing when the browser exposes no async clipboard surface
-  if (clipboard === undefined) return undefined;
+  if (clipboard === undefined) { onError?.(); return undefined; }
   try {
     // retain images for ordinary paste when rich clipboard reads are supported
     if (typeof clipboard.read === 'function') {
@@ -100,8 +102,9 @@ async function readClipboard(): Promise<ClipboardContents | undefined> {
     }
     // fall back to text-only clipboard access on older browsers
     return { text: await clipboard.readText(), files: [] };
-  } catch {
-    // a denied or dismissed permission prompt is the user declining the paste
+  } catch (error) {
+    // preserve explicit browser cancellation while reporting access failures
+    if (!(error instanceof DOMException && error.name === 'AbortError')) onError?.();
     return undefined;
   }
 }
@@ -134,12 +137,14 @@ function selectionItems(options: SelectionContextMenuOptions): ContextMenuItem[]
     ...(options.copyResponse === undefined ? [] : [{ type: 'action' as const, id: 'copy-response', label: 'Copy response', onSelect: options.copyResponse }]),
     ...(options.copyUrl === undefined ? [] : [{ type: 'action' as const, id: 'copy-url', label: 'Copy URL', onSelect: options.copyUrl }]),
     { type: 'action', id: 'paste', label: 'Paste', disabled: options.pasteDisabled || paste === undefined, onSelect: async () => {
-      const contents = await readClipboard();
+      options.onPasteStart?.();
+      const contents = await readClipboard(options.onClipboardError);
       // an empty clipboard pastes nothing
       if (contents !== undefined && (contents.text || options.pasteAcceptsFiles === true && contents.files.length > 0)) await paste?.(contents);
     } },
     { type: 'action', id: 'paste-plain', label: 'Paste plain', disabled: options.pasteDisabled || pastePlain === undefined, onSelect: async () => {
-      const text = (await readClipboard())?.text;
+      options.onPasteStart?.();
+      const text = (await readClipboard(options.onClipboardError))?.text;
       if (text) await pastePlain?.(text);
     } }
   ]);

@@ -857,6 +857,7 @@ for (const scenario of ['live', 'exited', 'missing', 'superseded', 'cross-worktr
         await page.clock.fastForward(5_100);
         await (await settled).finished();
         expect(prompts).toEqual([]);
+        await expect(page.locator('.toast-region').getByRole('alert').filter({ hasText: 'Unable to deliver queued prompts.' })).toHaveCount(0);
 
         await page.getByRole('button', { name: 'Queued prompts (1)' }).click();
         const retained = page.getByLabel('Queued prompts', { exact: true });
@@ -953,6 +954,231 @@ for (const scenario of ['live', 'exited', 'missing', 'superseded', 'cross-worktr
     expect(prompts).toEqual([]);
   });
 }
+
+// a refusal belongs to the switch queue even after its destination disappears
+test('shows a conversation switch queue refusal beside the surviving sibling and retries in order', async ({ page }) => {
+  await mockConsole(page);
+  await page.clock.install();
+  const selection = baseRows[1]!;
+  const capability = { launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: true, conversations: true, naming: true, inlineQuestions: true, commands: false, sandbox: false };
+  const worktree = { id: 'cora', label: 'Cora', path: '/worktrees/cora', available: true, pinned: true, order: 0 };
+  const source = { id: 'agent-1', kind: 'claude', transport: 'structured', panel: 'transcript', home: worktree.path, placeId: worktree.id, worktreeId: worktree.id, worktreeLabel: worktree.label, worktreeOrder: 0, title: 'Ready', attention: 'finished', conversationId: currentId, structured: { lifecycle: 'live', revision: 1 }, queuedPromptCount: 0 };
+  const destination = { ...source, conversationId: selection.id, structured: { ...source.structured, revision: 2 } };
+  const sibling = { ...source, id: 'agent-sibling' };
+  let discovered = source;
+  let generation = 1;
+  const refusal = Promise.withResolvers<void>();
+  const posts: Array<{ path: string; body: unknown }> = [];
+  const head = 'First queued follow-up';
+  const tail = 'Second queued follow-up';
+  const file = { name: 'switch-head.txt', mimeType: 'text/plain', buffer: Buffer.from('retained switch bytes') };
+  const headPost = { path: '/api/agents/agent-1/prompt', body: { prompt: head, attachments: [{ name: file.name, data: file.buffer.toString('base64') }] } };
+  const tailPost = { path: headPost.path, body: { prompt: tail, attachments: [] } };
+  // provide the current discovery snapshot for the same worktree
+  await page.route('**/api/dashboard', route => route.fulfill({ json: {
+    generation,
+    adapters: { claude: { ...capability, transport: 'structured', transports: { structured: capability } } },
+    agents: [discovered], projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [worktree] }]
+  } }));
+  // leave the old conversation visible until discovery proves the switch
+  await page.route('**/api/worktrees/cora/conversations/switch', route => route.fulfill({ status: 201, json: { agentId: destination.id } }));
+  // mark the rendered transcript after the workspace switches to the surviving agent
+  await page.route('**/api/agents/*/transcript*', route => route.fulfill({ json: { earlier: 0, status: { extension: [] }, items: route.request().url().includes(`/${sibling.id}/`) ? [{ id: 'sibling-message', kind: 'message', role: 'assistant', text: 'Sibling remains live.' }] : [] } }));
+  // hold the first real delivery until the destination is gone, then accept retries
+  await page.route('**/api/agents/*/prompt', async route => {
+    const request = route.request();
+    posts.push({ path: new URL(request.url()).pathname, body: request.postDataJSON() });
+    // refuse only the initial head delivery
+    if (posts.length === 1) {
+      await refusal.promise;
+      return route.fulfill({ status: 409 });
+    }
+    return route.fulfill({ status: 204 });
+  });
+  // advance the normal dashboard polling interval after changing discovery
+  const publish = async (agent: typeof source) => {
+    discovered = agent;
+    generation += 1;
+    const refresh = page.waitForResponse('**/api/dashboard');
+    await page.clock.fastForward(5_100);
+    await (await refresh).finished();
+  };
+
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: /^Conversations/u }).click();
+    await page.locator('.conversations-menu .conversation-row', { hasText: selection.name }).locator('.conversation-choice').click();
+    await expect(page.getByRole('tab', { name: 'Cora — Restarting' })).toBeVisible();
+    const composer = page.getByRole('region', { name: 'Prompt composer' });
+    const input = composer.getByRole('textbox', { name: 'Prompt', exact: true });
+    await composer.locator('input[type=file]').setInputFiles(file);
+    await input.fill(head);
+    await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+    await input.fill(tail);
+    await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+
+    await publish(destination);
+    await expect.poll(() => posts).toEqual([headPost]);
+    await publish(sibling);
+    await expect(page.getByRole('log', { name: 'Transcript' })).toContainText('Sibling remains live.');
+    refusal.resolve();
+    const toast = page.locator('.toast-region').getByRole('alert').filter({ hasText: 'Unable to deliver queued prompts.' });
+    await expect(toast).toHaveCount(1);
+    await expect(toast).toBeVisible();
+    await expect(composer.getByRole('alert')).toHaveCount(0);
+    await composer.getByRole('button', { name: 'Queued prompts (2)' }).click();
+    const queue = page.getByLabel('Queued prompts', { exact: true });
+    const rows = queue.locator('.queued-prompt-copy');
+    await expect(rows).toHaveCount(2);
+    await expect(rows).toContainText([head, tail]);
+    await expect(rows.first()).toContainText(file.name);
+    await expect(queue.getByRole('button', { name: 'Retry queued prompts' })).toBeDisabled();
+    expect(posts).toEqual([headPost]);
+    await page.keyboard.press('Escape');
+
+    await publish(destination);
+    await composer.getByRole('button', { name: 'Queued prompts (2)' }).click();
+    const retry = queue.getByRole('button', { name: 'Retry queued prompts' });
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    await expect.poll(() => posts).toEqual([headPost, headPost, tailPost]);
+    await expect(input).toHaveAttribute('data-prompt-id', destination.id);
+    await expect(toast).toHaveCount(0);
+  } finally {
+    refusal.resolve();
+  }
+});
+
+// keep delivery and switch receipts independent while the native agent id is reused
+async function mockRetainedSwitchBatch(page: Page, starting = false) {
+  const first = baseRows[1]!;
+  const second = { ...baseRows[2]!, automatic: false, consoleNamed: true };
+  await mockConsole(page, { rows: [baseRows[0]!, first, second] });
+  await page.clock.install();
+  const capability = { launchable: true, program: '/bin/claude', stateSource: 'reported', turnCapture: true, conversations: true, naming: true, inlineQuestions: true, commands: false, sandbox: false };
+  const worktree = { id: 'cora', label: 'Cora', path: '/worktrees/cora', available: true, pinned: true, order: 0 };
+  const agent = { id: 'agent-1', kind: 'claude', transport: 'structured', panel: 'transcript', home: worktree.path, placeId: worktree.id, worktreeId: worktree.id, worktreeLabel: worktree.label, worktreeOrder: 0, title: 'Ready', attention: 'finished', queuedPromptCount: 0 };
+  let generation = 1;
+  let live = !starting;
+  let conversationId = currentId;
+  const posts: unknown[] = [];
+  const refuseSecond = Promise.withResolvers<void>();
+  const head = 'First follow-up';
+  const tail = 'Second follow-up';
+  const file = { name: 'retained.txt', mimeType: 'text/plain', buffer: Buffer.from('retained switch batch') };
+  const headPost = { prompt: head, attachments: [{ name: file.name, data: file.buffer.toString('base64') }] };
+  const tailPost = { prompt: tail, attachments: [] };
+  // move between conversations without replacing the agent identity
+  await page.route('**/api/dashboard', route => route.fulfill({ json: {
+    generation,
+    adapters: { claude: { ...capability, transport: 'structured', transports: { structured: capability } } },
+    agents: [{ ...agent, conversationId, structured: { lifecycle: live ? 'live' : 'starting', revision: generation } }],
+    projects: [{ id: 'proj', label: 'Proj', available: true, worktrees: [worktree] }]
+  } }));
+  // keep the transcript stream independent of the delivery queue
+  await page.route('**/api/agents/agent-1/transcript*', route => route.fulfill({ json: { items: [], earlier: 0, status: { extension: [] } } }));
+  // refuse the first delivery and accept the later retry
+  await page.route('**/api/agents/agent-1/prompt', route => {
+    posts.push(route.request().postDataJSON());
+    return route.fulfill({ status: posts.length === 1 ? 409 : 204 });
+  });
+  // pause the second switch before its failure so the new composer can render
+  await page.route('**/api/worktrees/cora/conversations/switch', async route => {
+    const { id } = route.request().postDataJSON() as { id: string };
+    // return the same native agent for the first destination
+    if (id === first.id) return route.fulfill({ status: 201, json: { agentId: agent.id } });
+    expect(id).toBe(second.id);
+    await refuseSecond.promise;
+    return route.fulfill({ status: 409, json: { error: 'Second switch refused.' } });
+  });
+  await page.goto('/');
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const input = composer.getByRole('textbox', { name: 'Prompt', exact: true });
+  const region = page.locator('.toast-region');
+  const deliveryError = region.getByRole('alert').filter({ hasText: 'Unable to deliver queued prompts.' });
+  // stage the attachment on the head so both order and bytes can be checked
+  const enqueue = async () => {
+    await composer.locator('input[type=file]').setInputFiles(file);
+    await input.fill(head);
+    await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+    await input.fill(tail);
+    await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+    await expect(composer.getByRole('button', { name: 'Queued prompts (2)' })).toBeVisible();
+  };
+  // use the normal polling path to present the confirmed native conversation
+  const publish = async (id: string) => {
+    live = true;
+    conversationId = id;
+    generation += 1;
+    const dashboard = page.waitForResponse('**/api/dashboard');
+    await page.clock.fastForward(5_100);
+    await (await dashboard).finished();
+  };
+  // choose a conversation through the same worktree's picker
+  const resume = async (row: ConversationRow) => {
+    await page.getByRole('button', { name: /^Conversations/u }).click();
+    await page.locator('.conversations-menu .conversation-row', { hasText: row.name }).locator('.conversation-choice').click();
+    await expect(page.getByRole('tab', { name: 'Cora — Restarting' })).toBeVisible();
+  };
+  // check retained order and confirm one accepted retry for each row
+  const retry = async () => {
+    await composer.getByRole('button', { name: 'Queued prompts (2)' }).click();
+    const queue = page.getByLabel('Queued prompts', { exact: true });
+    const rows = queue.locator('.queued-prompt-copy');
+    await expect(rows).toHaveCount(2);
+    await expect(rows).toContainText([head, tail]);
+    await expect(rows.first()).toContainText(file.name);
+    await queue.getByRole('button', { name: 'Retry queued prompts' }).click();
+    await expect.poll(() => posts).toEqual([headPost, headPost, tailPost]);
+    await expect(input).toHaveAttribute('data-prompt-id', agent.id);
+  };
+  return { first, second, refuseSecond, enqueue, publish, resume, retry, region, deliveryError, input, posts, headPost };
+}
+
+// retire the ordinary delivery warning when its paused queue transfers to a switch
+test('does not revive a source delivery error after retrying a switch with the same native agent id', async ({ page }) => {
+  const fixture = await mockRetainedSwitchBatch(page, true);
+  await fixture.enqueue();
+  await fixture.publish(currentId);
+  await expect(fixture.deliveryError).toBeVisible();
+  expect(fixture.posts).toEqual([fixture.headPost]);
+
+  await fixture.resume(fixture.first);
+  await fixture.publish(fixture.first.id);
+  expect(fixture.posts).toEqual([fixture.headPost]);
+  await fixture.retry();
+  // expire the resume notice before checking that the original refusal is gone
+  await page.clock.fastForward(5_100);
+  await expect(fixture.region.getByRole('status').filter({ hasText: `${fixture.first.name} resumed` })).toHaveCount(0);
+  await expect(fixture.deliveryError).toHaveCount(0);
+});
+
+// leave a hidden recovery receipt intact when a second switch fails with no input
+test('restores the earlier retained queue refusal after an empty second switch fails', async ({ page }) => {
+  const fixture = await mockRetainedSwitchBatch(page);
+  try {
+    await fixture.resume(fixture.first);
+    await fixture.enqueue();
+    await fixture.publish(fixture.first.id);
+    await expect(fixture.deliveryError).toBeVisible();
+    expect(fixture.posts).toEqual([fixture.headPost]);
+
+    await fixture.resume(fixture.second);
+    await expect(fixture.input).toHaveAttribute('data-prompt-id', `switch-prompt:${JSON.stringify(['cora', fixture.second.id])}`);
+    await expect(fixture.deliveryError).toHaveCount(0);
+    fixture.refuseSecond.resolve();
+    const failedSwitch = fixture.region.getByRole('alert').filter({ hasText: 'Conversation could not be resumed' });
+    await expect(failedSwitch).toContainText('Second switch refused.');
+    await page.keyboard.press('Escape');
+    await failedSwitch.getByRole('button', { name: 'Dismiss operation status' }).click();
+    await expect(fixture.deliveryError).toBeVisible();
+    expect(fixture.posts).toEqual([fixture.headPost]);
+    await fixture.retry();
+    await expect(fixture.deliveryError).toHaveCount(0);
+  } finally {
+    fixture.refuseSecond.resolve();
+  }
+});
 
 // use a second request in the same document to expose stale continuation callbacks
 for (const oldStatus of [201, 409]) {

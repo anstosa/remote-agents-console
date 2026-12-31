@@ -1759,7 +1759,8 @@ test('native diff restores its draft when the selected agent has no worktree', a
   await prompt.fill('/diff');
   await prompt.press('Enter');
   await expect(prompt).toHaveValue('/diff');
-  await expect(composer.getByRole('alert')).toHaveText('The local transcript action could not be completed.');
+  await expect(page.locator('.toast-region').getByRole('alert')).toContainText('The local transcript action could not be completed.');
+  await expect(composer.getByRole('alert')).toHaveCount(0);
   await expect(page.getByRole('region', { name: 'Code changes' })).toHaveCount(0);
   expect(comparisonPosts).toBe(0);
   expect(promptPosts).toBe(0);
