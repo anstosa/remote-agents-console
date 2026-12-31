@@ -1,8 +1,11 @@
 import type { FastifyInstance } from 'fastify';
+import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
@@ -14,6 +17,19 @@ const firstFixture = '<svg data-fixture="first"></svg>\n';
 const secondFixture = '<svg data-fixture="second"></svg>\n';
 const firstFixtureHash = 'UHjj4_P0alhL5LClf1RYKMVFO6-7jyXV7YSxpIM6cBc';
 const peerSecret = 'shared-status-secret-with-thirty-two-bytes';
+const pinkArtwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#ff0066"/></svg>';
+const require = createRequire(import.meta.url);
+// the native package uses a diagnostic report to choose among linux libc builds
+const rendererProbesLibc = process.platform === 'linux' && ['x64', 'arm64', 'riscv64'].includes(process.arch);
+const reportSupportsNetworkExclusion = typeof (process.report as typeof process.report & { excludeNetwork?: boolean }).excludeNetwork === 'boolean';
+
+// isolate native initialization and process-wide report state per case
+function runRendererProbe(program: string): Buffer {
+  return execFileSync(process.execPath, ['--import', require.resolve('tsx'), '--input-type=module', '-e', program], {
+    cwd: new URL('..', import.meta.url), timeout: 10_000
+  });
+}
+
 // read the first rgba pixel, whose filter neighbors are all zero
 function firstPngPixel(png: Buffer): Buffer {
   const imageData: Buffer[] = [];
@@ -80,8 +96,7 @@ describe('instance icon routes', () => {
   // follow custom artwork edits and preserve the built-in fallback
   it('rasterizes the selected server artwork and refreshes it when the svg changes', async () => {
     const icon = join(iconDirectory, 'heart.svg');
-    const artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#ff0066"/></svg>';
-    await writeFile(icon, artwork);
+    await writeFile(icon, pinkArtwork);
     const first = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
 
     expect(first.statusCode).toBe(200);
@@ -91,7 +106,7 @@ describe('instance icon routes', () => {
     expect([first.rawPayload.readUInt32BE(16), first.rawPayload.readUInt32BE(20)]).toEqual([256, 256]);
     expect(firstPngPixel(first.rawPayload)).toEqual(Buffer.from([255, 0, 102, 255]));
 
-    await writeFile(icon, artwork.replace('#ff0066', '#0066ff'));
+    await writeFile(icon, pinkArtwork.replace('#ff0066', '#0066ff'));
     const edited = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
     expect(edited.statusCode).toBe(200);
     expect(firstPngPixel(edited.rawPayload)).toEqual(Buffer.from([0, 102, 255, 255]));
@@ -106,6 +121,65 @@ describe('instance icon routes', () => {
       expect(missing.rawPayload).not.toEqual(edited.rawPayload);
     } finally {
       await terminal.close();
+    }
+  });
+
+  // exercise node's native interoperability without reusing the test worker's module cache
+  it('rasterizes artwork when the CommonJS renderer has no inferred named export', async () => {
+    await writeFile(join(iconDirectory, 'heart.svg'), pinkArtwork);
+    const fixture = join(iconDirectory, 'renderer.cjs');
+    // forward the real renderer without a statically detectable property export
+    await writeFile(fixture, `const renderer = require(${JSON.stringify(require.resolve('@resvg/resvg-js'))});\nmodule.exports = renderer;\n`);
+    const loader = `export function resolve(specifier, context, nextResolve) {
+      return nextResolve(specifier === '@resvg/resvg-js' ? ${JSON.stringify(pathToFileURL(fixture).href)} : specifier, context);
+    }`;
+    const program = `import assert from 'node:assert/strict';
+      import { register } from 'node:module';
+      register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(loader)}`)}, import.meta.url);
+      const renderer = await import('@resvg/resvg-js');
+      assert.equal(renderer.Resvg, undefined);
+      assert.equal(typeof renderer.default.Resvg, 'function');
+      const { loadInstanceIconPng } = await import('./src/instance-icon-png.ts');
+      process.stdout.write(await loadInstanceIconPng('heart'));`;
+    const png = runRendererProbe(program);
+
+    expect(png.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
+    expect(firstPngPixel(png)).toEqual(Buffer.from([255, 0, 102, 255]));
+  });
+
+  // verify the native libc probe never starts a network report and leaves report settings intact
+  it.skipIf(!rendererProbesLibc || !reportSupportsNetworkExclusion).each(['returns', 'throws'] as const)('restores network reporting when the renderer diagnostic report %s', async outcome => {
+    await writeFile(join(iconDirectory, 'heart.svg'), pinkArtwork);
+    const png = runRendererProbe(`import assert from 'node:assert/strict';
+      import { loadInstanceIconPng } from './src/instance-icon-png.ts';
+      const report = process.report;
+      const getReport = report.getReport.bind(report);
+      const failure = new Error('synthetic diagnostic failure');
+      let reports = 0;
+      report.excludeNetwork = false;
+      // reject any attempt to enumerate sockets before it can perform a lookup
+      report.getReport = (...args) => {
+        assert.equal(report.excludeNetwork, true);
+        reports += 1;
+        if (${JSON.stringify(outcome)} === 'throws') throw failure;
+        return getReport(...args);
+      };
+      if (${JSON.stringify(outcome)} === 'throws') {
+        await assert.rejects(loadInstanceIconPng('heart'), error => error.message === 'icon unavailable' && error.cause === failure);
+      } else {
+        process.stdout.write(await loadInstanceIconPng('heart'));
+      }
+      assert.equal(reports, 1);
+      assert.equal(report.excludeNetwork, false);`);
+
+    // successful initialization still renders the selected artwork
+    if (outcome === 'returns') {
+      expect(png.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
+      expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
+      expect(firstPngPixel(png)).toEqual(Buffer.from([255, 0, 102, 255]));
+    } else {
+      expect(png).toHaveLength(0);
     }
   });
 
