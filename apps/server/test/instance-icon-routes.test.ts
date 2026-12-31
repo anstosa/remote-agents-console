@@ -1,10 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { execFileSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,9 +24,9 @@ const rendererProbesLibc = process.platform === 'linux' && ['x64', 'arm64', 'ris
 const reportSupportsNetworkExclusion = typeof (process.report as typeof process.report & { excludeNetwork?: boolean }).excludeNetwork === 'boolean';
 
 // isolate native initialization and process-wide report state per case
-function runRendererProbe(program: string): Buffer {
-  return execFileSync(process.execPath, ['--import', require.resolve('tsx'), '--input-type=module', '-e', program], {
-    cwd: new URL('..', import.meta.url), timeout: 10_000
+function runRendererProbe(program: string, { cwd = new URL('..', import.meta.url), flags = [] }: { cwd?: string | URL; flags?: string[] } = {}): Buffer {
+  return execFileSync(process.execPath, [...flags, '--import', require.resolve('tsx'), '--input-type=module', '-e', program], {
+    cwd, timeout: 10_000
   });
 }
 
@@ -142,6 +142,27 @@ describe('instance icon routes', () => {
       const { loadInstanceIconPng } = await import('./src/instance-icon-png.ts');
       process.stdout.write(await loadInstanceIconPng('heart'));`;
     const png = runRendererProbe(program);
+
+    expect(png.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
+    expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);
+    expect(firstPngPixel(png)).toEqual(Buffer.from([255, 0, 102, 255]));
+  });
+
+  // isolate the renderer like a production install without hoisted workspace packages
+  it('rasterizes artwork when node preserves the renderer package symlink', async () => {
+    await writeFile(join(iconDirectory, 'heart.svg'), pinkArtwork);
+    const fixture = join(root!, 'renderer-probe');
+    const packages = join(fixture, 'node_modules', '@resvg');
+    await mkdir(packages, { recursive: true });
+    await mkdir(join(fixture, 'src', 'settings'), { recursive: true });
+    await writeFile(join(fixture, 'package.json'), '{"type":"module"}');
+    await symlink(dirname(require.resolve('@resvg/resvg-js')), join(packages, 'resvg-js'), 'junction');
+    // load the same renderer source and its local imports in the isolated install
+    for (const name of ['instance-icon-png.ts', 'instance-icon-svg.ts', 'instance-icon.ts', 'instance-icon-name.ts', 'settings/contracts.ts']) {
+      await copyFile(new URL(`../src/${name}`, import.meta.url), join(fixture, 'src', name));
+    }
+    const png = runRendererProbe(`import { loadInstanceIconPng } from './src/instance-icon-png.ts';
+      process.stdout.write(await loadInstanceIconPng('heart'));`, { cwd: fixture, flags: ['--preserve-symlinks'] });
 
     expect(png.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
     expect([png.readUInt32BE(16), png.readUInt32BE(20)]).toEqual([256, 256]);

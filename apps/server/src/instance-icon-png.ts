@@ -1,3 +1,4 @@
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import type { ResvgRenderOptions } from '@resvg/resvg-js';
 import { validateSvg } from './instance-icon-svg.js';
@@ -15,7 +16,8 @@ function loadRenderer(): typeof import('@resvg/resvg-js') {
   try {
     // older runtimes retain their existing report behavior
     if (typeof previous === 'boolean') report.excludeNetwork = true;
-    return requireRenderer('@resvg/resvg-js') as typeof import('@resvg/resvg-js');
+    // resolve native siblings beside the physical package in symlinked installations
+    return requireRenderer(realpathSync.native(requireRenderer.resolve('@resvg/resvg-js'))) as typeof import('@resvg/resvg-js');
   } finally {
     // restore the process setting before returning to request handling
     if (typeof previous === 'boolean') report.excludeNetwork = previous;
