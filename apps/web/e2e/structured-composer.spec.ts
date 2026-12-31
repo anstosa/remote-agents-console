@@ -116,6 +116,47 @@ test('several open questions page one at a time: a choice, a text answer from it
   ]);
 });
 
+// keep a rejected text answer editable and retire the error on a successful retry
+test('clears a question answer error when the same answer is retried successfully', async ({ page }) => {
+  await installDashboardSocket(page);
+  const field = { kind: 'text', multiline: true } as const;
+  await mockPi(page, { attention: 'question', structured: { questions: [{ id: 'answer-retry', text: 'What should change?', field }] } });
+  // expose a controllable dashboard stream for question retirement
+  await page.route('**/api/dashboard/ticket', route => route.fulfill({ json: { ticket: 'dashboard-ticket' } }));
+  const payload = { questionId: 'answer-retry', text: 'Keep the current layout' };
+  let attempts = 0;
+  // reject the first answer and accept the identical retry
+  await page.route('**/api/agents/agent-1/question', route => {
+    expect(route.request().postDataJSON()).toEqual(payload);
+    attempts += 1;
+    return route.fulfill({ status: attempts === 1 ? 409 : 204 });
+  });
+  // capture the initial question so only the answer state needs updating
+  const initialDashboard = page.waitForResponse(response => new URL(response.url()).pathname === '/api/dashboard');
+  await page.goto('/');
+  const dashboard = await (await initialDashboard).json();
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  const question = page.getByRole('region', { name: 'Agent question' });
+  const answer = question.getByRole('textbox', { name: 'Answer' });
+  const send = question.getByRole('button', { name: 'Answer' });
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await answer.fill(payload.text);
+  await send.click();
+  await expect(toast).toContainText('Unable to send this answer.');
+  await expect(question.getByRole('alert')).toHaveCount(0);
+  await expect(answer).toHaveValue(payload.text);
+
+  // observe acceptance before projecting the resolved question
+  const accepted = page.waitForResponse(response => new URL(response.url()).pathname === '/api/agents/agent-1/question' && response.status() === 204);
+  await send.click();
+  await accepted;
+  await expect(toast).toHaveCount(0);
+  const agent = dashboard.agents[0];
+  await emitDashboard(page, { ...dashboard, generation: 2, agents: [{ ...agent, attention: 'finished', question: undefined, structured: { ...agent.structured, questions: [] } }] });
+  await expect(question).toHaveCount(0);
+  expect(attempts).toBe(2);
+});
+
 test('text the Agent offers fills an empty composer', async ({ page }) => {
   await mockPi(page, { attention: 'finished', structured: { draft: { id: 1, text: 'Suggested next step' } } });
   await page.goto('/');

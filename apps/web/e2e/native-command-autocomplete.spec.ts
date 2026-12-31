@@ -83,6 +83,110 @@ async function mockCommands(page: Page, busy = false) {
   return posts;
 }
 
+// keep native command rejections out of the prompt layout
+test('shows a native agent restart requirement in a toast and restores the draft', async ({ page }) => {
+  await mockCommands(page);
+  const message = 'Restart or resume the native agent first.';
+  // reject a command after its native owner becomes unavailable
+  await page.route('**/api/agents/omx-1/prompt', route => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().postDataJSON()).toMatchObject({ prompt: '/config status' });
+    return route.fulfill({ status: 409, json: { error: message } });
+  });
+  await page.goto('/');
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const prompt = composer.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('/config status');
+  await prompt.press('Escape');
+  await prompt.press('Enter');
+  await expect(page.locator('.toast-region').getByRole('alert')).toContainText(message);
+  await expect(composer.getByRole('alert')).toHaveCount(0);
+  await expect(prompt).toHaveValue('/config status');
+});
+
+// expose one server-owned queue row to test mutations
+async function mockQueuedPrompt(page: Page) {
+  await mockCommands(page, true);
+  const queued = { id: 'queued-1', text: 'Keep queued', createdAt: '2026-12-31T00:00:00Z' };
+  // load the server-owned queue row before attempting to cancel it
+  await page.route('**/api/agents/omx-1/queued-prompts', route => route.fulfill({ json: { prompts: [queued] } }));
+  return queued;
+}
+
+// retry a rejected cancellation without manually clearing the toast
+test('shows a queued prompt cancellation failure in a toast and clears it when retry succeeds', async ({ page }) => {
+  const queued = await mockQueuedPrompt(page);
+  let attempts = 0;
+  // reject cancellation through the same endpoint used for accepted prompts
+  await page.route(`**/api/agents/omx-1/queued-prompts/${queued.id}`, route => {
+    expect(route.request().method()).toBe('DELETE');
+    attempts += 1;
+    return route.fulfill({ status: attempts === 1 ? 409 : 204 });
+  });
+  await page.goto('/');
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const toggle = composer.getByRole('button', { name: 'Queued prompts (1)' });
+  const queue = page.getByLabel('Queued prompts', { exact: true });
+  await toggle.click();
+  await queue.getByRole('button', { name: `Cancel queued prompt: ${queued.text}` }).click();
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await expect(toast).toContainText('Unable to cancel this queued prompt.');
+  await expect(queue.getByRole('alert')).toHaveCount(0);
+  await expect(queue.getByRole('button', { name: queued.text, exact: true })).toBeVisible();
+
+  await page.keyboard.press('Escape');
+  await expect(queue).toHaveCount(0);
+  await expect(toast).toBeVisible();
+  await expect(composer.getByRole('alert')).toHaveCount(0);
+  await toggle.click();
+  await expect(queue.getByRole('button', { name: queued.text, exact: true })).toBeVisible();
+  await queue.getByRole('button', { name: `Cancel queued prompt: ${queued.text}` }).click();
+  await expect(composer.getByRole('button', { name: 'Queued prompts (0)' })).toBeDisabled();
+  await expect(queue).toHaveCount(0);
+  await expect(toast).toHaveCount(0);
+  expect(attempts).toBe(2);
+});
+
+// test the pointer target at desktop and phone widths
+for (const width of [1280, 390]) {
+  // dismiss directly while the queue and its editor are still open
+  test(`dismisses queue error toasts without closing the queue at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const queued = await mockQueuedPrompt(page);
+    const edited = 'Keep this unsaved edit';
+    // refuse both queue mutations and validate the edited text on the wire
+    await page.route(`**/api/agents/omx-1/queued-prompts/${queued.id}`, route => {
+      const request = route.request();
+      // cancellation has no prompt body
+      if (request.method() === 'PUT') expect(request.postDataJSON()).toEqual({ prompt: edited });
+      return route.fulfill({ status: 409 });
+    });
+    await page.goto('/');
+    await page.getByRole('button', { name: 'Queued prompts (1)' }).click();
+    const queue = page.getByLabel('Queued prompts', { exact: true });
+    const toast = page.locator('.toast-region').getByRole('alert');
+    const dismiss = toast.getByRole('button', { name: 'Dismiss operation status' });
+    // click exactly once with the flyout backdrop still present
+    const dismissWithPointer = async () => {
+      await expect(queue).toBeVisible();
+      await dismiss.click();
+      await expect(toast).toHaveCount(0);
+      await expect(queue).toBeVisible();
+    };
+
+    await queue.getByRole('button', { name: `Cancel queued prompt: ${queued.text}` }).click();
+    await expect(toast).toContainText('Unable to cancel this queued prompt.');
+    await dismissWithPointer();
+    await queue.getByRole('button', { name: queued.text, exact: true }).click();
+    const editor = queue.getByRole('textbox', { name: `Edit queued prompt: ${queued.text}` });
+    await editor.fill(edited);
+    await queue.getByRole('button', { name: `Save queued prompt changes: ${queued.text}` }).click();
+    await expect(toast).toContainText('Unable to edit this queued prompt.');
+    await dismissWithPointer();
+    await expect(editor).toHaveValue(edited);
+  });
+}
+
 // queue a native reset without blocking the next draft
 test('queues /clear while the native agent is working', async ({ page }) => {
   const posts = await mockCommands(page, true);

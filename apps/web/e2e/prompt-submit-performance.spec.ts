@@ -506,3 +506,35 @@ test('reports unavailable confirmation without restoring the accepted draft', as
   await expect(pending).toHaveCount(0);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveValue('');
 });
+
+// keep an accepted-prompt warning with its composer while the viewer selects a sibling
+test('shows a timed out accepted-prompt confirmation only on the originating composer', async ({ page }) => {
+  await page.clock.install();
+  const fixture = await mockSubmission(page, true);
+  const pending = await submit(page);
+  fixture.state.history.push(row('unrelated-history', 'other-prompt'));
+  fixture.releasePost();
+  fixture.releaseQueue();
+  await expect(page.getByRole('button', { name: 'Prompt history (2)' })).toBeVisible();
+  await expect(pending).toBeDisabled();
+
+  // add a sibling in the same worktree without acknowledging the original prompt
+  const dashboard = fixture.dashboard();
+  const source = dashboard.agents[0]!;
+  await emitDashboard(page, { ...dashboard, generation: dashboard.generation + 1, agents: [source, { ...source, id: 'agent-2', title: 'Sibling' }] });
+  await page.evaluate(() => { /* move to the sibling composer before the deadline */ location.hash = '#agent=agent-2'; });
+  const prompt = page.getByRole('textbox', { name: 'Prompt', exact: true });
+  await expect(prompt).toHaveAttribute('data-prompt-id', 'agent-2');
+  await prompt.fill('Keep the sibling draft');
+  await page.clock.fastForward(60_001);
+  const warning = page.locator('.toast-region').getByRole('alert').filter({ hasText: 'Prompt accepted; confirmation unavailable' });
+  await expect(warning).toHaveCount(0);
+  await expect(prompt).toHaveValue('Keep the sibling draft');
+
+  await page.evaluate(() => { /* return to the composer whose prompt was accepted */ location.hash = '#agent=agent-1'; });
+  await expect(prompt).toHaveAttribute('data-prompt-id', 'agent-1');
+  await expect(warning).toBeVisible();
+  await expect(pending).toHaveCount(0);
+  await expect(prompt).toHaveValue('');
+  expect(fixture.state.prompts).toEqual([{ prompt: promptText, attachments: [] }]);
+});

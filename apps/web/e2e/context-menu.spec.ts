@@ -11,6 +11,8 @@ type ClipboardWindow = typeof window & { __contextClipboard: {
   deferWrite: boolean;
   pendingWrites: number;
   releaseWrite?: () => void;
+  deferRead: boolean;
+  releaseRead?: () => void;
   writes: string[];
   reads: number;
 } };
@@ -40,6 +42,8 @@ async function installClipboardMock(page: Page, text = '', image = false) {
       deferWrite: false,
       pendingWrites: 0,
       releaseWrite: undefined as (() => void) | undefined,
+      deferRead: false,
+      releaseRead: undefined as (() => void) | undefined,
       writes: [] as string[],
       reads: 0
     };
@@ -49,6 +53,15 @@ async function installClipboardMock(page: Page, text = '', image = false) {
         state.reads += 1;
         // emulate a browser permission denial on demand
         if (state.denied) throw new DOMException('Clipboard access denied', 'NotAllowedError');
+        // allow a prompt to fail while the browser's rich clipboard read is pending
+        if (state.deferRead) await new Promise<void>(resolve => {
+          // release the held read once and resume ordinary reads
+          state.releaseRead = () => {
+            state.releaseRead = undefined;
+            state.deferRead = false;
+            resolve();
+          };
+        });
         const types = [...(state.text ? ['text/plain'] : []), ...(state.image ? ['image/png'] : [])];
         // represent an empty clipboard with no items
         if (types.length === 0) return [];
@@ -489,6 +502,7 @@ test('prompt menu preserves selection and distinguishes rich paste, plain paste 
     }
   }]);
   await expect(page.getByRole('button', { name: 'Queue', exact: true })).toBeEnabled();
+  await expect(page.locator('.toast-region').getByRole('alert')).toContainText('Unable to queue the prompt with these attachments.');
 
   await page.evaluate(() => { const state = (window as unknown as ClipboardWindow).__contextClipboard; state.text = ''; state.image = false; });
   await prompt.click({ button: 'right' });
@@ -497,13 +511,68 @@ test('prompt menu preserves selection and distinguishes rich paste, plain paste 
   await menu.getByRole('menuitem', { name: 'Paste', exact: true }).click();
   await expect(menu).toHaveCount(0);
   await expect(prompt).toHaveValue('alpha clipboard text');
+  await expect(page.locator('.toast-region').getByRole('alert')).toHaveCount(0);
+});
 
-  await page.evaluate(() => { (window as unknown as ClipboardWindow).__contextClipboard.denied = true; });
-  await prompt.click({ button: 'right' });
-  menu = page.getByRole('menu', { name: 'Prompt actions' });
-  await menu.getByRole('menuitem', { name: 'Paste', exact: true }).click();
-  await expect(menu).toHaveCount(0);
-  await expect(prompt).toHaveValue('alpha clipboard text');
+// retain a newer submission error after a delayed image enters the composer
+test('delayed rich paste appends an image without clearing a newer prompt error', async ({ page }) => {
+  await installClipboardMock(page, '', true);
+  await mountConsole(page);
+  // reject the submit while the captured image is still arriving
+  await page.route('**/api/agents/agent-1/prompt', route => {
+    expect(route.request().postDataJSON()).toEqual({ prompt: 'Keep this draft', attachments: [] });
+    return route.fulfill({ status: 409 });
+  });
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const input = composer.getByRole('textbox', { name: 'Prompt' });
+  await input.fill('Keep this draft');
+  await page.evaluate(() => { /* hold the next rich read */ (window as unknown as ClipboardWindow).__contextClipboard.deferRead = true; });
+  await input.click({ button: 'right' });
+  await page.getByRole('menu', { name: 'Prompt actions' }).getByRole('menuitem', { name: 'Paste', exact: true }).click();
+  await expect.poll(() => page.evaluate(() => typeof (window as unknown as ClipboardWindow).__contextClipboard.releaseRead)).toBe('function');
+  await composer.getByRole('button', { name: 'Queue', exact: true }).click();
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await expect(toast).toContainText('Unable to queue the prompt.');
+  await expect(input).toHaveValue('Keep this draft');
+  await expect(composer.getByLabel('Selected attachments')).toHaveCount(0);
+
+  await page.evaluate(() => { /* finish the earlier rich paste */ (window as unknown as ClipboardWindow).__contextClipboard.releaseRead?.(); });
+  await expect(composer.getByRole('button', { name: 'Remove pasted-image-1.png' })).toBeVisible();
+  await expect(input).toHaveValue('Keep this draft');
+  await expect(toast).toContainText('Unable to queue the prompt.');
+});
+
+// keep failed clipboard actions visible without modifying the draft or selected files
+test('prompt Copy, Paste and Paste plain failures show toasts and retain the draft and files', async ({ page }) => {
+  await installClipboardMock(page, 'replacement', true);
+  await mountConsole(page);
+  const composer = page.getByRole('region', { name: 'Prompt composer' });
+  const prompt = composer.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('alpha beta');
+  await composer.locator('input[type="file"]').setInputFiles({ name: 'keep.txt', mimeType: 'text/plain', buffer: Buffer.from('keep') });
+  // reject both rich reads and selected text writes
+  await page.evaluate(() => {
+    const state = (window as unknown as ClipboardWindow).__contextClipboard;
+    state.denied = true;
+    state.writeDenied = true;
+  });
+  const toast = page.locator('.toast-region').getByRole('alert');
+  const menu = page.getByRole('menu', { name: 'Prompt actions' });
+  // verify each explicit menu action reports a fresh failure
+  for (const action of ['Copy', 'Paste', 'Paste plain']) {
+    // select beta before opening the menu against the current draft
+    await prompt.evaluate((element: HTMLTextAreaElement) => element.setSelectionRange(6, 10));
+    await prompt.click({ button: 'right' });
+    await menu.getByRole('menuitem', { name: action, exact: true }).click();
+    await expect(toast).toContainText(action === 'Copy' ? 'Unable to copy' : 'Unable to paste');
+    await expect(composer.getByRole('alert')).toHaveCount(0);
+    await expect(prompt).toHaveValue('alpha beta');
+    const attachments = composer.getByLabel('Selected attachments');
+    await expect(attachments.getByRole('button', { name: 'Remove keep.txt' })).toBeVisible();
+    await expect(attachments.getByRole('button')).toHaveCount(1);
+    await toast.getByRole('button', { name: 'Dismiss operation status' }).click();
+    await expect(toast).toHaveCount(0);
+  }
 });
 
 test('prompt Cut requires a selection, copies exactly and stays absent from readonly output menus', async ({ page }) => {
@@ -556,7 +625,8 @@ test('prompt Cut never deletes text when clipboard writing fails or its draft ch
   await page.evaluate(() => { (window as unknown as ClipboardWindow).__contextClipboard.writeDenied = true; });
   await (await openSelectedCut()).click();
   await expect(prompt).toHaveValue('alpha beta');
-  await expect(page.getByRole('alert')).toHaveText('Unable to cut text. Clipboard access was denied or unavailable.');
+  const toast = page.locator('.toast-region').getByRole('alert');
+  await expect(toast).toContainText('Unable to cut text. Clipboard access was denied or unavailable.');
   await expect.poll(() => page.evaluate(() => (window as unknown as ClipboardWindow).__contextClipboard.writes)).toEqual([]);
 
   await page.evaluate(() => {
@@ -581,7 +651,7 @@ test('prompt Cut never deletes text when clipboard writing fails or its draft ch
   });
   await (await openSelectedCut()).click();
   await expect(prompt).toHaveValue('alpha beta');
-  await expect(page.getByRole('alert')).toHaveText('Unable to cut text. Clipboard access was denied or unavailable.');
+  await expect(toast).toContainText('Unable to cut text. Clipboard access was denied or unavailable.');
 });
 
 test('mouse-open prompt menu consumes ordinary keys instead of editing a stale selection range', async ({ page }) => {
