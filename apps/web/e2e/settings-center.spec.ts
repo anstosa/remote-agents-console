@@ -1207,6 +1207,9 @@ async function setupSettings(
       return route.fulfill({ json: { ticket: "dashboard-ticket" } });
     if (path === "/api/agents/updates")
       return route.fulfill({ json: { agents: [] } });
+    // advertise the empty snapshot contract alongside the modern notification channel
+    if (path === "/api/notifications/updates")
+      return route.fulfill({ json: { schemaVersion: 1, epoch: "00000000-0000-4000-8000-000000000001", slots: [] } });
     if (path === "/api/push/public-key") return route.fulfill({ json: {} });
     // acknowledge notification reconciliation without a live push backend
     if (path === "/api/push/receipts") return route.fulfill({ status: 204 });
@@ -3388,7 +3391,8 @@ test("moves structured TMUX settings into one Application tab and saves original
   expect(labels.indexOf("Interface")).toBe(
     labels.indexOf("Application") + 1,
   );
-  expect(labels.indexOf("Notes")).toBe(labels.indexOf("Interface") + 1);
+  expect(labels.indexOf("Notifications")).toBe(labels.indexOf("Interface") + 1);
+  expect(labels.indexOf("Notes")).toBe(labels.indexOf("Notifications") + 1);
   expect(labels.indexOf("Files")).toBe(labels.indexOf("Notes") + 1);
   expect(labels.indexOf("Projects")).toBe(labels.indexOf("Files") + 1);
   expect(labels.indexOf("Reviews")).toBe(labels.indexOf("Projects") + 1);
@@ -10848,8 +10852,8 @@ for (const width of [390, 780]) {
         options.map((option) => option.getAttribute("data-value")),
       ),
     ).toEqual([
-      "app", "interface", "notes", "files", "projects", "reviews", "mcp",
-      "conductor", "tmux", "storage",
+      "app", "interface", "notifications", "notes", "files", "projects", "reviews", "mcp",
+      "conductor", "tmux", "storage"
     ]);
     await expect(application.getByRole("option", { name: "Notes", exact: true })).toBeVisible();
     await expect(application.getByRole("option", { name: "Files", exact: true })).toBeVisible();
