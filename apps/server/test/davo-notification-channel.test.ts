@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -84,14 +84,16 @@ describe('Davo notification channel', () => {
   it('retains unstarted Davo work through startup SIGTERM and delivers after ready', async () => {
     const current = await fixture();
     await addChoice(current, 'startup', { state: 'ready', attempts: 0 });
-    const posts: unknown[] = [];
+    // inspect the committed file without opening a second store that could recover the live writer's staging files
+    const outboxRow = async () => (JSON.parse(await readFile(current.file, 'utf8')) as DavoStateV1).notificationOutbox[0];
+    const posts: Array<{ body: unknown; reply: ServerResponse }> = [];
     // accept only synthetic notifications from the isolated application
     const receiver = createServer(async (request, reply) => {
       let raw = '';
       // read the full post before proving that delivery started
       for await (const chunk of request) raw += chunk.toString();
-      posts.push(JSON.parse(raw));
-      reply.writeHead(200).end();
+      // hold the response while the test verifies the in-flight durable claim
+      posts.push({ body: JSON.parse(raw), reply });
     });
     receiver.listen(0, '127.0.0.1');
     await once(receiver, 'listening');
@@ -142,14 +144,20 @@ describe('Davo notification channel', () => {
       // cross a complete dispatch interval while production startup is still awaiting recovery
       await new Promise(resolve => setTimeout(resolve, 2200));
       expect(posts).toHaveLength(0);
-      expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'ready', attempts: 0 });
+      expect(await outboxRow()).toMatchObject({ state: 'ready', attempts: 0 });
       expect(first.child.kill('SIGTERM')).toBe(true);
       await expect(first.exit).resolves.toEqual([0, null]);
-      expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'ready', attempts: 0 });
+      expect(await outboxRow()).toMatchObject({ state: 'ready', attempts: 0 });
 
       const restarted = run('ready');
       await vi.waitFor(() => expect(posts).toHaveLength(1), { timeout: 10_000 });
-      await vi.waitFor(async () => expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'attempted', attempts: 1, deliveryChannel: 'apprise' }));
+      expect(await outboxRow()).toMatchObject({ state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
+      posts[0]!.reply.writeHead(200).end();
+      // a received post is not settlement, so allow the transport deadline for durable acknowledgement
+      await vi.waitFor(async () => expect(await outboxRow()).toMatchObject({
+        state: 'attempted', attempts: 1, deliveryChannel: 'apprise',
+        certaintyCounts: { acceptedAtLeastOnce: 1, definitelyNotSent: 0, ambiguous: 0 }
+      }), { timeout: 10_000 });
       expect(restarted.child.kill('SIGTERM')).toBe(true);
       await expect(restarted.exit).resolves.toEqual([0, null]);
       expect(posts).toHaveLength(1);
