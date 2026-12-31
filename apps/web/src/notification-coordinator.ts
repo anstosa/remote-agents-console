@@ -50,16 +50,13 @@ const maximumViewedEventsPerAgent = 1_024;
 const noControls = /^[^\u0000-\u001f\u007f]+$/u;
 const safeIdentifier = /^[A-Za-z0-9._:-]{1,128}$/u;
 const outcomes = new Set<NotificationWorkerOutcome>(['displayed', 'duplicate', 'stale', 'muted', 'not-found', 'closed', 'retained', 'listed', 'unavailable', 'invalid']);
-const currentEvents = new Map<string, NotificationEvent>();
 // retain exact local view receipts independently of whether a question is answered
 const viewedEvents = new Map<string, ViewedReceipt>();
 const previousAgents = new Map<string, SnapshotAgentState>();
 const obsoleteEvents = new Map<string, ExactNotificationEntry>();
 const displayedEntries = new Map<string, Map<string, ExactNotificationEntry>>();
-const nativeDisplays = new Map<string, Notification>();
 const inventoriedEvents = new Map<string, { event: NotificationInventoryEntry; observedWorking?: NotificationState }>();
 const pendingRequests = new Set<() => void>();
-const entityRequests = new Map<string, Set<() => void>>();
 let coordinatorLifetime = 0;
 let requestCounter = 0;
 let latestSnapshotToken = '';
@@ -67,7 +64,7 @@ let inventorySequence = 0;
 let inventoryCursor: string | undefined;
 
 // validate exact browser-side event metadata without importing node runtime code
-export const isBrowserNotificationEvent = (value: unknown): value is NotificationEvent => {
+const isBrowserNotificationEvent = (value: unknown): value is NotificationEvent => {
   // require one bounded event object
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const event = value as Partial<NotificationEvent>;
@@ -133,9 +130,6 @@ const notificationEventDigest = async (event: NotificationEvent): Promise<string
   for (const byte of bytes) binary += String.fromCharCode(byte);
   return btoa(binary).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '');
 };
-
-// derive one event-specific fail-open display tag
-const notificationFailOpenTag = async (event: NotificationEvent): Promise<string> => `rac-v1-failopen-${await notificationEventDigest(event)}`;
 
 // create one bounded request id
 const nextRequestId = (): string => {
@@ -211,16 +205,6 @@ const isInventoryEntry = (value: unknown): value is NotificationInventoryEntry =
     && (entry.kind === 'question' || entry.kind === 'finished');
 };
 
-// cancel every pending request for a superseded entity
-const cancelEntityRequests = (entityId: string): void => {
-  const requests = entityRequests.get(entityId);
-  // skip entities without page requests
-  if (requests === undefined) return;
-  // cancel timers and discard late acknowledgements
-  for (const cancel of [...requests]) cancel();
-  entityRequests.delete(entityId);
-};
-
 // an unanswered current event retains its receipt even beyond the history window
 const viewedReceiptExpired = (receipt: ViewedReceipt, now: number): boolean => receipt.expiresAt <= now
   && !sameEvent(previousAgents.get(receipt.event.agentId)?.notificationEvent, receipt.event);
@@ -252,30 +236,8 @@ const rememberViewedEvent = (event: NotificationEvent): void => {
   for (const [oldest] of historical.slice(0, Math.max(0, history.length - maximumViewedEventsPerAgent))) viewedEvents.delete(oldest);
 };
 
-// publish one current unviewed event and invalidate an older page operation
-const noteCurrentNotificationEvent = (event: NotificationEvent): void => {
-  // a replay must not restore a canceled display claim
-  if (eventWasViewed(event)) return;
-  const current = currentEvents.get(event.entityId);
-  // retain exact duplicate operations
-  if (sameEvent(current, event)) return;
-  cancelEntityRequests(event.entityId);
-  currentEvents.set(event.entityId, event);
-};
-
-// invalidate one page claim only when authoritative state proves that exact event obsolete
-const invalidateNotificationEvent = (event: NotificationEvent): void => {
-  // preserve a newer event for the same entity
-  if (!sameEvent(currentEvents.get(event.entityId), event)) return;
-  cancelEntityRequests(event.entityId);
-  currentEvents.delete(event.entityId);
-};
-
-// test whether an async result still belongs to the current event
-const eventIsCurrent = (event: NotificationEvent): boolean => sameEvent(currentEvents.get(event.entityId), event);
-
 // send one bounded operation through the active worker
-const requestNotificationWorker = async (message: Record<string, unknown>, options: { entityId?: string; isCurrent?: () => boolean; timeoutMs?: number } = {}): Promise<NotificationWorkerAck | undefined> => {
+const requestNotificationWorker = async (message: Record<string, unknown>, options: { isCurrent?: () => boolean; timeoutMs?: number } = {}): Promise<NotificationWorkerAck | undefined> => {
   const requestId = nextRequestId();
   const payload = { protocolVersion, requestId, ...message };
   // reject oversized page operations before posting
@@ -306,23 +268,10 @@ const requestNotificationWorker = async (message: Record<string, unknown>, optio
         channel.port1.onmessage = null;
         channel.port1.close();
         pendingRequests.delete(cancel);
-        // release entity-local cancellation ownership
-        if (options.entityId !== undefined) {
-          const requests = entityRequests.get(options.entityId);
-          requests?.delete(cancel);
-          // remove only an emptied request set
-          if (requests?.size === 0) entityRequests.delete(options.entityId);
-        }
         resolve(options.isCurrent?.() === false ? undefined : ack);
       };
       const cancel = () => finish(undefined);
       pendingRequests.add(cancel);
-      // bind current-event operations to their entity
-      if (options.entityId !== undefined) {
-        const requests = entityRequests.get(options.entityId) ?? new Set<() => void>();
-        requests.add(cancel);
-        entityRequests.set(options.entityId, requests);
-      }
       channel.port1.onmessage = event => {
         const ack = workerAck(event.data, requestId, message.operation);
         // ignore malformed replies until the bounded timeout
@@ -333,6 +282,11 @@ const requestNotificationWorker = async (message: Record<string, unknown>, optio
       catch { finish(undefined); }
     });
   } catch { return undefined; }
+};
+
+// forward current server metadata for worker closure only
+export const reconcileSystemUpdateSnapshot = async (snapshot: unknown, isCurrent: () => boolean): Promise<void> => {
+  await requestNotificationWorker({ operation: 'reconcile-updates', snapshot }, { isCurrent });
 };
 
 // collect bounded worker identities before requesting their authoritative snapshot
@@ -366,98 +320,11 @@ export const captureNotificationInventory = async (): Promise<CapturedNotificati
   return entries.length === 0 ? undefined : { entries };
 };
 
-// show one non-destructive event-specific native fallback
-const showFailOpen = async (event: NotificationEvent, title: string, body: string, soundStillRequested: () => boolean, isCurrent: () => boolean): Promise<boolean> => {
-  // refuse a superseded event before digest work
-  if (!isCurrent()) return false;
-  const displayTag = await notificationFailOpenTag(event);
-  // refuse a superseded event before display
-  if (!isCurrent() || !('Notification' in window) || Notification.permission !== 'granted') return false;
-  const options: NotificationOptions = { body, tag: displayTag, icon: '/favicon.svg', badge: '/notification-badge.png', requireInteraction: event.kind === 'question', silent: !soundStillRequested(), data: { ...event, displayTag } };
-  // capture the actual fail-open tuple before display begins
-  rememberDisplayedEntry(event, displayTag);
-  // prefer the registration when available
-  if ('serviceWorker' in navigator) {
-    try {
-      const registration = await boundedRegistration(250);
-      // use a quickly available registration only
-      if (registration !== undefined && isCurrent()) {
-        await registration.showNotification(title, { ...options, silent: !soundStillRequested() });
-        // a registration fallback may finish after the user's first close request
-        if (eventWasViewed(event)) { void closeNotificationDisplay(event); return false; }
-        return true;
-      }
-    }
-    catch { /* use the window notification fallback */ }
-  }
-  // refuse a superseded event after registration lookup
-  if (!isCurrent()) return false;
-  // preserve a visible fallback without a service worker
-  try {
-    const notification = new Notification(title, { ...options, silent: !soundStillRequested() });
-    const identity = eventIdentityKey(event);
-    nativeDisplays.set(identity, notification);
-    // release the exact window-owned resource when the browser closes it
-    notification.onclose = () => {
-      // a replacement may already own this event identity
-      if (nativeDisplays.get(identity) === notification) nativeDisplays.delete(identity);
-    };
-    return true;
-  }
-  catch { /* notification failure remains non-blocking */ }
-  return false;
-};
-
-// display one strict agent event through the worker arbiter
-export const displayNotificationEvent = async (input: {
-  event: NotificationEvent;
-  title: string;
-  body: string;
-  soundRequested: boolean;
-  soundStillRequested: () => boolean;
-  playCustomSound: () => Promise<boolean>;
-}): Promise<boolean> => {
-  const { event, title, body, soundRequested, soundStillRequested, playCustomSound } = input;
-  // reject malformed server metadata conservatively
-  if (!isBrowserNotificationEvent(event) || eventWasViewed(event)) return false;
-  noteCurrentNotificationEvent(event);
-  const isCurrent = () => eventIsCurrent(event);
-  const wantsSound = () => soundRequested && soundStillRequested();
-  const ack = await requestNotificationWorker({ operation: 'display', event: { ...event, title: title.slice(0, 256), body: body.slice(0, 2_048) }, soundRequested: wantsSound() }, { entityId: event.entityId, isCurrent });
-  // use only an event-specific native fail-open after worker failure
-  if (ack === undefined || ack.outcome === 'unavailable' || ack.outcome === 'invalid') return await showFailOpen(event, title, body, wantsSound, isCurrent);
-  const identityMatches = ack.eventId === event.eventId && ack.eventEpoch === event.eventEpoch && ack.eventSequence === event.eventSequence;
-  const allowedOutcome = ack.outcome === 'displayed' || ack.outcome === 'duplicate' || ack.outcome === 'stale' || ack.outcome === 'muted';
-  const tagMatches = ack.displayTag === event.displayTag || ack.displayTag === `rac-v1-compat-${await notificationEventDigest(event)}`;
-  // mismatched replies never grant audio ownership or a strict-tag mutation
-  if (!identityMatches || !allowedOutcome || !tagMatches) return await showFailOpen(event, title, body, wantsSound, isCurrent);
-  // retain the worker's actual strict or compatibility tag
-  if (ack.displayTag !== undefined) rememberDisplayedEntry(event, ack.displayTag);
-  // play a custom chime only for the healthy current audible claim
-  if (ack.outcome !== 'displayed' && ack.outcome !== 'duplicate') return false;
-  if (!wantsSound() || !ack.audibleClaim || !isCurrent()) return true;
-  const played = await playCustomSound();
-  // keep a successful custom chime as the sole audible claim
-  if (played || !isCurrent() || !wantsSound()) return true;
-  const fallback = await requestNotificationWorker({ operation: 'sound-fallback', event: { ...event, displayTag: ack.displayTag }, soundRequested: true }, { entityId: event.entityId, isCurrent });
-  // preserve authoritative stale and muted refusals
-  if (fallback !== undefined && fallback.outcome !== 'unavailable' && fallback.outcome !== 'invalid') return true;
-  // a later local mute still permits a visible but silent fail-open
-  await showFailOpen(event, title, body, wantsSound, isCurrent);
-  return true;
-};
-
 // remember one exact obsolete event for retryable reconciliation
 const markNotificationEventObsolete = (event: NotificationEvent): void => {
   // retain only validated exact identities
   if (!isBrowserNotificationEvent(event)) return;
   const identity = eventIdentityKey(event);
-  const native = nativeDisplays.get(identity);
-  // the window owns its own exact fallback notification instance
-  if (native !== undefined) {
-    nativeDisplays.delete(identity);
-    native.close();
-  }
   const strict = { displayTag: event.displayTag, eventId: event.eventId, eventEpoch: event.eventEpoch, eventSequence: event.eventSequence };
   obsoleteEvents.set(eventKey(strict), strict);
   const displayed = displayedEntries.get(identity);
@@ -468,7 +335,6 @@ const markNotificationEventObsolete = (event: NotificationEvent): void => {
 // close exact display variants without renewing the local view receipt
 const closeNotificationDisplay = async (event: NotificationEvent): Promise<void> => {
   const lifetime = coordinatorLifetime;
-  invalidateNotificationEvent(event);
   markNotificationEventObsolete(event);
   // a pending worker display may not have reported its actual compatibility tag yet
   let digest: string | undefined;
@@ -581,7 +447,7 @@ export const reconcileNotificationSnapshot = async (agents: readonly SnapshotAge
     // retain agents still represented by this snapshot
     if (currentIds.has(agentId)) continue;
     // remove only an exact schema-owned prior event
-    if (previous.event !== undefined) { markNotificationEventObsolete(previous.event); invalidateNotificationEvent(previous.event); }
+    if (previous.event !== undefined) { markNotificationEventObsolete(previous.event); }
     previousAgents.delete(agentId);
   }
   // compare every current agent to its prior exact event
@@ -597,14 +463,12 @@ export const reconcileNotificationSnapshot = async (agents: readonly SnapshotAge
       && event.eventEpoch === previous.observedWorking.eventEpoch
       && event.eventSequence > previous.observedWorking.eventSequence;
     // prove prior relevance before replacing snapshot memory
-    if (previous?.event !== undefined && (previousEventObsolete(previous.event, { ...agent, notificationEvent: event }) || workingBridgeSupersedes)) { markNotificationEventObsolete(previous.event); invalidateNotificationEvent(previous.event); }
+    if (previous?.event !== undefined && (previousEventObsolete(previous.event, { ...agent, notificationEvent: event }) || workingBridgeSupersedes)) { markNotificationEventObsolete(previous.event); }
     // close a current exact completion already read or resolved question
-    if (event !== undefined && eventObsolete) { markNotificationEventObsolete(event); invalidateNotificationEvent(event); }
+    if (event !== undefined && eventObsolete) { markNotificationEventObsolete(event); }
     const observedWorking = !snapshotResyncing(agent) && snapshotAttention(agent) === 'working' && agent.notificationState !== undefined ? agent.notificationState : previous?.observedWorking;
     // publish the latest exact snapshot before consulting view receipt expiry
     previousAgents.set(agent.id, { ...agent, event: event ?? previous?.event, ...(observedWorking === undefined ? {} : { observedWorking }) });
-    // invalidate pending display work only for a proved newer/current event
-    if (event !== undefined && !eventObsolete) noteCurrentNotificationEvent(event);
     const entityId = event?.entityId ?? previous?.event?.entityId ?? `agent:${agent.id}`;
     // index only bounded derived entity identities
     if (entityId.length <= 256 && noControls.test(entityId)) agentsByEntity.set(entityId, { ...agent, notificationEvent: event });
@@ -623,9 +487,6 @@ export const reconcileNotificationSnapshot = async (agents: readonly SnapshotAge
     if (agent !== undefined && !snapshotResyncing(agent) && snapshotAttention(agent) === 'working' && agent.notificationState !== undefined) remembered.observedWorking = agent.notificationState;
     // leave unknown, unread, current, and future resources untouched
     if (!obsolete) continue;
-    const current = currentEvents.get(remembered.event.entityId);
-    // cancel only this exact obsolete audible claim
-    if (current !== undefined && sameEvent(current, remembered.event)) invalidateNotificationEvent(current);
     // close every actual tag for the proved obsolete exact tuple
     for (const entry of displayedEntries.get(identity)?.values() ?? []) obsoleteEvents.set(eventKey(entry), entry);
   }
@@ -705,13 +566,10 @@ export const disposeNotificationCoordinator = (): void => {
   // release every request-owned timer and port
   for (const cancel of [...pendingRequests]) cancel();
   pendingRequests.clear();
-  entityRequests.clear();
-  currentEvents.clear();
   viewedEvents.clear();
   previousAgents.clear();
   obsoleteEvents.clear();
   displayedEntries.clear();
-  nativeDisplays.clear();
   inventoriedEvents.clear();
   inventorySequence += 1;
   inventoryCursor = undefined;

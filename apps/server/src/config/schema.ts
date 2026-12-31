@@ -161,6 +161,46 @@ const integrationFeatures = z.object({
   // accept legacy input while runtime derives federation from configured remotes
   multiInstance: z.object({ enabled: z.boolean().default(false) }).strict().default({})
 }).strict().default({});
+
+// validate the raw mount before url parsing can normalize it
+function validAppriseBase(value: string): boolean {
+  const parsed = /^https?:\/\/([^/]+)(\/.*)?$/iu.exec(value);
+  // reject credentials, query, fragment and ambiguous separators
+  if (parsed === null || /[\s\p{Cc}\\?#]/u.test(value) || parsed[1]!.includes('@') || parsed[2]?.includes('//')) return false;
+  try {
+    const url = new URL(value);
+    // reject dot segments and separators hidden by path escaping
+    return url.hostname !== '' && (parsed[2] ?? '').split('/').every(segment => {
+      const decoded = decodeURIComponent(segment);
+      return decoded !== '.' && decoded !== '..' && !/[/%\\\p{Cc}]/u.test(decoded);
+    });
+  } catch {
+    // treat invalid urls and percent escapes alike
+    return false;
+  }
+}
+
+// keep keyed delivery and its optional basic credentials in one closed block
+const appriseSchema = z.object({
+  url: z.string().max(2048).refine(validAppriseBase, 'Choose an HTTP or HTTPS service URL without credentials, query, fragment, or ambiguous path segments.'),
+  configKey: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u, 'Use 1–128 letters, digits, underscores, or hyphens.'),
+  tag: z.string().trim().min(1).max(256).regex(/^[^\p{Cc}]+$/u).optional(),
+  username: z.string().min(1).max(256).regex(/^[^:\p{Cc}]+$/u).optional(),
+  password: z.string().max(1024).regex(/^[^\p{Cc}]*$/u).optional()
+}).strict().superRefine((value, context) => {
+  // identify the missing half without echoing the supplied credential
+  if ((value.username === undefined) !== (value.password === undefined)) context.addIssue({ code: z.ZodIssueCode.custom, path: [value.username === undefined ? 'username' : 'password'], message: 'Supply both Basic authentication fields.' });
+});
+
+// existing installations use browser push until they choose apprise
+const notificationSchema = z.object({
+  channel: z.enum(['browser', 'apprise']).default('browser'),
+  apprise: appriseSchema.optional()
+}).strict().superRefine((value, context) => {
+  // require a complete external connection for the apprise channel
+  if (value.channel === 'apprise' && value.apprise === undefined) context.addIssue({ code: z.ZodIssueCode.custom, path: ['apprise'], message: 'Enter the Apprise service URL and saved configuration key.' });
+}).default({});
+
 // the conductor is sandboxed by default in a directory project, with the
 // console's MCP tools its column of the caller matrix allows, run by any kind that can host it (`conductorKinds`).
 const conductorSchema = z.object({
@@ -204,6 +244,7 @@ export const sourceSchema = z.object({
   adapters: adaptersSchema.default({}),
   sandbox: sandboxLists.optional(),
   integrations: integrationFeatures,
+  notifications: notificationSchema,
   // the caller matrix: which callers may use which console tools, only where the operator differs from the default
   mcp: z.object({ tools: mcpToolCellsSchema.default({}) }).strict().default({}),
   // configure each agent policy independently
@@ -247,6 +288,7 @@ export const sourceSchema = z.object({
 export type ConfigInput = z.input<typeof sourceSchema>;
 export type RemoteServer = { url: URL; name?: string };
 export type IntegrationConfig = z.output<typeof integrationFeatures>;
+export type NotificationConfig = z.output<typeof notificationSchema>;
 export type DavoSettings = z.output<typeof davoSettingsSchema>;
 export type ScreensaverConfig = z.output<typeof screensaverSchema>;
 /**
@@ -256,7 +298,7 @@ export type ScreensaverConfig = z.output<typeof screensaverSchema>;
  */
 export type ConductorConfig = { sandbox?: boolean; kind: ConductorKind; projectId: string; unavailable?: string; model: string; effort?: string; spawnKinds: ConductorSpawnKind[]; maxWorkers: number; maxSelfStartedTurnsPerHour: number; scriptDeadlineMinutes: number };
 // launchHome is runtime-only; null means account lookup failed, omission supports legacy callers
-export type ValidatedConfig = { listen: { host: string; port: number }; name: string; icon?: string; publicOrigin: URL; remoteServers: RemoteServer[]; trustedProxyIps: Set<string>; pollIntervalMs: number; defaultAgent?: AgentKind; launchHome?: string | null; scratchDirectory?: string; editor?: string; keys?: KeysConfig; adapters: AdapterConfigs; integrations?: IntegrationConfig; mcpTools: McpToolCells; agentsEnabled: boolean; agentsAutoUpdate: boolean; agentsAutoTrustHooks: boolean; agentsResumeFirstConversation: boolean; conductor?: ConductorConfig; googleCalendar?: GoogleCalendarConfig; review: ResolvedReviewConfig; replySuggestions: boolean; fileOpenAction: 'preview' | 'edit'; flyoutMarkers: boolean; dynamicWorktrees: boolean; usagePace: boolean; autoDeleteSentNotes: boolean; resourceMonitoring: boolean; screensaver?: ScreensaverConfig; buttons?: ButtonSlots; projects: Project[] };
+export type ValidatedConfig = { listen: { host: string; port: number }; name: string; icon?: string; publicOrigin: URL; remoteServers: RemoteServer[]; trustedProxyIps: Set<string>; pollIntervalMs: number; defaultAgent?: AgentKind; launchHome?: string | null; scratchDirectory?: string; editor?: string; keys?: KeysConfig; adapters: AdapterConfigs; integrations?: IntegrationConfig; notifications?: NotificationConfig; mcpTools: McpToolCells; agentsEnabled: boolean; agentsAutoUpdate: boolean; agentsAutoTrustHooks: boolean; agentsResumeFirstConversation: boolean; conductor?: ConductorConfig; googleCalendar?: GoogleCalendarConfig; review: ResolvedReviewConfig; replySuggestions: boolean; fileOpenAction: 'preview' | 'edit'; flyoutMarkers: boolean; dynamicWorktrees: boolean; usagePace: boolean; autoDeleteSentNotes: boolean; resourceMonitoring: boolean; screensaver?: ScreensaverConfig; buttons?: ButtonSlots; projects: Project[] };
 // how validation surfaces non-fatal facts: `warn` collects boot warnings (non-executable
 // programs, a crossed OMX/Codex program); `checkExecutables` runs the boot X_OK probe
 // and is skipped under the host bridge, where `program` is a host path the container
@@ -594,5 +636,5 @@ export async function validateConfig(input: unknown, options: ValidateConfigOpti
   // retain disabled source configuration without exposing a running Conductor or its tools
   const conductor = parsed.conductor === undefined || parsed.conductor.enabled === false ? undefined : conductorConfig(parsed.conductor, projects, adapters);
   // carry the independent automation flags into the boot configuration
-  return { listen: { host: parsed.listen.host, port: parsed.listen.port }, name: parsed.name, ...(parsed.icon === undefined ? {} : { icon: parsed.icon }), publicOrigin, remoteServers, trustedProxyIps: new Set(parsed.proxy.trustedSourceIps), pollIntervalMs: parsed.tmux.pollIntervalMs, ...(parsed.defaultAgent === undefined ? {} : { defaultAgent: parsed.defaultAgent }), launchHome: launchHome ?? null, ...(parsed.scratchDirectory === undefined ? {} : { scratchDirectory: resolve(parsed.scratchDirectory) }), ...(parsed.editor === undefined ? {} : { editor: parsed.editor }), ...(keys === undefined ? {} : { keys }), adapters, integrations: integrationConfigForRemotes(parsed.integrations, remoteServers), mcpTools: parsed.mcp.tools as McpToolCells, agentsEnabled: parsed.agents.enabled, agentsAutoUpdate: parsed.agents.autoUpdate, agentsAutoTrustHooks: parsed.agents.autoTrustHooks, agentsResumeFirstConversation: parsed.agents.resumeFirstConversation, ...(conductor === undefined ? {} : { conductor }), googleCalendar: parsed.googleCalendar, review, replySuggestions: parsed.replySuggestions, fileOpenAction: parsed.fileOpenAction, flyoutMarkers: parsed.flyoutMarkers, dynamicWorktrees: parsed.dynamicWorktrees, usagePace: parsed.usagePace, autoDeleteSentNotes: parsed.autoDeleteSentNotes, resourceMonitoring: parsed.resourceMonitoring, screensaver: parsed.screensaver, buttons: parsed.buttons, projects };
+  return { listen: { host: parsed.listen.host, port: parsed.listen.port }, name: parsed.name, ...(parsed.icon === undefined ? {} : { icon: parsed.icon }), publicOrigin, remoteServers, trustedProxyIps: new Set(parsed.proxy.trustedSourceIps), pollIntervalMs: parsed.tmux.pollIntervalMs, ...(parsed.defaultAgent === undefined ? {} : { defaultAgent: parsed.defaultAgent }), launchHome: launchHome ?? null, ...(parsed.scratchDirectory === undefined ? {} : { scratchDirectory: resolve(parsed.scratchDirectory) }), ...(parsed.editor === undefined ? {} : { editor: parsed.editor }), ...(keys === undefined ? {} : { keys }), adapters, integrations: integrationConfigForRemotes(parsed.integrations, remoteServers), notifications: parsed.notifications, mcpTools: parsed.mcp.tools as McpToolCells, agentsEnabled: parsed.agents.enabled, agentsAutoUpdate: parsed.agents.autoUpdate, agentsAutoTrustHooks: parsed.agents.autoTrustHooks, agentsResumeFirstConversation: parsed.agents.resumeFirstConversation, ...(conductor === undefined ? {} : { conductor }), googleCalendar: parsed.googleCalendar, review, replySuggestions: parsed.replySuggestions, fileOpenAction: parsed.fileOpenAction, flyoutMarkers: parsed.flyoutMarkers, dynamicWorktrees: parsed.dynamicWorktrees, usagePace: parsed.usagePace, autoDeleteSentNotes: parsed.autoDeleteSentNotes, resourceMonitoring: parsed.resourceMonitoring, screensaver: parsed.screensaver, buttons: parsed.buttons, projects };
 }

@@ -16,7 +16,7 @@ import { PromptHistoryService } from '../src/prompt-history/service.js';
 import { promptScope, QueuedPromptService } from '../src/prompts/queue.js';
 import { PromptService } from '../src/prompts/service.js';
 import { StructuredAgents, type HolderRef, type RawLine, type StructuredLaunch, type StructuredProcesses, type StructuredRecord } from '../src/transports/structured-agents.js';
-import { PushService } from '../src/push-service.js';
+import { NotificationDelivery } from '../src/notification-delivery.js';
 import { AgentNotificationCoordinator, type AgentNotification } from '../src/notifications.js';
 import type { CompactRequest, ConsoleTools, PromptDisposition, LaunchReport, ModelInfo, ModelSetting, StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 import type { QuestionAnswer } from '../src/transports/transport.js';
@@ -3846,7 +3846,7 @@ describe('the Conductor', () => {
     await deployed.app.close();
   });
   it('stays off with one push when its Project is unavailable', async () => {
-    const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    const notify = vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     const fake = fakeAgent();
     const { app, headers } = await consoleWith(fake, { conductor: { unavailable: 'path /srv/conductor was not found' } });
     await app.conductor.start();
@@ -3858,7 +3858,7 @@ describe('the Conductor', () => {
 
   it('is stopped, not left running, when a deploy finds its Project unavailable, and comes back in place once it is available again', async () => {
     await integrationFiles();
-    vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     const fake = fakeAgent();
     const { app, headers, restart, conductor } = await consoleWith(fake, { conductor: {} });
     await app.conductor.start();
@@ -3882,7 +3882,7 @@ describe('the Conductor', () => {
   });
 
   it('is launched again whenever it exits, until it exits 3 times in 10 minutes; then it stays Exited and pushes once', async () => {
-    const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    const notify = vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     const fake = fakeAgent({ exits: true });
     const { app, headers } = await consoleWith(fake, { conductor: {} });
     await app.conductor.start();
@@ -3899,7 +3899,7 @@ describe('the Conductor', () => {
   });
 
   it('counts only exits within 10 minutes, and is kept up again once the operator resumes it after a stop', async () => {
-    const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    const notify = vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
       const fake = fakeAgent();
@@ -4578,7 +4578,7 @@ describe('the Conductor\'s dispatches', () => {
   });
 
   it('holds its self-started Turns to its hourly budget: the excess waits in its queue, with one push', async () => {
-    const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    const notify = vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     const fake = fakeAgent();
     const { app, headers, conductor, call, worker, queued, tick } = await conducting(fake, { conductor: { maxSelfStartedTurnsPerHour: 1 } });
     const target = await worker();
@@ -5212,7 +5212,7 @@ describe('the Conductor\'s Watches', () => {
   });
 
   it('holds a Watch\'s events to the Conductor\'s budget, as its other self-started Turns', async () => {
-    const notify = vi.spyOn(PushService.prototype, 'notify').mockResolvedValue(undefined);
+    const notify = vi.spyOn(NotificationDelivery.prototype, 'notify').mockResolvedValue({ outcome: 'accepted' });
     const fake = fakeAgent();
     const { app, call, windows, conductor, dashboard, told } = await watching(fake, { conductor: { maxSelfStartedTurnsPerHour: 1 } });
     const events = () => fake.delivered.filter(text => text.startsWith('[RAC event]'));

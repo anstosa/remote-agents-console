@@ -193,6 +193,8 @@ export function envApply(key: string): SettingsApply { return key === 'RAC_LOG_L
 // guard only credential-bearing structured leaves
 export function protectedPath(path: string[]): boolean {
   const key = path.at(-1) ?? '';
+  // mask the apprise basic username alongside its password
+  if (path.length === 3 && path[0] === 'notifications' && path[1] === 'apprise' && key === 'username') return true;
   return protectedSettingIdentity(key);
 }
 // distinguish saved-only and existing live settings

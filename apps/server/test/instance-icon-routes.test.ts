@@ -3,6 +3,7 @@ import { createHmac } from 'node:crypto';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { inflateSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { instanceIconSvg } from '../src/instance-icon.js';
@@ -13,6 +14,19 @@ const firstFixture = '<svg data-fixture="first"></svg>\n';
 const secondFixture = '<svg data-fixture="second"></svg>\n';
 const firstFixtureHash = 'UHjj4_P0alhL5LClf1RYKMVFO6-7jyXV7YSxpIM6cBc';
 const peerSecret = 'shared-status-secret-with-thirty-two-bytes';
+// read the first rgba pixel, whose filter neighbors are all zero
+function firstPngPixel(png: Buffer): Buffer {
+  const imageData: Buffer[] = [];
+  // collect png image data across chunk boundaries
+  for (let offset = 8; offset < png.length;) {
+    const size = png.readUInt32BE(offset);
+    // skip metadata chunks around the pixel data
+    if (png.toString('ascii', offset + 4, offset + 8) === 'IDAT') imageData.push(png.subarray(offset + 8, offset + 8 + size));
+    offset += size + 12;
+  }
+  return inflateSync(Buffer.concat(imageData)).subarray(1, 5);
+}
+
 // sign one peer request as another server would for the named surface
 const peerHeaders = (label: string) => {
   const timestamp = String(Date.now());
@@ -61,6 +75,76 @@ describe('instance icon routes', () => {
     expect(firstAlias.body).toBe(firstFixture);
     expect(secondAlias.statusCode).toBe(200);
     expect(secondAlias.body).toBe(secondFixture);
+  });
+
+  // follow custom artwork edits and preserve the built-in fallback
+  it('rasterizes the selected server artwork and refreshes it when the svg changes', async () => {
+    const icon = join(iconDirectory, 'heart.svg');
+    const artwork = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" fill="#ff0066"/></svg>';
+    await writeFile(icon, artwork);
+    const first = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+
+    expect(first.statusCode).toBe(200);
+    expect(first.headers['content-type']).toContain('image/png');
+    expect(first.headers['cache-control']).toBe('no-store');
+    expect(first.rawPayload.subarray(0, 8)).toEqual(Buffer.from('89504e470d0a1a0a', 'hex'));
+    expect([first.rawPayload.readUInt32BE(16), first.rawPayload.readUInt32BE(20)]).toEqual([256, 256]);
+    expect(firstPngPixel(first.rawPayload)).toEqual(Buffer.from([255, 0, 102, 255]));
+
+    await writeFile(icon, artwork.replace('#ff0066', '#0066ff'));
+    const edited = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+    expect(edited.statusCode).toBe(200);
+    expect(firstPngPixel(edited.rawPayload)).toEqual(Buffer.from([0, 102, 255, 255]));
+
+    await rm(icon);
+    const missing = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+    const terminal = await buildApp(testConfig({ icon: 'terminal' }), { auth });
+    try {
+      const builtIn = await terminal.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+      expect(missing.statusCode).toBe(200);
+      expect(missing.rawPayload).toEqual(builtIn.rawPayload);
+      expect(missing.rawPayload).not.toEqual(edited.rawPayload);
+    } finally {
+      await terminal.close();
+    }
+  });
+
+  // retain the standalone viewport when fitting the artwork into a square
+  it.each([
+    ['root offsets', 'width="64" height="64" x="128" y="128"', 'width="64" height="64"'],
+    ['percentage dimensions', 'width="50%" height="75%"', 'width="32" height="48"'],
+    ['fractional dimensions', 'width="0.25" height="0.5"', 'width="32" height="64"']
+  ])('preserves the appearance of svg artwork with %s', async (_feature, supplied, equivalent) => {
+    const icon = join(iconDirectory, 'heart.svg');
+    // fill the source viewport with a visible shape
+    const artwork = (dimensions: string) => `<svg xmlns="http://www.w3.org/2000/svg" ${dimensions} viewBox="0 0 64 64"><rect width="64" height="64" fill="#ff0066"/></svg>`;
+    await writeFile(icon, artwork(equivalent));
+    const baseline = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+    await writeFile(icon, artwork(supplied));
+    const response = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+
+    expect(baseline.statusCode).toBe(200);
+    expect(response.statusCode).toBe(200);
+    expect(response.rawPayload.equals(baseline.rawPayload)).toBe(true);
+  });
+
+  // fit atypical dimensions without allocating a proportional raster
+  it('keeps the raster square for unusually tall svg artwork', async () => {
+    await writeFile(join(iconDirectory, 'heart.svg'), '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1000000"><rect width="1" height="1000000" fill="red"/></svg>');
+    const response = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+    expect(response.statusCode).toBe(200);
+    expect([response.rawPayload.readUInt32BE(16), response.rawPayload.readUInt32BE(20)]).toEqual([256, 256]);
+  });
+
+  // fail closed before sending malformed or referenced artwork to the renderer
+  it.each([
+    '<svg xmlns="http://www.w3.org/2000/svg"><rect></svg>',
+    '<svg xmlns="http://www.w3.org/2000/svg"><image href="https://example.test/icon.png"/></svg>'
+  ])('rejects svg that is unsuitable for rasterizing', async svg => {
+    await writeFile(join(iconDirectory, 'heart.svg'), svg);
+    const response = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: testHost } });
+    expect(response.statusCode).toBe(500);
+    expect(response.json()).toEqual({ error: 'icon unavailable' });
   });
 
   // the artwork sandbox follows the matched route, not the raw request text
@@ -218,9 +302,11 @@ describe('instance icon routes', () => {
   // preserve the canonical host boundary
   it('forbids favicon and alias requests from another host', async () => {
     const favicon = await app.inject({ method: 'GET', url: '/favicon.svg', headers: { host: 'other.example.com' } });
+    const png = await app.inject({ method: 'GET', url: '/favicon.png', headers: { host: 'other.example.com' } });
     const alias = await app.inject({ method: 'GET', url: '/instance-icons/heart.svg', headers: { host: 'other.example.com' } });
 
     expect(favicon.statusCode).toBe(403);
+    expect(png.statusCode).toBe(403);
     expect(alias.statusCode).toBe(403);
   });
 });

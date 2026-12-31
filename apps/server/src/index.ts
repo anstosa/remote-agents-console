@@ -10,6 +10,8 @@ import { DiscoveryService } from './discovery/service.js';
 import { TmuxCommandRegistry } from './tmux/command-registry.js';
 import { TmuxAdapter } from './tmux/adapter.js';
 import { PushService } from './push-service.js';
+import { NotificationDelivery } from './notification-delivery.js';
+import { closeOnTermination } from './shutdown.js';
 import { AgentNotificationCoordinator } from './notifications.js';
 import { dashboardFingerprint, DashboardUpdates, type DashboardPayload } from './dashboard/updates.js';
 import { CleanupService } from './cleanup/service.js';
@@ -43,10 +45,11 @@ const config = await acquireConfig(process.env, undefined, (content, migration) 
 await retireBookmarks();
 // dashboard commands share a quiet connection independently of browser viewers
 const tmux = new TmuxAdapter(new TmuxCommandRegistry()); const worktreeStore = new WorktreeLaunchStore(); const github: GithubService = new GithubService({ projects: (): readonly Project[] => discovery.projectsNow(), worktrees: () => discovery.worktreesNow(), seenFile: join(serverCheckout(), '.data/github-seen.json') }); const discovery = new DiscoveryService(undefined, tmux, undefined, github, config.adapters, config.projects, worktreeStore, undefined, config.scratchDirectory, config.launchHome); const push = new PushService(); const prSwitch = new PullRequestSwitchService(config, discovery, github); const worktreeManagement = new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch); const cleanup = new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement);
-// generate or import the durable push identity without blocking console recovery
-await push.initialize().catch(() => { process.stderr.write('[push] VAPID storage unavailable; push alerts disabled until storage is writable and valid.\n'); });
 const dashboardPollMs = config.pollIntervalMs;
-const notifications = new AgentNotificationCoordinator(notification => push.notify(notification), Math.max(2_000, dashboardPollMs * 2));
+const notificationDelivery = new NotificationDelivery(config.notifications, config.publicOrigin, push);
+// prepare the signing identity only when browser delivery is active
+await notificationDelivery.initializeBrowser();
+const notifications = new AgentNotificationCoordinator(notification => notificationDelivery.notify(notification).then(() => undefined), Math.max(2_000, dashboardPollMs * 2));
 const dashboardUpdates = new DashboardUpdates<DashboardPayload>(dashboardFingerprint, {
   thresholdMs: dashboardPollMs,
   // record only slow loader operations with one private correlation id
@@ -62,7 +65,7 @@ if (savedPromptsLines.length > 0) { process.stderr.write('Saved prompts migratio
 // preserve the last controller while every new process starts disconnected
 const control = await ControlService.persisted();
 // stock OMX preview retains contained launch and native admission requirements
-const app = await buildApp(config, { control, tmux, discovery, push, notifications, cleanup, dashboardUpdates, worktreeStore, worktreeManagement, prSwitch, notes, github, enableStockOmx: process.env.RAC_ENABLE_STOCK_OMX === '1', dashboardTimingFile: join(serverCheckout(), '.data/dashboard-timing.jsonl') });
+const app = await buildApp(config, { control, tmux, discovery, push, notificationDelivery, notifications, cleanup, dashboardUpdates, worktreeStore, worktreeManagement, prSwitch, notes, github, enableStockOmx: process.env.RAC_ENABLE_STOCK_OMX === '1', dashboardTimingFile: join(serverCheckout(), '.data/dashboard-timing.jsonl') });
 // publish evidence before serving health without a host queue dependency
 await attestBoot(settingsInstallation, config, applicationContent, undefined, applicationMigration);
 // recover durable installation fences before reattach or any background producer can start
@@ -71,18 +74,36 @@ await app.agentAutomation.initialize();
 const dashboardTimer = setInterval(() => void dashboardUpdates.refresh('poll').catch(() => {}), dashboardPollMs);
 const cleanupMonitor = new CleanupMonitor(cleanup, dashboardUpdates);
 app.addHook('onClose', async () => { clearInterval(dashboardTimer); cleanupMonitor.stop(); notifications.stop(); });
+// fence both notification owners before fastify starts draining connections
+const stopping = closeOnTermination(async () => {
+  notificationDelivery.close();
+  const results = await Promise.allSettled([app.updateNotifications.close(), app.close()]);
+  // one failing close hook cannot preempt notification settlement
+  if (results.some(result => result.status === 'rejected')) throw new Error('console shutdown failed');
+});
 void dashboardUpdates.refresh('boot').catch(() => {});
 cleanupMonitor.start();
 // reconnect to the structured Agents' holders, which replay what this console has not read, before
 // the scheduler judges a Run by its Agent (for at most 10 s: a holder that never answers holds up nothing)
 const reattached = app.structuredAgents.reattach().catch(error => { console.error('[structured] reattach failed:', error); });
 await Promise.race([reattached, new Promise(resolve => setTimeout(resolve, 10_000).unref())]);
-// start server-owned update scheduling after native holders have reattached
-app.agentAutomation.start();
-// fire enabled Schedules unattended, beside the other periodic jobs; buildApp's onClose stops it
-app.scheduler.start();
-await app.listen(config.listen);
-// once the reattach settles, bring up the Conductor (or turn one off that is no longer configured)
-void reattached.then(() => app.conductor.start()).catch(error => { console.error('[conductor] could not start:', error); });
-// and re-arm the Watches' commands (a reboot ended their windows), polling GitHub from now on
-void reattached.then(() => app.watches.start()).catch(error => { console.error('[watches] could not start:', error); });
+// a signal received while reattaching prevents any later admission
+if (!stopping()) {
+  app.agentAutomation.start();
+  app.updateNotifications.start();
+  app.scheduler.start();
+  await app.listen(config.listen).catch(error => {
+    // startup failures still surface when no shutdown has been requested
+    if (!stopping()) throw error;
+  });
+  // rearm dependent jobs only while the application remains open
+  void reattached.then(async () => {
+    // a signal may have arrived after the reattach deadline
+    if (!stopping()) await app.conductor.start();
+  }).catch(error => { console.error('[conductor] could not start:', error); });
+  // watch windows also depend on a running application
+  void reattached.then(async () => {
+    // a retired application cannot start another watch window
+    if (!stopping()) await app.watches.start();
+  }).catch(error => { console.error('[watches] could not start:', error); });
+}

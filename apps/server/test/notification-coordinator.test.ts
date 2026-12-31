@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createHash } from 'node:crypto';
-import { captureNotificationInventory, closeNotificationEvent, displayNotificationEvent, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot } from '../../web/src/notification-coordinator.js';
+import { captureNotificationInventory, closeNotificationEvent, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot } from '../../web/src/notification-coordinator.js';
 
 const epoch = '11111111-1111-4111-8111-111111111111';
 const otherEpoch = '22222222-2222-4222-8222-222222222222';
@@ -272,41 +271,21 @@ describe('cold notification inventory', () => {
 });
 
 describe('viewed notification ownership', () => {
-  // an acknowledgement cancels an in-flight chime without resolving the question itself
-  it('does not revive a viewed question on a repeated dashboard snapshot or late push', async () => {
+  // reconcile exact late pushes without retiring a newer question
+  it('closes a repeated viewed question and keeps the next server event', async () => {
     const question = event({ kind: 'question', eventId: 'question-one' });
-    const agent = { id: 'one', attention: 'question' as const, notificationEvent: question, notificationState: { eventEpoch: epoch, eventSequence: 2 } };
-    let release!: (reply: Reply) => void;
-    const pending = new Promise<Reply>(resolve => { release = resolve; });
-    const harness = browser(message => {
-      // hold the first display until the user has viewed its question
-      if (message.operation === 'display' && message.event?.eventId === question.eventId) return pending;
-      // retain exact identities for close and subsequent display acknowledgements
-      if (message.operation === 'display') return { outcome: 'displayed', audibleClaim: true, eventId: message.event?.eventId, eventEpoch: message.event?.eventEpoch, eventSequence: message.event?.eventSequence, displayTag: message.event?.displayTag };
-      return { ...reconciled(message), ...message.event };
-    });
-    const play = vi.fn(async () => true);
+    const agent = { id: 'one', attention: 'question' as const, notificationEvent: question, notificationState: question };
+    const harness = browser(message => ({ ...reconciled(message), ...message.event }));
     await reconcileNotificationSnapshot([agent], 'question');
-    const display = displayNotificationEvent({ event: question, title: 'Question', body: 'Reply', soundRequested: true, soundStillRequested: () => true, playCustomSound: play });
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'display')).toBe(true));
     await closeNotificationEvent(question);
-    release({ outcome: 'displayed', audibleClaim: true, eventId: question.eventId, eventEpoch: epoch, eventSequence: 2, displayTag: question.displayTag });
-    await display;
     await reconcileNotificationSnapshot([agent], 'repeated-question');
-    await displayNotificationEvent({ event: question, title: 'Question', body: 'Reply', soundRequested: true, soundStillRequested: () => true, playCustomSound: play });
-    expect(play).not.toHaveBeenCalled();
-    expect(harness.messages.filter(message => message.operation === 'display')).toHaveLength(1);
-    // a subsequent push can use a different actual display tag
     const late = entry({ kind: 'question', eventId: question.eventId, displayTag: 'rac-v1-compat-late' });
     await reconcileNotificationSnapshot([agent], 'late-question', { entries: [late] });
     expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toContainEqual(expect.objectContaining({ displayTag: late.displayTag, eventId: question.eventId }));
-    // a new question for the same agent must still be deliverable
+
     const next = { ...question, eventId: 'question-two', eventSequence: 3 };
-    await reconcileNotificationSnapshot([{ ...agent, notificationEvent: next, notificationState: next }], 'new-question');
-    const nextDisplay = displayNotificationEvent({ event: next, title: 'Question', body: 'Next', soundRequested: true, soundStillRequested: () => true, playCustomSound: play });
-    await vi.waitFor(() => expect(harness.messages.filter(message => message.operation === 'display')).toHaveLength(2));
-    await nextDisplay;
-    expect(play).toHaveBeenCalledOnce();
+    await reconcileNotificationSnapshot([{ ...agent, notificationEvent: next, notificationState: next }], 'new-question', { entries: [entry({ kind: 'question', eventId: next.eventId, eventSequence: next.eventSequence })] });
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).not.toContainEqual(expect.objectContaining({ eventId: next.eventId }));
   });
 
   // a late worker push must close only the exact already-viewed question
@@ -391,110 +370,4 @@ describe('viewed notification ownership', () => {
     stop();
   });
 
-  // a window-owned fail-open notification cannot be closed by the registration worker
-  it('closes the native window fallback when its event is viewed', async () => {
-    browser(() => ({ outcome: 'unavailable', audibleClaim: false }));
-    vi.stubGlobal('navigator', {});
-    const close = vi.fn();
-    class DirectNotification {
-      static permission = 'granted';
-      close = close;
-    }
-    vi.stubGlobal('Notification', DirectNotification);
-    const original = event();
-    expect(await displayNotificationEvent({ event: original, title: 'Done', body: 'Ready', soundRequested: false, soundStillRequested: () => false, playCustomSound: async () => false })).toBe(true);
-    await closeNotificationEvent(original);
-    expect(close).toHaveBeenCalledOnce();
-  });
-});
-
-describe('page sound ownership', () => {
-  // use the worker's exact displayed tag rather than its occupied logical slot
-  it('targets the actual compatibility tag after rejected custom sound', async () => {
-    const original = event();
-    const identity = [String(original.schemaVersion), original.entityId, original.eventId, original.eventEpoch, String(original.eventSequence)].map(value => `${Buffer.byteLength(value)}:${value}`).join('');
-    const compatibility = `rac-v1-compat-${createHash('sha256').update(identity).digest().subarray(0, 16).toString('base64url')}`;
-    const harness = browser(message => ({ outcome: 'displayed', audibleClaim: message.operation === 'display', eventId: original.eventId, eventEpoch: original.eventEpoch, eventSequence: original.eventSequence, displayTag: message.operation === 'display' ? compatibility : message.event?.displayTag }));
-    await displayNotificationEvent({ event: original, title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => true, playCustomSound: async () => false });
-    expect(harness.messages.find(message => message.operation === 'sound-fallback')?.event?.displayTag).toBe(compatibility);
-  });
-
-  // a local mute after the display request overrides its initial sound intent
-  it('does not play or request native fallback after a later mute', async () => {
-    let soundEnabled = true;
-    const original = event();
-    const harness = browser(() => {
-      soundEnabled = false;
-      return { outcome: 'displayed', audibleClaim: true, eventId: original.eventId, eventEpoch: original.eventEpoch, eventSequence: original.eventSequence, displayTag: original.displayTag };
-    });
-    const play = vi.fn(async () => false);
-    await displayNotificationEvent({ event: original, title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => soundEnabled, playCustomSound: play });
-    expect(play).not.toHaveBeenCalled();
-    expect(harness.messages.map(message => message.operation)).toEqual(['display']);
-  });
-
-  // a mute during rejected custom playback prevents a later native request
-  it('rechecks local mute after custom playback settles', async () => {
-    let soundEnabled = true;
-    const original = event();
-    const harness = browser(() => ({ outcome: 'displayed', audibleClaim: true, eventId: original.eventId, eventEpoch: original.eventEpoch, eventSequence: original.eventSequence, displayTag: original.displayTag }));
-    await displayNotificationEvent({ event: original, title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => soundEnabled, playCustomSound: async () => { soundEnabled = false; return false; } });
-    expect(harness.messages.map(message => message.operation)).toEqual(['display']);
-    expect(harness.registration.showNotification).not.toHaveBeenCalled();
-  });
-
-  // a mute while the worker refuses fallback keeps the direct fail-open silent
-  it('rechecks local mute before a direct audible fail-open', async () => {
-    let soundEnabled = true;
-    let release!: (reply: Reply) => void;
-    const waiting = new Promise<Reply>(resolve => { release = resolve; });
-    const original = event();
-    const harness = browser(message => message.operation === 'sound-fallback' ? waiting : { outcome: 'displayed', audibleClaim: true, eventId: original.eventId, eventEpoch: original.eventEpoch, eventSequence: original.eventSequence, displayTag: original.displayTag });
-    const displayed = displayNotificationEvent({ event: original, title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => soundEnabled, playCustomSound: async () => false });
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'sound-fallback')).toBe(true));
-    soundEnabled = false;
-    release({ outcome: 'unavailable', audibleClaim: false });
-    await displayed;
-    expect(harness.registration.showNotification).toHaveBeenCalledWith('Done', expect.objectContaining({ silent: true }));
-  });
-
-  // the direct constructor must observe a mute during its registration wait
-  it('rechecks mute at the window constructor after unavailable registration', async () => {
-    let soundEnabled = true;
-    let release!: () => void;
-    const waiting = new Promise<undefined>(resolve => { release = () => resolve(undefined); });
-    browser(() => ({ outcome: 'unavailable', audibleClaim: false }));
-    const direct = vi.fn();
-    class DirectNotification {
-      static permission = 'granted';
-      // capture the final native constructor options
-      constructor(title: string, options: NotificationOptions) { direct(title, options); }
-    }
-    vi.stubGlobal('Notification', DirectNotification);
-    let lookups = 0;
-    const lookup = vi.fn(async () => {
-      lookups += 1;
-      // stall only the final fail-open registration boundary
-      return lookups === 1 ? undefined : await waiting;
-    });
-    vi.stubGlobal('navigator', { serviceWorker: { getRegistration: lookup } });
-    const displayed = displayNotificationEvent({ event: event(), title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => soundEnabled, playCustomSound: async () => false });
-    await vi.waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
-    soundEnabled = false;
-    release();
-    expect(await displayed).toBe(true);
-    expect(direct).toHaveBeenCalledOnce();
-    expect(direct).toHaveBeenCalledWith('Done', expect.objectContaining({ silent: true }));
-  });
-
-  // a mismatched acknowledgement cannot grant audible ownership of another event
-  it('fails open non-destructively after an acknowledgement identity mismatch', async () => {
-    const harness = browser(() => ({ outcome: 'displayed', audibleClaim: true, eventId: 'different-turn', eventEpoch: epoch, eventSequence: 2, displayTag: 'rac-v1-agent-status-one' }));
-    const play = vi.fn(async () => true);
-    const displayed = displayNotificationEvent({ event: event(), title: 'Done', body: 'Ready', soundRequested: true, soundStillRequested: () => true, playCustomSound: play });
-    await vi.advanceTimersByTimeAsync(1_501);
-    await displayed;
-    expect(play).not.toHaveBeenCalled();
-    expect(harness.registration.showNotification).toHaveBeenCalledWith('Done', expect.objectContaining({ tag: expect.stringMatching(/^rac-v1-failopen-/u) }));
-  });
 });

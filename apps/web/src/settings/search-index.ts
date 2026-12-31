@@ -59,6 +59,7 @@ const applicationDedicatedPaths = new Set([
   'screensaver',
   'review',
   'googleCalendar',
+  'notifications',
   'proxy',
   'integrations.multiInstance',
   'integrations.mcp',
@@ -262,6 +263,21 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
       // keep basic voice fields in their purpose-built controls
       if (key === 'enabled' || key === 'name' || key === 'context') continue;
       visitSchema(index, 'voice', schema, childValue(childValue(childValue(source.value, 'integrations'), 'realtime'), key), [...voicePath, key], []);
+    }
+  }
+
+  const notifications = baseSchema.properties?.notifications;
+  // index only the visible notification controls and their public metadata
+  if (notifications !== undefined) {
+    const value = childValue(source.value, 'notifications');
+    const channel = notifications.properties?.channel;
+    // keep the channel selector discoverable while the apprise connection is absent
+    if (channel !== undefined) visitSchema(index, 'notifications', channel, childValue(value, 'channel'), ['notifications', 'channel'], []);
+    const apprise = notifications.properties?.apprise;
+    const appriseValue = childValue(value, 'apprise');
+    // mirror the conditions under which the page exposes connection fields
+    if (apprise !== undefined && (appriseValue !== undefined || childValue(value, 'channel') === 'apprise')) {
+      visitSchema(index, 'notifications', apprise, appriseValue, ['notifications', 'apprise'], [], { forceAbsentChildren: true });
     }
   }
 

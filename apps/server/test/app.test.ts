@@ -958,7 +958,7 @@ describe('client control', () => {
     const inactive = await login();
     expect(inactive.response.json().active).toBe(false);
     const key = await pushApp.inject({ method: 'GET', url: '/api/push/public-key', headers: { host: 'agents.example.com', cookie: inactive.cookie } });
-    expect(key.json()).toEqual({ publicKey: 'public-key' });
+    expect(key.json()).toEqual({ publicKey: 'public-key', notificationChannel: 'browser' });
     const registration = await pushApp.inject({ method: 'POST', url: '/api/push/subscriptions', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: inactive.cookie, 'x-csrf-token': inactive.response.json().csrfToken }, payload: { endpoint: 'https://push.example.com/subscription', keys: { p256dh: 'key', auth: 'auth' } } });
     const unreadDashboard = await pushApp.inject({ method: 'GET', url: '/api/dashboard', headers: { host: 'agents.example.com', cookie: active.cookie } });
     const dismissal = await pushApp.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: active.cookie, 'x-csrf-token': active.response.json().csrfToken }, payload: { completionId: unreadDashboard.json().agents[0].completionId } });
@@ -990,6 +990,28 @@ describe('client control', () => {
     expect(messages).toEqual([]);
     notifications.stop();
     await pushApp.close();
+  }, 15_000);
+
+  // the old page suppression bit fences external-channel duplicates without losing identities
+  it('suppresses legacy dashboard alerts while preserving exact reconciliation metadata', async () => {
+    vi.stubEnv('RAC_DAVO_STATE_FILE', join(queueDirectory!, 'davo-state.json'));
+    const agent = stated({ id: 'legacy-page:%1', pane: { paneId: '%1', sessionId: 'legacy-page:$1', socketFingerprint: 'legacy-page' }, home: '/fixture', title: 'Ready' });
+    const notifications = new AgentNotificationCoordinator(() => {}, 0);
+    notifications.observe(stated({ ...agent, title: '⠋ Working' }));
+    notifications.observe(agent);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    // isolate the dashboard from host panes and provider requests
+    const discovery = { worktreesNow: () => [], dashboard: async () => ({ generation: 1, places: [], agents: [agent], projects: [] }) };
+    const pushApp = await buildApp({ ...config, notifications: { channel: 'apprise', apprise: { url: 'http://127.0.0.1:9', configKey: 'legacy-fixture' } } }, { auth: await testAuthService(), discovery: discovery as never, notifications });
+    try {
+      const headers = await authenticatedHeaders(pushApp);
+      const response = await pushApp.inject({ method: 'GET', url: '/api/dashboard', headers });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().agents[0]).toMatchObject({ notificationSuppressed: true, unread: true });
+      expect(response.json().agents[0].notificationEvent).toEqual(notifications.notificationEvent(agent));
+      expect(response.json().agents[0].notificationState).toEqual(notifications.notificationState(agent));
+      expect(response.json().agents[0].notificationEvent).toMatchObject({ kind: 'finished', schemaVersion: 1 });
+    } finally { notifications.stop(); await pushApp.close(); }
   }, 15_000);
 });
 

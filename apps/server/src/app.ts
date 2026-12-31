@@ -72,6 +72,8 @@ import { OpenedFolderStore, resolveFolderPath } from './places/opened-folders.js
 import { folderNoteKey, accountHome, configuredPlaces, placeForRoot, placeHostRoot, placeLaunchScope, placeNoteKey, scratchProjectId, worktreePlace, type Place } from './places/places.js';
 import { safeEnv } from './tmux/command.js';
 import { PushService, type PushSubscriptionResult } from './push-service.js';
+import { NotificationDelivery, type DavoDeliveryResult } from './notification-delivery.js';
+import { UpdateNotificationObserver } from './update-notifications.js';
 import type { PushDiagnostics } from './push-diagnostics.js';
 import { processActions, WorktreeCommandService } from './worktree-commands/service.js';
 import { GithubService } from './github/service.js';
@@ -137,6 +139,7 @@ import { isTemporaryImagePreviewPath, previewFileBytes, WorkspaceFileService } f
 import { ComparisonService, type ComparisonScope } from './git/comparison-service.js';
 import { mergeBaseChoices, saveMergeBase } from './git/comparison.js';
 import { instanceIconSvg, listInstanceIcons, loadInstanceIconSvg } from './instance-icon.js';
+import { loadInstanceIconPng } from './instance-icon-png.js';
 import { instanceIconHashPattern, isInstanceIconName } from './instance-icon-name.js';
 import { validateSvg } from './instance-icon-svg.js';
 import { instanceAttention, instanceIconHash, legacyPeerIconNames, RemoteInstanceStatusPoller, validPeerRequest, type InstanceStatus } from './instance-status.js';
@@ -232,13 +235,13 @@ export type CodexConductorQualificationPorts = Readonly<{
   watches: Watches;
 }>;
 type CodexConductorQualificationHook = (ports: CodexConductorQualificationPorts) => void;
-export type Dependencies = { analytics?: AnalyticsJournal | false; analyticsSource?: AnalyticsSourceObserver; codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
+export type Dependencies = { analytics?: AnalyticsJournal | false; analyticsSource?: AnalyticsSourceObserver; codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; notificationDelivery?: NotificationDelivery; updateNotificationsFile?: string; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
 // buildApp decorates the returned instance with the Schedule scheduler, so index.ts can start it and
 // the HTTP-seam tests can drive its `tick(now)` over the same fakes the Run routes use, and with the
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
 // console at a time).
 declare module 'fastify' {
-  interface FastifyInstance { agentAutomation: AgentUpdateAutomation; scheduler: Scheduler; structuredAgents: StructuredAgents; conductor: Conductor; watches: Watches }
+  interface FastifyInstance { updateNotifications: UpdateNotificationObserver; agentAutomation: AgentUpdateAutomation; scheduler: Scheduler; structuredAgents: StructuredAgents; conductor: Conductor; watches: Watches }
 }
 // the operator's instructions for a compaction's summary
 const maxCompactInstructions = 4000;
@@ -333,7 +336,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const davoOperations = new PromptOperationLedger(process.env.RAC_PROMPT_OPERATIONS_FILE ?? '.data/prompt-operations.json');
   // read retained claims even when the integration entry points are disabled
   const integrationPolicy = new IntegrationPolicyService();
-  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance, { operations: davoOperations, calendar: calendarStore, policy: integrationPolicy, verifyRestartDestination: receipt => launch.restartPaneCurrent(receipt) }); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notifications = deps.notifications ?? new AgentNotificationCoordinator(() => {}); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
+  const structuredAgents: StructuredAgents = deps.structuredAgents ?? new StructuredAgents(holderProcesses(launch, config.adapters, kind => launch.adapterFiles(kind), config.launchHome ?? undefined, kind => launch.sandboxSettings?.(kind), nativeCodexRuntime, deps.codexConductorRoleProvider ?? codexConductorRuntime.role), { allowedModels: kind => config.adapters[kind]?.allowedModels, ...(attachmentStaging === undefined ? {} : { attachmentStaging }), ...(deps.maintenance === undefined ? {} : { maintenance: deps.maintenance }) }); discovery.useStructuredAgents?.(structuredAgents); const promptHistory = deps.promptHistory ?? new PromptHistoryService(); const queuedPrompts = deps.queuedPrompts ?? new QueuedPromptService(); const transport = deps.prompts?.transport ?? new TmuxTransport(discovery, tmux, { begin: agentId => prompts.beginAgentMutation(agentId), version: agentId => prompts.mutationVersion(agentId), busy: agentId => prompts.mutating(agentId), restored: async (scope, deliveredPromptId) => await prompts.resetRestored(scope, deliveredPromptId) }, queuedPrompts.resets, undefined, kind => config.adapters[kind]?.teardown, attachmentStaging, async (agentId, to) => await prompts.withExternalActivity(agentId, async () => await switchByRestart(agentId, to), result => result.status === 'switched')); const prompts: PromptService = deps.prompts ?? new PromptService(discovery, tmux, promptHistory, queuedPrompts, (scope: string, prompt: QueuedPrompt) => drainUndelivered(scope, prompt), undefined, undefined, undefined, calendarLifecycle, transport, structuredAgents.turns, deps.maintenance, { operations: davoOperations, calendar: calendarStore, policy: integrationPolicy, verifyRestartDestination: receipt => launch.restartPaneCurrent(receipt) }); const notes = deps.notes ?? new WorktreeNoteService(); const consoleNamed = deps.consoleNamed ?? new ConsoleNamedConversationService(); const workspaceFiles = deps.workspaceFiles ?? new WorkspaceFileService(); const comparison = deps.comparison ?? new ComparisonService(async worktreeId => worktreePrBase(await discovery.dashboard(), worktreeId)); const push = deps.push ?? new PushService(); const pushDiagnostics = deps.pushDiagnostics ?? (push as Partial<Pick<PushService, 'diagnostics'>>).diagnostics; const notificationDelivery = deps.notificationDelivery ?? new NotificationDelivery(config.notifications, config.publicOrigin, push); const notifications = deps.notifications ?? new AgentNotificationCoordinator(notification => notificationDelivery.notify(notification).then(() => undefined)); const prSwitch = deps.prSwitch ?? new PullRequestSwitchService(config, discovery, github); const worktreeManagement = deps.worktreeManagement ?? new WorktreeManagementService(() => discovery.projectsNow(), undefined, github, prSwitch, () => discovery.worktreesNow()); const cleanup = deps.cleanup ?? new CleanupService(discovery, undefined, tmux, undefined, worktreeManagement); const stackCommands = deps.worktreeCommands ?? new WorktreeCommandService(config, discovery); const newTask = deps.newTask ?? new NewTaskService(config, discovery, tmux, undefined, { windows: launch, structured: structuredAgents }); const dashboardUpdates = deps.dashboardUpdates ?? new DashboardUpdates<DashboardPayload>(dashboardFingerprint); const screensaverEnabled = config.screensaver?.enabled === true; let screensaverPreviewPublications = new Map<string, ScreensaverPreviewPublication>(); let screensaverPreviewPublicationVersion = 0; const screensaverContent = deps.screensaverContent ?? new ScreensaverContentService({ prompts, currentPublication: agentId => screensaverPreviewPublications.get(agentId) }); const review = reviewConfig(config); const interactiveRunner = interactiveReviewRunner(); const reviewRunner = deps.reviewRunner ?? new ModeDispatchReviewRunner(review.agents, byReviewAgentKind(kind => new HeadlessReviewRunner(reviewRunsFor(kind).headless, resolveAgentProgram(config, kind) ?? '')), interactiveRunner, request => {
     // reviews share model enforcement but never manual security
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
@@ -434,9 +437,14 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // keep picker discovery separate from launch side effects
   const launchOptions = deps.launchOptions ?? new LaunchOptionsService(config.adapters);
   const temporaryPreviews = deps.temporaryPreviews ?? new TemporaryPreviewService();
+  // retire retained old-route retries before exposing the selected channel
+  await notificationDelivery.initialize(async channel => {
+    // browser mode preserves existing dormant integration behavior
+    if (channel === 'apprise') await new DavoStore({ file: process.env.RAC_DAVO_STATE_FILE }).reconcileNotificationChannel(channel);
+  });
   // what happens in the console, published once for every subscriber; push notifications are the first (ADR 0019)
   const events = new ConsoleEvents();
-  const stopPushNotifications = pushNotifications(events, notifications, message => push.notify(message));
+  const stopPushNotifications = pushNotifications(events, notifications, message => notificationDelivery.notify(message).then(() => undefined));
   // what one Agent queues to another is reported back to it, and the Turns the console starts on an
   // Agent's behalf are held to the Conductor's budget (ADR 0018, ADR 0019)
   const dispatches = new Dispatches({
@@ -449,7 +457,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     currentSelection: async agentId => await structuredAgents.turns.deliverySelectionStamp?.(agentId),
     guardedAttempt: async (agentId, promptId) => await structuredAgents.turns?.guardedAttempt?.(agentId, promptId) ?? false,
     ...(config.conductor === undefined ? {} : { selfStartedPerHour: config.conductor.maxSelfStartedTurnsPerHour }),
-    notify: message => { void push.notify(message).catch(() => undefined); }
+    notify: message => { void notificationDelivery.notify(message).catch(() => undefined); }
   });
   prompts.useDispatches?.(dispatches);
   let developerControl: IntegrationControlService | undefined;
@@ -517,6 +525,25 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // tolerate narrow launch doubles while deriving the production launch account home
   const launchHome = config.launchHome === null ? undefined : nativeHome();
   const agentUpdates = deps.agentUpdates ?? new AgentUpdateService(config, launchHome);
+  // release maintenance admission before any notification delivery
+  const notificationProbe = async <T>(probe: () => Promise<T>): Promise<T> => {
+    // native installations may not use a host maintenance gate
+    if (deps.maintenance === undefined) return await probe();
+    const result = await deps.maintenance.withAdmission(probe);
+    // a refused probe supplies no evidence of update resolution
+    if (!result.ok) throw new Error('notification_probe_unavailable');
+    return result.value;
+  };
+  const updateNotifications = new UpdateNotificationObserver({
+    file: deps.updateNotificationsFile ?? join(serverCheckout(), '.data', 'update-notifications.json'),
+    channel: notificationDelivery.channel,
+    autoUpdate: config.agentsAutoUpdate,
+    statuses: () => notificationProbe(() => agentUpdates.statuses()),
+    updatePreview: () => notificationProbe(() => serverAdmin.updatePreview()),
+    deliver: (message, guard) => notificationDelivery.notify(message, guard)
+  });
+  // retire exact update targets before verified installer results become visible
+  agentUpdates.onVerifiedInstall?.(status => updateNotifications.observeInstalled(status));
   // one instance-owned fence covers launch, input, queued dispatch and exact replacements
   const updateGate = new AgentUpdateManagedGate();
   launch.useUpdateGate?.(updateGate);
@@ -653,6 +680,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   await app.register(websocket, { options: { maxPayload: 98_304, perMessageDeflate: true } });
   app.setErrorHandler((error, request, reply) => {
     const failure = error as { code?: unknown; statusCode?: number; message?: string };
+    // leave legacy workspaces mounted while requiring server-owned alert handling
+    if (failure.code === 'notification_client_upgrade_required') return reply.code(426).send({ code: failure.code, error: 'Reload RAC to continue without duplicate alerts.' });
     // return bounded shutdown reasons while retaining the exact recovery record
     if (error instanceof StockOmxHolderRetirementError) return reply.code(409).send({ error: error.message, code: error.reason });
     // failed pre-stop persistence must remain distinguishable from a changed process
@@ -699,6 +728,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const unauthorized = () => Object.assign(new Error('unauthorized'), { statusCode: 401 });
   const inactiveClient = () => Object.assign(new Error('another client is active'), { statusCode: 423 });
   function browser(request: FastifyRequest, mutation = false): void { if (request.headers.host !== expectedHost) throw forbidden(); if (mutation && request.headers.origin !== config.publicOrigin.origin) throw forbidden(); }
+  // fence legacy local alert producers when external delivery is active
+  function requireServerNotifications(request: FastifyRequest): void {
+    // browser-mode compatibility remains available during ordinary page upgrades
+    if (notificationDelivery.channel === 'apprise' && request.headers['x-rac-notification-source'] !== 'server-v1') throw Object.assign(new Error('notification_client_upgrade_required'), { statusCode: 426, code: 'notification_client_upgrade_required' });
+  }
   function session(request: FastifyRequest, mutation = false): Session { browser(request, mutation); const s = auth.get(auth.unsign(request.cookies[cookieName])); if (!s) throw unauthorized(); if (mutation && !auth.csrf(s, request.headers['x-csrf-token'] as string | undefined)) throw forbidden(); return s; }
   // protected routes renew existing control but never acquire it implicitly
   function controlled(request: FastifyRequest, mutation = false): Session {
@@ -807,7 +841,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // monitor public reachability only after the origin listener is accepting requests
   app.addHook('onListen', async () => { if (typeof settings.startTunnelMonitor === 'function') settings.startTunnelMonitor(); });
   // discard connection-alert state when this application closes
-  app.addHook('onClose', async () => { stopPushNotifications(); });
+  // fastify runs close hooks in reverse order, so fence admission first
+  app.addHook('preClose', async () => { notificationDelivery.close(); });
+  // cancel owned provider requests before awaiting background observation
+  app.addHook('onClose', async () => { stopPushNotifications(); notificationDelivery.close(); await updateNotifications.close(); });
   // stop timers before releasing application state
   app.addHook('onClose', async () => { if (typeof settings.stopTunnelMonitor === 'function') settings.stopTunnelMonitor(); });
   // keep outbound google authorization separate from inbound integration principals
@@ -865,6 +902,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const owner = control.ownerSessionId();
     return {
       csrfToken: s.csrf,
+      notificationChannel: notificationDelivery.channel,
+      notificationAvailable: notificationDelivery.available,
       active,
       deviceName: await devices.get(s.id),
       controllingDeviceName: owner === undefined ? undefined : await devices.get(owner),
@@ -1007,7 +1046,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       const source = notifications as Partial<Pick<AgentNotificationCoordinator, 'notificationEvent' | 'notificationState' | 'notificationSuppressed'>>;
       const notificationEvent = source.notificationEvent?.(agent);
       const notificationState = source.notificationState?.(agent);
-      const notificationSuppressed = source.notificationSuppressed?.(agent) ?? false;
+      const notificationSuppressed = notificationDelivery.channel === 'apprise' || (source.notificationSuppressed?.(agent) ?? false);
       return { notificationSuppressed, ...(notificationEvent === undefined ? {} : { notificationEvent }), ...(notificationState === undefined ? {} : { notificationState }) };
     };
     return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, ...(agent.stale || agent.structured?.resyncing || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('agent', agent.id) }), unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(pendingRestartHandovers === undefined ? {} : { handoverPending: pendingRestartHandovers.has(agent.id) }), ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(!project.available || !worktree.available || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('worktree', worktree.id) }), ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), ...(analyticsEnabled ? { analytics: true as const } : {}), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
@@ -1317,15 +1356,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       let davoPrunedGeneration: number | undefined;
       const davoNotificationRetryAt = new Map<string, number>();
       // isolate evaluator and push latency from mandatory provider cutoff enforcement
-      const davoBackgroundTimer = setInterval(() => {
+      const flushDavoNotifications = () => {
         // leave disabled and unopened installations untouched
-        if (davoBackgroundRunning || davoStore.currentGeneration === undefined) return;
+        if (davoClosed || davoBackgroundRunning || davoStore.currentGeneration === undefined) return;
         davoBackgroundRunning = true;
         // hold admission across evaluator and notification effects, preserving the outbox on refusal
         const flush = async () => await davoBridge.tick().then(async () => {
           const state = await davoStore.read();
           // prune delivery metadata once after startup or retention advance
-          if (davoPrunedGeneration !== state.retention.generation) { await push.pruneDavoAttempts(); davoPrunedGeneration = state.retention.generation; }
+          if (davoPrunedGeneration !== state.retention.generation) {
+            // browser attempt storage never gates external delivery
+            if (notificationDelivery.channel === 'browser') await push.pruneDavoAttempts();
+            davoPrunedGeneration = state.retention.generation;
+          }
           // discard elapsed retry timers with their original outbox rows
           for (const id of davoNotificationRetryAt.keys()) { if (!state.notificationOutbox.some(event => event.id === id)) davoNotificationRetryAt.delete(id); }
           // persist one notification event claim before any endpoint attempt
@@ -1333,7 +1376,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             // recovered network ambiguity must not trigger another delivery
             if (event.state === 'dispatching') { await davoStore.transact(draft => { const exact = draft.notificationOutbox.find(row => row.id === event.id && row.state === 'dispatching'); if (exact !== undefined) exact.state = 'ambiguous'; }); continue; }
             // only ready retained done or genuine-choice events can notify
-            if (event.state !== 'ready' || (davoNotificationRetryAt.get(event.id) ?? 0) > Date.now()) continue;
+            if (davoClosed || event.state !== 'ready' || (davoNotificationRetryAt.get(event.id) ?? 0) > Date.now() || !notificationDelivery.available) continue;
+            // an attempted event never acquires a different transport
+            if (event.attempts > 0 && (event.deliveryChannel ?? 'browser') !== notificationDelivery.channel) continue;
             const request = state.requests.find(row => row.id === event.requestId);
             // expired original requests have no notification authority
             if (!davoNotificationMatchesRequest(event, request) || request === undefined || Date.now() >= Date.parse(request.principal.expiresAt)) continue;
@@ -1342,7 +1387,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
               const exact = draft.notificationOutbox.find(row => row.id === event.id && row.state === 'ready');
               const owner = draft.requests.find(row => row.id === exact?.requestId);
               // a consumed or replaced choice cannot acquire a delivery claim
-              if (exact === undefined || !davoNotificationMatchesRequest(exact, owner) || owner === undefined || Date.now() >= Date.parse(owner.principal.expiresAt)) return false;
+              if (exact === undefined || !davoNotificationMatchesRequest(exact, owner) || owner === undefined || Date.now() >= Date.parse(owner.principal.expiresAt) || exact.deliveryChannel !== undefined && exact.deliveryChannel !== notificationDelivery.channel) return false;
+              exact.deliveryChannel = notificationDelivery.channel;
               exact.state = 'dispatching';
               exact.attempts += 1;
               return true;
@@ -1355,19 +1401,36 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             // recheck exact authority after persistence and immediately before external push
             if (deliveryEvent === undefined || !davoNotificationMatchesRequest(deliveryEvent, deliveryRequest) || deliveryRequest === undefined || Date.now() >= Date.parse(deliveryRequest.principal.expiresAt)) continue;
             davoRuntime.metrics.count('outbox_attempts');
-            let counts: { definitelyNotSent: number; acceptedAtLeastOnce: number; ambiguous: number };
-            try { counts = await push.notifyDavo(deliveryEvent.eventId, davoNotification(deliveryEvent.eventId, deliveryEvent.kind), deliveryRequest.principal.expiresAt); }
-            catch { counts = { definitelyNotSent: 0, acceptedAtLeastOnce: 0, ambiguous: 1 }; }
-            davoRuntime.metrics.count('outbox_ambiguous', counts.ambiguous);
-            await davoStore.transact(draft => { const exact = draft.notificationOutbox.find(row => row.id === event.id && row.state === 'dispatching'); if (exact !== undefined) { exact.state = counts.definitelyNotSent > 0 ? 'ready' : counts.ambiguous > 0 ? 'ambiguous' : 'attempted'; exact.certaintyCounts = counts; } });
+            let delivery: DavoDeliveryResult;
+            try {
+              delivery = await notificationDelivery.notifyDavo(deliveryEvent.eventId, davoNotification(deliveryEvent.eventId, deliveryEvent.kind), deliveryRequest.principal.expiresAt, start => davoStore.guardedEffect(current => {
+                const exact = current.notificationOutbox.find(row => row.id === deliveryEvent.id && row.eventId === deliveryEvent.eventId);
+                const owner = current.requests.find(row => row.id === exact?.requestId);
+                return current.retention.generation === deliveryState.retention.generation
+                  && exact?.state === 'dispatching' && exact.attempts === deliveryEvent.attempts && exact.deliveryChannel === 'apprise'
+                  && owner?.principal.principalOwnerHash === deliveryRequest.principal.principalOwnerHash
+                  && davoNotificationMatchesRequest(exact, owner) && Date.now() < Date.parse(owner.principal.expiresAt);
+              }, start));
+            } catch {
+              delivery = notificationDelivery.channel === 'browser'
+                ? { channel: 'browser', counts: { definitelyNotSent: 0, acceptedAtLeastOnce: 0, ambiguous: 1 } }
+                : { channel: 'apprise', outcome: 'ambiguous', attempted: true };
+            }
+            const settled = await davoStore.settleNotificationAttempt(deliveryEvent, delivery);
+            davoRuntime.metrics.count('outbox_ambiguous', settled.counts.ambiguous);
             // retry only definitely-unsent targets under the same durable event id
-            if (counts.definitelyNotSent > 0) davoNotificationRetryAt.set(event.id, Date.now() + Math.min(15 * 60_000, 1000 * 2 ** Math.min(event.attempts + 1, 10)));
+            if (settled.retry) davoNotificationRetryAt.set(event.id, Date.now() + Math.min(15 * 60_000, 1000 * 2 ** Math.min(event.attempts + 1, 10)));
             else davoNotificationRetryAt.delete(event.id);
           }
         });
         davoBackground = (maintenance === undefined ? flush() : maintenance.withAdmission(flush)).catch(() => undefined).finally(() => { davoBackgroundRunning = false; });
-      }, 2000);
-      davoBackgroundTimer.unref();
+      };
+      let davoBackgroundTimer: ReturnType<typeof setInterval> | undefined;
+      // production arms termination handling before readiness can admit outbox claims
+      app.addHook('onReady', async () => {
+        davoBackgroundTimer = setInterval(flushDavoNotifications, 2000);
+        davoBackgroundTimer.unref();
+      });
       app.addHook('onClose', async () => { davoClosed = true; clearTimeout(davoCutoffTimer); clearInterval(davoTimer); clearInterval(davoBackgroundTimer); davoBridge.close(); await davoBackground; davoRuntime.fence(); if (davoStore.currentGeneration !== undefined) await davoRuntime.calls.closeAll(); });
     }
   }
@@ -1390,6 +1453,11 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   });
   // serve the configured favicon before authentication
   app.get('/favicon.svg', async (request, reply) => { browser(request); return reply.type('image/svg+xml').send(await loadInstanceIconSvg(config.icon)); });
+  // serve the same artwork as a raster image for notification clients
+  app.get('/favicon.png', async (request, reply) => {
+    browser(request);
+    return reply.type('image/png').send(await loadInstanceIconPng(config.icon));
+  });
   // serve local artwork or the portable server menu fallback
   app.get('/instance-icons/:icon.svg', async (request, reply) => {
     browser(request);
@@ -1525,6 +1593,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // publish cached versions unless the caller requests fresh probes
   app.get('/api/agents/updates', async request => {
     controlled(request);
+    requireServerNotifications(request);
     const refresh = (request.query as { refresh?: unknown }).refresh === 'true';
     // pair availability with the effective notification policy
     const agents = await agentUpdates.statuses(refresh);
@@ -1690,6 +1759,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // check whether origin main is ahead of local main
   app.get('/api/server/update-available', async (request, reply) => {
     controlled(request);
+    requireServerNotifications(request);
     const preview = await serverAdmin.updatePreview();
     // require the configured host bridge
     return preview === undefined
@@ -1771,6 +1841,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // preview the exact fetched update range
   app.get('/api/server/update-preview', async (request, reply) => {
     controlled(request);
+    requireServerNotifications(request);
     const preview = await serverAdmin.updatePreview();
     // require the configured host bridge
     if (preview === undefined) return reply.code(503).send({ error: 'Server update previews are unavailable on this deployment.' });
@@ -1870,7 +1941,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // legacy providers retain their prose while codex consumes the same bounded native state
   const conductorHandoff = async (conductorId: string): Promise<string> => handoffStateText(await captureConductorHandoff(conductorId));
   // route sole predecessor selectors to private preflight without assuming they prove retirement
-  const conductor = new Conductor(config.conductor, structuredAgents, conductorPlaceId, async () => conductorPlaceId === undefined ? undefined : await resolvePlace(conductorPlaceId), message => { void push.notify(message).catch(() => undefined); }, conductorHandoff, undefined, maintenance, (kind, predecessor) => kind === 'codex' ? codexConductorRuntime.readyForCutover(predecessor) : true);
+  const conductor = new Conductor(config.conductor, structuredAgents, conductorPlaceId, async () => conductorPlaceId === undefined ? undefined : await resolvePlace(conductorPlaceId), message => { void notificationDelivery.notify(message).catch(() => undefined); }, conductorHandoff, undefined, maintenance, (kind, predecessor) => kind === 'codex' ? codexConductorRuntime.readyForCutover(predecessor) : true);
   // bind configured actions to existing host, prompt and normal-launch engines
   const buttonActions = deps.buttonActions ?? new ButtonActionService(buttonCatalog, {
     resolvePlace,
@@ -3189,22 +3260,54 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // expose the persisted public identity only to an authenticated browser
   app.get('/api/push/public-key', async (request, reply) => {
     session(request);
+    // apprise does not depend on browser signing storage
+    if (notificationDelivery.channel === 'apprise') return { notificationChannel: 'apprise', notificationAvailable: notificationDelivery.available };
     try {
       await push.initialize();
-      return { publicKey: push.publicKey };
+      return { publicKey: push.publicKey, notificationChannel: 'browser' };
     } catch {
       return reply.code(503).send({ error: 'push_unavailable' });
     }
   });
+  // exercise only the active channel under controlling-browser authority
+  app.post('/api/notifications/test', { bodyLimit: 512, config: { rateLimit: { max: 3, timeWindow: '1 minute' } } }, async (request, reply) => {
+    controlled(request, true);
+    const input = request.body;
+    // no client-supplied destinations, content or unsaved credentials are accepted
+    if (input !== undefined && (input === null || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 0)) return reply.code(400).send({ error: 'invalid_notification_test' });
+    const channel = notificationDelivery.channel;
+    // local activation failures must not be reported as a successful test
+    if (!notificationDelivery.available) return reply.code(503).send({ error: 'notification_channel_unavailable', channel });
+    try {
+      const { outcome } = await notificationDelivery.notify({ kind: 'test', title: 'Remote Agent Console test notification', body: 'This is a test notification sent through your active notification channel.', tag: 'rac-notification-test', url: '/#settings' });
+      return reply.code(outcome === 'accepted' ? 200 : outcome === 'not-sent' ? 409 : 502).send({ channel, outcome });
+    } catch {
+      // never echo provider bodies, endpoints or credential-bearing errors
+      return reply.code(502).send({ channel, outcome: 'ambiguous' });
+    }
+  });
+  // expose current update identities without display content or credentials
+  app.get('/api/notifications/updates', async (request, reply) => {
+    session(request);
+    const snapshot = updateNotifications.snapshot();
+    return snapshot ?? reply.code(503).send({ error: 'notification_updates_unavailable' });
+  });
   // upsert one exact browser credential generation with bounded provider advice
   app.post('/api/push/subscriptions', async (request, reply) => {
     session(request, true);
+    // dormant browser subscriptions never activate a second channel
+    if (notificationDelivery.channel !== 'browser') return reply.code(409).send({ error: 'browser_notifications_disabled', notificationChannel: notificationDelivery.channel });
     const checked = (push as PushService & { subscribeChecked?: (subscription: never) => Promise<PushSubscriptionResult> }).subscribeChecked;
     const result = checked === undefined
       ? await push.subscribe(body(request) as never).then(accepted => accepted ? { accepted: true as const } : { accepted: false as const, error: 'invalid_push_subscription' as const })
       : await checked.call(push, body(request) as never);
     // preserve the existing empty success response
-    if (result.accepted) return reply.code(204).send();
+    if (result.accepted) {
+      // bind worker capability only to the subscription generation just accepted
+      if (request.headers['x-rac-system-update-protocol'] === '1') await push.confirmSystemUpdateProtocol?.(body(request) as never);
+      updateNotifications.recheck();
+      return reply.code(204).send();
+    }
     // distinguish malformed browser input from exact provider repair advice
     if (result.error === 'invalid_push_subscription') return reply.code(400).send({ error: 'invalid push subscription' });
     return reply.code(409).send({ error: result.error });
@@ -3960,6 +4063,7 @@ Tokens used: ${goal.tokensUsed}`;
   app.post('/api/agents/:id/pane-mode/exit', async (request, reply) => { controlled(request, true); const exited = await transport.exitPaneMode((request.params as { id: string }).id); if (exited === undefined) return reply.code(404).send({ error: 'target unavailable' }); if (!exited) return reply.code(503).send({ error: 'Unable to leave the pane mode.' }); await dashboardUpdates.refresh().catch(() => undefined); return reply.code(204).send(); });
   app.post('/api/worktrees/:id/review-tour/jobs', { bodyLimit: REVIEW_REQUEST_BODY_BYTES }, async (request, reply) => {
     const owner = controlled(request, true).id;
+    requireServerNotifications(request);
     const start = parseReviewTourStart(request.body);
     const requestIdHeader = request.headers['idempotency-key'];
     const requestId = requestIdHeader === undefined ? undefined : parseReviewRequestId(requestIdHeader);
@@ -4050,6 +4154,7 @@ Tokens used: ${goal.tokensUsed}`;
   });
   app.get('/api/review-tour/jobs/:jobId', async (request, reply) => {
     const owner = controlled(request).id;
+    requireServerNotifications(request);
     const job = reviewJobs.get(owner, (request.params as { jobId: string }).jobId);
     // hide missing or cross-owner jobs
     if (job === undefined) return reply.code(404).send({ status: 'error', error: { code: 'target_unavailable', retryable: false } });
@@ -7007,6 +7112,7 @@ Tokens used: ${goal.tokensUsed}`;
   // close both viewer-owned streams and server-owned dashboard connections
   app.addHook('onClose', async () => { await agentAutomation.close(); await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
   // expose the scheduler on the instance (index.ts starts it; the HTTP-seam tests tick it)
+  app.decorate('updateNotifications', updateNotifications);
   app.decorate('agentAutomation', agentAutomation);
   app.decorate('scheduler', scheduler);
   app.decorate('structuredAgents', structuredAgents);

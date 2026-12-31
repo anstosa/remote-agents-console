@@ -67,6 +67,17 @@ export function applicationSettingsSchema(presentation: ApplicationSettingsPrese
   // keep legacy source compatibility without publishing an obsolete control
   delete schema.properties!.integrations!.properties!.multiInstance;
   delete schema.properties!.remoteServers!.items!.properties!.icon;
+  // describe the installed alert channel and the saved apprise connection
+  const notifications = schema.properties!.notifications!;
+  notifications.label = 'Notifications';
+  Object.assign(notifications.properties!.channel!, { label: 'Delivery channel', description: 'One channel applies to every device. Save and restart RAC to switch.' });
+  const apprise = notifications.properties!.apprise!;
+  apprise.label = 'Apprise';
+  Object.assign(apprise.properties!.url!, { label: 'Apprise API URL', description: 'Use the base URL of your Apprise service. Use HTTPS unless the connection is on a trusted private network.' });
+  Object.assign(apprise.properties!.configKey!, { label: 'Saved configuration key', description: 'The key for destinations already configured in Apprise. Use 1–128 letters, digits, underscores, or hyphens.' });
+  Object.assign(apprise.properties!.tag!, { label: 'Destination tags', description: 'Optional Apprise tag expression. Leave blank to use untagged destinations.' });
+  Object.assign(apprise.properties!.username!, { label: 'Basic auth username', description: 'Optional. Supply both Basic authentication fields if your service requires them.' });
+  Object.assign(apprise.properties!.password!, { label: 'Basic auth password', description: 'Optional. Supply both Basic authentication fields if your service requires them.' });
   // label the caller matrix with each tool and each cell's manifest default
   const mcp = schema.properties!.mcp!;
   mcp.label = 'MCP';

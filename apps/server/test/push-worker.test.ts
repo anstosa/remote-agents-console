@@ -100,13 +100,21 @@ function diagnosticDatabase() {
 }
 
 // exercise the shipped worker with mutable browser state
-function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; windows?: boolean } = {}) {
+function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; windows?: boolean; updateState?: Map<string, string> } = {}) {
   const listeners = new Map<string, (event: Record<string, unknown>) => void>();
   const notifications: StoredNotification[] = [];
   const clientMessages: unknown[] = [];
   const showBehaviors: Array<(title: string, options: NotificationOptions) => Promise<void>> = [];
   const getBehaviors: Array<() => Promise<StoredNotification[]>> = [];
   const cachedPreference = vi.fn().mockResolvedValue(undefined);
+  const currentUpdateSnapshot = vi.fn().mockResolvedValue(new Response(null, { status: 404 }));
+  const updateState = options.updateState ?? new Map<string, string>();
+  const updateCache = {
+    // retain notification identity across fresh worker contexts
+    match: async (path: string) => updateState.has(path) ? new Response(updateState.get(path)) : undefined,
+    // retain one durable update watermark state
+    put: async (path: string, value: Response) => { updateState.set(path, await value.text()); }
+  };
   const focus = vi.fn().mockResolvedValue(undefined);
   const navigate = vi.fn().mockResolvedValue({ focus });
   const openWindow = vi.fn().mockResolvedValue(undefined);
@@ -149,7 +157,10 @@ function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; wind
     setTimeout,
     clearTimeout,
     btoa: (value: string) => Buffer.from(value, 'binary').toString('base64'),
-    caches: { match: cachedPreference },
+    caches: { match: cachedPreference, open: async () => updateCache },
+    fetch: currentUpdateSnapshot,
+    Response,
+    AbortSignal,
     indexedDB: options.journal?.indexedDB,
     structuredClone
   });
@@ -174,7 +185,7 @@ function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; wind
   };
   // deliver one JSON push
   const push = async (data: Record<string, unknown>) => await dispatch('push', { data: { json: () => data } });
-  return { dispatch, start, message, push, showNotification, getNotifications, notifications, showBehaviors, getBehaviors, navigate, focus, openWindow, cachedPreference, clientMessages };
+  return { dispatch, start, message, push, showNotification, getNotifications, notifications, showBehaviors, getBehaviors, navigate, focus, openWindow, cachedPreference, clientMessages, currentUpdateSnapshot };
 }
 
 // preserve legacy delivery while adding strict worker arbitration
@@ -721,5 +732,179 @@ describe('push service worker', () => {
     expect(harness.navigate).toHaveBeenCalledWith(`${origin}/`);
     expect(harness.focus).toHaveBeenCalledOnce();
     expect(harness.openWindow).not.toHaveBeenCalled();
+  });
+});
+
+
+const currentUpdateEpoch = '10000000-0000-4000-8000-000000000001';
+const retiredUpdateEpoch = '20000000-0000-4000-8000-000000000001';
+const updateTargetA = '30000000-0000-4000-8000-000000000001';
+const updateTargetB = '30000000-0000-4000-8000-000000000002';
+
+// create a server-owned update payload independently of the agent protocol
+function systemUpdate(updateRevision: number, updateTarget: string, updateSlot = 'rac', updateEpoch = currentUpdateEpoch) {
+  return {
+    schemaVersion: 1,
+    kind: 'update',
+    updateSlot,
+    updateEpoch,
+    updateRevision,
+    updateTarget,
+    title: 'Update available',
+    body: 'A new version is available',
+    tag: `rac-update-v1-${updateSlot.replace(':', '-')}`,
+    url: updateSlot === 'rac' ? '/#server-update' : '/#launch'
+  };
+}
+
+// reconcile one content free snapshot from an authenticated page
+function reconcileUpdates(harness: ReturnType<typeof worker>, slots: Array<{ slot: string; revision: number; targetId?: string }>, epoch = currentUpdateEpoch) {
+  return harness.message({ protocolVersion: 1, operation: 'reconcile-updates', requestId: 'updates-test', snapshot: { schemaVersion: 1, epoch, slots } });
+}
+
+describe('system update notification worker', () => {
+  // prove modern update support without displaying anything or changing watermarks
+  it('acknowledges the same-origin capability query with its exact request id', async () => {
+    const harness = worker();
+    const request = { protocolVersion: 1, operation: 'capabilities', requestId: 'update-protocol' };
+    expect(await harness.message(request)).toEqual({ protocolVersion: 1, requestId: 'update-protocol', outcome: 'capable', audibleClaim: false, systemUpdateProtocol: 1 });
+    expect((await harness.message(request, 'https://foreign.example.com/'))?.outcome).not.toBe('capable');
+    expect(harness.showNotification).not.toHaveBeenCalled();
+  });
+
+  // exclude stale and conflicting pushes even after notice dismissal
+  it('persists a per-slot watermark and never displays older or malformed updates', async () => {
+    const updateState = new Map<string, string>();
+    const harness = worker({ windows: false, updateState });
+    const old = systemUpdate(1, updateTargetA);
+    const current = systemUpdate(2, updateTargetB);
+    harness.cachedPreference.mockResolvedValue({});
+    await harness.push(current);
+    await harness.push(old);
+    await harness.push(current);
+    await harness.push(systemUpdate(2, updateTargetA));
+    await harness.push({ ...systemUpdate(3, updateTargetB), updateEpoch: [currentUpdateEpoch] });
+    await harness.push({ ...systemUpdate(3, updateTargetB), kind: 'other' });
+    expect(harness.showNotification).toHaveBeenCalledTimes(1);
+    expect(harness.notifications).toMatchObject([{ tag: current.tag, data: { updateTarget: updateTargetB }, silent: true }]);
+    harness.notifications[0]?.close();
+    const restarted = worker({ windows: false, updateState });
+    await restarted.push(old);
+    await restarted.push(current);
+    expect(restarted.showNotification).not.toHaveBeenCalled();
+    await restarted.push(systemUpdate(3, updateTargetA));
+    expect(restarted.showNotification).toHaveBeenCalledTimes(1);
+  });
+
+  // allow current metadata to precede delivery and close only resolved slots
+  it('lets a matching push display once after its snapshot and fences resolved slots', async () => {
+    const harness = worker();
+    const rac = systemUpdate(2, updateTargetB);
+    const agent = systemUpdate(1, updateTargetA, 'agent:codex');
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 2, targetId: updateTargetB }]);
+    expect(harness.showNotification).not.toHaveBeenCalled();
+    await harness.push(rac);
+    await harness.push(agent);
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 1 }, { slot: 'agent:codex', revision: 2 }]);
+    expect(harness.notifications.map(notice => notice.tag)).toEqual([rac.tag]);
+    await harness.push(agent);
+    expect(harness.showNotification).toHaveBeenCalledTimes(2);
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 3 }]);
+    expect(harness.notifications).toHaveLength(0);
+  });
+
+  // require current server evidence before changing between incomparable epochs
+  it('revalidates a replacement epoch and refuses a delayed snapshot from the old epoch', async () => {
+    const harness = worker();
+    const old = systemUpdate(5, updateTargetA, 'rac', retiredUpdateEpoch);
+    await harness.push(old);
+    const nextSnapshot = { schemaVersion: 1, epoch: currentUpdateEpoch, slots: [{ slot: 'rac', revision: 1, targetId: updateTargetB }] };
+    harness.currentUpdateSnapshot.mockImplementation(async () => Response.json(nextSnapshot));
+    await reconcileUpdates(harness, nextSnapshot.slots);
+    expect(harness.notifications).toHaveLength(0);
+    await harness.push(systemUpdate(1, updateTargetB));
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 6 }], retiredUpdateEpoch);
+    await harness.push(old);
+    expect(harness.notifications).toMatchObject([{ data: { updateEpoch: currentUpdateEpoch, updateTarget: updateTargetB } }]);
+  });
+
+  // prove a replacement push from an authenticated worker with no open pages
+  it('displays a replacement epoch only with proof of its exact current target', async () => {
+    const updateState = new Map<string, string>();
+    const original = worker({ updateState });
+    const old = systemUpdate(5, updateTargetA, 'rac', retiredUpdateEpoch);
+    await original.push(old);
+    const closed = worker({ windows: false, updateState });
+    const replacement = systemUpdate(1, updateTargetB);
+    const proof = { schemaVersion: 1, epoch: currentUpdateEpoch, slots: [{ slot: 'rac', revision: 1, targetId: updateTargetB }] };
+
+    await closed.push(replacement);
+    closed.currentUpdateSnapshot.mockRejectedValueOnce(new Error('session unavailable'));
+    await closed.push(replacement);
+    expect(closed.showNotification).not.toHaveBeenCalled();
+    closed.currentUpdateSnapshot.mockImplementation(async () => Response.json(proof));
+    await closed.push(replacement);
+    await closed.push(replacement);
+    await closed.push(old);
+
+    expect(closed.showNotification).toHaveBeenCalledOnce();
+    expect(closed.notifications).toMatchObject([{ data: { updateEpoch: currentUpdateEpoch, updateTarget: updateTargetB } }]);
+  });
+
+  // establish a replacement tombstone without displaying a delayed push
+  it('keeps old epochs and tombstoned targets closed after authenticated replacement', async () => {
+    const harness = worker({ windows: false });
+    await harness.push(systemUpdate(5, updateTargetA, 'rac', retiredUpdateEpoch));
+    // return the current tombstone even though the incoming notification was created earlier
+    harness.currentUpdateSnapshot.mockImplementation(async () => Response.json({
+      schemaVersion: 1, epoch: currentUpdateEpoch, slots: [{ slot: 'rac', revision: 2 }]
+    }));
+    await harness.push(systemUpdate(1, updateTargetB));
+    await harness.push(systemUpdate(6, updateTargetA, 'rac', retiredUpdateEpoch));
+    await harness.push(systemUpdate(2, updateTargetB));
+
+    expect(harness.showNotification).toHaveBeenCalledOnce();
+    expect(harness.notifications).toHaveLength(0);
+  });
+
+  // retry a proven failed display but preserve the revision fence across restarts
+  it('permits an exact update replay after both presentation attempts fail', async () => {
+    const updateState = new Map<string, string>();
+    const failed = worker({ windows: false, updateState });
+    // refuse both full and minimal presentation options
+    const rejectDisplay = async () => { throw new Error('display unavailable'); };
+    failed.showBehaviors.push(rejectDisplay, rejectDisplay);
+    const current = systemUpdate(2, updateTargetB);
+    await expect(failed.push(current)).rejects.toThrow('display unavailable');
+    expect(failed.notifications).toHaveLength(0);
+    expect(failed.showNotification).toHaveBeenCalledTimes(2);
+
+    const recovered = worker({ windows: false, updateState });
+    await recovered.push(systemUpdate(1, updateTargetA));
+    await recovered.push(current);
+    await recovered.push(current);
+    expect(recovered.showNotification).toHaveBeenCalledOnce();
+    await reconcileUpdates(recovered, [{ slot: 'rac', revision: 3 }]);
+    await recovered.push(current);
+    expect(recovered.notifications).toHaveLength(0);
+    expect(recovered.showNotification).toHaveBeenCalledOnce();
+  });
+
+  // recognize legacy ownership without touching versioned or preview notices
+  it('retires only recognized persistent legacy notices during authenticated reconciliation', async () => {
+    const harness = worker();
+    const current = systemUpdate(1, updateTargetA);
+    const legacy = { kind: 'system', url: '/#server-update', ownerId: `rac-update:${updateTargetA}` };
+    const preview = { kind: 'system', url: '/#launch', ownerId: `agent-update-codex:${updateTargetA}`, previewOwnerId: 'preview' };
+    const invalidOwner = { kind: 'system', url: '/#launch', ownerId: `agent-update-codex:${updateTargetA}` };
+    await harness.showNotification('Legacy', { tag: 'rac-update', data: legacy });
+    await harness.showNotification('Preview', { tag: 'agent-update-codex', data: preview });
+    await harness.showNotification('Unknown owner', { tag: 'agent-update-claude', data: invalidOwner });
+    await harness.showNotification('Unknown tag', { tag: 'unrelated', data: legacy });
+    await harness.push(current);
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 1, targetId: updateTargetA }]);
+    await reconcileUpdates(harness, [{ slot: 'rac', revision: 1, targetId: updateTargetA }]);
+    expect(harness.notifications.map(notice => notice.title)).toEqual(['Preview', 'Unknown owner', 'Unknown tag', current.title]);
+    expect(harness.showNotification).toHaveBeenCalledTimes(5);
   });
 });

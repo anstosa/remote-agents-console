@@ -5,6 +5,7 @@ import { appendSettingsPatch, effectiveSettingsPatches, hasSettingsDraftChanges,
 import { settingsDefaultPatches } from './schema-defaults.js';
 import { applicationPreferences, type ApplicationPreferencePage } from './application-preferences.js';
 import { AgentAutomationStatus } from './agent-automation-status.js';
+import { NotificationTest } from './notification-test.js';
 import { applyAuthoredProjectPatch } from '../../../server/src/settings/project-normalization.js';
 import { invalidServerNameMessage, normalizeSettingsServerName, serverNameMaxLength } from '../../../server/src/settings/server-name.js';
 import type { LaunchKindManifest, LaunchOptionsResponse } from '../../../server/src/launch/options-types.js';
@@ -87,7 +88,7 @@ const pendingSourceFormats = { app: 'json', env: 'env', installation: 'installat
 // reuse the authoritative labels before the installation catalog arrives
 const pendingSourceNavigation: Pick<SettingsSource, 'id' | 'label' | 'format' | 'path'>[] = Object.entries(pendingSourceFormats).map(([id, format]) => ({ id, label: sourceLabels[id] ?? id, format }));
 // keep dedicated, derived and removed legacy controls out of the application field tree
-const dedicatedApplicationPaths = new Set(['defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
+const dedicatedApplicationPaths = new Set(['defaultAgent', 'icon', 'keys', 'tmux', 'adapters', 'conductor', 'review', 'googleCalendar', 'notifications', 'scratchDirectory', 'projects', 'buttons', 'screensaver', ...applicationPreferences.map(({ key }) => key), 'proxy', 'integrations.multiInstance', 'integrations.mcp', 'integrations.enabled', 'mcp', 'agents', 'integrations.realtime', 'integrations.realtime.enabled', 'integrations.realtime.name', 'integrations.realtime.context']);
 const agentAutomationKeys = ['resumeFirstConversation', 'autoUpdate', 'autoTrustHooks'] as const;
 // route shared container changes and automation leaves to the agents page
 const isAgentAutomationPath = ([section, key]: string[]): boolean =>
@@ -1806,7 +1807,7 @@ const sourceGroup = (source: Pick<SettingsSource, 'id' | 'format'>): string => {
 // flag backing sources and the dedicated pages that own their invalid controls
 function settingsIssuePageIds(issues: SettingsIssue[]): Set<string> {
   const pages = new Set<string>();
-  const applicationPages: Record<string, string> = { defaultAgent: 'agents', adapters: 'agents', conductor: 'conductor', projects: 'projects', review: 'reviews', googleCalendar: 'google-calendar', buttons: 'interface', screensaver: 'interface', scratchDirectory: 'storage', tmux: 'tmux', keys: 'keyboard', ...Object.fromEntries(applicationPreferences.map(({ key, page }) => [key, page])) };
+  const applicationPages: Record<string, string> = { defaultAgent: 'agents', adapters: 'agents', conductor: 'conductor', projects: 'projects', review: 'reviews', googleCalendar: 'google-calendar', notifications: 'notifications', buttons: 'interface', screensaver: 'interface', scratchDirectory: 'storage', tmux: 'tmux', keys: 'keyboard', ...Object.fromEntries(applicationPreferences.map(({ key, page }) => [key, page])) };
   // route only authoritative issue identities never field values or error text
   for (const { sourceId, path } of issues) {
     pages.add(sourceId);
@@ -1868,6 +1869,7 @@ const sectionIcon = (id: string, format?: SettingsSource['format']): ReactNode =
     browser: 'M3 4h18v13H3zM8 21h8m-4-4v4',
     interface: 'M3 4h18v16H3zM3 9h18M8 9v11m4-7h5m-5 3h3',
     keyboard: 'M2 5h20v14H2zM5 8h1m3 0h1m3 0h1m3 0h1M5 11h1m3 0h1m3 0h1m3 0h1M6 15h12',
+    notifications: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0',
     voice: 'M9 4a3 3 0 0 1 6 0v8a3 3 0 0 1-6 0zm-3 7v1a6 6 0 0 0 12 0v-1m-6 7v4m-3 0h6',
     'google-calendar': 'M5 3v3m14-3v3M4 8h16v12H4zM8 12h3v3H8z',
     agents: 'M12 3v3M5 7h14v13H5zM2 11v5m20-5v5M8 12h2m4 0h2m-7 4h6',
@@ -1973,7 +1975,7 @@ function VoiceEditor({ source, voice, draft, disabled, disclosures, issues, onPa
 }
 
 // coordinate staged browser preferences and one validated file transaction
-export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, requestedSection, onSectionSelected, remoteServers = [], closeGuardRef, session }: { active: boolean; browser: BrowserSettingsIdentity; voice: VoiceSettings; onSaved: () => Promise<void>; onSaveNotice: (tone: 'success' | 'error', detail: string) => void; requestedSection?: { id: string; request: number }; onSectionSelected: (request: number) => void; remoteServers?: readonly RemoteServerDefaults[]; closeGuardRef?: Ref<SettingsCloseGuard>; session: ReturnType<typeof useSettingsSession> }) {
+export function SettingsCenter({ active, browser, voice, notificationChannel, notificationAvailable, onSaved, onSaveNotice, requestedSection, onSectionSelected, remoteServers = [], closeGuardRef, session }: { active: boolean; browser: BrowserSettingsIdentity; voice: VoiceSettings; notificationChannel: 'browser' | 'apprise'; notificationAvailable: boolean; onSaved: () => Promise<void>; onSaveNotice: (tone: 'success' | 'error', detail: string) => void; requestedSection?: { id: string; request: number }; onSectionSelected: (request: number) => void; remoteServers?: readonly RemoteServerDefaults[]; closeGuardRef?: Ref<SettingsCloseGuard>; session: ReturnType<typeof useSettingsSession> }) {
   const runtime = useSettingsRuntime();
   const workspaceEditor = useSettingsTerminalEditor();
   const [instanceIcons, setInstanceIcons] = useState<LibraryIcon[]>([{ name: 'terminal', valid: true }]);
@@ -2369,6 +2371,8 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // surface button and screensaver drafts on Interface
   if (changes.some(change => change.sourceId === 'app' && (change.content !== undefined || change.remove === true || change.patches?.some(next => next.path[0] === 'buttons' || next.path[0] === 'screensaver' || next.path.length === 0 && (next.op === 'set' || next.op === 'remove'))))) changedSourceIds.add('interface');
   const applicationChange = changes.find(change => change.sourceId === 'app');
+  // keep notification edits in the shared application transaction
+  if (applicationChange?.content !== undefined || applicationChange?.remove === true || applicationChange?.patches?.some(next => next.path.length === 0 || next.path[0] === 'notifications')) changedSourceIds.add('notifications');
   // mark dedicated setting pages without moving their backing patches
   for (const { key, page } of applicationPreferences) {
     // whole-file changes can affect every dedicated page
@@ -2820,6 +2824,41 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
     return <><ProtectedField source={voiceSource} path={path} label="Terminal command" description="Edit the protected command here. Saving never executes it." schema={{ type: 'string', editor: 'shell', singleLine: true, apply: 'rac-restart' }} draft={voiceFileDraft} disclosure={disclosures.get(disclosureKey(voiceSource.id, path))} disabled={applicationFieldsDisabled} showRemove={false} onPatch={patch} onReveal={reveal} onRemask={remask} /><SchemaField source={voiceSource} path={reusePath} schema={{ type: 'boolean', optional: true, default: false, ...keyboardReuseSchema, label: 'Reuse terminal', description: 'Focus a matching terminal instead of opening another one.', apply: 'rac-restart' }} value={valueAt(voiceSource.value, reusePath)} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={applicationFieldsDisabled} onPatch={patch} onReveal={reveal} onRemask={remask} /></>;
   }} />}</section>;
 
+  const notificationsSchema = voiceSource?.schema?.properties?.notifications;
+  const notificationPath = ['notifications', 'channel'];
+  const apprisePath = ['notifications', 'apprise'];
+  const channelOptions = [{ value: 'browser', label: 'Browser push' }, { value: 'apprise', label: 'Apprise' }];
+  const savedNotificationSource = snapshot?.sources.find(source => source.id === 'app')?.value;
+  const savedChannel = savedNotificationSource === undefined ? undefined : valueAt(savedNotificationSource, notificationPath) === 'apprise' ? 'apprise' : 'browser';
+  const selectedChannel = valueAt(voiceSource?.value, notificationPath) === 'apprise' ? 'apprise' : 'browser';
+  const showApprise = selectedChannel === 'apprise' || valueAt(voiceSource?.value, apprisePath) !== undefined;
+  const notificationsDisabled = applicationFieldsDisabled || applicationRaw;
+  const notificationSettings = <section className="settings-schema-section" aria-label="Server notification settings">
+    <p className="settings-preference-description">Active channel: <strong>{notificationChannel === 'apprise' ? 'Apprise' : 'Browser push'}</strong>. One channel serves every device.</p>
+    {!notificationAvailable && <p role="status">{notificationChannel === 'apprise' ? 'Apprise unavailable' : 'Browser push unavailable'}. This server cannot deliver alerts through the selected channel.</p>}
+    {savedChannel !== undefined && savedChannel !== notificationChannel && <p role="status">Saved channel: {savedChannel === 'apprise' ? 'Apprise' : 'Browser push'}. Restart RAC to apply.</p>}
+    <NotificationTest request={runtime.request} disabled={loading || saving || !runtime.canMutate || runtime.restartPending || !notificationAvailable} />
+    {voiceSource !== undefined && notificationsSchema !== undefined ? <>
+      <div className="settings-field" data-settings-path={notificationPath.join('.')} data-settings-search-path={JSON.stringify(notificationPath)}>
+        <span className="settings-field-heading"><strong>Delivery channel</strong></span>
+        <SettingsSelect label="Delivery channel" value={selectedChannel} options={channelOptions} disabled={notificationsDisabled} onChange={value => { /* stage the channel for the next restart */ patch(voiceSource, { op: 'set', path: notificationPath, value }); }} />
+        <FieldIssues issues={issues} sourceId={voiceSource.id} path={notificationPath} />
+      </div>
+      {showApprise && <section className="settings-schema-section" data-settings-path="notifications.apprise" aria-label="Apprise connection">
+        <header><div><h3>Apprise connection</h3><p>Use a saved configuration on your existing Apprise service.</p></div>
+          {selectedChannel === 'browser' && <SettingsRemoveButton ariaLabel="Remove Apprise connection" title="Remove Apprise connection" disabled={notificationsDisabled} onClick={() => { /* revoke disclosures before removing the saved connection */ hideCollection(voiceSource, apprisePath); patch(voiceSource, { op: 'remove', path: apprisePath }); }} />}
+        </header>
+        {Object.entries(notificationsSchema.properties?.apprise?.properties ?? {}).map(([key, schema]) => {
+          const fieldPath = [...apprisePath, key];
+          // keep credential controls in the protected settings flow
+          return <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, fieldPath)} path={fieldPath} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={notificationsDisabled} onPatch={patch} onReveal={reveal} onRemask={remask} />;
+        })}
+        <FieldIssues issues={issues} sourceId={voiceSource.id} path={apprisePath} />
+      </section>}
+    </> : <p role="note">Load Application settings to edit the delivery channel.</p>}
+    {applicationRaw && <p role="note">Switch Application back to the structured editor to edit these settings here.</p>}
+  </section>;
+
   // retain environment rows when their alternative editor is unavailable or raw
   const environmentPeerSources = sources.filter(source => !rawSourceIds.has(source.id) && drafts[source.id]?.content === undefined && drafts[source.id]?.remove !== true);
   const dedicatedEnvironmentKeys = environmentKeysWithDedicatedControls(environmentPeerSources);
@@ -2830,6 +2869,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
     { id: 'voice', group: 'Console', label: 'Voice', keywords: `davo voice assistant name context enable write tools advanced OpenAI realtime MCP ${[...voiceEnvironmentKeys].join(' ')}`, content: <>{voiceEditor}{voiceFieldsEditor}{voiceEnvironmentEditor}</> },
     { id: 'keyboard', group: 'Console', label: 'Keyboard shortcuts', keywords: 'keyboard shortcuts bindings keys prefix terminal command', content: keyboardSettings },
     { id: 'interface', group: 'Application', label: 'Interface', keywords: 'screensaver screen saver idle inactivity automatic workspace overview custom buttons actions slots shell command appearance terminal font theme dark light reduced motion notification sounds audio mute flyout markers resource monitoring cpu memory disk storage wsl', content: interfaceEditor },
+    { id: 'notifications', group: 'Application', label: 'Notifications', keywords: 'alerts Apprise browser push delivery connection configuration key destination tags', content: notificationSettings },
     { id: 'notes', group: 'Application', label: 'Notes', keywords: 'sent queued unlocked locked notes cleanup auto delete undo', content: renderApplicationPreferences('notes') },
     { id: 'files', group: 'Application', label: 'Files', keywords: 'default file action open preview edit editor', content: renderApplicationPreferences('files') },
     { id: 'projects', group: 'Application', label: 'Projects', keywords: 'projects repositories directories dynamic worktrees launcher paths overrides commands tasks button overrides', content: projectsEditor },
@@ -2856,7 +2896,7 @@ export function SettingsCenter({ active, browser, voice, onSaved, onSaveNotice, 
   // share the concise application name with its header and scroll region
   const selectedLabel = selected?.id === 'app' ? 'Application' : selectedPreference?.label ?? selected?.label ?? navigationSources.find(source => source.id === selectedId)?.label ?? 'This browser';
   // lock every tab during reads and retain unavailable-source guards afterward
-  const sectionDisabled = (id: string): boolean => loading || snapshot === undefined && (id === 'tmux' || id === 'agents' || id === 'conductor' || id === 'mcp' || id === 'reviews' || id === 'storage' || id === 'projects' || id === 'notes' || id === 'files' || id === 'google-calendar' || id === 'cloudflare' || !preferences.some(preference => preference.id === id));
+  const sectionDisabled = (id: string): boolean => loading || snapshot === undefined && (id === 'tmux' || id === 'agents' || id === 'conductor' || id === 'mcp' || id === 'reviews' || id === 'storage' || id === 'notifications' || id === 'projects' || id === 'notes' || id === 'files' || id === 'google-calendar' || id === 'cloudflare' || !preferences.some(preference => preference.id === id));
   const issuePageIds = settingsIssuePageIds(issues);
   // announce validation failures before ordinary unsaved changes
   const navigationLabel = (id: string, label: string): string => `${label}${issuePageIds.has(id) ? ' · Validation issues' : changedSourceIds.has(id) ? ' · Unsaved changes' : ''}`;

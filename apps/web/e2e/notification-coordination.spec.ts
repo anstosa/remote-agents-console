@@ -1,7 +1,9 @@
 import { expect, test, type CDPSession, type Page, type Route } from '@playwright/test';
 import { dashboardSocketReady, emitDashboard, installDashboardSocket } from './dashboard-socket-fixture.js';
+import { deliverPush, registerPushWorker } from './push-worker-fixture.js';
 
 const origin = 'http://127.0.0.1:4173';
+const harness = { origin, path: '/notification-coordination-harness', title: 'Notification coordination' };
 const epoch = '00000000-0000-4000-8000-000000000001';
 
 type Event = {
@@ -33,23 +35,8 @@ function event(sequence = 1, agentId = 'agent-1'): Event {
   return { schemaVersion: 1, eventId: `completion-${agentId}-${sequence}`, eventEpoch: epoch, eventSequence: sequence, entityId: `agent:${agentId}`, agentId, kind: 'finished', generatedAt: Date.now(), tag, displayTag: `rac-v1-${tag}`, worktreeId: 'shared-worktree', url: `/#agent=${agentId}`, title: `Done ${agentId}`, body: 'A completed turn is ready.' };
 }
 
-// register emitted worker code without contacting a live application backend
-async function register(page: Page, session: CDPSession) {
-  let registrationId: string | undefined;
-  // capture the real chromium registration used for synthetic push dispatch
-  session.on('ServiceWorker.workerRegistrationUpdated', update => {
-    registrationId = update.registrations.find(entry => entry.scopeURL === `${origin}/` && !entry.isDeleted)?.registrationId ?? registrationId;
-  });
-  await session.send('ServiceWorker.enable');
-  await page.route('**/notification-coordination-harness', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Notification coordination</title>' }));
-  await page.goto('/notification-coordination-harness');
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.register('/sw.js');
-    await navigator.serviceWorker.ready;
-  });
-  await expect.poll(() => registrationId).toBeTruthy();
-  return registrationId!;
-}
+// register the worker at the coordination suite's fixed origin
+const register = (page: Page, session: CDPSession) => registerPushWorker(page, session, harness);
 
 // keep each request correlated through its own message channel
 async function rpc(page: Page, operation: string, values: Record<string, unknown>): Promise<Ack> {
@@ -75,8 +62,8 @@ async function rpc(page: Page, operation: string, values: Record<string, unknown
   }, { operation, values });
 }
 
-// deliver through chromium rather than invoking the worker handler directly
-const push = (session: CDPSession, registrationId: string, value: Event) => session.send('ServiceWorker.deliverPushMessage', { origin, registrationId, data: JSON.stringify(value) });
+// dispatch without a queue fence so concurrent messages can race
+const push = (session: CDPSession, registrationId: string, value: Event) => deliverPush(session, registrationId, value, undefined, origin);
 
 // inspect the notifications actually retained by the browser
 const notices = (page: Page): Promise<Notice[]> => page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).map(notification => ({ tag: notification.tag, data: notification.data as Record<string, unknown> })));
@@ -84,12 +71,10 @@ const notices = (page: Page): Promise<Notice[]> => page.evaluate(async () => (aw
 // inspect user-visible copy without coupling existing identity assertions to presentation fields
 const noticePresentations = (page: Page): Promise<NoticePresentation[]> => page.evaluate(async () => (await (await navigator.serviceWorker.ready).getNotifications()).map(notification => ({ title: notification.title, body: notification.body, tag: notification.tag })));
 
-// deliver one server-shaped generic Davo alert through the real worker
-const pushDavo = (session: CDPSession, registrationId: string, eventId: string, body: 'Your request is complete' | 'Your input is needed') => session.send('ServiceWorker.deliverPushMessage', {
-  origin,
-  registrationId,
-  data: JSON.stringify({ kind: 'davo', title: 'Davo update', body, tag: `davo-${eventId}`, url: '/#davo', sentAt: Date.now() })
-});
+// deliver one server-shaped generic davo alert through the real worker
+const pushDavo = (session: CDPSession, registrationId: string, eventId: string, body: 'Your request is complete' | 'Your input is needed') => deliverPush(session, registrationId, {
+  kind: 'davo', title: 'Davo update', body, tag: `davo-${eventId}`, url: '/#davo', sentAt: Date.now()
+}, undefined, origin);
 
 // all delivery orderings must converge without collapsing distinct turns
 for (const order of ['page-first', 'push-first', 'concurrent'] as const) {
@@ -162,9 +147,9 @@ test('legacy page tags and sibling agents do not replace strict current notifica
 });
 
 // keep backend fixtures isolated while allowing the actual page notification helper to run
-async function mountConsole(page: Page, rejectAudio = false, receipts?: (route: Route) => Promise<unknown>, initialAgents?: Array<Record<string, unknown>>) {
+async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unknown>, initialAgents?: Array<Record<string, unknown>>) {
   await installDashboardSocket(page);
-  await page.addInitScript(rejectAudio => {
+  await page.addInitScript(() => {
     Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => true });
     const sounds: string[] = [];
     const operations: unknown[] = [];
@@ -198,7 +183,7 @@ async function mountConsole(page: Page, rejectAudio = false, receipts?: (route: 
       operations.push({ direction: 'request', at: performance.now(), value: message });
       return Reflect.apply(send, this, [message, transfer]);
     };
-    // record only custom playback; native notification attempts stay in the real worker
+    // detect obsolete custom playback while native sound stays with the worker
     class AudioFixture {
       volume = 1;
       // preserve the asset requested by the production helper
@@ -206,13 +191,11 @@ async function mountConsole(page: Page, rejectAudio = false, receipts?: (route: 
       // retain the real helper's successful playback request
       async play() {
         sounds.push(this.src);
-        // model a browser autoplay refusal after the worker's silent display
-        if (rejectAudio) throw new DOMException('playback denied', 'NotAllowedError');
       }
     }
     Object.defineProperty(window, 'Audio', { configurable: true, value: AudioFixture });
     Object.defineProperty(window, '__coordinationSounds', { value: sounds });
-  }, rejectAudio);
+  });
   const baseAgent = { id: 'agent-1', sessionId: 'socket:$1', panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Working', attention: 'working', worktreeId: 'shared-worktree', queuedPromptCount: 0, notificationState: { eventEpoch: epoch, eventSequence: 1 } };
   let dashboard: object = { generation: 1, serverStartedAt: 100, agents: initialAgents ?? [baseAgent], projects: [] };
   await page.route('**/api/**', async route => {
@@ -276,7 +259,7 @@ test('refocusing an agent closes late question pushes and preserves its sibling'
     id: value.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready', attention: 'finished', hasMessageQuestion: true,
     worktreeId: value.worktreeId, queuedPromptCount: 0, notificationEvent: value, notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence }
   }));
-  await mountConsole(page, false, undefined, agents);
+  await mountConsole(page, undefined, agents);
   await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
   await push(session, registrationId, question);
   await push(session, registrationId, sibling);
@@ -340,7 +323,7 @@ test('suppresses ordinary question alerts for Davo-owned work while retaining th
   await session.detach();
 });
 
-// davo-owned completions survive the grace refresh without an ordinary alert or chime
+// davo-owned completions retain the generic server push without a second alert
 test('suppresses ordinary completion alerts for Davo-owned work while retaining the generic push', async ({ context, page }) => {
   test.setTimeout(45_000);
   await context.grantPermissions(['notifications'], { origin });
@@ -360,14 +343,10 @@ test('suppresses ordinary completion alerts for Davo-owned work while retaining 
     completionId: completed.eventId, notificationEvent: completed, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence }, notificationSuppressed: true
   };
   let dashboard = { generation: 2, serverStartedAt: 100, agents: [completedAgent], projects: [] };
-  // serve the suppressed state when the completion grace timer refreshes
+  // serve the same suppressed state to ordinary inventory refreshes
   await page.route('**/api/dashboard', route => route.fulfill({ json: dashboard }));
-  const readsBeforeCompletion = await page.evaluate(() => (window as typeof window & { __coordinationDashboardReads: number[] }).__coordinationDashboardReads.length);
   await emitDashboard(page, dashboard);
   await expect(page.getByRole('tab', { name: / — Prompt done — Unread$/u })).toBeVisible();
-  await expect.poll(() => page.evaluate(() => (window as typeof window & { __coordinationDashboardReads: number[] }).__coordinationDashboardReads.length), { timeout: 10_000 }).toBeGreaterThan(readsBeforeCompletion);
-  // fence the grace refresh's page effects before checking the worker
-  await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
   await rpc(page, 'inventory', {});
   await pushDavo(session, registrationId!, completed.eventId, 'Your request is complete');
   await expect.poll(() => noticePresentations(page)).toEqual([{ title: 'Davo update', body: 'Your request is complete', tag: `davo-${completed.eventId}` }]);
@@ -386,19 +365,6 @@ test('suppresses ordinary completion alerts for Davo-owned work while retaining 
   await session.detach();
 });
 
-// a rejected custom chime must retain one native audible attempt on the exact event
-test('application audio rejection invokes the real worker native fallback', async ({ context, page }) => {
-  test.setTimeout(45_000);
-  await context.grantPermissions(['notifications'], { origin });
-  const finish = await mountConsole(page, true);
-  const completed = event(2);
-  await finish(completed);
-  await expect.poll(async () => (await notices(page)).find(notice => notice.tag === completed.displayTag)?.data.nativeFallbackAttempted, { timeout: 15_000 }).toBe(true);
-  const displayed = await page.evaluate(async tag => (await (await navigator.serviceWorker.ready).getNotifications({ tag })).map(notification => ({ silent: notification.silent, eventId: notification.data?.eventId })), completed.displayTag);
-  expect(displayed).toEqual([{ silent: false, eventId: completed.eventId }]);
-  expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual(['/notification-success.wav']);
-});
-
 // the application must discover notifications displayed before any application module existed
 for (const mode of ['read', 'resolved-question', 'unread', 'pending', 'cross-epoch', 'future', 'removed', 'unknown-entity'] as const) {
   test(`cold application reconciles worker-only ${mode} notification`, async ({ context, page }) => {
@@ -411,14 +377,14 @@ for (const mode of ['read', 'resolved-question', 'unread', 'pending', 'cross-epo
     expect(context.pages().filter(candidate => candidate.url().startsWith(origin))).toHaveLength(0);
     await push(session, registrationId, stored);
     // a non-application probe verifies tray display without loading page notification memory
-    await page.goto('/notification-coordination-harness');
+    await page.goto(harness.path);
     await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === stored.eventId)).toBe(true);
     const base = { id: 'agent-1', sessionId: 'socket:$1', panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready', attention: 'finished', worktreeId: 'shared-worktree', queuedPromptCount: 0, unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 } };
     const current = mode === 'unread' || mode === 'pending'
       ? { ...base, unread: mode === 'unread', completionId: stored.eventId, notificationEvent: stored, notificationState: { eventEpoch: epoch, eventSequence: 2 } }
       : mode === 'cross-epoch' ? { ...base, notificationState: { eventEpoch: '00000000-0000-4000-8000-000000000002', eventSequence: 1 } }
         : mode === 'future' ? { ...base, attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 1 } } : base;
-    await mountConsole(page, false, route => route.fulfill({ status: 503 }), mode === 'removed' || mode === 'unknown-entity' ? [] : [current]);
+    await mountConsole(page, route => route.fulfill({ status: 503 }), mode === 'removed' || mode === 'unknown-entity' ? [] : [current]);
     // retained diagnostics prove the post-inventory reconciliation finished before assertions
     await expect.poll(async () => (await journalRecords(page)).some(record => record.stage === 'reconciled'), { timeout: 15_000 }).toBe(true);
     const retained = mode === 'unread' || mode === 'pending' || mode === 'cross-epoch' || mode === 'future' || mode === 'unknown-entity';
@@ -514,70 +480,36 @@ test('recaptures worker inventory after a newer dashboard frame rejects stale ht
   await session.detach();
 });
 
-// native fallback must target the exact compatibility resource, never its occupied strict slot
-test('rejected application audio re-shows only its actual compatibility notification', async ({ context, page }) => {
-  test.setTimeout(45_000);
-  await context.grantPermissions(['notifications'], { origin });
-  const session = await context.newCDPSession(page);
-  const registrationId = await register(page, session);
-  const occupied = event(2);
-  await rpc(page, 'display', { event: occupied, soundRequested: false });
-  const finish = await mountConsole(page, true);
-  const incoming = { ...event(2), eventId: 'conflicting-turn' };
-  await finish(incoming);
-  await expect.poll(async () => (await notices(page)).find(notice => notice.tag.startsWith('rac-v1-compat-') && notice.data.eventId === incoming.eventId)?.data.nativeFallbackAttempted, { timeout: 15_000 }).toBe(true);
-  expect((await notices(page)).find(notice => notice.tag === occupied.displayTag)?.data.eventId).toBe(occupied.eventId);
-  const actual = (await notices(page)).find(notice => notice.data.eventId === incoming.eventId)!;
-  const repeated = await rpc(page, 'sound-fallback', { event: { ...incoming, displayTag: actual.tag } });
-  expect(repeated.outcome).toBe('duplicate');
-  expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual(['/notification-success.wav']);
-  await session.detach();
-});
-
-// exercise real page chimes against the real worker rather than a fake acknowledgement
-for (const order of ['page-first', 'push-first'] as const) {
-  test(`application helper and push share audible ownership ${order}`, async ({ context, page }) => {
+// ensure dashboard metadata cannot create or sound a second notification
+for (const order of ['dashboard-first', 'push-first'] as const) {
+  test(`server push alone displays the completion with ${order} ordering`, async ({ context, page }) => {
     test.setTimeout(45_000);
     await context.grantPermissions(['notifications'], { origin });
     const session = await context.newCDPSession(page);
-    let registrationId: string | undefined;
-    // observe the registration created by the actual application entrypoint
-    session.on('ServiceWorker.workerRegistrationUpdated', update => {
-      registrationId = update.registrations.find(entry => entry.scopeURL === `${origin}/` && !entry.isDeleted)?.registrationId ?? registrationId;
-    });
-    await session.send('ServiceWorker.enable');
+    const registrationId = await register(page, session);
     const finish = await mountConsole(page);
-    await expect.poll(() => registrationId).toBeTruthy();
     const completed = event(2);
-    // prove the push displayed before publishing the page transition
-    if (order === 'push-first') {
-      await push(session, registrationId!, completed);
-      await expect.poll(async () => (await notices(page)).find(notice => notice.tag === completed.displayTag)?.data.eventId, { timeout: 15_000 }).toBe(completed.eventId);
+    // test both asynchronous orderings without granting display authority to the page
+    if (order === 'dashboard-first') {
+      await finish(completed);
+      await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
+      await rpc(page, 'inventory', {});
+      expect(await notices(page)).toEqual([]);
+      await push(session, registrationId, completed);
+    } else {
+      await push(session, registrationId, completed);
+      await expect.poll(() => notices(page)).toContainEqual(expect.objectContaining({ tag: completed.displayTag }));
+      await finish(completed);
     }
-    await finish(completed);
-    await expect.poll(async () => (await notices(page)).find(notice => notice.tag === completed.displayTag)?.data.eventId, { timeout: 15_000 }).toBe(completed.eventId);
-    await expect.poll(() => page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual(order === 'page-first' ? ['/notification-success.wav'] : []);
-    // wait past page grace so a late duplicate custom chime cannot escape the assertion
-    await page.waitForTimeout(2_500);
-    if (order === 'page-first') await push(session, registrationId!, completed);
     await expect.poll(() => notices(page)).toEqual([{ tag: completed.displayTag, data: expect.objectContaining({ eventId: completed.eventId }) }]);
-    // prove the real page received its ownership decision, not merely that no sound happened yet
-    await expect.poll(() => page.evaluate(eventId => {
-      const records = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { eventId?: string; outcome?: string; audibleClaim?: boolean } }> }).__coordinationOperations;
-      return records.filter(record => record.direction === 'ack' && record.value.eventId === eventId).map(record => ({ outcome: record.value.outcome, audibleClaim: record.value.audibleClaim }));
-    }, completed.eventId), { timeout: 15_000 }).toContainEqual({ outcome: order === 'page-first' ? 'displayed' : 'duplicate', audibleClaim: order === 'page-first' });
-    const evidence = await page.evaluate(() => (window as typeof window & { __coordinationOperations: unknown[] }).__coordinationOperations);
-    // repeated current snapshots must not close their still-unread exact alert
-    const reconciledCurrent = evidence.filter(record => {
-      const operation = record as { direction: string; value: { operation?: string; entries?: Array<{ eventId?: string }> } };
-      return operation.direction === 'request' && operation.value.operation === 'reconcile' && operation.value.entries?.some(entry => entry.eventId === completed.eventId);
+    const activity = await page.evaluate(() => {
+      const fixture = window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string } }>; __coordinationSounds: string[] };
+      return { sounds: fixture.__coordinationSounds, displays: fixture.__coordinationOperations.filter(record => record.direction === 'request' && ['display', 'sound-fallback'].includes(record.value.operation ?? '')) };
     });
-    expect(reconciledCurrent, JSON.stringify(evidence)).toEqual([]);
-    expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds), JSON.stringify(evidence)).toEqual(order === 'page-first' ? ['/notification-success.wav'] : []);
+    expect(activity).toEqual({ sounds: [], displays: [] });
     await session.detach();
   });
 }
-
 
 type JournalRecord = { id: string; stage: string; at: number };
 
@@ -627,9 +559,11 @@ test('browser journal prunes age and cap while rejected receipts leave alerts in
   await context.grantPermissions(['notifications'], { origin });
   const now = Date.now();
   const records = Array.from({ length: 215 }, (_, index) => ({ id: `seed-${index}`, stage: 'reconciled', at: now - (index < 10 ? 8 * 86_400_000 : index) }));
+  const session = await context.newCDPSession(page);
+  const registrationId = await register(page, session);
   await seedJournal(page, records);
   const uploads: JournalRecord[][] = [];
-  const finish = await mountConsole(page, false, async route => {
+  const finish = await mountConsole(page, async route => {
     uploads.push((route.request().postDataJSON() as { records: JournalRecord[] }).records);
     await route.fulfill({ status: 503 });
   });
@@ -641,8 +575,10 @@ test('browser journal prunes age and cap while rejected receipts leave alerts in
   expect(uploads.every(batch => batch.length <= 100 && batch.every(record => record.at >= now - 7 * 86_400_000))).toBe(true);
   const completed = event(2);
   await finish(completed);
+  await push(session, registrationId, completed);
   await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === completed.eventId), { timeout: 15_000 }).toBe(true);
   expect((await journalRecords(page)).some(record => record.id === 'seed-10')).toBe(true);
+  await session.detach();
 });
 
 // acknowledgements delete only their submitted ids and preserve a concurrent new record
@@ -652,7 +588,7 @@ test('successful receipt flush preserves records added after its exact batch was
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
   const uploads: JournalRecord[][] = [];
-  await mountConsole(page, false, async route => {
+  await mountConsole(page, async route => {
     uploads.push((route.request().postDataJSON() as { records: JournalRecord[] }).records);
     await pending;
     await route.fulfill({ status: 204 });
@@ -691,7 +627,7 @@ test('retains the Conductor question notification through resync across a consol
   const base = { id: question.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: question.worktreeId, queuedPromptCount: 0, structured };
   const prompt = { id: question.eventId, text: 'Continue with the smaller change?', source: 'structured', field: { kind: 'text', multiline: false }, choices: [] };
   const original = { ...base, attention: 'question', question: prompt, notificationEvent: question, notificationState: { eventEpoch: epoch, eventSequence: question.eventSequence } };
-  await mountConsole(page, false, undefined, [original]);
+  await mountConsole(page, undefined, [original]);
   // leave the question unread so only reconciliation can close its push
   await page.evaluate(() => { Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false }); });
   const questionTab = page.getByRole('tab', { name: / — Action required$/u });
@@ -727,7 +663,7 @@ test('cancels a pending Conductor completion when a prompt queues during resync'
   const structured: { role: string; lifecycle: string; revision: number; resyncing?: true } = { role: 'conductor', lifecycle: 'live', revision: 1 };
   const base = { id: completed.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: completed.worktreeId, queuedPromptCount: 0, structured, unread: false };
   const working = { ...base, attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 1 } };
-  await mountConsole(page, false, undefined, [working]);
+  await mountConsole(page, undefined, [working]);
   const workingTab = page.getByRole('tab', { name: / — Working$/u });
   const doneTab = page.getByRole('tab', { name: / — Prompt done$/u });
   await expect(workingTab).toBeVisible();
@@ -772,14 +708,14 @@ for (const mode of ['warm', 'cold'] as const) {
     const readDuringResync = { ...base, attention: 'working', unread: false, queuedPromptCount: 1, structured: { ...structured, resyncing: true }, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence + 1 } };
     // warm coverage seeds the page's prior exact event before the device receives the push
     if (mode === 'warm') {
-      await mountConsole(page, false, undefined, [unread]);
+      await mountConsole(page, undefined, [unread]);
       await expect(page.getByRole('tab', { name: / — Prompt done — Unread$/u })).toBeVisible();
     }
     await push(session, registrationId, completed);
     await expect.poll(() => notices(page)).toEqual([{ tag: completed.displayTag, data: expect.objectContaining({ eventId: completed.eventId }) }]);
     // the cold console never observed the unread event on its dashboard
     if (mode === 'cold') {
-      await mountConsole(page, false, undefined, [readDuringResync]);
+      await mountConsole(page, undefined, [readDuringResync]);
     } else {
       // this same-process update drops the current completion metadata but preserves freshness
       await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [readDuringResync], projects: [] });

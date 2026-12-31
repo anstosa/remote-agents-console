@@ -336,9 +336,11 @@ describe('the Conductor\'s dispatches', () => {
     await settle();
     expect(reports).toEqual([]);
     reopened.ended('new', 'failed', undefined, 'original');
-    await settle();
+    // the report can be queued before the receipt is durably retired
+    await vi.waitFor(async () => {
+      await expect(reopened.open('conductor')).resolves.toEqual([{ promptId: 'legacy', to: 'replacement', delivered: true }]);
+    });
     expect(reports).toEqual([{ to: 'conductor', text: expect.stringContaining('prompt new you queued to Agent replacement failed.'), sender: { label: 'report' } }]);
-    await expect(reopened.open('conductor')).resolves.toEqual([{ promptId: 'legacy', to: 'replacement', delivered: true }]);
   });
 
   // an already delivered queued row may resume only its original guarded dequeue

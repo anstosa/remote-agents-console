@@ -150,6 +150,7 @@ const settingsPageHeaderExpectations: SettingsPageHeaderExpectation[] = [
     eyebrow: "Settings",
     description: "Customize appearance, flyout markers, and buttons.",
   },
+  { id: "notifications", title: "Notifications", eyebrow: "Settings", description: "Choose how this server delivers alerts. Saved changes apply after RAC restarts." },
   { id: "agents", title: "Agents", eyebrow: "Settings", description: "Choose the default adapter and configure programs, credentials, and agent behavior." },
   { id: "notes", title: "Notes", eyebrow: "Settings", description: "Configure what happens to notes after sending or queuing." },
   { id: "files", title: "Files", eyebrow: "Settings", description: "Choose what happens when you click a file." },
@@ -552,6 +553,8 @@ async function setupSettings(
   wrapper: "none" | "missing" | "protected" = "none",
   installationKind: "compose" | "systemd" = "compose",
   useAuthoritativeProjectsSchema = false,
+  withSavedApprise = false,
+  initialNotificationAvailability = true
 ) {
   await mockAccountSocket(page);
   // paint portable synthetic icons without reading installation artwork
@@ -563,6 +566,8 @@ async function setupSettings(
   );
   const state = {
     authUnavailable: false,
+    notificationChannel: "browser" as "browser" | "apprise",
+    notificationAvailable: initialNotificationAvailability,
     validationValid: true,
     migrationRequiredSourceIds: [] as string[],
     saveStatus: 200,
@@ -597,6 +602,10 @@ async function setupSettings(
       content:
         '{"identity":{"name":"Framework"},"tmux":{"pollIntervalMs":500}}\n',
       value: {
+        ...(withSavedApprise ? { notifications: {
+          channel: "browser",
+          apprise: { url: "https://apprise.example.test", configKey: { __racProtected: true, present: true } },
+        } } : {}),
         identity: { name: "Framework" },
         adapter: { command: "/usr/bin/codex", args: ["--fixture-flag"] },
         keys: {
@@ -635,6 +644,7 @@ async function setupSettings(
         type: "object",
         label: "Application config",
         properties: {
+          notifications: applicationSettingsSchema().properties!.notifications!,
           identity: {
             type: "object",
             label: "Identity and network",
@@ -1168,6 +1178,8 @@ async function setupSettings(
           csrfToken: "settings-csrf",
           active: true,
           deviceName: "Test browser",
+          notificationChannel: state.notificationChannel,
+          notificationAvailable: state.notificationAvailable,
           server: {
             name: "Framework",
             url: "https://framework.santosa.dev",
@@ -1195,6 +1207,9 @@ async function setupSettings(
       return route.fulfill({ json: { ticket: "dashboard-ticket" } });
     if (path === "/api/agents/updates")
       return route.fulfill({ json: { agents: [] } });
+    // advertise the empty snapshot contract alongside the modern notification channel
+    if (path === "/api/notifications/updates")
+      return route.fulfill({ json: { schemaVersion: 1, epoch: "00000000-0000-4000-8000-000000000001", slots: [] } });
     if (path === "/api/push/public-key") return route.fulfill({ json: {} });
     // acknowledge notification reconciliation without a live push backend
     if (path === "/api/push/receipts") return route.fulfill({ status: 204 });
@@ -3376,7 +3391,8 @@ test("moves structured TMUX settings into one Application tab and saves original
   expect(labels.indexOf("Interface")).toBe(
     labels.indexOf("Application") + 1,
   );
-  expect(labels.indexOf("Notes")).toBe(labels.indexOf("Interface") + 1);
+  expect(labels.indexOf("Notifications")).toBe(labels.indexOf("Interface") + 1);
+  expect(labels.indexOf("Notes")).toBe(labels.indexOf("Notifications") + 1);
   expect(labels.indexOf("Files")).toBe(labels.indexOf("Notes") + 1);
   expect(labels.indexOf("Projects")).toBe(labels.indexOf("Files") + 1);
   expect(labels.indexOf("Reviews")).toBe(labels.indexOf("Projects") + 1);
@@ -10836,8 +10852,8 @@ for (const width of [390, 780]) {
         options.map((option) => option.getAttribute("data-value")),
       ),
     ).toEqual([
-      "app", "interface", "notes", "files", "projects", "reviews", "mcp",
-      "conductor", "tmux", "storage",
+      "app", "interface", "notifications", "notes", "files", "projects", "reviews", "mcp",
+      "conductor", "tmux", "storage"
     ]);
     await expect(application.getByRole("option", { name: "Notes", exact: true })).toBeVisible();
     await expect(application.getByRole("option", { name: "Files", exact: true })).toBeVisible();
@@ -13353,4 +13369,189 @@ test("respects environment source locks on the Voice page", async ({
       .getByRole("region", { name: "Voice environment settings", exact: true })
       .getByRole("textbox"),
   ).toHaveCount(0);
+});
+
+// keep the saved channel and the restart-applied channel independently visible
+test("stages one server-wide notification channel with protected Apprise settings", async ({ page }) => {
+  test.setTimeout(30_000);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { settings, state } = await setupSettings(page, false, false, false, [], "none", "compose", false, true);
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const region = settings.getByRole("region", { name: "Notifications settings content" });
+  await expect(region.getByText("Active channel: Browser push. One channel serves every device.")).toBeVisible();
+  await expect(region.getByLabel("Saved configuration key masked")).toHaveText("••••••••");
+  const delivery = region.getByRole("switch", { name: "Delivery channel" });
+  await delivery.click();
+  await expect(delivery).toHaveAttribute("data-value", "apprise");
+  await expect(region.getByLabel("Apprise API URL")).toHaveValue("https://apprise.example.test");
+  await settings.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => state.saves).toMatchObject([{ body: { changes: [{ sourceId: "app", patches: [{ op: "set", path: ["notifications", "channel"], value: "apprise" }] }] } }]);
+  await expect(region.getByText("Saved channel: Apprise. Restart RAC to apply.")).toBeVisible();
+  await expect(region.getByText("Active channel: Browser push. One channel serves every device.")).toBeVisible();
+  expect(state.reveals).toEqual([]);
+  expect(state.restarts).toBe(0);
+
+  // read the effective channel from the next authenticated boot
+  state.notificationChannel = "apprise";
+  state.notificationAvailable = false;
+  state.status = { ...state.status, pending: false, targets: [] };
+  await page.evaluate(() => { history.replaceState(null, '', '/#settings'); });
+  await page.reload();
+  await expect(settings).toBeVisible();
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  await expect(region.getByText("Active channel: Apprise. One channel serves every device.")).toBeVisible();
+  await expect(region.getByRole("status").filter({ hasText: "Apprise unavailable" })).toBeVisible();
+  await expect(region.getByRole("button", { name: "Send test notification", exact: true })).toBeDisabled();
+  await expect(region.getByLabel("Saved configuration key masked")).toHaveText("••••••••");
+});
+
+// browser signing recovery refreshes settings without replacing the document
+test("enables testing after browser signing recovers when a later readiness read fails", async ({ page }) => {
+  await page.addInitScript(() => {
+    let permission: NotificationPermission = "default";
+    Object.defineProperty(Notification, "permission", { configurable: true, get: () => permission });
+    const subscription = {
+      options: { applicationServerKey: null },
+      // expose an already enrolled browser subscription to the push manager
+      toJSON: () => ({ endpoint: "https://push.example.test/browser", keys: { p256dh: "public", auth: "fixture" } })
+    };
+    const registration = { active: null, pushManager: { getSubscription: async () => subscription } };
+    const workers = Object.assign(new EventTarget(), {
+      controller: null, ready: Promise.resolve(registration), getRegistration: async () => registration,
+      register: async () => registration
+    });
+    Object.defineProperty(navigator, "serviceWorker", { configurable: true, value: workers });
+    Object.defineProperty(window, "__checkNotificationEnrollment", { value: () => {
+      permission = "granted";
+      window.dispatchEvent(new Event("online"));
+    } });
+  });
+  const { settings, state } = await setupSettings(page, false, false, false, [], "none", "compose", false, false, false);
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const region = settings.getByRole("region", { name: "Notifications settings content" });
+  const unavailable = region.getByRole("status").filter({ hasText: "Browser push unavailable" });
+  const button = region.getByRole("button", { name: "Send test notification", exact: true });
+  await expect(unavailable).toBeVisible();
+  await expect(button).toBeDisabled();
+  const documentStart = await page.evaluate(() => performance.timeOrigin);
+  let keyReads = 0;
+  let enrollments = 0;
+  let testRequests = 0;
+  let readinessReads = 0;
+  let releaseSigning!: () => void;
+  let releaseEnrollment!: () => void;
+  const signing = new Promise<void>(resolve => { releaseSigning = resolve; });
+  const enrollment = new Promise<void>(resolve => { releaseEnrollment = resolve; });
+  await page.route("**/api/auth/session", async route => {
+    readinessReads += 1;
+    // delay confirmed readiness until the subsequent read has failed
+    if (readinessReads === 1) {
+      await signing;
+      return route.fallback();
+    }
+    // complete the later enrollment read first without valid readiness
+    if (readinessReads === 2) {
+      await enrollment;
+      return route.fulfill({ status: 503, json: { error: "session temporarily unavailable" } });
+    }
+    return route.fallback();
+  });
+  await page.route("**/api/push/public-key", route => {
+    keyReads += 1;
+    // make the first signing read fail until the bounded retry recovers
+    if (keyReads === 1) return route.fulfill({ status: 503, json: { error: "push_unavailable" } });
+    return route.fulfill({ json: { notificationChannel: "browser", publicKey: "A".repeat(87) } });
+  });
+  await page.route("**/api/push/subscriptions", route => {
+    enrollments += 1;
+    state.notificationAvailable = true;
+    return route.fulfill({ status: 204 });
+  });
+  await page.route("**/api/notifications/test", route => {
+    testRequests += 1;
+    expect(route.request().method()).toBe("POST");
+    return route.fulfill({ json: { channel: "browser", outcome: "accepted" } });
+  });
+  try {
+    await page.evaluate(() => (window as Window & { __checkNotificationEnrollment: () => void }).__checkNotificationEnrollment());
+    await expect.poll(() => readinessReads).toBe(2);
+    const failed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/auth/session" && response.status() === 503);
+    releaseEnrollment();
+    await (await failed).finished();
+    await expect(button).toBeDisabled();
+  } finally {
+    releaseEnrollment();
+    releaseSigning();
+  }
+
+  await expect(unavailable).toHaveCount(0);
+  await expect(button).toBeEnabled();
+  expect(keyReads).toBeGreaterThanOrEqual(2);
+  expect(enrollments).toBe(1);
+  expect(testRequests).toBe(0);
+  expect(await page.evaluate(() => performance.timeOrigin)).toBe(documentStart);
+  await button.click();
+  await expect(region.getByRole("status").filter({ hasText: "Test notification accepted by browser push" })).toBeVisible();
+  expect(testRequests).toBe(1);
+});
+
+// keep explicit test sends on the active channel and prevent duplicate clicks
+test("sends a test notification through the active channel with pending and uncertain feedback", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const { settings } = await setupSettings(page, false, false, false, [], "none", "compose", false, true);
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const region = settings.getByRole("region", { name: "Notifications settings content" });
+  let attempts = 0;
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  await page.route("**/api/notifications/test", async route => {
+    attempts += 1;
+    expect(route.request().method()).toBe("POST");
+    expect(route.request().postDataJSON()).toEqual({});
+    // hold the first provider response while repeated clicks are attempted
+    if (attempts === 1) await pending;
+    // allow the request deadline to cancel the last unanswered test
+    if (attempts === 3) return;
+    await route.fulfill({ status: attempts === 1 ? 200 : 502, contentType: "application/json", body: JSON.stringify({ channel: "browser", outcome: attempts === 1 ? "accepted" : "ambiguous" }) });
+  });
+  await region.getByRole("switch", { name: "Delivery channel" }).click();
+  await expect(region.getByText("Active channel: Browser push. One channel serves every device.")).toBeVisible();
+  const button = region.getByRole("button", { name: "Send test notification", exact: true });
+  await button.evaluate((element: HTMLButtonElement) => { element.click(); element.click(); });
+  const sending = region.getByRole("button", { name: "Sending…", exact: true });
+  await expect(sending).toBeDisabled();
+  await expect(sending).toHaveAttribute("aria-busy", "true");
+  await expect.poll(() => attempts).toBe(1);
+  finish();
+  await expect(region.getByRole("status").filter({ hasText: "Test notification accepted by browser push" })).toBeVisible();
+  await expect(button).toBeEnabled();
+  await button.click();
+  await expect(region.getByRole("alert").filter({ hasText: "Delivery could not be confirmed" })).toBeVisible();
+  expect(attempts).toBe(2);
+
+  // stop waiting for an unanswered request without retrying it
+  await page.clock.install();
+  await button.click();
+  await expect(sending).toBeDisabled();
+  await expect.poll(() => attempts).toBe(3);
+  await page.clock.fastForward(15_000);
+  await expect(region.getByRole("alert").filter({ hasText: "Delivery could not be confirmed" })).toBeVisible();
+  await expect(button).toBeEnabled();
+  expect(attempts).toBe(3);
+});
+
+// a malformed response cannot prove that the provider received no message
+test("treats an unstructured test notification gateway failure as uncertain", async ({ page }) => {
+  const { settings } = await setupSettings(page, false, false, false, [], "none", "compose", false, true);
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const region = settings.getByRole("region", { name: "Notifications settings content" });
+  let attempts = 0;
+  await page.route("**/api/notifications/test", async route => {
+    attempts += 1;
+    await route.fulfill({ status: 504, contentType: "text/html", body: "<h1>Gateway timeout</h1>" });
+  });
+  await region.getByRole("button", { name: "Send test notification", exact: true }).click();
+  await expect(region.getByRole("alert").filter({ hasText: "Delivery could not be confirmed" })).toBeVisible();
+  await expect(region.getByText("No test notification was sent.", { exact: false })).toHaveCount(0);
+  expect(attempts).toBe(1);
 });

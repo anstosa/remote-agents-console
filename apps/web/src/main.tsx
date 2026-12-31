@@ -58,7 +58,6 @@ import { serverPreferences, ServerPreferencesProvider, useServerPreferences, typ
 import { applyReducedMotion, prefersReducedMotion } from './reduced-motion.js';
 import { isRestoringCoverFocus, restoreCoverFocus, useFullscreenAction } from './fullscreen-loader.js';
 import { hasUiReloadBlockers, setUiReloadBlocker, useUiReloadBlocked, useUiReloadBlocker } from './ui-reload-guard.js';
-import { readNotificationSounds } from './notification-sounds.js';
 import { UpstreamRebaseNotification, type GitUpstreamSummary } from './upstream-rebase.js';
 import { useViewportFlyout } from './viewport-flyout.js';
 import { isReviewScope, isReviewTour, ReviewPanelColumn, reviewScope, ReviewTourPanel, type ReviewLaunch, type ReviewPanelSlot, type ReviewScope, type ReviewTarget, type ReviewTour, type ReviewTourIndicator } from './review-tour.js';
@@ -94,9 +93,9 @@ import { CodeLoading } from './code-panel/loading.js';
 import { ModelChip, type AgentModel } from './model-picker.js';
 import { BackgroundTasksButton, type BackgroundTask } from './background-tasks.js';
 import { WatchesButton, type WatchSummary } from './watches-button.js';
-import { commitAgentUpdateFingerprint, commitRacUpdateFingerprint, reserveAgentUpdateFingerprint, reserveRacUpdateFingerprint, releaseUpdateFingerprint, clearAgentUpdateFingerprint, clearRacUpdateFingerprint, type UpdateFingerprintReservation } from './notification-fingerprints.js';
-import { captureNotificationInventory, closeNotificationEvent, displayNotificationEvent, disposeNotificationCoordinator, isBrowserNotificationEvent, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, type CapturedNotificationInventory } from './notification-coordinator.js';
+import { captureNotificationInventory, closeNotificationEvent, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, type CapturedNotificationInventory } from './notification-coordinator.js';
 import { flushNotificationJournal, recordNotificationJournal } from './notification-journal.js';
+import { useSystemUpdateReconciliation } from './system-update-reconciliation.js';
 import { PushSubscriptionLifecycle, type PushEnrollmentHealth } from './push-subscription-lifecycle.js';
 import { Screensaver, useScreensaver, type ScreensaverConfig, type ScreensaverWorkspace } from './screensaver.js';
 import { screensaverShowsOutput } from '../../server/src/screensaver/contracts.js';
@@ -417,7 +416,9 @@ type ServerInfo = { name: string; url: string; icon?: string; remotes: RemoteSer
 type InstanceAttention = 'idle'|'working'|'question'|'completed'|'unavailable';
 type InstanceStatus = RemoteServer & { attention: InstanceAttention };
 type DavoSettings = { enabled: boolean; available: boolean; name: string; context: string };
-type SessionInfo = { csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; replySuggestions?: boolean; davo?: DavoSettings; server?: ServerInfo };
+type NotificationChannel = 'browser' | 'apprise';
+type SessionInfo = { notificationChannel?: NotificationChannel; notificationAvailable?: boolean; csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; replySuggestions?: boolean; davo?: DavoSettings; server?: ServerInfo };
+type NotificationReadiness = { notificationChannel: NotificationChannel; notificationAvailable: boolean };
 type CodexLimitWindow = { usedPercent: number; windowDurationMins?: number; resetsAt?: number };
 type ApiKeySpend = { status: 'available'; todayUsd: number; weekUsd: number; asOf: number } | { status: 'unconfigured' | 'unavailable' };
 type CodexAccount = { id: string; label: string; active: boolean; logoutVersion?: string; authMode?: 'apikey'; spend?: ApiKeySpend; email?: string; planType?: string; primary?: CodexLimitWindow; secondary?: CodexLimitWindow; resetCount?: number; error?: string };
@@ -993,8 +994,10 @@ const consoleFetch = async (url: string, init: RequestInit = {}) => {
     throw error;
   }
 };
+// identify clients that leave all notification generation on the server
 const request = async (url: string, init: RequestInit = {}, observeReachability = true) => {
   const headers = new Headers(init.headers);
+  headers.set('x-rac-notification-source', 'server-v1');
   if (csrf) headers.set('X-CSRF-Token', csrf);
   try {
     const options = { ...init, credentials: 'same-origin' as const, headers };
@@ -1096,19 +1099,55 @@ function useComposerInView(ref: React.RefObject<HTMLElement | null>): boolean {
   }, [ref]);
   return inView;
 }
+// validate channel readiness independently of per-device enrollment
+function readNotificationReadiness(payload: { notificationChannel?: unknown; notificationAvailable?: unknown } | undefined): NotificationReadiness | undefined {
+  const channel = payload?.notificationChannel;
+  const available = payload?.notificationAvailable;
+  return (channel === 'browser' || channel === 'apprise') && typeof available === 'boolean'
+    ? { notificationChannel: channel, notificationAvailable: available }
+    : undefined;
+}
+
+const notificationSessionListeners = new Set<(readiness: NotificationReadiness) => void>();
+const notificationSessionOrder = { started: 0, confirmed: 0, boundary: 0 };
+
+// invalidate background reads when the controlling view applies or loses a session
+function fenceNotificationSessionReads(): void {
+  notificationSessionOrder.boundary = ++notificationSessionOrder.started;
+}
+
+// prefer the newest read that actually proves readiness for the current session
+function acceptNotificationReadiness(read: number, payload: Parameters<typeof readNotificationReadiness>[0]): NotificationReadiness | undefined {
+  // failed or malformed reads must leave successful older reads eligible
+  if (read <= notificationSessionOrder.boundary || read <= notificationSessionOrder.confirmed) return undefined;
+  const readiness = readNotificationReadiness(payload);
+  // advance only on validated server evidence
+  if (readiness !== undefined) notificationSessionOrder.confirmed = read;
+  return readiness;
+}
+
 // refresh signed session and csrf without taking console control
 const refreshNotificationAuthentication = async (signal: AbortSignal): Promise<boolean> => {
+  const read = ++notificationSessionOrder.started;
+  const previousCsrf = csrf;
   const response = await request('/api/auth/session', { cache: 'no-store', signal }, false);
   // stop a superseded refresh before reading its body
-  if (signal.aborted) return false;
+  if (signal.aborted || read <= notificationSessionOrder.boundary) return false;
   // wait for a later authenticated lifecycle edge after rejection
   if (!response.ok) return false;
-  const session = await response.json().catch(() => undefined) as { csrfToken?: unknown } | undefined;
+  const session = await response.json().catch(() => undefined) as { csrfToken?: unknown; notificationChannel?: unknown; notificationAvailable?: unknown } | undefined;
   // stop a superseded refresh before mutating csrf
-  if (signal.aborted) return false;
+  if (signal.aborted || read <= notificationSessionOrder.boundary) return false;
   // reject malformed session refreshes
   if (typeof session?.csrfToken !== 'string') return false;
-  csrf = session.csrfToken;
+  // repair csrf unless a different session response already supplied a newer token
+  if (csrf === previousCsrf) csrf = session.csrfToken;
+  const readiness = acceptNotificationReadiness(read, session);
+  // publish only validated channel state for the current view
+  if (readiness !== undefined) {
+    // update the current authenticated view
+    for (const listener of notificationSessionListeners) listener(readiness);
+  }
   return true;
 };
 const pushSubscriptionLifecycle = new PushSubscriptionLifecycle({
@@ -1290,149 +1329,19 @@ const reviewNotificationTag = (worktreeId: string) => `review-ready-${worktreeId
 // One Worktree's guided review: a fresh start (`start` counts it, so each mounts a fresh panel) or a
 // restored `initialTour` with its stored Code review or the job still running one
 type ReviewSession = { launch: ReviewLaunch; start: number; initialTour?: ReviewTour; initialCodeReview: { review?: CodeReview; job?: ReviewJob }; minimized: boolean; indicator: ReviewTourIndicator };
-// resolve user-facing names for one agent alert
-const agentNotificationNames = (agent: Agent, projects: Project[]) => {
-  const project = projects.find(candidate => candidate.id === agent.projectId);
-  const worktree = project?.worktrees.find(candidate => candidate.id === agent.worktreeId);
-  const fallbackName = agent.worktreeLabel ?? agent.displayLabel ?? agent.home.split('/').filter(Boolean).at(-1) ?? agent.title;
-  return { projectName: project?.label ?? fallbackName, worktreeName: worktree?.label ?? fallbackName, multipleWorktrees: (project?.worktrees.length ?? 0) > 1 };
-};
+// use real focus when acknowledging an agent alert
 const pageFocused = () => document.visibilityState === 'visible' && document.hasFocus();
-const notificationSoundPaths = { finished: '/notification-success.wav', question: '/notification-warning.wav' } as const;
-const recentNotificationSounds = new Map<string, number>();
 
-// play one distinct agent alert chime
-const playNotificationSound = async (kind: 'question' | 'finished' | 'system', tag: string): Promise<boolean> => {
-  // leave system alerts unchanged
-  if (kind === 'system') return false;
-  const now = Date.now();
-  const previous = recentNotificationSounds.get(tag);
-  // suppress duplicate polling and push alerts
-  if (previous !== undefined && now - previous < 3_000) return true;
-  recentNotificationSounds.set(tag, now);
-  window.setTimeout(() => recentNotificationSounds.delete(tag), 3_000);
-  try {
-    const sound = new Audio(notificationSoundPaths[kind]);
-    sound.volume = kind === 'question' ? 0.48 : 0.42;
-    await sound.play();
-    return true;
-  } catch {
-    recentNotificationSounds.delete(tag);
-    return false;
-  }
-};
-
-const notificationDisplayTimeoutMs = 5_000;
-// read the current sound preference at each delivery boundary
-const notificationSoundsEnabled = (): boolean => readNotificationSounds();
-// bound one display operation without claiming an unknown outcome
-const boundedNotificationDisplay = async (display: Promise<boolean>): Promise<boolean> => await new Promise(resolve => {
-  let settled = false;
-  // settle once and release the display timer
-  const finish = (displayed: boolean) => {
-    // ignore a late display result
-    if (settled) return;
-    settled = true;
-    window.clearTimeout(timer);
-    resolve(displayed);
-  };
-  const timer = window.setTimeout(() => finish(false), notificationDisplayTimeoutMs);
-  void display.then(finish, () => finish(false));
-});
-// find the active notification registration within a finite wait
-const currentNotificationRegistration = async (): Promise<ServiceWorkerRegistration | undefined> => {
-  const serviceWorkers = navigator.serviceWorker;
-  let lookup: Promise<ServiceWorkerRegistration | undefined>;
-  try {
-    lookup = typeof serviceWorkers.getRegistration === 'function' ? serviceWorkers.getRegistration() : serviceWorkers.ready;
-  } catch {
-    return undefined;
-  }
-  return await new Promise(resolve => {
-    let settled = false;
-    // settle once and release the lookup timer
-    const finish = (registration: ServiceWorkerRegistration | undefined) => {
-      // ignore a late registration result
-      if (settled) return;
-      settled = true;
-      window.clearTimeout(timer);
-      resolve(registration);
-    };
-    const timer = window.setTimeout(() => finish(undefined), 1_500);
-    void lookup.then(finish, () => finish(undefined));
-  });
-};
-// show alerts with durable metadata and optional live ownership
-const showNotification = async (kind: 'question' | 'finished' | 'system', title: string, body: string, tag: string, url = '/', worktreeId?: string, notificationEvent?: NotificationEvent, ownership?: { id: string; isCurrent: () => boolean; onStaleDisplay?: () => void | Promise<void> }): Promise<boolean> => {
-  // stop before any notification or sound work without permission
-  if (!('Notification' in window) || Notification.permission !== 'granted') return false;
-  // skip notifications whose owner was superseded before display work began
-  if (ownership !== undefined && !ownership.isCurrent()) return false;
-  const sounds = notificationSoundsEnabled();
-  // route strict agent events through the active worker arbiter
-  if (notificationEvent !== undefined && isBrowserNotificationEvent(notificationEvent)) {
-    return await boundedNotificationDisplay(displayNotificationEvent({ event: notificationEvent, title, body, soundRequested: sounds && kind !== 'system', soundStillRequested: () => notificationSoundsEnabled(), playCustomSound: () => playNotificationSound(kind, `${notificationEvent.entityId}:${notificationEvent.eventEpoch}:${notificationEvent.eventSequence}`) }));
-  }
-  const customSoundPlayed = sounds && await playNotificationSound(kind, tag);
-  // stop after an asynchronous sound preference boundary changes ownership
-  if (ownership !== undefined && !ownership.isCurrent()) return false;
-  const options = { body, tag, icon: '/favicon.svg', badge: '/notification-badge.png', requireInteraction: kind === 'question', silent: !sounds || customSoundPlayed, data: { url, kind, worktreeId, ...(ownership === undefined ? {} : { ownerId: ownership.id }) } };
-  // preserve legacy registration display behavior
-  if ('serviceWorker' in navigator) {
-    const registration = await currentNotificationRegistration();
-    // report a missing or stalled registration as not displayed
-    if (registration === undefined) return false;
-    // verify ownership after awaiting the registration lookup
-    if (ownership !== undefined && !ownership.isCurrent()) return false;
-    try {
-      // recheck ownership when the browser finishes delivery
-      const display = registration.showNotification(title, options).then(async () => {
-        // close only this late display if its request was superseded
-        if (ownership !== undefined && !ownership.isCurrent()) {
-          await dismissNotification(tag, ownership.id);
-          // restore the current owner's same-tag display after replacement
-          ownership.onStaleDisplay?.();
-        }
-        return true;
-      });
-      return await boundedNotificationDisplay(display);
-    } catch {
-      return false;
-    }
-  }
-  // verify ownership immediately before creating a native notification
-  if (ownership !== undefined && !ownership.isCurrent()) return false;
-  try {
-    const notification = new Notification(title, options);
-    // close and replace a notification superseded during native construction
-    if (ownership !== undefined && !ownership.isCurrent()) {
-      notification.close();
-      ownership.onStaleDisplay?.();
-      return false;
-    }
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-// dismiss only notifications still owned by the requesting lifecycle
-const dismissNotification = async (tag: string, ownerId?: string, isCurrent?: () => boolean) => {
+// dismiss legacy notifications under one known rac tag
+const dismissNotification = async (tag: string) => {
+  // skip surfaces without persistent notifications
   if (!('serviceWorker' in navigator)) return;
   try {
     const registration = await navigator.serviceWorker.ready;
-    // stop an old clear request after registration recovery
-    if (isCurrent !== undefined && !isCurrent()) return;
     const notifications = await registration.getNotifications({ tag });
-    // keep a newer availability owner after notification enumeration
-    if (isCurrent !== undefined && !isCurrent()) return;
-    // close each matching notification without affecting a newer owner
-    notifications.forEach(notification => {
-      // retain notifications owned by a different availability request
-      if (ownerId !== undefined && (notification.data as { ownerId?: unknown } | null)?.ownerId !== ownerId) return;
-      notification.close();
-    });
-  } catch { /* Notification access must not interfere with tab navigation. */ }
+    // leave versioned identities to the worker arbiter
+    for (const notification of notifications) notification.close();
+  } catch { /* notification access must not interfere with navigation */ }
 };
 
 // bind server acknowledgement to the completed turn visible in this snapshot
@@ -1500,6 +1409,8 @@ type ServerUpdateCommit = { sha: string; subject: string; author: string; author
 type ServerUpdateAdvisoryReason = { kind: 'config' | 'compose' | 'runtime' | 'dependency' | 'state' | 'other'; paths: string[] };
 type ServerUpdatePreview = { available: boolean; rebuildRetryAvailable: boolean; baseSha: string; targetSha: string; fastForwardable: boolean; commitCount: number; commits: ServerUpdateCommit[]; commitsTruncated: boolean; filesTruncated: boolean; advisory: { required: boolean; reasons: ServerUpdateAdvisoryReason[] }; settingsImpact?: { pendingTargets: Array<'rac' | 'cloudflared'>; warning: string } };
 type ClientSettings = {
+  notificationChannel: NotificationChannel;
+  notificationAvailable: boolean;
   deviceName: string;
   resourceMonitoring: boolean;
   clientUpdateAvailable: boolean;
@@ -1587,83 +1498,6 @@ const isServerUpdateAvailability = (value: unknown): value is ServerUpdateAvaila
     && typeof candidate.available === 'boolean'
     && (commitCount === undefined || Number.isSafeInteger(commitCount) && commitCount >= 0)
     && (targetSha === undefined || /^[0-9a-f]{40}$/u.test(targetSha));
-};
-// bind every update tag to its latest confirmed target and fingerprint slot
-type UpdateNotificationFingerprint = { reserve: (target: string) => UpdateFingerprintReservation | undefined; commit: (reservation: UpdateFingerprintReservation) => boolean; clear: () => void };
-type UpdateNotificationTarget = { target: string; title: string; body: string };
-type UpdateNotificationOwner = UpdateNotificationTarget & { id: string; scope: string; url: string; fingerprint: UpdateNotificationFingerprint; pending?: UpdateFingerprintReservation; isCurrent: () => boolean; onStaleDisplay: () => Promise<void> };
-
-// share same-tag display ownership between RAC and agent update notifications
-const reconcileUpdateNotification = async (owners: Map<string, UpdateNotificationOwner>, tag: string, url: string, scope: string, fingerprint: UpdateNotificationFingerprint, target: UpdateNotificationTarget | undefined, isActive: () => boolean) => {
-  // do not replace confirmed ownership after the caller retires
-  if (!isActive()) return;
-  const previous = owners.get(tag);
-  // retain a live same-target display without issuing another registration
-  if (target !== undefined && previous?.scope === scope && previous.target === target.target && previous.pending !== undefined && previous.isCurrent()) return;
-  // disown a pending target even when the replacement fingerprint is already durable
-  if (previous?.pending !== undefined) releaseUpdateFingerprint(previous.pending);
-  // clear only while no newer target owns the tag
-  if (target === undefined) {
-    owners.delete(tag);
-    fingerprint.clear();
-    void dismissNotification(tag, undefined, () => isActive() && !owners.has(tag));
-    return;
-  }
-  const reservation = fingerprint.reserve(target.target);
-  // keep the confirmed owner for an unchanged durable comparison
-  if (reservation === undefined && previous?.scope === scope && previous.target === target.target && previous.isCurrent()) return;
-  // repair a late same-tag display using the current owner's exact target and scope
-  const onStaleDisplay = async () => {
-    const current = owners.get(tag);
-    // skip resolved or retired targets
-    if (current === undefined || !current.isCurrent()) return;
-    const restored = await showNotification('system', current.title, current.body, tag, current.url, undefined, undefined, current).catch(() => false);
-    // do not disturb a newer owner during browser delivery
-    if (!current.isCurrent()) return;
-    current.fingerprint.clear();
-    // allow a failed repair to be retried by the next comparison
-    if (!restored) return;
-    const repair = current.fingerprint.reserve(current.target);
-    // commit the still-current repair
-    if (repair !== undefined) current.fingerprint.commit(repair);
-  };
-  const owner: UpdateNotificationOwner = { ...target, id: `${tag}:${crypto.randomUUID()}`, scope, url, fingerprint, pending: reservation, isCurrent: () => isActive() && owners.get(tag) === owner, onStaleDisplay };
-  owners.set(tag, owner);
-  // retain ownership even for a previously displayed fingerprint
-  if (reservation === undefined) return;
-  const displayed = await showNotification('system', owner.title, owner.body, tag, url, undefined, undefined, owner).catch(() => false);
-  owner.pending = undefined;
-  // discard only this obsolete owner's delivery and reservation
-  if (!owner.isCurrent()) {
-    // dismiss only an exact stale display
-    if (displayed) void dismissNotification(tag, owner.id);
-    releaseUpdateFingerprint(reservation);
-    return;
-  }
-  // commit only confirmed current displays
-  if (displayed) fingerprint.commit(reservation);
-  else releaseUpdateFingerprint(reservation);
-};
-
-// announce manual updates and retire alerts covered by automation
-const announceAgentUpdates = (statuses: AgentUpdateStatus[], autoUpdate: boolean, scope: string, owners: Map<string, UpdateNotificationOwner>, isActive: () => boolean) => {
-  // retire every agent alert when automation owns updates
-  for (const kind of agentKinds) {
-    const status = statuses.find(candidate => candidate.kind === kind);
-    // absent manual comparisons retain their previous evidence
-    if (status === undefined && !autoUpdate) continue;
-    const current = status?.currentVersion;
-    const latest = status?.latestVersion;
-    // retire suppressed comparisons without leaving a pending display
-    const target = !autoUpdate && status?.updateAvailable && current !== undefined && latest !== undefined
-      ? { target: `${current}->${latest}`, title: `${agentKindLabel[kind]} update available`, body: status.pinned === true ? `${current} -> ${latest}: Pi is bundled in RAC; submit a local pin-update prompt from the launcher` : `${current} -> ${latest}` }
-      : undefined;
-    void reconcileUpdateNotification(owners, `agent-update-${kind}`, '/#launch', scope, {
-      reserve: target => reserveAgentUpdateFingerprint(scope, kind, target, agentKinds),
-      commit: reservation => commitAgentUpdateFingerprint(scope, kind, reservation, agentKinds),
-      clear: () => clearAgentUpdateFingerprint(scope, kind, agentKinds)
-    }, target, isActive);
-  }
 };
 // validate one bounded upstream commit
 const isServerUpdateCommit = (value: unknown): value is ServerUpdateCommit => value !== null
@@ -2993,7 +2827,7 @@ function ClientSettingsLayout({ settings, workspaceKey, children, onOperationFee
     if (event.key === 'Escape' && !event.defaultPrevented && dialog === undefined) { event.preventDefault(); event.stopPropagation(); void closeSettings(); }
   };
   // render staged browser and file-backed settings through one shared workspace
-  const settingsPage = !open ? null : <ClientSettingsPage panelRef={pageRef} busy={false} hidden={settings.serverUpdateVisible} onKeyDown={pageKey} onClose={closeSettings}><SettingsCenter active={open} session={settingsSession} closeGuardRef={settingsCloseGuard} remoteServers={serverIdentity?.remotes} browser={{ deviceName: settings.deviceName, renameClient: settings.renameClient }} voice={settings.davo} onSaved={settings.refreshLiveSettings} onSaveNotice={(tone, detail) => { /* share timed successes and persistent failures with the global toast stack */ onOperationFeedback({ tone, message: tone === 'success' ? 'Saved' : 'Settings save incomplete', detail }); }} requestedSection={requestedSection?.workspaceKey === workspaceKey ? requestedSection : undefined} onSectionSelected={consumeSettingsSection} /></ClientSettingsPage>;
+  const settingsPage = !open ? null : <ClientSettingsPage panelRef={pageRef} busy={false} hidden={settings.serverUpdateVisible} onKeyDown={pageKey} onClose={closeSettings}><SettingsCenter active={open} session={settingsSession} closeGuardRef={settingsCloseGuard} remoteServers={serverIdentity?.remotes} browser={{ deviceName: settings.deviceName, renameClient: settings.renameClient }} voice={settings.davo} notificationChannel={settings.notificationChannel} notificationAvailable={settings.notificationAvailable} onSaved={settings.refreshLiveSettings} onSaveNotice={(tone, detail) => { /* share timed successes and persistent failures with the global toast stack */ onOperationFeedback({ tone, message: tone === 'success' ? 'Saved' : 'Settings save incomplete', detail }); }} requestedSection={requestedSection?.workspaceKey === workspaceKey ? requestedSection : undefined} onSectionSelected={consumeSettingsSection} /></ClientSettingsPage>;
   const renameTitle = renamingAccount?.authMode === 'apikey' ? 'API key' : 'account';
   // keep the bounded account label editor
   const renameDialog = dialog !== 'account-rename' ? null : createPortal(<div className="dialog client-rename-dialog" data-launch-submenu-dialog role="dialog" aria-modal="true" aria-labelledby="settings-rename-title" onKeyDown={accountLoginKey}><div><header><div><small>CODEX ACCOUNTS</small><h2 id="settings-rename-title">Rename {renameTitle}</h2></div><button type="button" aria-label={`Close rename ${renameTitle.toLowerCase()}`} disabled={pending} onClick={closeDialog}><PanelIcon path={panelIcons.close} /></button></header><form onSubmit={event => { /* save the edited name */ void submitRename(event); }}><label>{renameTitle} name<input autoFocus type="text" value={name} maxLength={120} autoComplete="off" disabled={pending} onChange={event => { /* retain the current draft */ setName(event.target.value); }} /></label>{error && <span className="auth-error" role="alert">{error}</span>}<footer><button type="button" disabled={pending} onClick={closeDialog}>Cancel</button><button type="submit" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || !name.trim()}><ProgressRing busy={pending} />{pending ? 'Renaming…' : 'Save'}</button></footer></form></div></div>, document.body);
@@ -3337,7 +3171,7 @@ function ControlScreen({ session, claimed }: { session: SessionInfo; claimed: (n
     }
   };
   const controlLabel = session.controllingDeviceName === undefined ? 'Take control of this console' : `${session.controllingDeviceName} is active`;
-  return <main className="auth-screen loading-screen" aria-live="polite"><div className="auth-glow" /><section className="loading-console console-recovery"><ServerSwitcher className="auth-server-switcher" /><strong className={namingOnly ? undefined : 'control-owner'}>{namingOnly ? 'Name this device.' : controlLabel}</strong>{namingOnly && <span>Give this device a name before continuing.</span>}{needsName && <label>Device name<input autoFocus type="text" value={deviceName} maxLength={64} autoComplete="nickname" placeholder="e.g. Kitchen iPad" onChange={event => setDeviceName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && deviceName.trim()) void takeControl(); }} /></label>}{error && <span className="auth-error" role="alert">{error}</span>}<button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || (needsName && !deviceName.trim())} onClick={() => void takeControl()}><ProgressRing busy={pending} />{pending ? namingOnly ? 'Saving name' : 'Taking control' : namingOnly ? 'Save device name' : 'Take control'}</button><RecoveryNotificationControl /></section></main>;
+  return <main className="auth-screen loading-screen" aria-live="polite"><div className="auth-glow" /><section className="loading-console console-recovery"><ServerSwitcher className="auth-server-switcher" /><strong className={namingOnly ? undefined : 'control-owner'}>{namingOnly ? 'Name this device.' : controlLabel}</strong>{namingOnly && <span>Give this device a name before continuing.</span>}{needsName && <label>Device name<input autoFocus type="text" value={deviceName} maxLength={64} autoComplete="nickname" placeholder="e.g. Kitchen iPad" onChange={event => setDeviceName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && deviceName.trim()) void takeControl(); }} /></label>}{error && <span className="auth-error" role="alert">{error}</span>}<button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || (needsName && !deviceName.trim())} onClick={() => void takeControl()}><ProgressRing busy={pending} />{pending ? namingOnly ? 'Saving name' : 'Taking control' : namingOnly ? 'Save device name' : 'Take control'}</button><RecoveryNotificationControl active={session.notificationChannel !== 'apprise'} /></section></main>;
 }
 
 class ConsoleBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -11586,6 +11420,15 @@ function useNotificationEnrollment(active: boolean) {
   const [health, setHealth] = useState<PushEnrollmentHealth>(() => pushSubscriptionLifecycle.getHealth());
   const [needsAttention, setNeedsAttention] = useState(pushSubscriptionLifecycle.getNeedsAttention);
   const [retrying, setRetrying] = useState(false);
+  const [confirmed, setConfirmed] = useState(false);
+  // let the inline confirmation clear after the existing feedback duration
+  useEffect(() => {
+    // no timer is needed until the device enables alerts
+    if (!confirmed) return;
+    const timer = window.setTimeout(() => setConfirmed(false), toastDurationMs);
+    return () => window.clearTimeout(timer);
+  }, [confirmed]);
+  // start browser enrollment only in browser mode
   useEffect(() => {
     // avoid starting enrollment before the authenticated view is available
     if (!active) return;
@@ -11605,6 +11448,7 @@ function useNotificationEnrollment(active: boolean) {
     void flushNotificationJournal(request);
     return () => { unsubscribe(); pushSubscriptionLifecycle.stop(); };
   }, [active, supported]);
+  // authorize enrollment from an explicit user gesture
   const enable = async () => {
     // request permission only from the explicit control
     if (!active || !supported || permission !== 'default') return;
@@ -11612,34 +11456,38 @@ function useNotificationEnrollment(active: boolean) {
     // ignore unsupported permission surfaces
     if (next === undefined) return;
     setPermission(next);
-    // preserve the existing enable confirmation
-    if (next === 'granted' && pushSubscriptionLifecycle.getHealth() === 'healthy') await showNotification('system', 'Alerts enabled', 'You will be notified when agents need attention and reviews or updates are ready.', 'rac-alerts-enabled');
+    // confirm enrollment on the requesting device
+    if (next === 'granted' && pushSubscriptionLifecycle.getHealth() === 'healthy') setConfirmed(true);
   };
   // show progress only for a user-initiated check
   const retry = async () => {
     // never reprompt for permission during recovery
     if (!active || permission !== 'granted') return;
     setRetrying(true);
-    try { await pushSubscriptionLifecycle.retry(); }
+    try {
+      await pushSubscriptionLifecycle.retry();
+      // confirm a successfully repaired enrollment
+      if (pushSubscriptionLifecycle.getHealth() === 'healthy') setConfirmed(true);
+    }
     finally { setRetrying(false); }
   };
-  return { supported, permission, health, enable, needsAttention: active && permission === 'granted' && needsAttention, retry, retrying };
+  return { supported, permission: active ? permission : undefined, health, enable, confirmed: active && confirmed && permission === 'granted' && health === 'healthy', needsAttention: active && permission === 'granted' && needsAttention, retry, retrying };
 }
 
 // render enrollment state without restarting page-owned network work during a workspace remount
-function NotificationControl({ supported, permission, health, enable }: ReturnType<typeof useNotificationEnrollment>) {
+function NotificationControl({ supported, permission, health, enable, confirmed }: ReturnType<typeof useNotificationEnrollment>) {
   // hide unsupported enrollment
   if (!supported || permission === undefined || health === 'unsupported') return null;
   // keep the browser permission guidance separate from subscription recovery
   if (permission === 'denied' || health === 'blocked') return <span className="notification-status" title="Enable notifications for this site in your browser settings">Alerts blocked</span>;
-  // move granted enrollment issues out of the tab bar
-  if (permission === 'granted') return null;
+  // show success inline after explicit enrollment
+  if (permission === 'granted') return confirmed ? <span className="notification-status notification-status-confirmed" role="status">Alerts enabled</span> : null;
   return <button className="notification-control" type="button" onClick={() => void enable()}>Enable alerts</button>;
 }
 
 // the control-recovery screen owns its enrollment while the dashboard is not mounted
-function RecoveryNotificationControl() {
-  const enrollment = useNotificationEnrollment(true);
+function RecoveryNotificationControl({ active }: { active: boolean }) {
+  const enrollment = useNotificationEnrollment(active);
   return <><NotificationControl {...enrollment} /><ToastRegion alertEnrollment={enrollment} /></>;
 }
 
@@ -12260,7 +12108,7 @@ function DashboardTabSlot({ host }: { host: HTMLElement }) {
   return <span ref={slot} hidden aria-hidden="true" />;
 }
 
-function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdateError, fullscreenBlocked }: { onUnauthorized: () => void; onInactive: () => void; updateError?: string; onDismissUpdateError: () => void; fullscreenBlocked: boolean }) {
+function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdateError, fullscreenBlocked, notificationChannel }: { notificationChannel: NotificationChannel; onUnauthorized: () => void; onInactive: () => void; updateError?: string; onDismissUpdateError: () => void; fullscreenBlocked: boolean }) {
   const requestWithHookTrust = useHookTrustRequest(request);
   const serverInfo = useContext(ServerContext) ?? fallbackServerInfo();
   const clientSettings = useContext(ClientSettingsContext);
@@ -12301,7 +12149,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     });
   };
   // keep enrollment and receipt flushing alive across keyed workspace card switches
-  const notificationEnrollment = useNotificationEnrollment(data !== undefined);
+  const notificationEnrollment = useNotificationEnrollment(data !== undefined && notificationChannel === 'browser');
   const [outageDashboard, setOutageDashboard] = useState<Dashboard>();
   const [previewTmuxRecovery, setPreviewTmuxRecovery] = useState(false);
   // keep workspaces mounted and yield the overview to higher-priority covers
@@ -12616,7 +12464,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const viewedAgentId = useRef<string | undefined>(undefined);
   // retain the last viewed completion across buffered dashboard publications
   const viewedCompletions = useRef(new Map<string, string>());
-  const pendingCompletions = useRef(new Map<string, { due: number; timer: number; completionId?: string }>());
   const dashboardMounted = useRef(true);
   // clear only the record that still owns this exact scope and id
   const clearOperationFeedback = useCallback((scopeKey: string, id: number) => {
@@ -12664,12 +12511,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     if (latest === undefined || latest.completionId !== agent.completionId) return;
     // ignore callbacks rendered for an older question or notification event
     if (latest.notificationEvent?.eventEpoch !== agent.notificationEvent?.eventEpoch || latest.notificationEvent?.eventSequence !== agent.notificationEvent?.eventSequence || latest.notificationEvent?.eventId !== agent.notificationEvent?.eventId) return;
-    const pending = pendingCompletions.current.get(agent.id);
-    // cancel the browser grace timer for the completion just viewed
-    if (pending !== undefined && pending.completionId === agent.completionId) {
-      window.clearTimeout(pending.timer);
-      pendingCompletions.current.delete(agent.id);
-    }
     // only identified completions can suppress a later replay
     if (agent.completionId !== undefined) viewedCompletions.current.set(agent.id, agent.completionId);
     setData(current => {
@@ -12974,7 +12815,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       void flushPreparingPrompts(agent);
     }
     const content = JSON.stringify([nextPayload.agents, nextPayload.projects, nextPayload.places ?? [], nextPayload.cleanupPending ?? 0, nextPayload.cleanupTargets ?? [], nextPayload.cleanupVersion, nextPayload.reviewTour, nextPayload.codeReview, nextPayload.reviews, nextPayload.notesRevision, nextPayload.githubRevision, nextPayload.githubBadge, nextPayload.serverStartedAt, nextPayload.keys, nextPayload.analytics]);
-    if (content !== dashboardContent.current || pendingCompletions.current.size > 0 || releasedSwitchInput) {
+    if (content !== dashboardContent.current || releasedSwitchInput) {
       dashboardContent.current = content;
       setData(nextPayload);
     }
@@ -13212,62 +13053,27 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       socket?.close();
     };
   }, [applyDashboard]);
-  useEffect(() => () => {
-    for (const pending of pendingCompletions.current.values()) window.clearTimeout(pending.timer);
-    pendingCompletions.current.clear();
-  }, []);
+  // reconcile a question that the operator is already looking at
   useEffect(() => {
-    if (!data) return;
+    // wait for authoritative agent state
+    if (data === undefined) return;
     const next = new Map<string, AgentState>();
-    const observed = new Set<string>();
+    // keep attention tracking independent of notification delivery
     for (const agent of data.agents) {
-      const observedState = agentState(agent);
       const previous = agentStates.current.get(agent.id);
-      const state = observedState === 'working' && agent.structured?.resyncing === true ? previous : observedState;
-      observed.add(agent.id);
-      // cold reconnect uncertainty cannot establish a local attention baseline
+      const observed = agentState(agent);
+      const state = observed === 'working' && agent.structured?.resyncing === true ? previous : observed;
+      // cold reconnect uncertainty cannot establish a baseline
       if (state === undefined) continue;
-      const notificationEvent = isBrowserNotificationEvent(agent.notificationEvent) ? agent.notificationEvent : undefined;
-      const tag = notificationEvent?.tag ?? agentNotificationTag(agent);
-      const names = agentNotificationNames(agent, data.projects);
       const focused = canAcknowledge() && viewedAgentId.current === agent.id && pageFocused();
-      const hasQueuedPrompt = agent.queuedPromptCount > 0;
-      const pendingCompletion = pendingCompletions.current.get(agent.id);
-      const completionViewed = agent.completionId !== undefined && viewedCompletions.current.get(agent.id) === agent.completionId;
-      // cancel grace when the exact turn is read, superseded or queued work starts
-      if ((state !== 'prompt-done' || hasQueuedPrompt || completionViewed || pendingCompletion?.completionId !== agent.completionId) && pendingCompletion !== undefined) {
-        window.clearTimeout(pendingCompletion.timer);
-        pendingCompletions.current.delete(agent.id);
-      }
-      if (previous !== undefined && previous !== 'action-required' && state === 'action-required') {
-        const body = agent.question === undefined
-          ? `${names.worktreeName}: has a question`
-          : `${names.multipleWorktrees ? `${names.worktreeName}: ` : ''}${agent.question.text}`;
-        if (focused) dismissAgentNotifications(agent);
-        // leave server-suppressed questions to their exact Davo outbox
-        else if (agent.notificationSuppressed !== true) void showNotification('question', `Question in ${names.projectName}`, body, tag, `/#agent=${encodeURIComponent(agent.id)}`, agent.worktreeId, notificationEvent);
-      }
-      if (previous === 'working' && state === 'prompt-done' && !hasQueuedPrompt && !completionViewed) {
-        const delay = 2_000;
-        const timer = window.setTimeout(() => void refresh(), delay);
-        pendingCompletions.current.set(agent.id, { due: Date.now() + delay, timer, completionId: agent.completionId });
-      } else if (state === 'prompt-done' && !hasQueuedPrompt && !completionViewed && pendingCompletion !== undefined && pendingCompletion.completionId === agent.completionId && Date.now() >= pendingCompletion.due) {
-        window.clearTimeout(pendingCompletion.timer);
-        pendingCompletions.current.delete(agent.id);
-        // retain grace reconciliation without replaying a server-suppressed alert
-        if (agent.notificationSuppressed !== true) void showNotification('finished', `Done working in ${names.projectName}`, `${names.worktreeName} is ready for a new prompt`, tag, `/#agent=${encodeURIComponent(agent.id)}`, agent.worktreeId, notificationEvent);
-      }
-      // clear question notifications on every resolved presentation transition
-      if (previous === 'action-required' && state !== 'action-required') void dismissNotification(tag);
+      // preserve existing focus based acknowledgement for new questions
+      if (previous !== undefined && previous !== 'action-required' && state === 'action-required' && focused) dismissAgentNotifications(agent);
+      // clear old local question notices while strict entries reconcile separately
+      if (previous === 'action-required' && state !== 'action-required') void dismissNotification(agentNotificationTag(agent));
       next.set(agent.id, state);
     }
-    for (const [agentId, pending] of pendingCompletions.current) {
-      if (observed.has(agentId)) continue;
-      window.clearTimeout(pending.timer);
-      pendingCompletions.current.delete(agentId);
-    }
     agentStates.current = next;
-  }, [data, viewAgent, canAcknowledge]);
+  }, [data, canAcknowledge]);
   const worktrees = data === undefined ? [] : allWorktrees(data);
   // a Place tab shows and orders by its Worktree (the server no longer stamps the label/order on
   // the agent); a directory-Project or Scratch Place, and an Agent placed nowhere, sort last
@@ -14261,14 +14067,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     if (closeAll) minimize();
     else minimizeWorkspacePanel(placeItemKey(worktreeId), 'review', minimize);
   };
-  // announce a newly generated review
-  const notifyReviewReady = (launch: ReviewLaunch) => {
-    const worktree = worktrees.find(candidate => candidate.id === launch.worktreeId);
-    const project = data.projects.find(candidate => candidate.id === worktree?.projectId);
-    const worktreeName = worktree?.label ?? launch.worktreeId;
-    const projectName = project?.label ?? worktreeName;
-    void showNotification('system', `Review ready in ${projectName}`, `${worktreeName} is ready for review`, reviewNotificationTag(launch.worktreeId), `/#worktree=${encodeURIComponent(launch.worktreeId)}`, launch.worktreeId);
-  };
   // open and acknowledge the local review
   const openLocalReview = (worktreeId: string) => {
     void dismissNotification(reviewNotificationTag(worktreeId));
@@ -14341,7 +14139,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     const reviewProject = projectOfWorktree(data.projects, worktreeId);
     // the reviewed branch's open or draft pull request, which an All PR tour can post its feedback to
     const pullRequest = [...data.agents.filter(candidate => candidate.worktreeId === worktreeId).map(candidate => candidate.pullRequest), worktrees.find(candidate => candidate.id === worktreeId)?.pullRequest].find(candidate => candidate !== undefined && candidate.status !== 'merged');
-    return <ReviewTourPanel key={`${worktreeId}:${initialTour?.fingerprint ?? `start-${start}`}`} launch={launch} sendAgentId={reviewSendAgent(worktreeId, data.agents, agent)?.id} request={request} {...(worktreeId === activeWorktreeId ? { slot: reviewSlot } : {})} initialTour={initialTour} tourAgent={data.reviewTour?.agent} {...(initialTour === undefined ? {} : { initialCodeReview: initialCodeReview.review, initialCodeReviewJob: initialCodeReview.job })} codeReviewCapability={codeReviewCapability(data.codeReview)} pullRequest={pullRequest} projectId={reviewProject?.github === undefined ? undefined : reviewProject.id} onMinimize={() => minimizeReview(worktreeId)} onDismiss={() => dismissReview(worktreeId)} onNewReview={confirmation => setReviewStart({ worktreeId, scope: launch.scope === 'working' ? 'working' : 'pr', fromTour: true, ...(confirmation === undefined ? {} : { confirmation }) })} onIndicatorChange={indicator => setReviewIndicator(worktreeId, indicator)} onReady={() => notifyReviewReady(launch)} onOpenAgent={setActivateAgentId} onError={(message, detail) => showOperationFeedback({ tone: 'error', message, detail, worktreeId })} {...(data.editor === true ? { onOpenInEditor: (target: EditorTarget) => void openEditorAt(worktreeId, target) } : {})} />;
+    return <ReviewTourPanel key={`${worktreeId}:${initialTour?.fingerprint ?? `start-${start}`}`} launch={launch} sendAgentId={reviewSendAgent(worktreeId, data.agents, agent)?.id} request={request} {...(worktreeId === activeWorktreeId ? { slot: reviewSlot } : {})} initialTour={initialTour} tourAgent={data.reviewTour?.agent} {...(initialTour === undefined ? {} : { initialCodeReview: initialCodeReview.review, initialCodeReviewJob: initialCodeReview.job })} codeReviewCapability={codeReviewCapability(data.codeReview)} pullRequest={pullRequest} projectId={reviewProject?.github === undefined ? undefined : reviewProject.id} onMinimize={() => minimizeReview(worktreeId)} onDismiss={() => dismissReview(worktreeId)} onNewReview={confirmation => setReviewStart({ worktreeId, scope: launch.scope === 'working' ? 'working' : 'pr', fromTour: true, ...(confirmation === undefined ? {} : { confirmation }) })} onIndicatorChange={indicator => setReviewIndicator(worktreeId, indicator)} onOpenAgent={setActivateAgentId} onError={(message, detail) => showOperationFeedback({ tone: 'error', message, detail, worktreeId })} {...(data.editor === true ? { onOpenInEditor: (target: EditorTarget) => void openEditorAt(worktreeId, target) } : {})} />;
   });
   const reviewStartSheet = reviewStart === undefined ? null : <ReviewStartSheet target={reviewStart} prBase={(data.agents.find(candidate => candidate.worktreeId === reviewStart.worktreeId && candidate.gitPrStatus !== undefined) ?? worktrees.find(candidate => candidate.id === reviewStart.worktreeId))?.gitPrStatus?.base} request={request} tour={data.reviewTour} codeReview={codeReviewCapability(data.codeReview)} {...(reviewStart.confirmation === undefined ? {} : { confirmation: reviewStart.confirmation })} onStart={launchReview} onCancel={cancelReviewStart} />;
   const storedReview = activeWorktreeId === undefined ? undefined : data.reviews?.find(review => review.worktreeId === activeWorktreeId);
@@ -14662,7 +14460,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
 }
 
 // coordinate console session and update lifecycle
-// coordinate the authenticated console and its durable update notifications
+// coordinate the authenticated console and runtime state
 function App() {
   const { action, begin: beginFullscreenAction, finish: finishFullscreenAction, entered: fullscreenActionEntered } = useFullscreenAction();
   const [state, setState] = useState<'checking' | 'login' | 'naming' | 'ready' | 'inactive'>('checking');
@@ -14688,15 +14486,11 @@ function App() {
   const checkForServerUpdate = useCallback(() => { /* trigger the current polling owner */ void refreshServerAvailability.current?.(); }, []);
   // hold ordinary reads behind the authoritative post-failure refresh
   const serverUpdateFailureRefresh = useRef<Promise<void> | undefined>(undefined);
-  // retain one confirmed notification owner per update tag
-  const updateNotificationOwners = useRef(new Map<string, UpdateNotificationOwner>());
   const [serverUpdateOpen, setServerUpdateOpen] = useState(false);
   const [piUpdateTarget, setPiUpdateTarget] = useState<PiUpdateTarget>();
   const [serverUpdateMinimized, setServerUpdateMinimized] = useState(false);
   // share the effective policy with notifications and launcher attention
   const [agentAutoUpdate, setAgentAutoUpdate] = useState(false);
-  // installer completions use the latest confirmed policy across awaits
-  const agentAutoUpdatePolicy = useRef(false);
   const [agentUpdateStatuses, setAgentUpdateStatuses] = useState<AgentUpdateStatus[]>([]);
   // version absence is distinct from an in-flight provider read
   const [agentVersionsLoading, setAgentVersionsLoading] = useState(false);
@@ -14711,7 +14505,8 @@ function App() {
   const [reconnecting, setReconnecting] = useState(!consoleReachable);
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const colorTheme = useColorTheme();
-  const notificationFingerprintScope = `${location.origin}|${serverInfo.url}`;
+  // older servers do not expose the ordered notification snapshot endpoint
+  useSystemUpdateReconciliation(request, sessionInfo?.notificationChannel === 'browser' || sessionInfo?.notificationChannel === 'apprise', reconnectAttempt, agentVersionEvidenceRevision.current);
   // keep the reload guidance current when another tab changes a saved prompt
   useEffect(() => {
     const changed = (event: StorageEvent) => {
@@ -14727,6 +14522,8 @@ function App() {
     if (state === 'ready') void request('/api/console/theme', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ theme: colorTheme }) });
   }, [colorTheme, sessionInfo, state]);
   const applySession = useCallback((current: SessionInfo) => {
+    // fence readiness reads started before this session was applied
+    fenceNotificationSessionReads();
     csrf = current.csrfToken;
     // retain validated server identity
     if (isServerInfo(current.server)) setServerInfo(current.server);
@@ -14879,11 +14676,9 @@ function App() {
           // failed reads retain the last confirmed versions
           if (result.agents === undefined) setVersionCheckError(result.error ?? 'Unable to check agent versions.');
           else {
-            agentAutoUpdatePolicy.current = result.autoUpdate === true;
-            setAgentAutoUpdate(agentAutoUpdatePolicy.current);
+            setAgentAutoUpdate(result.autoUpdate === true);
             setAgentUpdateStatuses(result.agents);
             setVersionCheckError('');
-            announceAgentUpdates(result.agents, result.autoUpdate === true, notificationFingerprintScope, updateNotificationOwners.current, () => active);
           }
         }
         // no queued intent remains to consume this request slot
@@ -14913,7 +14708,7 @@ function App() {
       window.clearInterval(interval);
       setAgentVersionsLoading(false);
     };
-  }, [agentUpdates, notificationFingerprintScope, reconnectAttempt, state]);
+  }, [agentUpdates, reconnectAttempt, state]);
   // update one agent and retain its version on failure
   const runAgentUpdate = useCallback(async (kind: AgentKind) => {
     // ignore concurrent installers
@@ -14930,27 +14725,49 @@ function App() {
     // supersede provider reads started before this verified terminal result
     agentVersionEvidenceRevision.current += 1;
     setAgentUpdateStatuses(current => [...current.filter(status => status.kind !== kind), updated]);
-    // supersede pending displays with the verified terminal comparison
-    announceAgentUpdates([updated], agentAutoUpdatePolicy.current, notificationFingerprintScope, updateNotificationOwners.current, () => true);
-  }, [notificationFingerprintScope, updateAgent, updatingAgent]);
-  // refresh applied server identity and voice after the shared file transaction commits
-  const refreshLiveSettings = useCallback(async () => {
+  }, [updateAgent, updatingAgent]);
+  // refresh the active settings reported by the authenticated server
+  const refreshLiveSettings = useCallback(async (signal = AbortSignal.timeout(8_000), observeReachability = true) => {
+    const read = ++notificationSessionOrder.started;
     try {
-      const response = await request('/api/auth/session', { cache: 'no-store' });
-      const payload = await response.json().catch(() => undefined) as { server?: unknown; davo?: unknown } | undefined;
+      const response = await request('/api/auth/session', { cache: 'no-store', signal }, observeReachability);
+      const payload = await response.json().catch(() => undefined) as { server?: unknown; davo?: unknown; notificationChannel?: unknown; notificationAvailable?: unknown } | undefined;
       // retain known runtime state when a read is unavailable
-      if (!response.ok) return;
+      if (!response.ok || signal.aborted || read <= notificationSessionOrder.boundary) return;
       // update the selector even on a console without voice settings
       if (isServerInfo(payload?.server)) setServerInfo(payload.server);
-      // refresh only validated voice settings
-      if (isDavoSettings(payload?.davo)) {
-        const davo = payload.davo;
-        setSessionInfo(current => current === undefined ? current : { ...current, davo });
+      const davo = isDavoSettings(payload?.davo) ? payload.davo : undefined;
+      const readiness = acceptNotificationReadiness(read, payload);
+      // merge only fields present in the authenticated response
+      if (davo !== undefined || readiness !== undefined) {
+        setSessionInfo(current => current === undefined ? current : { ...current, ...readiness, ...(davo === undefined ? {} : { davo }) });
       }
     } catch {
       // a failed runtime read must not turn a durable save into a failed write
     }
   }, []);
+  // keep the mounted settings view in sync with enrollment authentication recovery
+  useEffect(() => {
+    const accept = (readiness: NotificationReadiness) => {
+      setSessionInfo(current => current === undefined ? current : { ...current, ...readiness });
+    };
+    notificationSessionListeners.add(accept);
+    return () => { notificationSessionListeners.delete(accept); };
+  }, []);
+  // recheck browser readiness after signing or enrollment recovers
+  useEffect(() => {
+    // avoid redundant session reads while signing is already ready
+    if (sessionInfo?.notificationChannel !== 'browser' || sessionInfo.notificationAvailable !== false) return;
+    const controller = new AbortController();
+    // query the server rather than treating device enrollment as a server capability
+    const refresh = () => { void refreshLiveSettings(AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]), false); };
+    const stopSigning = pushSubscriptionLifecycle.onSigningReady(refresh);
+    const stopEnrollment = pushSubscriptionLifecycle.onHealthChange(health => {
+      // cover recovery when the session is updated by a successful enrollment
+      if (health === 'healthy') refresh();
+    });
+    return () => { stopSigning(); stopEnrollment(); controller.abort(); };
+  }, [refreshLiveSettings, sessionInfo?.notificationChannel, sessionInfo?.notificationAvailable]);
   // disable only the feature gate without resending stale session name or context
   const disableDavo = useCallback(async (): Promise<string | undefined> => {
     const response = await request('/api/settings', { cache: 'no-store' });
@@ -15020,17 +14837,7 @@ function App() {
     // ignore a response superseded before its body was validated
     if (!isActive() || requestId !== serverUpdateAvailabilityRequest.current) return;
     setServerUpdateAvailable(payload.available);
-    // retain rebuild retry visibility without advertising already installed commits
-    const target = payload.available && payload.commitCount !== undefined && payload.commitCount > 0
-      ? { target: payload.targetSha ?? `count:${payload.commitCount}`, title: 'Remote Agent Console update available', body: `${payload.commitCount} ${payload.commitCount === 1 ? 'commit' : 'commits'} upstream` }
-      : undefined;
-    // notification delivery must not hold the availability request slot
-    void reconcileUpdateNotification(updateNotificationOwners.current, 'rac-update', '/#server-update', notificationFingerprintScope, {
-      reserve: target => reserveRacUpdateFingerprint(notificationFingerprintScope, target, agentKinds),
-      commit: reservation => commitRacUpdateFingerprint(notificationFingerprintScope, reservation, agentKinds),
-      clear: () => clearRacUpdateFingerprint(notificationFingerprintScope, agentKinds)
-    }, target, isActive);
-  }, [notificationFingerprintScope]);
+  }, []);
   // preserve retry visibility while confirming the failed operation's current availability
   const refreshServerUpdateAfterFailure = useCallback(() => {
     setServerUpdateAvailable(true);
@@ -15149,7 +14956,9 @@ function App() {
   const refreshSession = useCallback(async () => {
     try {
       const response = await consoleFetch('/api/auth/session', { credentials: 'same-origin', signal: AbortSignal.timeout(8_000) });
+      // retire background reads from an expired session
       if (response.status === 401) {
+        fenceNotificationSessionReads();
         setSessionInfo(undefined);
         setState('login');
         return;
@@ -15290,6 +15099,7 @@ function App() {
   }, [refreshServerPower, serverPowerTracking]);
   // return an expired session to login
   const handleUnauthorized = useCallback(() => {
+    fenceNotificationSessionReads();
     setSessionInfo(undefined);
     setState('login');
   }, []);
@@ -15499,12 +15309,12 @@ function App() {
   const screen = state === 'checking'
       ? <LoadingScreen />
       : state === 'ready'
-        ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
+        ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView notificationChannel={sessionInfo?.notificationChannel ?? 'browser'} onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
         : controlScreenVisible
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;
   // expose settings without a manual server update bypass
-  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, serverPowerStatus, serverPowerLoading, serverPowerError, refreshServerPower, startServerPower, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshLiveSettings, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, refreshServerPower, reloadClient, renameClient, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverPowerError, serverPowerLoading, serverPowerStatus, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.resourceMonitoring, startCodexAccountLogin, startServerPower, state, switchCodexAccount, disableDavo, refreshLiveSettings]);
+  const clientSettings = useMemo<ClientSettings | undefined>(() => state === 'ready' && sessionInfo?.deviceName !== undefined ? { deviceName: sessionInfo.deviceName, notificationChannel: sessionInfo.notificationChannel ?? 'browser', notificationAvailable: sessionInfo.notificationAvailable !== false, resourceMonitoring: sessionInfo.resourceMonitoring === true, clientUpdateAvailable, serverUpdateAvailable, serverUpdateVisible: serverUpdateOpen && !serverUpdateMinimized, serverUpdateMinimized, serverPowerStatus, serverPowerLoading, serverPowerError, refreshServerPower, startServerPower, davo: sessionInfo.davo ?? legacyDavoSettings, renameClient, loadServerRevision, reloadClient, openServerUpdate, checkForServerUpdate, disableDavo, refreshLiveSettings, codexAccounts, claudeAccounts: loadClaudeAccounts, switchCodexAccount, renameCodexAccount, reorderCodexAccounts, logoutCodexAccount, resetCodexAccount, addCodexApiKeyAccount, startCodexAccountLogin, codexAccountLoginStatus, cancelCodexAccountLogin } : undefined, [addCodexApiKeyAccount, cancelCodexAccountLogin, checkForServerUpdate, clientUpdateAvailable, codexAccountLoginStatus, codexAccounts, loadServerRevision, logoutCodexAccount, openServerUpdate, refreshServerPower, reloadClient, renameClient, renameCodexAccount, reorderCodexAccounts, resetCodexAccount, serverPowerError, serverPowerLoading, serverPowerStatus, serverUpdateAvailable, serverUpdateMinimized, serverUpdateOpen, sessionInfo?.davo, sessionInfo?.deviceName, sessionInfo?.notificationChannel, sessionInfo?.notificationAvailable, sessionInfo?.resourceMonitoring, startCodexAccountLogin, startServerPower, state, switchCodexAccount, disableDavo, refreshLiveSettings]);
   // resolve server preferences once for every runtime consumer
   const runtimePreferences = useMemo(() => serverPreferences(sessionInfo), [sessionInfo]);
   // share the current launch settings with every flyout

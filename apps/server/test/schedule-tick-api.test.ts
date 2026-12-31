@@ -36,10 +36,10 @@ const oldUpdatedAt = '2026-01-01T00:00:00-08:00';
 const tickNow = new Date('2026-01-05T10:00:00-08:00');
 const dueInstant = '2026-01-05T17:00:00.000Z';
 
-// a push recorder standing in for PushService.notify
+// a ready browser transport records delivery without contacting a provider
 function pushRecorder(): { messages: PushMessage[]; push: never } {
   const messages: PushMessage[] = [];
-  return { messages, push: { notify: async (message: PushMessage) => { messages.push(message); }, enabled: false } as never };
+  return { messages, push: { notify: async (message: PushMessage) => { messages.push(message); }, enabled: true } as never };
 }
 
 // seed one Project-keyed scheduled note; `previousAgentId` records a prior Run so a tick can reuse its pane

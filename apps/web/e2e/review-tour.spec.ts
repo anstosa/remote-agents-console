@@ -165,9 +165,10 @@ test('guides a human through active-scope implementation changes and sends conso
   releaseGeneration = true;
   await expect(branchButton).not.toHaveAttribute('aria-busy');
   await expect(branchButton.locator('.git-branch-icon')).toBeVisible();
+  // readiness is delivered by the server rather than authored by this page
   await expect.poll(async () => await page.evaluate(() => (
     window as unknown as { __testNotifications: Array<{ title: string; options?: NotificationOptions }> }
-  ).__testNotifications.map(notification => ({ title: notification.title, body: notification.options?.body, tag: notification.options?.tag, data: notification.options?.data })))).toEqual([{ title: 'Review ready in Remote Agents', body: 'Cora is ready for review', tag: 'review-ready-cora', data: { url: '/#worktree=cora', kind: 'system', worktreeId: 'cora' } }]);
+  ).__testNotifications.map(notification => ({ title: notification.title, body: notification.options?.body, tag: notification.options?.tag, data: notification.options?.data })))).toEqual([]);
   await branchButton.click();
   await statusPanel.getByRole('button', { name: 'Open Review' }).click();
   const dialog = page.getByRole('region', { name: 'Implementation walkthrough' });

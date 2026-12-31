@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { mkdir, open, readFile, rename, writeFile } from 'node:fs/promises';
+import { Agent } from 'node:https';
 import { dirname } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import webpush, { type PushSubscription, type RequestOptions } from 'web-push';
@@ -8,14 +9,15 @@ import type { NotificationEvent } from './notification-events.js';
 import { defaultPushDiagnosticsFile, PushDiagnostics, type PushDiagnosticRecord, type PushDiagnosticStage } from './push-diagnostics.js';
 import { loadVapidKeys } from './push-vapid.js';
 
-type Stored = Record<string, PushSubscription>;
+type StoredSubscription = PushSubscription & { systemUpdateProtocol?: 1 };
+type Stored = Record<string, StoredSubscription>;
 // inspect provider failures without logging response contents
 type DeliveryFailure = { headers?: Record<string, string>; statusCode?: number };
 // require the coalescing key for internal delivery
 type DeliveryOptions = RequestOptions & { topic: string };
 type DeliveryOutcome = 'accepted' | 'auth_rejected' | 'expired' | 'failed' | 'superseded';
 // retain the exact registration and settled provider outcome
-type DeliveryResult = { outcome: DeliveryOutcome; subscription: PushSubscription };
+type DeliveryResult = { outcome: DeliveryOutcome; subscription: PushSubscription; possiblySent?: boolean };
 // keep Davo outside the retrying diagnostic pipeline
 type RetryingPushMessage = Exclude<PushMessage, DavoNotification>;
 // distinguish storage failure stages
@@ -29,6 +31,8 @@ type DavoPushTarget = { subscriptionDigest: string; state: DavoPushTargetState; 
 type DavoPushEvent = { eventId: string; messageDigest: string; createdAt: string; expiresAt: string; targets: DavoPushTarget[] };
 type DavoPushStore = { schemaVersion: 1; events: DavoPushEvent[] };
 
+export type PushDeliveryOutcome = { outcome: 'not-sent' | 'accepted' | 'ambiguous'; attempted?: boolean };
+type TestDelivery = { agent: Agent; deadline: number; signal: AbortSignal; stopped: Promise<void>; attempted: boolean };
 export type DavoPushDeliveryCounts = { definitelyNotSent: number; acceptedAtLeastOnce: number; ambiguous: number };
 export type DavoPushErrorCode = 'davo_push_conflict' | 'davo_push_capacity' | 'davo_push_expired' | 'davo_push_invalid';
 
@@ -42,6 +46,7 @@ export class DavoPushError extends Error {
 
 const deliveryAttempts = 3;
 const deliveryTimeoutMs = 10_000;
+const browserTestDeadlineMs = 10_000;
 const maximumRetryAfterMs = 30_000;
 const providerPendingThresholdMs = 10_000;
 const repairHintLifetimeMs = 24 * 60 * 60 * 1_000;
@@ -114,6 +119,7 @@ const davoCounts = (event: DavoPushEvent | undefined): DavoPushDeliveryCounts =>
 // manage ordered push delivery and persisted subscriptions
 export class PushService {
   private keys?: { publicKey: string; privateKey: string };
+  private readonly shutdown = new AbortController();
   private initialization?: Promise<void>;
   private readonly legacyKeys = { publicKey: process.env.RAC_VAPID_PUBLIC_KEY, privateKey: process.env.RAC_VAPID_PRIVATE_KEY };
   private readonly file: string;
@@ -125,6 +131,7 @@ export class PushService {
   private davoStoreOperations: Promise<void> = Promise.resolve();
   private readonly deliveryQueues = new Map<string, Promise<void>>();
   private readonly latestEvents = new Map<string, AbortController>();
+  private readonly tests = new Set<AbortController>();
   private readonly diagnosticOperations = new Set<Promise<void>>();
   private readonly davoEventQueues = new Map<string, Promise<void>>();
   readonly diagnostics: PushDiagnostics;
@@ -145,6 +152,14 @@ export class PushService {
       throw error;
     });
     await this.initialization;
+  }
+
+  // fence queued requests and interrupt retry waits during server shutdown
+  close(): void {
+    this.shutdown.abort();
+    // abort test sockets and interrupt ordinary retry backoff
+    for (const test of this.tests) test.abort();
+    for (const event of this.latestEvents.values()) event.abort();
   }
 
   // expose only the browser registration key
@@ -172,8 +187,15 @@ export class PushService {
     const hinted = this.repairHints.get(generation);
     // return advice only for the exact failed credential generation
     if (hinted !== undefined) return { accepted: false, error: hinted.advice };
-    await this.mutate(async all => {
-      all[subscription.endpoint] = subscription;
+    // retain worker proof only across identical browser credentials
+    await this.mutate(all => {
+      const current = all[subscription.endpoint];
+      all[subscription.endpoint] = {
+        endpoint: subscription.endpoint,
+        keys: { auth: subscription.keys.auth, p256dh: subscription.keys.p256dh },
+        ...(subscription.expirationTime === undefined ? {} : { expirationTime: subscription.expirationTime }),
+        ...(sameSubscription(current, subscription) && current?.systemUpdateProtocol === 1 ? { systemUpdateProtocol: 1 } : {})
+      };
     });
     // a replacement clears advice only for older generations at this endpoint
     for (const [digest, hint] of this.repairHints) {
@@ -182,13 +204,67 @@ export class PushService {
     return { accepted: true };
   }
 
+  // bind worker capability to the exact stored subscription generation
+  async confirmSystemUpdateProtocol(subscription: PushSubscription): Promise<boolean> {
+    let confirmed = false;
+    await this.mutate(all => {
+      const current = all[subscription.endpoint];
+      // a late acknowledgement cannot authorize replacement credentials
+      if (current === undefined || !sameSubscription(current, subscription)) return false;
+      confirmed = true;
+      // avoid rewriting the store for repeated valid acknowledgements
+      if (current.systemUpdateProtocol === 1) return false;
+      current.systemUpdateProtocol = 1;
+    });
+    return confirmed;
+  }
+
   // deliver one coalesced event to the current subscription snapshot
-  async notify(message: PushMessage) {
-    // keep Davo off the retrying/coalescing legacy path
+  async notify(message: PushMessage): Promise<void> {
+    await this.notifyWithOutcome(message);
+  }
+
+  // distinguish definite no-send from provider acceptance and uncertainty
+  async notifyWithOutcome(message: PushMessage): Promise<PushDeliveryOutcome> {
+    // keep davo off the retrying and coalescing path
     if (message.kind === 'davo') throw new DavoPushError('davo_push_invalid');
-    await this.initialize();
+    // shutdown cannot admit another ordinary provider request
+    if (this.shutdown.signal.aborted) return { outcome: 'not-sent' };
+    // ordinary sends retain their existing provider timing
+    if (message.kind !== 'test') return await this.notifyCurrent(message);
+    const controller = new AbortController();
+    const agent = new Agent();
+    const deadline = performance.now() + browserTestDeadlineMs;
+    const timer = setTimeout(() => controller.abort(), browserTestDeadlineMs);
+    this.tests.add(controller);
+    // destroy only this test's sockets even if a provider keeps streaming
+    const stopped = new Promise<void>(resolve => {
+      controller.signal.addEventListener('abort', () => { agent.destroy(); resolve(); }, { once: true });
+    });
+    const test: TestDelivery = { agent, deadline, signal: controller.signal, stopped, attempted: false };
+    // only delivery work already admitted can leave an uncertain receipt
+    const interrupted = (): PushDeliveryOutcome => ({ outcome: test.attempted ? 'ambiguous' : 'not-sent', attempted: test.attempted });
+    try {
+      return await Promise.race([this.notifyCurrent(message, test), stopped.then(interrupted)]);
+    } catch {
+      return interrupted();
+    } finally {
+      clearTimeout(timer);
+      controller.abort();
+      this.tests.delete(controller);
+    }
+  }
+
+  // deliver against a snapshot of the exact registered subscriptions
+  private async notifyCurrent(message: RetryingPushMessage, test?: TestDelivery): Promise<PushDeliveryOutcome> {
+    // unavailable signing material cannot submit a provider request
+    try { await this.initialize(); }
+    catch { return { outcome: 'not-sent' }; }
     const topic = messageTopic(message.tag);
-    const subscriptions = Object.values(await this.snapshot());
+    // the update envelope requires a worker that can reconcile its exact identity
+    const subscriptions = Object.values(await this.snapshot()).filter(subscription => message.kind !== 'update' || subscription.systemUpdateProtocol === 1);
+    // a timed out test cannot supersede a newer notification
+    if (test !== undefined && (test.signal.aborted || performance.now() >= test.deadline)) return { outcome: 'not-sent', attempted: false };
     const event = new AbortController();
     const previous = this.latestEvents.get(topic);
     this.latestEvents.set(topic, event);
@@ -202,14 +278,20 @@ export class PushService {
         timeout: deliveryTimeoutMs,
         topic,
         urgency: message.kind === 'cleanup' ? 'normal' : 'high',
+        ...(test === undefined ? {} : { agent: test.agent }),
         // keep signing credentials local to this service rather than global sender state
         vapidDetails: { subject: 'mailto:admin@localhost', publicKey: this.keys!.publicKey, privateKey: this.keys!.privateKey }
       };
       // deliver to independent endpoints concurrently
-      const results = await Promise.all(subscriptions.map(async subscription => await this.queuedDelivery(subscription, payload, options, message.kind, event)));
+      const results = await Promise.all(subscriptions.map(async subscription => await this.queuedDelivery(subscription, payload, options, message.kind, event, test)));
       const rejected = results.filter(result => result.outcome === 'expired' || result.outcome === 'auth_rejected');
       // bind provider advice to generations still current after delivery settles
       if (rejected.length > 0) await this.applyRepairAdvice(rejected);
+      // any successful endpoint makes this comparison delivered
+      if (results.some(result => result.outcome === 'accepted')) return { outcome: 'accepted' };
+      // failures and supersession may follow an already started request
+      if (results.some(result => result.possiblySent || result.outcome === 'failed')) return { outcome: 'ambiguous' };
+      return { outcome: 'not-sent' };
     } finally {
       // settle this notification's best-effort journal work before returning
       await this.flushDiagnostics();
@@ -268,7 +350,8 @@ export class PushService {
       };
       // attempt only targets still proven ready in the durable snapshot
       for (const target of prepared.targets) {
-        if (target.state !== 'ready') continue;
+        // shutdown leaves proven unsent endpoint claims ready
+        if (target.state !== 'ready' || this.shutdown.signal.aborted) continue;
         const subscription = byDigest.get(target.subscriptionDigest);
         // missing exact credentials remain definitely not sent
         if (subscription === undefined) continue;
@@ -284,6 +367,8 @@ export class PushService {
         if (!claimed) continue;
         // close the expiry race after fsync and before any provider send
         if (Date.now() >= Date.parse(expiresAt)) { await this.pruneDavoAttempts(); continue; }
+        // a close during persistence still precedes any provider effect
+        if (this.shutdown.signal.aborted) { await this.settleDavoTarget(eventId, target.subscriptionDigest, 'ready'); continue; }
         try {
           await webpush.sendNotification(subscription, payload, options);
           await this.settleDavoTarget(eventId, target.subscriptionDigest, 'accepted');
@@ -312,7 +397,7 @@ export class PushService {
   }
 
   // commit one provider outcome only from its exact dispatching claim
-  private async settleDavoTarget(eventId: string, digest: string, state: 'accepted' | 'ambiguous'): Promise<void> {
+  private async settleDavoTarget(eventId: string, digest: string, state: 'ready' | 'accepted' | 'ambiguous'): Promise<void> {
     await this.mutateDavo(store => {
       this.pruneDavo(store, Date.now());
       const target = store.events.find(event => event.eventId === eventId)?.targets.find(candidate => candidate.subscriptionDigest === digest);
@@ -419,7 +504,7 @@ export class PushService {
   }
 
   // serialize provider requests that can coalesce each other
-  private async queuedDelivery(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController): Promise<DeliveryResult> {
+  private async queuedDelivery(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery): Promise<DeliveryResult> {
     const key = `${options.topic}\0${subscription.endpoint}`;
     const previous = this.deliveryQueues.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -428,9 +513,20 @@ export class PushService {
     // append behind the resolving gate owned by the previous position
     const tail = previous.then(async () => await gate);
     this.deliveryQueues.set(key, tail);
-    await previous;
     try {
-      return await this.deliver(subscription, payload, options, kind, event);
+      const signal = this.shutdown.signal;
+      // let queued no-sends settle even if an older provider never completes
+      const ready = await new Promise<boolean>(resolve => {
+        // shutdown may have started during the subscription snapshot
+        if (signal.aborted) { resolve(false); return; }
+        // release this wait immediately once admission is fenced
+        const stop = () => resolve(false);
+        signal.addEventListener('abort', stop, { once: true });
+        void previous.then(() => { signal.removeEventListener('abort', stop); resolve(true); });
+      });
+      // the queue stops admitting work once the service fences shutdown
+      if (!ready) return { outcome: 'superseded', subscription };
+      return await this.deliver(subscription, payload, options, kind, event, test);
     } finally {
       release();
       // delete only the final queue position
@@ -439,21 +535,32 @@ export class PushService {
   }
 
   // send with bounded transient retries while this event remains newest
-  private async deliver(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController): Promise<DeliveryResult> {
+  private async deliver(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery): Promise<DeliveryResult> {
     const message = JSON.parse(payload) as RetryingPushMessage;
+    const retrySignal = test === undefined ? event.signal : AbortSignal.any([event.signal, test.signal]);
+    // later endpoint rejection cannot erase an earlier uncertain attempt
+    let possiblySent = false;
     // cap provider attempts for one endpoint
     for (let attempt = 1; attempt <= deliveryAttempts; attempt += 1) {
       // suppress an older event before any later attempt
-      if (this.latestEvents.get(options.topic) !== event) return { outcome: 'superseded', subscription };
+      if (this.shutdown.signal.aborted || this.latestEvents.get(options.topic) !== event || test !== undefined && (test.signal.aborted || performance.now() >= test.deadline)) return { outcome: 'superseded', subscription, possiblySent };
       this.recordDiagnostic('send_started', message, subscription, attempt);
       let pendingTimer: ReturnType<typeof setTimeout> | undefined;
       try {
-        // observe a slow open request without imposing an application deadline
+        // observe a slow open request while provider work remains pending
         pendingTimer = setTimeout(() => {
           this.recordDiagnostic('provider_pending', message, subscription, attempt, this.latestEvents.get(options.topic) === event ? 'request_active' : 'newer_waiting');
         }, providerPendingThresholdMs);
         pendingTimer.unref?.();
-        await webpush.sendNotification(subscription, payload, options);
+        // track admission before any provider work can become uncertain
+        if (test !== undefined) test.attempted = true;
+        const sent = webpush.sendNotification(subscription, payload, options);
+        // the provider can leave its promise pending after a response body aborts
+        if (test !== undefined) {
+          const completed = await Promise.race([Promise.resolve(sent).then(() => true), test.stopped.then(() => false)]);
+          // interrupted work may have reached the provider before its socket closed
+          if (!completed) return { outcome: 'superseded', subscription, possiblySent: true };
+        } else await sent;
         this.recordDiagnostic('provider_accepted', message, subscription, attempt, 'accepted');
         return { outcome: 'accepted', subscription };
       } catch (error) {
@@ -463,13 +570,15 @@ export class PushService {
         // let the caller prune an exact expired registration
         if (status === 404 || status === 410) {
           this.logFailure(subscription, status, attempt, kind, false);
-          return { outcome: 'expired', subscription };
+          return { outcome: 'expired', subscription, possiblySent };
         }
         // preserve current credentials after provider authentication rejection
         if (status === 401 || status === 403) {
           this.logFailure(subscription, status, attempt, kind, false);
-          return { outcome: 'auth_rejected', subscription };
+          return { outcome: 'auth_rejected', subscription, possiblySent };
         }
+        // retain uncertainty across every later retry or repair result
+        possiblySent ||= retryableStatus(status);
         const canRetry = attempt < deliveryAttempts && retryableStatus(status);
         const providerDelay = retryAfterMs(failure, this.now());
         const delay = providerDelay ?? 500 * 2 ** (attempt - 1);
@@ -478,7 +587,7 @@ export class PushService {
         // stop on permanent, exhausted, or unreasonable-delay failures
         if (!willRetry) return { outcome: 'failed', subscription };
         // release the queue promptly when a newer event supersedes this retry
-        if (!await this.waitForRetry(delay, event.signal)) return { outcome: 'superseded', subscription };
+        if (!await this.waitForRetry(delay, retrySignal)) return { outcome: 'superseded', subscription, possiblySent };
       } finally {
         // settle the observational timer with the owned provider request
         if (pendingTimer !== undefined) clearTimeout(pendingTimer);
@@ -604,10 +713,11 @@ export class PushService {
   }
 
   // serialize every read-modify-write operation on the subscription file
-  private async mutate(operation: (all: Stored) => void | Promise<void>): Promise<void> {
+  private async mutate(operation: (all: Stored) => false | void | Promise<void>): Promise<void> {
     const mutation = this.storeOperations.then(async () => {
       const all = await this.read();
-      await operation(all);
+      // allow an unchanged or stale mutation to keep the same durable bytes
+      if (await operation(all) === false) return;
       await this.write(all);
     });
     // keep later mutations usable after a failed write

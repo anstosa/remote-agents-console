@@ -13,6 +13,7 @@ const pageHeaders: Readonly<Record<string, PageHeaderCopy>> = {
   'google-calendar': { eyebrow: 'Settings', description: 'Capture supported agent work in a dedicated Google Calendar.' },
   keyboard: { eyebrow: 'Settings', description: 'Configure keyboard shortcuts.' },
   interface: { eyebrow: 'Settings', description: 'Customize appearance, flyout markers, and buttons.' },
+  notifications: { eyebrow: 'Settings', description: 'Choose how this server delivers alerts. Saved changes apply after RAC restarts.' },
   notes: { eyebrow: 'Settings', description: 'Configure what happens to notes after sending or queuing.' },
   files: { eyebrow: 'Settings', description: 'Choose what happens when you click a file.' },
   app: { eyebrow: 'Settings', description: 'Configure network access, integrations, and remote servers.' },

@@ -871,6 +871,33 @@ describe('settings snapshot and disclosure', () => {
     expect(source(observer, 'app').writable).toBe(false);
   });
 
+  // save a channel switch without losing protected dormant connection fields
+  it('masks Apprise credentials and stages the installation channel for restart', async () => {
+    const apprise = { url: 'https://apprise.example.test/api/', configKey: 'AppriseKey_456', username: 'fixture-auth-identity', password: 'fixture-auth-password' };
+    const current = await fixture({ app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'browser', apprise } } });
+    await establishEffective(current);
+    const before = source(await current.service.snapshot(true, 'controller-session'), 'app');
+    const protectedValue = { __racProtected: true, present: true };
+    expect(before.value).toMatchObject({ notifications: { channel: 'browser', apprise: { url: apprise.url, configKey: protectedValue, username: protectedValue, password: protectedValue } } });
+    expect(before.schema?.properties?.notifications?.properties?.channel).toMatchObject({ options: ['browser', 'apprise'], default: 'browser', apply: 'rac-restart' });
+    expect(JSON.stringify(before)).not.toMatch(/AppriseKey_456|fixture-auth-(?:identity|password)/u);
+
+    const invalid = await current.service.validate({ changes: [{
+      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'apprise', 'url'], value: 'https://user:invalid-secret-sentinel@apprise.example.test/' }]
+    }] });
+    expect(invalid).toEqual({ valid: false, issues: [expect.objectContaining({ path: ['notifications', 'apprise', 'url'], message: expect.stringContaining('without credentials') })] });
+    expect(JSON.stringify(invalid)).not.toContain('invalid-secret-sentinel');
+
+    const saved = await current.service.save({ changes: [{
+      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'channel'], value: 'apprise' }]
+    }] }, 'controller-session');
+    expect(saved.status).toMatchObject({ pending: true, targets: expect.arrayContaining(['rac']) });
+    expect(source(saved, 'app').value).toMatchObject({ notifications: { channel: 'apprise' } });
+    expect(current.config.notifications?.channel).toBe('browser');
+    expect(JSON.parse(await readFile(current.appPath, 'utf8')).notifications).toEqual({ channel: 'apprise', apprise });
+    expect(current.transport.records.some(record => record.request.kind === 'restart')).toBe(false);
+  });
+
   // distinguish empty protected leaves without changing nonempty marker compatibility
   it('marks null structured credentials empty and leaves nonempty markers unchanged', async () => {
     const current = await fixture();
@@ -977,6 +1004,119 @@ describe('settings snapshot and disclosure', () => {
     const saved = await current.service.save({ changes: [{ sourceId: app.id, revisionId: app.revisionId, content: app.content!.replace('echo visible', 'echo changed') }] }, 'controller-session');
     expect(JSON.stringify(saved)).not.toContain(credential);
     expect(JSON.parse(await readFile(current.appPath, 'utf8'))).toMatchObject({ editor: 'echo changed', review: { tour: { prompt: `run ${credential}` } } });
+  });
+
+  // preserve credential fields and escaped aliases through a masked source repair
+  it('masks Apprise credentials and JSON-escaped aliases while repairing Application JSON', async () => {
+    const apprise = {
+      url: 'https://apprise.example.test',
+      configKey: 'SettingsRepairKey_456',
+      username: 'settings-repair-apprise-user',
+      password: 'settings-repair-apprise-secret'
+    };
+    const prompt = 'ordinary prefix ' + apprise.password + ' ordinary suffix';
+    const escapedPrompt = '"ordinary prefix settings-repair-\\u0061pprise-\\u0073ecret ordinary suffix"';
+    const current = await fixture({
+      app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'apprise', apprise }, review: { tour: { prompt } } }
+    });
+    const original = JSON.stringify(current.app, null, 2)
+      .replace('"configKey"', '"config\\u004bey"')
+      .replace('"username"', '"\\u0075sername"')
+      .replace('"password"', '"pa\\u0073sword"')
+      .replace(JSON.stringify(prompt), escapedPrompt)
+      .replace(/\n\}$/u, ',\n}\n');
+    await writeFile(current.appPath, original);
+    await writeFile(current.envPath, current.env + 'VISIBLE_ALIAS=' + apprise.password + '\n', { mode: 0o600 });
+
+    const before = await current.service.snapshot(true, 'controller-session');
+    const app = source(before, 'app');
+    expect(app).toMatchObject({ hasProtectedContent: true, content: expect.stringContaining(apprise.url) });
+    expect(app.content).not.toContain('\\u0061pprise-\\u0073ecret');
+    expect(JSON.stringify(before)).not.toMatch(/SettingsRepairKey_456|settings-repair-apprise-(?:user|secret)/u);
+    const repaired = app.content!.replace(/,\n\}\n$/u, '\n}\n');
+    const saved = await current.service.save({ changes: [{ sourceId: app.id, revisionId: app.revisionId, content: repaired }] }, 'controller-session');
+
+    expect(await readFile(current.appPath, 'utf8')).toBe(original.replace(/,\n\}\n$/u, '\n}\n'));
+    expect(JSON.stringify(saved)).not.toMatch(/SettingsRepairKey_456|settings-repair-apprise-(?:user|secret)/u);
+  });
+
+  // preserve alias masking after a masked repair with duplicate credential keys
+  it('keeps the alias of a shadowed Apprise password masked after repair', async () => {
+    const previousPassword = 'shadowed-apprise-secret';
+    const apprise = {
+      url: 'https://apprise.example.test',
+      configKey: 'DuplicateRepairKey_123',
+      username: 'duplicate-apprise-user',
+      password: 'effective-apprise-secret'
+    };
+    const prompt = 'ordinary prefix ' + previousPassword + ' ordinary suffix';
+    const current = await fixture({
+      app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'apprise', apprise }, review: { tour: { prompt } } }
+    });
+    const original = JSON.stringify(current.app, null, 2)
+      .replace('"password":', '"password": "' + previousPassword + '", "pa\\u0073sword":')
+      .replace(JSON.stringify(prompt), '"ordinary prefix \\u0073hadowed-apprise-secret ordinary suffix"')
+      .replace(/\n\}$/u, ',\n}\n');
+    await writeFile(current.appPath, original);
+
+    const app = source(await current.service.snapshot(true, 'controller-session'), 'app');
+    expect(app.content).not.toContain('hadowed-apprise-secret');
+    const repaired = app.content!.replace(/,\n\}\n$/u, '\n}\n');
+    const saved = await current.service.save({ changes: [{ sourceId: app.id, revisionId: app.revisionId, content: repaired }] }, 'controller-session');
+
+    const bytes = await readFile(current.appPath, 'utf8');
+    expect(bytes).toBe(original.replace(/,\n\}\n$/u, '\n}\n'));
+    expect(JSON.parse(bytes).notifications.apprise.password).toBe(apprise.password);
+    const refreshed = await current.service.snapshot(true, 'controller-session');
+    // verify both the save response and an independent read
+    for (const snapshot of [saved, refreshed]) {
+      expect(JSON.stringify(snapshot).includes(previousPassword)).toBe(false);
+      expect(source(snapshot, 'app').value).toMatchObject({ review: { tour: { prompt: { __racProtected: true, present: true } } } });
+    }
+  });
+
+  // require a matching disclosure when damaged syntax prevents safe raw projection
+  it.each([
+    { description: 'extra key quote', boundary: '"pa\\u0073sword"', replacement: '""pa\\u0073sword"' },
+    { description: 'unterminated key quote', boundary: '"pa\\u0073sword"', replacement: '"unfinished,"pa\\u0073sword"' },
+    { description: 'extra value quote', boundary: '"ambiguous-apprise-password"', replacement: '""ambiguous-apprise-password"' },
+    { description: 'comma replacing the credential colon', boundary: '"pa\\u0073sword":', replacement: '"pa\\u0073sword",' }
+  ])('withholds malformed source and credential aliases after $description', async ({ boundary, replacement }) => {
+    const apprise = {
+      url: 'https://apprise.example.test',
+      configKey: 'AmbiguousRepairKey_987',
+      username: 'ambiguous-apprise-user',
+      password: 'ambiguous-apprise-password'
+    };
+    const current = await fixture({
+      app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'apprise', apprise } }
+    });
+    const repaired = JSON.stringify(current.app).replace('"password"', '"pa\\u0073sword"') + '\n';
+    const damaged = repaired.replace(boundary, replacement);
+    await writeFile(current.appPath, damaged);
+    await writeFile(current.envPath, current.env + 'VISIBLE_ALIAS=' + apprise.password + '\nSAFE_CUSTOM=ordinary-settings-value\n', { mode: 0o600 });
+
+    const before = await current.service.snapshot(true, 'controller-session');
+    const app = source(before, 'app');
+    expect(app).toMatchObject({ hasProtectedContent: true, content: expect.stringMatching(/^__RAC_PROTECTED_[A-Za-z0-9_-]{43}__$/u) });
+    const env = source(before, 'env');
+    expect(env).toMatchObject({ hasProtectedContent: true });
+    expect(env).not.toHaveProperty('content');
+    const alias = env.fields?.find(field => field.key === 'VISIBLE_ALIAS');
+    expect(alias).toMatchObject({ protected: true, present: true });
+    expect(alias).not.toHaveProperty('value');
+    expect(JSON.stringify(before)).not.toMatch(/AmbiguousRepairKey_987|ambiguous-apprise-(?:user|password)/u);
+
+    const input = { changes: [{ sourceId: app.id, revisionId: app.revisionId, content: repaired }] };
+    await expect(current.service.save(input, 'controller-session')).rejects.toMatchObject({ code: 'settings_reveal_required' });
+    const disclosure = await current.service.reveal({ sourceId: app.id, revisionId: app.revisionId }, 'controller-session');
+    expect(disclosure.value).toBe(damaged);
+    await expect(current.service.save(input, 'other-session')).rejects.toMatchObject({ code: 'settings_reveal_required' });
+    const saved = await current.service.save(input, 'controller-session');
+
+    expect(await readFile(current.appPath, 'utf8')).toBe(repaired);
+    expect(JSON.stringify(saved)).not.toMatch(/AmbiguousRepairKey_987|ambiguous-apprise-(?:user|password)/u);
+    expect(source(saved, 'env').content).toContain('SAFE_CUSTOM=ordinary-settings-value');
   });
 
   // reveal exactly one selected value and reject stale revisions after external edits
@@ -1786,14 +1926,15 @@ describe('settings save and validation', () => {
       expect(await readFile(current.composeOverridePath, 'utf8')).toBe(override);
     });
 
-    // keep raw repair available when malformed bytes contain no usable mount knowledge
+    // keep disclosed raw repair available when malformed bytes contain no usable mount knowledge
     it('repairs malformed application JSON without requiring an empty mount transaction', async () => {
       const current = await fixture();
       await writeFile(current.appPath, '{');
       const before = source(await current.service.snapshot(), 'app');
       const content = `${JSON.stringify({ publicOrigin: 'https://agents.example.com', name: 'Repaired' }, null, 2)}\n`;
 
-      await current.service.save({ changes: [{ sourceId: 'app', revisionId: before.revisionId, content }] });
+      await current.service.reveal({ sourceId: 'app', revisionId: before.revisionId }, 'controller-session');
+      await current.service.save({ changes: [{ sourceId: 'app', revisionId: before.revisionId, content }] }, 'controller-session');
 
       expect(await readFile(current.appPath, 'utf8')).toBe(content);
       expect(current.transport.records.at(-1)?.request.sources?.map(selected => selected.id)).toEqual(['app']);
@@ -1807,11 +1948,13 @@ describe('settings save and validation', () => {
       const originalApp = await readFile(current.appPath, 'utf8');
       const before = source(await current.service.snapshot(), 'app');
       const input = { changes: [{ sourceId: 'app', revisionId: before.revisionId, content: JSON.stringify({ publicOrigin: 'https://agents.example.com', projects: [] }) }] };
-      expect(await current.service.validate(input)).toMatchObject({ valid: true });
+      // incomplete json needs explicit source disclosure before submitting a repair
+      if (damage === 'invalid-json') await current.service.reveal({ sourceId: 'app', revisionId: before.revisionId }, 'controller-session');
+      expect(await current.service.validate(input, 'controller-session')).toMatchObject({ valid: true });
       expect(current.transport.records.at(-1)?.request.sources?.map(selected => selected.id)).toEqual(['app', 'compose-override']);
       expect(await readFile(current.appPath, 'utf8')).toBe(originalApp);
       expect(await readFile(current.composeOverridePath, 'utf8')).toBe(override);
-      await current.service.save(input);
+      await current.service.save(input, 'controller-session');
       expect(current.transport.records.at(-1)?.request.sources?.map(selected => selected.id)).toEqual(['app', 'compose-override']);
     });
 
@@ -1924,7 +2067,9 @@ describe('settings save and validation', () => {
     const candidate = JSON.stringify({ ...projectMountContract.applicationDefaults, ...vector.candidate });
     await writeFile(current.appPath, before);
     const app = source(await current.service.snapshot(), 'app');
-    const result = await current.service.validate({ changes: [{ sourceId: 'app', revisionId: app.revisionId, content: candidate }] });
+    // disclose an opaque fixture before measuring its mount validation behavior
+    if (typeof vector.current === 'string') await current.service.reveal({ sourceId: 'app', revisionId: app.revisionId }, 'controller-session');
+    const result = await current.service.validate({ changes: [{ sourceId: 'app', revisionId: app.revisionId, content: candidate }] }, 'controller-session');
     expect(result.valid).toBe(vector.server.valid);
     // compare stable issue fields rather than coupling corpus data to guidance copy
     expect(result.issues.map(({ sourceId, path, code }) => ({ sourceId, path, code }))).toEqual(vector.server.issues);

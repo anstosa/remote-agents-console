@@ -16,7 +16,12 @@ const UNSAFE_PRESENTATION_CHARACTER = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u
 const STRICT_TAG_PREFIX = 'rac-v1-';
 const COMPAT_TAG_PREFIX = 'rac-v1-compat-';
 const VALID_KINDS = new Set(['question', 'finished']);
-const VALID_OPERATIONS = new Set(['display', 'close', 'reconcile', 'inventory', 'sound-fallback']);
+const VALID_OPERATIONS = new Set(['display', 'close', 'reconcile', 'inventory', 'sound-fallback', 'reconcile-updates', 'capabilities']);
+const UPDATE_SLOTS = new Set(['rac', 'agent:codex', 'agent:omx', 'agent:claude', 'agent:pi', 'agent:opencode']);
+const UPDATE_TAG_PREFIX = 'rac-update-v1-';
+const UPDATE_CACHE = 'rac-update-notifications';
+const UPDATE_STATE_PATH = '/__rac/update-notification-state';
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
 
 let operationTail = Promise.resolve();
 const pendingDiagnostics = new Set();
@@ -72,6 +77,213 @@ function notificationRoute(value) {
   // preserve valid worktree destinations
   if (isBoundedText(value.worktreeId, 512)) return `/#worktree=${encodeURIComponent(value.worktreeId)}`;
   return safeRoute(value.url);
+}
+
+// derive the update tag from a known slot
+function updateTag(slot) { return UPDATE_TAG_PREFIX + slot.replace(':', '-'); }
+
+// reject non-string values before testing a uuid
+function isUpdateUuid(value) { return typeof value === 'string' && UUID_V4.test(value); }
+
+// route updates to their existing console screens
+function updateRoute(slot) { return slot === 'rac' ? '/#server-update' : '/#launch'; }
+
+// accept a bounded server update identity
+function updateIdentity(value) {
+  // reject unknown slots and malformed metadata
+  if (!isRecord(value) || value.kind !== 'update' || value.schemaVersion !== PROTOCOL_VERSION
+    || !UPDATE_SLOTS.has(value.updateSlot) || !isUpdateUuid(value.updateEpoch)
+    || !isPositiveSafeInteger(value.updateRevision) || !isUpdateUuid(value.updateTarget)
+    || value.tag !== updateTag(value.updateSlot) || value.url !== updateRoute(value.updateSlot)) return undefined;
+  const { kind, schemaVersion, updateSlot, updateEpoch, updateRevision, updateTarget, tag, url } = value;
+  return { kind, schemaVersion, updateSlot, updateEpoch, updateRevision, updateTarget, tag, url };
+}
+
+// validate a server snapshot without accepting presentation content
+function updateSnapshot(value) {
+  // require one bounded record for each reported slot
+  if (!isRecord(value) || value.schemaVersion !== PROTOCOL_VERSION || !isUpdateUuid(value.epoch)
+    || !Array.isArray(value.slots) || value.slots.length > UPDATE_SLOTS.size) return undefined;
+  const slots = new Map();
+  // keep one monotonic comparison per known slot
+  for (const entry of value.slots) {
+    // reject duplicate, malformed and unknown identities
+    if (!isRecord(entry) || !UPDATE_SLOTS.has(entry.slot) || slots.has(entry.slot) || !isPositiveSafeInteger(entry.revision)
+      || entry.targetId !== undefined && !isUpdateUuid(entry.targetId)) return undefined;
+    slots.set(entry.slot, { revision: entry.revision, targetId: entry.targetId });
+  }
+  return { epoch: value.epoch, slots };
+}
+
+// read the persisted watermark within the serialized worker operation
+async function storedUpdateState() {
+  const cache = await caches.open(UPDATE_CACHE);
+  const response = await cache.match(UPDATE_STATE_PATH);
+  // start with no observed epoch on an empty registration
+  if (response === undefined) return { cache, epoch: undefined, slots: new Map() };
+  const value = await response.json();
+  const snapshot = updateSnapshot(value);
+  // refuse old or corrupt cached metadata rather than reviving a stale notification
+  if (snapshot === undefined) throw new Error('invalid update notification state');
+  // restore settings and attempt state without retaining payload content
+  for (const entry of value.slots) snapshot.slots.get(entry.slot).presented = entry.presented === true;
+  return { cache, ...snapshot };
+}
+
+// persist one bounded watermark before attempting display
+async function storeUpdateState(state) {
+  const slots = Array.from(state.slots, ([slot, entry]) => ({ slot, ...entry }));
+  await state.cache.put(UPDATE_STATE_PATH, new Response(JSON.stringify({ schemaVersion: PROTOCOL_VERSION, epoch: state.epoch, slots })));
+}
+
+// dispatch only the exact current server update once
+async function displaySystemUpdate(payload) {
+  const event = updateIdentity(payload);
+  // malformed versioned notices never enter the loose display path
+  if (event === undefined || !isPresentationText(payload.title, 120) || !isPresentationText(payload.body, 400)) return;
+  const state = await storedUpdateState();
+  const changedEpoch = state.epoch !== undefined && state.epoch !== event.updateEpoch;
+  // prove the exact replacement from the server even when no page is open
+  if (changedEpoch) {
+    const snapshot = await confirmUpdateEpoch(event.updateEpoch);
+    // keep the prior epoch when the authenticated source cannot prove a replacement
+    if (snapshot === undefined) return;
+    applyUpdateSnapshot(state, snapshot);
+    const candidate = snapshot.slots.get(event.updateSlot);
+    // a proved new epoch still fences older pushes when this payload is already stale
+    if (candidate?.revision !== event.updateRevision || candidate.targetId !== event.updateTarget) {
+      await storeUpdateState(state);
+      await retireReplacedUpdateNotices(state);
+      return;
+    }
+  }
+  const current = state.slots.get(event.updateSlot);
+  // retain the latest revision including exact duplicates and tombstones
+  if (current !== undefined && (current.revision > event.updateRevision
+    || current.revision === event.updateRevision && (current.targetId !== event.updateTarget || current.presented))) return;
+  state.epoch = event.updateEpoch;
+  const identity = { revision: event.updateRevision, targetId: event.updateTarget, presented: false };
+  state.slots.set(event.updateSlot, identity);
+  await storeUpdateState(state);
+  const notifications = changedEpoch ? await retireReplacedUpdateNotices(state)
+    : current?.revision === event.updateRevision ? await self.registration.getNotifications().catch(() => [])
+      : [];
+  // recover exact display evidence if the worker stopped before recording success
+  const alreadyDisplayed = notifications.some(notification => {
+    const existing = updateIdentity(notification.data);
+    return notification.tag === event.tag && existing?.updateSlot === event.updateSlot && existing.updateEpoch === event.updateEpoch
+      && existing.updateRevision === event.updateRevision && existing.updateTarget === event.updateTarget;
+  });
+  // failed primary and minimal displays leave this exact identity eligible
+  if (!alreadyDisplayed) {
+    const preference = await soundPreference();
+    await showWithMinimalRetry(payload.title, {
+      body: payload.body,
+      tag: event.tag,
+      icon: '/favicon.svg',
+      badge: '/notification-badge.png',
+      silent: preference.muted,
+      renotify: current?.presented === true && !preference.muted,
+      data: event
+    }, undefined, true);
+  }
+  identity.presented = true;
+  await storeUpdateState(state);
+  const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: false }).catch(() => []);
+  // tell authenticated pages to check current relevance without sharing content
+  for (const client of windows) {
+    try { client.postMessage({ type: 'rac-system-update-displayed' }); }
+    catch { /* window closed after enumeration */ }
+  }
+}
+
+// identify exact persistent notices from the retired page generator
+function legacyUpdateOwner(notification) {
+  const { data, tag } = notification;
+  // leave versioned and Preview app notices alone
+  if (!isRecord(data) || data.kind !== 'system' || data.schemaVersion !== undefined || data.updateSlot !== undefined
+    || Object.keys(data).some(key => key.startsWith('preview'))) return undefined;
+  const slot = tag === 'rac-update' ? 'rac' : typeof tag === 'string' && tag.startsWith('agent-update-') ? `agent:${tag.slice('agent-update-'.length)}` : undefined;
+  // require recognized tags, their exact click route and a page generation identity
+  if (!UPDATE_SLOTS.has(slot) || data.url !== updateRoute(slot) || typeof data.ownerId !== 'string'
+    || !data.ownerId.startsWith(`${tag}:`) || !UUID_V4.test(data.ownerId.slice(tag.length + 1))) return undefined;
+  return data.ownerId;
+}
+
+// recheck an incomparable epoch against the current authenticated server
+async function confirmUpdateEpoch(epoch) {
+  try {
+    const response = await fetch('/api/notifications/updates', { cache: 'no-store', credentials: 'same-origin', signal: AbortSignal.timeout(4_000) });
+    // a missing session cannot replace an existing epoch
+    if (!response.ok) return undefined;
+    const snapshot = updateSnapshot(await response.json());
+    return snapshot?.epoch === epoch ? snapshot : undefined;
+  } catch { return undefined; }
+}
+
+// advance identities from the same epoch or a proved replacement
+function applyUpdateSnapshot(state, snapshot) {
+  let changed = state.epoch !== snapshot.epoch;
+  // a replacement epoch supplies an independent set of watermarks
+  if (changed) state.slots.clear();
+  state.epoch = snapshot.epoch;
+  // advance comparable slot revisions without granting display authority
+  for (const [slot, entry] of snapshot.slots) {
+    const previous = state.slots.get(slot);
+    // preserve a newer push or an equal revision's established identity
+    if (previous !== undefined && previous.revision >= entry.revision) continue;
+    state.slots.set(slot, { ...entry, presented: false });
+    changed = true;
+  }
+  return changed;
+}
+
+// close only owned notices whose update identity is obsolete
+function obsoleteSystemUpdate(notification, state) {
+  const event = updateIdentity(notification.data);
+  // leave unrelated or unowned notices untouched
+  if (event === undefined || notification.tag !== event.tag) return false;
+  const current = state.slots.get(event.updateSlot);
+  return event.updateEpoch !== state.epoch || current !== undefined
+    && (current.revision > event.updateRevision || current.revision === event.updateRevision && current.targetId === undefined);
+}
+
+// retire leftover versioned notices after an authenticated epoch replacement
+async function retireReplacedUpdateNotices(state) {
+  const notifications = await self.registration.getNotifications().catch(() => []);
+  // close only obsolete notices from the worker protocol
+  for (const notification of notifications) {
+    // retain unrelated notifications and current update identities
+    if (obsoleteSystemUpdate(notification, state)) notification.close();
+  }
+  return notifications;
+}
+
+// reconcile only exact obsolete updates within the worker queue
+async function reconcileSystemUpdates(snapshot) {
+  const state = await storedUpdateState();
+  // reject page snapshots from an older epoch even when other tabs are still open
+  if (state.epoch !== undefined && state.epoch !== snapshot.epoch) {
+    const current = await confirmUpdateEpoch(snapshot.epoch);
+    // retain every prior identity until a different current epoch is proved
+    if (current === undefined) return { outcome: 'stale' };
+    snapshot = current;
+  }
+  // retain a resolution after closing a notification and restarting the worker
+  if (applyUpdateSnapshot(state, snapshot)) await storeUpdateState(state);
+  const notifications = await self.registration.getNotifications();
+  // consider only versioned or recognized legacy update notices
+  for (const notification of notifications) {
+    // close exact versioned notices before checking legacy page ownership
+    if (obsoleteSystemUpdate(notification, state)) {
+      notification.close();
+      continue;
+    }
+    const owner = legacyUpdateOwner(notification);
+    // recheck the exact enumerated legacy owner under the serialized operation
+    if (owner !== undefined && legacyUpdateOwner(notification) === owner) notification.close();
+  }
+  return { outcome: 'closed' };
 }
 
 // normalize strict v1 event metadata
@@ -361,7 +573,7 @@ async function showWithMinimalRetry(title, options, event, recordReceipt) {
     silent: options.silent === true,
     renotify: false,
     // retain exact ownership even when optional presentation settings fail
-    data: event === undefined ? { url: safeRoute(options.data?.url) } : strictNotificationData(event, options.tag, options.data?.nativeFallbackAttempted === true)
+    data: event === undefined ? updateIdentity(options.data) ?? { url: safeRoute(options.data?.url) } : strictNotificationData(event, options.tag, options.data?.nativeFallbackAttempted === true)
   };
   let second;
   try {
@@ -493,6 +705,11 @@ async function postDisplayedEvent(result) {
 // handle one received push inside its own queue position
 async function handlePush(event) {
   const payload = pushPayload(event);
+  // reserve the update kind and tag namespace for the system update protocol
+  if (payload.kind === 'update' || typeof payload.tag === 'string' && payload.tag.startsWith(UPDATE_TAG_PREFIX)) {
+    await displaySystemUpdate(payload);
+    return;
+  }
   const parsed = strictEvent(payload, true);
   // retain legacy and malformed visibility
   if (parsed === undefined) {
@@ -523,6 +740,13 @@ function workerRequest(value) {
   const byteLimit = value.operation === 'reconcile' ? MAX_RECONCILE_BYTES : MAX_RPC_BYTES;
   // reject oversized serialized requests
   if (requestBytes(value) > byteLimit) return undefined;
+  // accept a content-free capability query
+  if (value.operation === 'capabilities') return { requestId: value.requestId, operation: value.operation };
+  // accept only validated content free update snapshots
+  if (value.operation === 'reconcile-updates') {
+    const snapshot = updateSnapshot(value.snapshot);
+    return snapshot === undefined ? undefined : { requestId: value.requestId, operation: value.operation, snapshot };
+  }
   // validate a display event
   if (value.operation === 'display') {
     const event = strictEvent(value.event, true);
@@ -713,6 +937,10 @@ async function soundFallback(event) {
 
 // execute one validated page operation
 async function handleWorkerRequest(request) {
+  // verify support before the page enrolls this subscription for update pushes
+  if (request.operation === 'capabilities') return { outcome: 'capable', systemUpdateProtocol: PROTOCOL_VERSION };
+  // update snapshots can retire notifications without creating a display
+  if (request.operation === 'reconcile-updates') return await reconcileSystemUpdates(request.snapshot);
   // display through the same serialized arbiter
   if (request.operation === 'display') {
     const result = await displayStrictEvent(request.event, 'page');
@@ -734,6 +962,7 @@ function acknowledgement(requestId, result) {
     requestId,
     outcome: result.outcome,
     audibleClaim: result.audibleClaim === true,
+    ...(result.systemUpdateProtocol === undefined ? {} : { systemUpdateProtocol: result.systemUpdateProtocol }),
     ...(result.eventId === undefined ? {} : { eventId: result.eventId }),
     ...(result.eventEpoch === undefined ? {} : { eventEpoch: result.eventEpoch }),
     ...(result.eventSequence === undefined ? {} : { eventSequence: result.eventSequence }),
