@@ -970,8 +970,13 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
     expect(await provider.recover(coldScope)).toEqual({ state: 'unknown' });
     expect(await readHead()).toMatchObject({ phase: 'boot-selection', controller: 'detached' });
     await unlink(answers);
+    const recovering = provider.recover(coldScope);
+    // start the host watcher after the signed retirement request owns the head
+    await vi.waitFor(async () => expect(await readHead()).toMatchObject({
+      phase: 'retiring', terminal: { nonce: expect.any(String) }
+    }));
     orphan.proc.send({ action: 'watch-retirement' });
-    expect(await provider.recover(coldScope)).toEqual({ state: 'retired', holder: coldHolder, conversation: threadId });
+    expect(await recovering).toEqual({ state: 'retired', holder: coldHolder, conversation: threadId });
     expect(await orphan.exited).toEqual([0, null]);
     expect(await provider.recover(coldScope)).toEqual({ state: 'retired', holder: coldHolder, conversation: threadId });
     expect(f.pool.lookup({ ownerAgentId: agentId, generation: nextGeneration })).toEqual({ ok: true,
