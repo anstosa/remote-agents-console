@@ -50,8 +50,9 @@ type Roots = Readonly<{ home: CodexCompactionDirectory; compaction: CodexCompact
 type Directory = Readonly<{ fd: FileHandle; named: string; identity: BigIntStats }>;
 type File = Readonly<{ fd: FileHandle; named: string; parent: Directory; identity: BigIntStats }>;
 type Expected = Readonly<{ threadId: string; cwd: string; accountDigest: string; ownerAgentId: string; placeId: string; model: string; effort: string }>;
-type Stage = Expected & Readonly<{ source: Roots; target: Roots; prior: CodexConductorColdHandoff['predecessor']; restoreGeneration: string;
-  journalSha256: string; current(): boolean }>;
+type RolloutSource = Pick<Expected, 'threadId' | 'cwd'> & Readonly<{ source: Roots; current(): boolean }>;
+type Stage = Expected & RolloutSource & Readonly<{ target: Roots; prior: CodexConductorColdHandoff['predecessor']; restoreGeneration: string;
+  journalSha256: string }>;
 type Verify = Expected & Readonly<{ roots: Roots; handoff: CodexConductorColdHandoff; preparedMount?: true; current(): boolean }>;
 type Verified = Readonly<{ document: CodexCompactionDocument; current(): boolean }>;
 type Fds = FileHandle[];
@@ -181,7 +182,7 @@ async function rolloutParent(root: Directory, roots: Roots, relative: string, th
 }
 
 // check the first native session record before treating the rest as history
-async function checkHeader(file: File, expected: Expected): Promise<void> {
+async function checkHeader(file: File, expected: Pick<Expected, 'threadId' | 'cwd'>): Promise<void> {
   const bytes = Buffer.alloc(Math.min(Number(file.identity.size), maximumHeader));
   let offset = 0;
   let newline = -1;
@@ -293,6 +294,32 @@ function checkRoots(roots: Roots): void {
   }
 }
 
+// pin the same bounded source for preflight and destination staging
+async function openRolloutSource(home: Directory, options: RolloutSource, owning: Fds) {
+  const relativePath = await findRollout(home, options.source, options.threadId, owning);
+  const source = await rolloutParent(home, options.source, relativePath, options.threadId, owning);
+  const file = await sourceFile(source.parent, source.name, codexConductorColdRolloutMaximum, owning);
+  await checkHeader(file, options);
+  return { relativePath, file };
+}
+
+/** verify that the sole retained rollout can seed this exact thread and workspace */
+export async function verifyCodexConductorColdRollout(options: RolloutSource): Promise<boolean> {
+  const owning: Fds = [];
+  try {
+    checkRoots(options.source);
+    // qualify the source without touching an allocation or copying any history
+    if (!uuid.test(options.threadId) || options.current() !== true) return false;
+    const home = await directory(owning, options.source.home);
+    const { file } = await openRolloutSource(home, options, owning);
+    const end = Buffer.alloc(1);
+    const { bytesRead } = await file.fd.read(end, 0, 1, Number(file.identity.size) - 1);
+    // match staging's complete final record requirement before taking away the writer
+    return bytesRead === 1 && end[0] === 10 && still(file) && stillNamed(home) && options.current() === true;
+  } catch { return false; }
+  finally { await close(owning); }
+}
+
 /** stage a proven retired holder's private history in a newly reserved allocation */
 export async function stageCodexConductorColdHandoff(options: Stage): Promise<CodexConductorColdHandoff | undefined> {
   const owning: Fds = [];
@@ -312,10 +339,7 @@ export async function stageCodexConductorColdHandoff(options: Stage): Promise<Co
     const oldJournal = await sourceFile(oldCompaction, 'compaction.json', maximumJournal, owning);
     const saved = await journal(oldJournal, options, options.journalSha256);
     if (!ownerMatches(saved.document, options.prior)) return undefined;
-    const relativePath = await findRollout(oldHome, options.source, options.threadId, owning);
-    const source = await rolloutParent(oldHome, options.source, relativePath, options.threadId, owning);
-    const file = await sourceFile(source.parent, source.name, codexConductorColdRolloutMaximum, owning);
-    await checkHeader(file, options);
+    const { relativePath, file } = await openRolloutSource(oldHome, options, owning);
     // recheck the actual source and ownership before touching the exclusive new stage
     if (!still(oldJournal) || !still(file) || options.current() !== true) throw new Error(unavailable);
     const target = await rolloutParent(newHome, options.target, relativePath, options.threadId, owning, true);

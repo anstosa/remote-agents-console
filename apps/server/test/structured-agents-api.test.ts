@@ -392,6 +392,8 @@ describe('structured Agent maintenance admission', () => {
     const proof = await agents.holderProofSnapshot();
     expect(proof).toMatchObject({ revision: expect.any(String), holders: [{ id, kind: 'codex', lifecycle: 'live', observed: { loaded: true, connected: true, working: false, openQuestions: 0 } }] });
     expect(fake.attaches).toEqual([]);
+    // drain the conversation save before removing the fixture directory
+    await agents.saved();
   });
 
   it('settles only already-open exact questions during drain and refuses them after close', async () => {

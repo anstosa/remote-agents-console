@@ -41,6 +41,15 @@ function idleMarker(holder: CodexConductorHolderRef, key: Buffer, idle: NonNulla
     attemptId: holder.attemptId, holderId: holder.holderId, generation: holder.generation, descriptorSha256: holder.descriptorSha256,
     receiptSha256: createHash('sha256').update(nonce).digest('hex'), idle };
 }
+
+// model a qualified explicit request using only the contained fixture holder key
+function heldMarker(holder: CodexConductorHolderRef, key: Buffer, heldRevision: number): CodexConductorRetirement {
+  const nonce = createHmac('sha256', key).update('rac-conductor/provider/terminal-held/v1\0')
+    .update(JSON.stringify([holder.allocation.id, holder.holderId, holder.host, holder.native, holder.descriptorSha256, heldRevision])).digest('hex');
+  return { schema: 'rac-codex-conductor-retirement/v1', agentId: holder.agentId, placeId: holder.placeId,
+    attemptId: holder.attemptId, holderId: holder.holderId, generation: holder.generation, descriptorSha256: holder.descriptorSha256,
+    receiptSha256: createHash('sha256').update(nonce).digest('hex'), heldRevision };
+}
 const attemptId = randomUUID();
 const secret = Buffer.alloc(32, 73).toString('base64url');
 const sha = '6'.repeat(64);
@@ -190,7 +199,7 @@ if (process.argv[8]==='rac') {
   process.on('message', async value=>{
     // forward the fixture's exact terminal outcome to its owner
     if(value.action==='stop') { child?.send(value); if(!child) process.exit(0); return; }
-    if(['watch-retirement','hold'].includes(value.action)){child?.send(value);return;}
+    if(['watch-retirement','hold','native-exit'].includes(value.action)){child?.send(value);return;}
     if(child) return;
     const opts=value.options;
     write(join(opts.bootstrap,'launch.json'),{supervisor:birth(process.pid),descriptorSha256:opts.head.scope.descriptorSha256,nonce:opts.nonce});
@@ -203,12 +212,14 @@ if (process.argv[8]==='rac') {
   });
   process.on('disconnect',()=>child?.send({action:'stop'}));
 } else {
-  let stop, poll, hold;
+  let stop, poll, hold, natural;
   process.on('disconnect',()=>void stop?.());
   process.on('message',async value=>{
     // allow the fixture to retain the native exit publication independently of a request
     if(value.action==='stop'){ await stop?.(value.reason); return; }
     if(value.action==='watch-retirement'){poll();return;}
+    // withhold the asynchronous owner exit callback until terminal polling
+    if(value.action==='native-exit'){await natural?.();send({nativeExited:true});return;}
     // close the real listener while keeping the original native tree for terminal polling
     if(value.action==='hold'){await hold();return;}
     try {
@@ -217,8 +228,10 @@ if (process.argv[8]==='rac') {
       if(child) await once(child,'spawn');
       // the held fixture measures a real monitor parent of the original native init
       const monitor=opts.held?spawn('/usr/bin/python3',['-c',
-        'import subprocess,sys; c=subprocess.Popen(["/usr/bin/sleep","45"]); print(c.pid,flush=True); sys.stdin.readline(); c.terminate(); c.wait()'],
+        'import subprocess,sys; c=subprocess.Popen(["/usr/bin/sleep","45"]); print(c.pid,flush=True); sys.stdin.readline(); c.terminate(); c.wait()'
+          +(opts.heldRestart?'; print("reaped",flush=True); sys.stdin.readline()':'')],
         {stdio:['pipe','pipe','inherit']}):spawn('/usr/bin/sleep',['45'],{stdio:'ignore'});
+      const monitorExit=once(monitor,'exit');
       await once(monitor,'spawn');
       const native=birth(child?.pid??Number(String((await once(monitor.stdout,'data'))[0]).trim()));
       const monitored=birth(monitor.pid);
@@ -250,10 +263,11 @@ if (process.argv[8]==='rac') {
         process.exit(1);
       }
       // publish the actual reason only after both fixture processes have ended
+      natural=async()=>{monitor.stdin.end('stop\n');await monitorExit;};
       stop=async reason=>{
         if(stopped)return;
         stopped=true; clearInterval(interval);
-        const exits=[child,monitor].filter(Boolean).map(proc=>{
+        const exits=[child,opts.heldRestart?undefined:monitor].filter(Boolean).map(proc=>{
           const exit=once(proc,'exit');
           // ask the real monitor to reap its own child for this fixture
           if(opts.held)proc.stdin.end('stop\n');else proc.kill('SIGTERM');
@@ -262,8 +276,18 @@ if (process.argv[8]==='rac') {
         // close the imported listener exactly as production does, leaving its inode
         await server?.close();
         await Promise.all(exits);
+        // reap the native before the fixture simulates the isolated monitor kill
+        if(opts.heldRestart&&monitor.exitCode===null&&monitor.signalCode===null){
+          if(reason==='requested'){
+            const reaped=once(monitor.stdout,'data');
+            monitor.stdin.write('stop\n');
+            await reaped;
+            monitor.kill('SIGKILL');
+          }else await natural();
+        }
+        const [code,signal]=await monitorExit;
         // a boot loss can leave the original active publication in place
-        if(reason) write(record,{...base,phase:'retired',reason,monitorExit:{code:null,signal:'SIGTERM'},nativeStderrObserved:false});
+        if(reason) write(record,{...base,phase:'retired',reason,monitorExit:opts.heldRestart?{code,signal}:{code:null,signal:'SIGTERM'},nativeStderrObserved:false});
         head?.close();
         process.exit(0);
       };
@@ -455,7 +479,8 @@ function providerAfterReboot(f: Awaited<ReturnType<typeof fixture>>) {
 
 // all cases use actual process births and an authenticated signed head
 // verify both graceful and abrupt loss against the same retained holder and journal setup
-it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'unreleased-startup', 'held-listener', 'idle-reconcile', 'previous-boot',
+it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'unreleased-startup', 'held-listener', 'held-restart',
+  'held-restart-natural-exit', 'held-restart-rollout-lost', 'idle-reconcile', 'previous-boot',
   'idle-exit-before-signing', 'idle-exit-after-signing', 'idle-close-without-place', 'idle-exit-during-close', 'native-exited-previous-boot', 'unselected-mode-candidate',
   'pristine-mode-candidate', 'interrupted-cold-boot',
   'interrupted-cold-boot-prelease', 'interrupted-cold-boot-natural-exit', 'interrupted-cold-boot-exit-during-retirement',
@@ -466,7 +491,8 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   const interruptedColdBoot = outcome.startsWith('interrupted-cold-boot');
   const closeWithoutPlace = outcome === 'idle-close-without-place';
   const idleReconnect = outcome === 'idle-reconcile' || closeWithoutPlace || outcome.startsWith('idle-exit-');
-  const journaled = outcome === 'held-listener' || idleReconnect || priorBoot || interruptedColdBoot;
+  const heldRecovery = outcome.startsWith('held-restart');
+  const journaled = outcome === 'held-listener' || heldRecovery || idleReconnect || priorBoot || interruptedColdBoot;
   const f = await fixture(outcome === 'prior-console-exited', journaled || unselected, !unselected);
   expect(f.pool.initialize().ok).toBe(true);
   const pending = f.pool.reserveUnbound({ ownerAgentId: agentId, generation: attemptId, retainedBytes: 1024 * 1024, peakBytes: 2 * 1024 * 1024 });
@@ -480,7 +506,7 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   }
   const approvedCatalog = [{ type: 'function', name: 'report', description: 'fixture', inputSchema: { type: 'object' }, deferLoading: false }];
   const holderId = randomUUID();
-  const threadId = unselected || interruptedColdBoot ? randomUUID() : 'exact-thread';
+  const threadId = unselected || interruptedColdBoot || heldRecovery ? randomUUID() : 'exact-thread';
   const restoreGeneration = randomUUID();
   const predecessor = { ...terminalIdentity(), allocationId: randomUUID().replaceAll('-', '') };
   const pin = { device: '1', inode: '1', size: 1, sha256: sha };
@@ -537,7 +563,8 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   const launched = message<{ owner: unknown; native: unknown; endpoint: { dev: string; ino: string } }>(owned.proc);
   const startupBinding = { holderId, generation: attemptId, allocationId: allocation.id, descriptorSha256: binding.descriptorSha256 };
   owned.proc.send({ action: 'start', options: { head, selection, bootstrap: paths.bootstrap!.path, owner: paths.owner,
-    native: paths.native, digest: sha, nonce: randomUUID(), caller, pristine, unreleased: outcome === 'unreleased-startup', held: journaled || unselected, threadId } });
+    native: paths.native, digest: sha, nonce: randomUUID(), caller, pristine, unreleased: outcome === 'unreleased-startup', held: journaled || unselected,
+    heldRestart: heldRecovery, threadId } });
   const native = await launched;
   // only compacted and signed terminal evidence can discharge this ownerless bound intent
   if (outcome === 'unreleased-startup') {
@@ -924,6 +951,67 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   const provider = previous === undefined ? f.provider : buildCodexConductorRetirementRuntime(origin, f.environment, 'qualification');
   // an absent productive workspace can only obtain the exact retirement capability
   if (provider === undefined) throw new Error('fixture retirement installation unavailable');
+  // explicit recovery requires the same held cut and the host's requested terminal acknowledgement
+  if (heldRecovery) {
+    let controller = true;
+    const explicit = { ...scope, heldRetirementCurrent: () => controller };
+    const sessions = join(paths.home!.path, 'sessions', '2025', '12', '31');
+    const rollout = join(sessions, `rollout-2025-12-31T00-00-00-${threadId}.jsonl`);
+    const header = (id: string) => JSON.stringify({ type: 'session_meta', payload: { id, cwd: f.place.home, model_provider: 'openai' } }) + '\n';
+    await mkdir(sessions, { recursive: true, mode: 0o700 });
+    await writeFile(rollout, header(threadId), { mode: 0o600 });
+    const live = writer?.inspect();
+    if (live?.ok !== true) throw new Error('fixture live head unavailable');
+    expect(await provider.retire(holder, heldMarker(holder, key, live.head.revision), explicit)).toBe(false);
+    owned.proc.send({ action: 'hold' });
+    expect(await message(owned.proc)).toEqual({ held: true });
+    const held = writer?.inspect();
+    if (held?.ok !== true) throw new Error('fixture held head unavailable');
+    expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);
+    expect(await provider.prepareHeldRestart?.(holder, scope)).toBe(false);
+    const marker = heldMarker(holder, key, held.head.revision);
+    expect(await provider.retire(holder, heldMarker(holder, key, held.head.revision + 1), explicit)).toBe(false);
+    expect(await provider.retire(holder, marker, { ...explicit, current: () => false })).toBe(false);
+    expect(await provider.retire(holder, marker, scope)).toBe(false);
+    // missing, crossed, or ambiguous rollouts cannot authorize signing
+    if (outcome === 'held-restart') {
+      await unlink(rollout);
+      expect(await provider.retire(holder, marker, explicit)).toBe(false);
+      await writeFile(rollout, header(randomUUID()), { mode: 0o600 });
+      expect(await provider.retire(holder, marker, explicit)).toBe(false);
+      await writeFile(rollout, header(threadId));
+      const competing = join(sessions, `rollout-2025-12-31T00-00-01-${threadId}.jsonl`);
+      await writeFile(competing, header(threadId), { mode: 0o600 });
+      expect(await provider.retire(holder, marker, explicit)).toBe(false);
+      await unlink(competing);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+    }
+    expect(await provider.recover(scope, marker)).toEqual({ state: 'unknown' });
+    expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'effects-released' } });
+    const retiring = provider.retire(holder, marker, explicit);
+    await vi.waitFor(() => expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'retiring' } }));
+    // a signed stop may settle after its browser reservation ends
+    controller = false;
+    // reproduce a natural monitor exit whose owner callback loses to request polling
+    if (outcome === 'held-restart-natural-exit') {
+      owned.proc.send({ action: 'native-exit' });
+      expect(await message(owned.proc)).toEqual({ nativeExited: true });
+    }
+    // an acknowledged stop still cannot discharge custody if the rollout disappears
+    if (outcome === 'held-restart-rollout-lost') await unlink(rollout);
+    owned.proc.send({ action: 'watch-retirement' });
+    expect(await owned.exited).toEqual([0, null]);
+    const requested = outcome === 'held-restart';
+    const stopped = JSON.parse(await readFile(join(paths.native!.path, 'holder.json'), 'utf8'));
+    expect(stopped).toMatchObject({ reason: 'requested', monitorExit: outcome === 'held-restart-natural-exit'
+      ? { code: 0, signal: null } : { code: null, signal: 'SIGKILL' } });
+    expect(await retiring).toBe(requested);
+    expect(await provider.recover(scope, marker)).toEqual(requested ? { state: 'retired', holder, conversation: threadId } : { state: 'unknown' });
+    expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: requested }] });
+    expect(await provider.locateConversation({ ...scope, holder: undefined, intent: { schema: codexConductorStartupSchema,
+      attemptId: 'held-resume', selection: { kind: 'resume', threadId } } }, threadId)).toBe(requested);
+    return;
+  }
   // an unavailable listener still owns its exact history and terminal path, not productive control
   if (outcome === 'held-listener') {
     expect(await provider.prepareReconnectRestart?.(holder, scope)).toBe(false);

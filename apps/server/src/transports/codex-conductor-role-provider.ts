@@ -22,7 +22,7 @@ import { codexConductorActivationSlot, codexConductorPristineResumeHead, openCod
 import type { CodexConductorBirth } from './codex-conductor-containment.js';
 import type { CodexConductorColdHistory, CodexConductorCompactPreparationReader, CodexConductorRoleContinuityPort, CodexConductorRoleOwner,
   CodexConductorRoleSidecarPort } from './codex-conductor-agent.js';
-import { stageCodexConductorColdHandoff, type CodexConductorColdHandoff } from './codex-conductor-cold-handoff.js';
+import { stageCodexConductorColdHandoff, verifyCodexConductorColdRollout, type CodexConductorColdHandoff } from './codex-conductor-cold-handoff.js';
 import { bindCodexConductorHostBootstrapDescriptor, type CodexConductorBootstrapDescriptor, type CodexConductorHostBootstrapBinding } from './codex-conductor-host-bootstrap.js';
 import { launchCodexConductorHost, type CodexConductorHostLaunchOptions } from './codex-conductor-host-launcher.js';
 import { CodexConductorHostCapture } from './codex-conductor-host-capture.js';
@@ -1081,11 +1081,12 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // keep a signed distinction between pristine and previously controlled terminal origins
-  function terminalNonce(owner: Owned, boot = false, idle?: CodexConductorRetirementIdle): string {
-    const purpose = idle !== undefined ? 'terminal-idle' : boot ? 'terminal-unselected' : 'terminal';
+  function terminalNonce(owner: Owned, boot = false, idle?: CodexConductorRetirementIdle, heldRevision?: number): string {
+    const purpose = heldRevision !== undefined ? 'terminal-held' : idle !== undefined ? 'terminal-idle' : boot ? 'terminal-unselected' : 'terminal';
     return createHmac('sha256', owner.headOptions.key).update(`rac-conductor/provider/${purpose}/v1\0`)
       .update(JSON.stringify([owner.allocation.id, owner.reference.holderId, owner.reference.host, owner.reference.native,
-        owner.reference.descriptorSha256, ...(idle === undefined ? [] : [idle.headRevision, idle.frontier])])).digest('hex');
+        owner.reference.descriptorSha256, ...(idle === undefined ? [] : [idle.headRevision, idle.frontier]),
+        ...(heldRevision === undefined ? [] : [heldRevision])])).digest('hex');
   }
 
   // distinguish a pristine terminal handoff even after another console takes over its polling
@@ -1094,16 +1095,17 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // derive the deterministic exact marker without persisting a bearer secret
-  function nonce(owner: Owned, idle = owner.head.terminal?.idle): string {
-    return terminalNonce(owner, owner.bootHolder !== undefined || isBootTerminal(owner), idle);
+  function nonce(owner: Owned, idle = owner.head.terminal?.idle, heldRevision?: number): string {
+    return terminalNonce(owner, owner.bootHolder !== undefined || isBootTerminal(owner), idle, heldRevision);
   }
 
   // bind the exact prepared terminal cut to the structured retry selector
-  function retirementSelector(owner: Owned, idle = owner.head.terminal?.idle): CodexConductorRetirement | undefined {
+  function retirementSelector(owner: Owned, idle = owner.head.terminal?.idle, heldRevision?: number): CodexConductorRetirement | undefined {
     const holder = owner.reference;
     return codexConductorRetirement({ schema: 'rac-codex-conductor-retirement/v1', agentId: holder.agentId, placeId: holder.placeId,
       attemptId: holder.attemptId, holderId: holder.holderId, generation: holder.generation, descriptorSha256: holder.descriptorSha256,
-      receiptSha256: createHash('sha256').update(nonce(owner, idle)).digest('hex'), ...(idle === undefined ? {} : { idle }) }, holder);
+      receiptSha256: createHash('sha256').update(nonce(owner, idle, heldRevision)).digest('hex'),
+      ...(idle === undefined ? {} : { idle }), ...(heldRevision === undefined ? {} : { heldRevision }) }, holder);
   }
 
   // distinguish a saved console selector from a signed terminal request
@@ -1127,6 +1129,14 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     return [previous, terminal?.rac ?? previous].every(source =>
       isDeepStrictEqual(source, rac) || task(hostProc, kernel, source) === 'dead')
       && (owner.bootHolder !== undefined && codexConductorPristineResumeHead(owner.head) || live(owner.physical, owner.head) || held(owner.physical, owner.head));
+  }
+
+  // an explicit held request must still own the proved cut or its exact signed terminal
+  function heldStopCurrent(owner: Owned, revision: number): boolean {
+    const { head } = owner;
+    return held(owner.physical, head) && (head.phase === 'effects-released' && head.terminal === undefined && head.revision === revision
+      || head.phase === 'retiring' && head.revision > revision && head.terminal?.idle === undefined
+        && head.terminal?.nonce === nonce(owner, undefined, revision));
   }
 
   // a selected predecessor may keep its charge through read-only qualification of another place
@@ -1310,9 +1320,9 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     return createHash('sha256').update(JSON.stringify([head.scope, head.holder, head.revision, requested.terminal, requested.monitorExit])).digest('hex');
   }
 
-  // resolve only one complete signed lineage of physically retired holders for this thread
-  async function coldPredecessor(scope: CodexConductorProviderScope, threadId: string,
-    candidate?: CodexConductorPrivateAllocation): Promise<ColdSource | undefined> {
+  // collect only independently verified terminal generations of the same thread
+  async function coldLineage(scope: CodexConductorProviderScope, threadId: string,
+    { include, omit }: { include?: CodexConductorPrivateAllocation; omit?: string } = {}): Promise<ColdSource[] | undefined> {
     const place = scopedPlace(scope);
     const inventory = pool.allocations();
     if (!inventory.ok || !validCodexConductorThread(threadId)) return undefined;
@@ -1320,7 +1330,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     // every matching retired generation participates in the lineage rather than a timestamp election
     for (const { allocation, retired, unbound } of inventory.value) {
       // the exact terminal candidate may be checked before discharging its pool charge
-      if (allocation.request.ownerAgentId !== scope.agentId || unbound === true || !retired && !isDeepStrictEqual(allocation, candidate)) continue;
+      if (allocation.id === omit || allocation.request.ownerAgentId !== scope.agentId
+          || unbound === true || !retired && !isDeepStrictEqual(allocation, include)) continue;
       const { binding, owner } = descriptorOf(allocation, instanceId);
       if (binding.descriptor.scope.placeId !== place.id) continue;
       descriptorOf(allocation, instanceId, place);
@@ -1360,23 +1371,61 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           roots: Object.freeze({ home: binding.descriptor.containment.homeSource, compaction: sources }), current }));
       } finally { selected.key.fill(0); }
     }
-    const latest = selectCodexConductorRetiredTip(candidates);
+    return candidates;
+  }
+
+  // resolve only one complete signed lineage of physically retired holders for this thread
+  async function coldPredecessor(scope: CodexConductorProviderScope, threadId: string,
+    candidate?: CodexConductorPrivateAllocation): Promise<ColdSource | undefined> {
+    const candidates = await coldLineage(scope, threadId, { include: candidate });
+    const latest = candidates === undefined ? undefined : selectCodexConductorRetiredTip(candidates);
     return latest?.current() === true ? latest : undefined;
   }
 
-  // discharge an idle checkpoint only when this exact owner can seed the retained conversation
-  async function releaseIdleReconnect(source: Owned, proof: CodexConductorRetirement, scope: CodexConductorProviderScope): Promise<boolean> {
+  // verify the held tip completes the retired lineage before asking it to stop
+  async function heldColdSource(source: Owned, binding: CodexConductorHostBootstrapBinding, scope: CodexConductorProviderScope,
+    threadId: string, current: () => boolean) {
+    const candidates = await coldLineage({ ...scope, current }, threadId, { omit: source.allocation.id });
+    // a clean start owns an empty lineage and a resume must extend its unique tip
+    if (candidates === undefined || !current()) return undefined;
+    const { selection, containment } = binding.descriptor;
+    const tip = selectCodexConductorRetiredTip(candidates);
+    // an absent or invalid retired chain cannot stand in for a signed predecessor
+    if (selection.kind === 'start' ? candidates.length !== 0 : tip === undefined || !tip.current()
+        || !isDeepStrictEqual(selection.handoff?.predecessor, tip.prior)) return undefined;
+    const journals = await coldJournals(source, binding, threadId, current);
+    // use the same private rollout selection and header checks as cold staging
+    if (journals === undefined || !await verifyCodexConductorColdRollout({ threadId, cwd: scope.cwd,
+      source: { home: containment.homeSource, compaction: journals.sources }, current })) return undefined;
+    return current() ? journals : undefined;
+  }
+
+  // legacy requested labels can race a natural exit, which cannot yield the monitor kill result
+  function heldRetirementAcknowledged(owner: Owned) {
+    const { physical, head, headOptions, owner: directory } = owner;
+    const acknowledged = requestedRetirement(physical, head, { directory, key: headOptions.key, scope: headOptions.scope });
+    return acknowledged?.monitorExit.code === null && acknowledged.monitorExit.signal === 'SIGKILL';
+  }
+
+  // discharge a restart checkpoint only when this exact owner can seed the retained conversation
+  async function releaseColdRestart(source: Owned, proof: CodexConductorRetirement, scope: CodexConductorProviderScope): Promise<boolean> {
     const { head, physical: original, owner, headOptions } = source;
     const threadId = head.selected?.threadId;
-    // a genuine idle marker is required on both recovery paths
-    if (proof.idle === undefined || !validCodexConductorThread(threadId)) return false;
+    // only a qualified restart marker can release cold custody
+    if (proof.idle === undefined && proof.heldRevision === undefined || !validCodexConductorThread(threadId)) return false;
     const priorBoot = unpublishedIdleRetirement(source, proof) ? rebooted(original, head) : undefined;
     const terminal = head.terminal;
-    // a same-boot native exit cannot replace the host's acknowledgement of this signed request
-    if (priorBoot === undefined && (terminal?.idle === undefined || terminal.nonce !== nonce(source)
-        || !isDeepStrictEqual(retirementSelector(source), proof) || !ended(original, head)
+    // both explicit held restart and same-boot idle restart require the host's acknowledgement
+    if (priorBoot === undefined && (terminal === undefined || terminal.nonce !== nonce(source, proof.idle, proof.heldRevision)
+        || !isDeepStrictEqual(retirementSelector(source, proof.idle, proof.heldRevision), proof)
+        || !isDeepStrictEqual(terminal.idle, proof.idle) || !ended(original, head)
         || requestedRetirement(original, head, { directory: owner, key: headOptions.key, scope: headOptions.scope })?.terminal.nonce !== terminal.nonce)) return false;
+    // a requested label without the actual monitor kill outcome cannot advance held custody
+    if (proof.heldRevision !== undefined && !heldRetirementAcknowledged(source)) return false;
     const retained = await coldPredecessor(scope, threadId, source.allocation);
+    // the same rollout must remain readable after the old native process has stopped
+    if (retained === undefined || proof.heldRevision !== undefined && !await verifyCodexConductorColdRollout({
+      source: retained.roots, cwd: scope.cwd, threadId, current: retained.current })) return false;
     // preserve the checkpoint unless the exact source is still the eligible cold lineage tip
     return retained?.prior.allocationId === source.allocation.id && retained.current() && isDeepStrictEqual(inspect(headOptions), head)
       && scope.current() && releaseCharge(source, { coldRetirementSha256: retained.prior.retirementSha256 });
@@ -2168,18 +2217,21 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // qualify the exact cold predecessor while retaining the original retirement and journal fences
-  async function prepareRestart(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope, target?: boolean, attached = false) {
+  async function prepareRestart(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope,
+    { target, sourceKind, prior }: { target?: boolean; sourceKind?: 'live' | 'held'; prior?: CodexConductorRetirement } = {}) {
     let observed: Owned | undefined;
     let stage: 'scope' | 'physical' | 'native-idle' | 'cold-journals' | 'current-metadata' | 'continuity' = 'scope';
     let ready = false;
     const changing = target !== undefined;
+    const attached = sourceKind === 'live';
+    const recoveringHeld = sourceKind === 'held';
     let retirement: CodexConductorRetirement | undefined;
     try {
       const threadId = scope.conversation;
       const production = services?.production;
       const pendingMode = changing ? undefined : scope.sandboxTransition;
-      // a live restart cannot adopt a pending mode transition or a disconnected selector
-      if (attached && (changing || holder === undefined || scope.sandboxTransition !== undefined)) return undefined;
+      // explicit same-mode restarts require their own exact predecessor
+      if (sourceKind !== undefined && (changing || holder === undefined || scope.sandboxTransition !== undefined)) return undefined;
       // a retirement-only or wrongly configured runtime cannot preflight a successor
       if (trial !== undefined || production === undefined || !validCodexConductorThread(threadId)
           || authority(scope) === undefined || changing && (target !== (production.sandboxed?.() !== false)
@@ -2220,14 +2272,25 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       const { binding } = descriptorOf(allocation, instanceId);
       // only the exact currently active writer may preflight an attached replacement
       if (attached && (head.phase !== 'effects-released' || head.controller !== 'active' || !live(source.physical, head))) return undefined;
+      const heldRevision = recoveringHeld ? prior?.heldRevision ?? head.revision : undefined;
       // a retry attests the original requested retirement, never an unrelated native exit
       const requested = head.phase === 'retiring' && selectCodexConductorRuntimeRetirement({
-        directory: source.owner, key: source.headOptions.key, scope: head.scope, head })?.nonce === nonce(source);
+        directory: source.owner, key: source.headOptions.key, scope: head.scope, head })?.nonce === nonce(source, undefined, heldRevision);
       // a pending different terminal request cannot be adopted as this restart
       if (head.phase === 'retiring' && !requested) return undefined;
+      // a saved explicit selector must still name its original cut
+      if (heldRevision !== undefined) {
+        retirement = retirementSelector(source, undefined, heldRevision);
+        if (retirement === undefined || prior !== undefined && !isDeepStrictEqual(retirement, prior)) return undefined;
+      }
       // only explicit live restart or mode change authority may preflight an attached holder
-      const quiescent = (selected: Owned): boolean => requested && settledTerminal(selected)
-        || (requested || changing || attached || selected.head.controller === 'detached' || selected.physical.row.phase === 'held') && terminalCurrent(selected);
+      const quiescent = (selected: Owned): boolean => {
+        // exact held custody or acknowledged retirement is required throughout explicit preflight
+        if (heldRevision !== undefined) return heldStopCurrent(selected, heldRevision) && terminalCurrent(selected)
+          || requested && heldRetirementAcknowledged(selected) && settledTerminal(selected);
+        return requested && settledTerminal(selected)
+          || (requested || changing || attached || selected.head.controller === 'detached' || selected.physical.row.phase === 'held') && terminalCurrent(selected);
+      };
       // recheck the exact kernel proof rather than retaining a stale pristine boot observation
       const observedOwner = (): Owned => {
         const next = physical(allocation, binding);
@@ -2260,7 +2323,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           retryCurrent, allocation, { kind: pristine ? 'pristine' : 'controlled', sha256: failed });
       }
       // a reconnect may retire a still-live selected holder only with native idle proof
-      if (!attached && !changing) {
+      if (sourceKind === undefined && !changing) {
         stage = 'native-idle';
         let idle = head.terminal?.idle;
         // a request already proved terminal can retain its original selector
@@ -2282,7 +2345,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         retirement = retirementSelector(source, idle);
       }
       stage = 'cold-journals';
-      const retained = await coldJournals(source, binding, threadId, current);
+      const retained = recoveringHeld ? await heldColdSource(source, binding, scope, threadId, current)
+        : await coldJournals(source, binding, threadId, current);
       // terminal proof, exact quiet journals and qualified policy are independent observations
       if (retained === undefined || !current()) return undefined;
       return await qualify(binding, allocation.id, retained.activation.nativeSnapshot, retained.boundary.document, current, allocation);
@@ -2290,7 +2354,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     finally {
       observed?.headOptions.key.fill(0);
       // emit only a fixed stage, never private selectors, filenames or error text
-      if (!ready) console.warn(changing ? 'codex conductor sandbox change refused' : 'codex conductor reconnect restart refused', stage);
+      if (!ready) console.warn(changing ? 'codex conductor sandbox change refused'
+        : recoveringHeld ? 'codex conductor held restart refused' : 'codex conductor reconnect restart refused', stage);
     }
   }
 
@@ -2450,10 +2515,10 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         }
         observed = owned(scope, scope.holder, true, true);
         const conversation = observed.head.selected?.threadId;
-        // a saved idle marker may recover only its exact terminal or prior-boot owner
+        // a saved restart marker may recover only its exact cold owner
         if (retirement !== undefined) {
           const stored = codexConductorRetirement(retirement, observed.reference);
-          return stored !== undefined && await releaseIdleReconnect(observed, stored, scope)
+          return stored !== undefined && await releaseColdRestart(observed, stored, scope)
             ? { state: 'retired', holder: observed.reference, conversation } : { state: 'unknown' };
         }
         // an ordinary cold boot without a selection needs its own terminal receipt
@@ -2506,7 +2571,11 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     },
     // explicit live replacement qualifies its successor while the original remains active
     async prepareLiveRestart(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope) {
-      return await prepareRestart(holder, scope, undefined, true) !== undefined;
+      return await prepareRestart(holder, scope, { sourceKind: 'live' }) !== undefined;
+    },
+    // an explicit held recovery can request retirement without claiming native idle
+    async prepareHeldRestart(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope, prior?: CodexConductorRetirement) {
+      return (await prepareRestart(holder, scope, { sourceKind: 'held', prior }))?.retirement ?? false;
     },
     // ordinary reconnect still requires the exact same policy and a detached controller
     async prepareReconnectRestart(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope) {
@@ -2529,7 +2598,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     },
     // an explicit configured mode change may prepare before the old controller detaches
     async prepareSandboxChange(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope, target: boolean) {
-      return (await prepareRestart(holder, scope, target))?.source;
+      return (await prepareRestart(holder, scope, { target }))?.source;
     },
     // return only this exact role's durable terminal selector; no bytes are dispatched during prepare
     async prepareRetirement(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope) {
@@ -2551,11 +2620,11 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         const selected = codexConductorRetirement(proof, observed.reference);
         const { head, owner, headOptions } = observed;
         // an old checkpoint must still authenticate to this exact holder and head
-        if (selected === undefined || !isDeepStrictEqual(retirementSelector(observed, selected.idle), selected)
+        if (selected === undefined || !isDeepStrictEqual(retirementSelector(observed, selected.idle, selected.heldRevision), selected)
             || selected.idle !== undefined && selected.idle.headRevision > head.revision) return false;
         // a signed terminal transition can only settle its original request
         if (head.phase === 'retiring' && (selectCodexConductorRuntimeRetirement({
-          directory: owner, key: headOptions.key, scope: headOptions.scope, head })?.nonce !== nonce(observed, selected.idle)
+          directory: owner, key: headOptions.key, scope: headOptions.scope, head })?.nonce !== nonce(observed, selected.idle, selected.heldRevision)
             || !isDeepStrictEqual(head.terminal?.idle, selected.idle))) return false;
         return settledTerminal(observed) && scope.current() && releaseCharge(observed, 'closed-holder');
       } catch { return false; }
@@ -2568,17 +2637,27 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         observed = owned(scope, holder, true);
         const selected = codexConductorRetirement(proof, observed.reference);
         const idle = selected?.idle;
-        const marker = nonce(observed, idle);
+        const heldRevision = selected?.heldRevision;
+        const marker = nonce(observed, idle, heldRevision);
         // a copied checksum for another holder never names this owner's terminal mutation
         if (selected?.receiptSha256 !== createHash('sha256').update(marker).digest('hex') || scope.current() !== true) return false;
-        // idle requests must settle cold custody before releasing the console checkpoint
-        const release = async (owner: Owned): Promise<boolean> => idle === undefined ? releaseCharge(owner) : await releaseIdleReconnect(owner, selected, scope);
+        // restart requests must settle cold custody before releasing the console checkpoint
+        const release = async (owner: Owned): Promise<boolean> => idle === undefined && heldRevision === undefined
+          ? releaseCharge(owner) : await releaseColdRestart(owner, selected, scope);
         if (settledTerminal(observed) || idle !== undefined && rebooted(observed.physical, observed.head) !== undefined) return await release(observed);
         const owner = observed;
         // require an exact legacy request before migrating a pending older terminal publication
         if (owner.head.phase === 'retiring' && (selectCodexConductorRuntimeRetirement({
           directory: owner.owner, key: owner.headOptions.key, scope: owner.head.scope, head: owner.head })?.nonce !== marker
             || !isDeepStrictEqual(idle, owner.head.terminal?.idle))) return false;
+        // reprove the held rollout after publishing the retry marker and before signing
+        if (heldRevision !== undefined) {
+          const { binding } = descriptorOf(owner.allocation, instanceId, scopedPlace(scope));
+          const current = (): boolean => scope.current() && scope.heldRetirementCurrent?.() === true
+            && isDeepStrictEqual(inspect(owner.headOptions), owner.head) && terminalCurrent(owner) && heldStopCurrent(owner, heldRevision);
+          const threadId = owner.head.selected?.threadId;
+          if (!validCodexConductorThread(threadId) || !current() || !await heldColdSource(owner, binding, scope, threadId, current)) return false;
+        }
         // publish the fence and nonce together without borrowing any productive controller capability
         if (owner.bootHolder !== undefined) {
           const { binding } = descriptorOf(owner.allocation, instanceId);
@@ -2592,6 +2671,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         } else if (!requestCodexConductorAdmissionRetirement(owner.headOptions, owner.head, marker, () => {
           // recheck the approved idle cut under the exact admission revision lock
           if (!scope.current() || !terminalCurrent(owner)) return false;
+          // explicit recovery cannot retire a different held cut or a live controller
+          if (heldRevision !== undefined) return scope.heldRetirementCurrent?.() === true && heldStopCurrent(owner, heldRevision);
           if (idle === undefined || owner.head.phase === 'retiring') return true;
           const latest = nativeIdle(owner);
           return isDeepStrictEqual(latest, idle);

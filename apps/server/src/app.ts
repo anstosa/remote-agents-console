@@ -5804,16 +5804,47 @@ Tokens used: ${goal.tokensUsed}`;
   });
   // restart one idle worktree or scratch agent by resuming its conversation
   app.post('/api/agents/:id/restart', async (request, reply) => {
-    controlled(request, true);
+    const admitted = controlled(request, true);
     const id = (request.params as { id: string }).id;
+    const data = body(request);
+    let recovery: { recoverHeldConductor: true; recoveryProcessKey: string; heldRecoveryCurrent: () => boolean } | undefined;
+    // require explicit recovery intent and the exact disconnected process key
+    if (Object.hasOwn(data, 'recoverHeldConductor') || Object.hasOwn(data, 'recoveryProcessKey')) {
+      const { recoverHeldConductor, recoveryProcessKey } = data;
+      // reject partial recovery requests before ordinary restart can run
+      if (recoverHeldConductor !== true || typeof recoveryProcessKey !== 'string'
+          || !/^[A-Za-z0-9_-]{43}$/u.test(recoveryProcessKey) || Object.keys(data).length !== 2) {
+        return reply.code(400).send({ error: 'Held Conductor recovery requires explicit confirmation and a valid recovery process key.' });
+      }
+      const reservation = control.reservationGeneration(admitted.id);
+      // any takeover or logout invalidates this request without reacquiring control
+      const heldRecoveryCurrent = (): boolean => reservation !== undefined && !retiredDashboardSessions.has(admitted.id)
+        && auth.get(admitted)?.id === admitted.id && control.reservationGeneration(admitted.id) === reservation;
+      recovery = { recoverHeldConductor, recoveryProcessKey, heldRecoveryCurrent };
+    }
     const holder = await structuredAgents.agent(id);
+    // a displaced browser cannot authorize recovery after waiting for the holder
+    if (recovery !== undefined && !recovery.heldRecoveryCurrent()) throw inactiveClient();
+    // refuse a stale selection or a request aimed at another kind of agent
+    if (recovery !== undefined && (holder?.kind !== 'codex' || holder.structured?.role !== 'conductor'
+        || holder.structured.lifecycle !== 'failed' || holder.recoveryProcessKey !== recovery.recoveryProcessKey)) {
+      return reply.code(409).send({ error: 'The selected held Codex Conductor has changed.' });
+    }
     // the Conductor's process starts again in place, keeping its id, queue and Conversation
     if (holder?.structured?.role === 'conductor') {
       const release = await reserveAccountRestart(holder.kind, true);
       // preserve a holder using the active credential during logout
       if (release === undefined) return reply.code(409).send({ error: activeAccountBusy });
       try {
-        return await prompts.withExternalActivity(id, async () => await structuredAgents.restart(id), result => result === true, false, { refused: false }) ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
+        // recheck control before admitting a restart after account reservation
+        if (recovery !== undefined && !recovery.heldRecoveryCurrent()) throw inactiveClient();
+        // carry the current browser reservation through the restart preflight and stop
+        const restarted = await prompts.withExternalActivity(id, () => {
+          // prompt admission can wait for other work to finish
+          if (recovery !== undefined && !recovery.heldRecoveryCurrent()) throw inactiveClient();
+          return recovery === undefined ? structuredAgents.restart(id) : structuredAgents.restart(id, recovery);
+        }, result => result === true, false, { refused: false });
+        return restarted ? reply.code(204).send() : reply.code(409).send({ error: 'The Conductor could not be restarted.' });
       } finally {
         release();
       }
