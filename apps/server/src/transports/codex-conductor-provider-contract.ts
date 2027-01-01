@@ -30,7 +30,8 @@ const selection = z.discriminatedUnion('kind', [z.object({ kind: z.literal('new'
 const startup = z.object({ schema: z.literal(codexConductorStartupSchema), attemptId: identifier, selection, binding: binding.optional() }).strict();
 const retirement = z.object({ schema: z.literal(retirementSchema), agentId: identifier, placeId, attemptId: identifier,
   holderId: identifier, generation: identifier, descriptorSha256: digest, receiptSha256: digest,
-  idle: z.object({ headRevision: counter.positive(), frontier: counter }).strict().optional() }).strict();
+  idle: z.object({ headRevision: counter.positive(), frontier: counter }).strict().optional(),
+  heldRevision: counter.positive().optional() }).strict();
 
 export type CodexConductorHolderRef = Readonly<z.infer<typeof holderRef>>;
 export type CodexConductorStartupBinding = Readonly<z.infer<typeof binding>>;
@@ -41,6 +42,8 @@ export type CodexConductorRetirement = Readonly<z.infer<typeof retirement>>;
 export type CodexConductorProviderScope = Readonly<{ agentId: string; placeId: string; cwd: string;
   intent?: CodexConductorStartupIntent; holder?: CodexConductorHolderRef; conversation?: string;
   sandboxed?: boolean; sandboxTransition?: CodexConductorSandboxTransition;
+  /** recheck the admitting operator before publishing a held terminal request */
+  heldRetirementCurrent?(): boolean;
   /** exact in-memory structured owner; independent kernel and durable admission are still required */
   current(): boolean }>;
 export type CodexConductorProviderStart = Readonly<{ place: Place; model: ModelSetting; nonce: string;
@@ -74,6 +77,9 @@ export interface CodexConductorRoleProvider {
     footprint: CodexConductorManagedOmxFootprint): Promise<CodexConductorUpdateScope>;
   /** qualify an explicit live same-profile replacement before taking away its writer */
   prepareLiveRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<boolean>;
+  /** qualify an explicitly selected held owner and the same retained conversation */
+  prepareHeldRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope,
+    prior?: CodexConductorRetirement): Promise<CodexConductorRetirement | false>;
   /** qualify and bind the retirement selector for this exact cold resume */
   prepareReconnectRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<CodexConductorRetirement | false>;
   /** prove the old idle request was never signed and the newer cut still belongs to this holder */
@@ -143,7 +149,7 @@ export function matchesCodexConductorIntent(holder: CodexConductorHolderRef, int
 export function codexConductorRetirement(value: unknown, holder: CodexConductorHolderRef): CodexConductorRetirement | undefined {
   const parsed = retirement.safeParse(value);
   // an unrelated generation or malformed marker cannot be used to stop anything
-  if (!parsed.success) return undefined;
+  if (!parsed.success || parsed.data.idle !== undefined && parsed.data.heldRevision !== undefined) return undefined;
   const row = parsed.data;
   return row.agentId === holder.agentId && row.placeId === holder.placeId && row.attemptId === holder.attemptId
     && row.holderId === holder.holderId && row.generation === holder.generation && row.descriptorSha256 === holder.descriptorSha256

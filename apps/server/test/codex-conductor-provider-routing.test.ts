@@ -155,6 +155,7 @@ async function fixture(nativeDefault = false) {
     status: vi.fn<CodexConductorRoleProvider['status']>(async () => recoveryMode === 'same-live' ? 'active' : recoveryMode),
     // explicit live restart qualification is distinct from detached reconnect
     prepareLiveRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareLiveRestart']>>(async () => true),
+    prepareHeldRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareHeldRestart']>>(async () => false),
     prepareReconnectRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareReconnectRestart']>>(async () => false),
     refreshReconnectRetirement: vi.fn<NonNullable<CodexConductorRoleProvider['refreshReconnectRetirement']>>(async () => false),
     // keep mode preflight independent of exact physical retirement
@@ -1274,6 +1275,81 @@ describe('protected codex conductor provider routing', () => {
     expect((await agents.transcript(id, 100))?.status.contextTokens).toBe(tokens);
     expect(f.provider.start).toHaveBeenCalledOnce();
     await agents.saved();
+  });
+
+  // explicit recovery must preserve its exact selected thread and durable terminal request
+  it.each(['approved', 'unqualified', 'stale', 'retry', 'revoked-during-preflight', 'revoked-after-marker'] as const)('bounds explicit held recovery (%s)', async mode => {
+    const { f, agents: original, id, connected } = await disconnectedConductor();
+    let agents = original;
+    let control = true;
+    const before = (await f.saved())[0]!;
+    f.provider.prepareHeldRestart.mockImplementation(async (ref, scope, prior) => {
+      expect(scope.current()).toBe(true);
+      expect(scope.conversation).toBe(connected.conversationId);
+      // a stale qualification response cannot restore browser control
+      if (mode === 'revoked-during-preflight') control = false;
+      return mode === 'unqualified' ? false : prior ?? { ...retirement(ref), heldRevision: 12 };
+    });
+    // ordinary restart and reconnect lack explicit authority to select a held stop
+    expect(await agents.restart(id)).toBe(false);
+    expect(await agents.reconnectHolder(id, (await agents.agent(id))!.recoveryProcessKey!)).toBe(false);
+    expect(f.provider.prepareHeldRestart).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    const selected = async () => (await agents.agent(id))!.recoveryProcessKey!;
+    const recover = async (key: string) => agents.restart(id, { recoverHeldConductor: true, recoveryProcessKey: key, heldRecoveryCurrent: () => control });
+    const retire = f.provider.retire.getMockImplementation()!;
+    // only proved retirement makes the fixture's successor allocation available
+    f.provider.retire.mockImplementation(async (...args) => {
+      const proved = await retire(...args);
+      if (proved) f.recoveryMode('same-live');
+      return proved;
+    });
+    f.allowRetire(mode !== 'retry');
+    const write = privateFiles.writePrivate;
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      await write(path, value);
+      // lose control only after the exact pending marker reaches durable storage
+      if (mode === 'revoked-after-marker' && path === f.file && String(value).includes('"heldRevision":12')) control = false;
+    });
+    try { expect(await recover(mode === 'stale' ? 'x'.repeat(43) : await selected())).toBe(mode === 'approved'); }
+    finally { persist.mockRestore(); }
+    // the saved marker fences a later explicit retry after authority was lost
+    if (mode === 'revoked-after-marker') expect((await f.saved())[0]!.conductorRetirement).toMatchObject({ heldRevision: 12 });
+    // an interrupted request can only be dispatched again by an explicit matching retry
+    if (mode === 'retry') {
+      const prior = (await f.saved())[0]!.conductorRetirement;
+      expect(prior).toMatchObject({ generation: 'generation-1', heldRevision: 12 });
+      agents = f.console();
+      await agents.reattach();
+      f.allowSandboxChange(true);
+      expect(await agents.restart(id)).toBe(false);
+      expect(await agents.setConductorSandbox(id, false)).toBe(false);
+      expect(f.provider.prepareSandboxChange).toHaveBeenCalledOnce();
+      expect(f.provider.retire).toHaveBeenCalledOnce();
+      f.allowRetire(true);
+      expect(await recover(await selected())).toBe(true);
+      expect(f.provider.prepareHeldRestart.mock.lastCall?.[2]).toEqual(prior);
+    }
+    const resumed = mode === 'approved' || mode === 'retry';
+    expect((await f.saved())[0]).toMatchObject({ id, conversationId: before.conversationId, processGeneration: resumed ? 2 : 1 });
+    expect(f.provider.start).toHaveBeenCalledTimes(resumed ? 2 : 1);
+    expect(f.provider.retire).toHaveBeenCalledTimes(mode === 'retry' ? 2 : mode === 'approved' ? 1 : 0);
+    // stale keys cannot even qualify the current holder
+    if (mode === 'stale') expect(f.provider.prepareHeldRestart).not.toHaveBeenCalled();
+    // neither path may replay the interrupted prompt
+    for (const client of f.connections) expect(client.deliver).not.toHaveBeenCalled();
+    noLegacy(f.processes);
+  });
+
+  // explicit held recovery cannot take away a live writer
+  it('rejects explicit held recovery of a live Conductor', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    expect(await agents.restart(id, { recoverHeldConductor: true, recoveryProcessKey: (await agents.agent(id))!.recoveryProcessKey!,
+      heldRecoveryCurrent: () => true })).toBe(false);
+    expect(f.provider.prepareHeldRestart).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
   });
 
   // failed attachment may replace only the exact positively restartable retained writer

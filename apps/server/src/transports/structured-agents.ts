@@ -168,7 +168,7 @@ export type RawLine = { from: 'agent' | 'console'; line: string };
 // `notice` is what the Agent should show about how its process was launched
 export type StructuredProcess<H extends StructuredOwnerRef = HolderRef> = { connection: StructuredConnection; holder: H; cursor?: () => number; raw?: () => readonly RawLine[]; dropped?: number; notice?: string; replyRuntimeGeneration?: string; toolingVersion?: () => string | undefined; releaseAdmission?: () => void };
 export type ManagedOmxRestart = Readonly<{ sourceGeneration: string; conversation: string; target: ManagedOmxQualification; authorize(): boolean }>;
-type RelaunchSettings = { managedOmx?: ManagedOmxRestart; commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean; retainLaunchRefusal?: boolean; guardedColdResume?: GuardedColdResume; signal?: AbortSignal };
+type RelaunchSettings = { managedOmx?: ManagedOmxRestart; commandId?: string; model?: ModelSetting; located?: boolean; requireConversation?: boolean; freshConversation?: boolean; retainLaunchRefusal?: boolean; guardedColdResume?: GuardedColdResume; heldRecovery?: { key: string; current(): boolean }; signal?: AbortSignal };
 /** Starts, reads and stops structured Agent processes; the holder in tmux outside tests. */
 export interface StructuredProcesses {
   /** the only launch, recovery and retirement owner for a protected codex conductor */
@@ -1565,11 +1565,22 @@ export class StructuredAgents {
    * Stop the Agent's process, if it runs, and start it again on its Conversation, keeping its id and
    * queue. Not while it works: its Turn would never end, and the queue behind it would not wait.
    */
-  async restart(id: string, { requireConversation = false, managedOmx, signal }: { requireConversation?: boolean; managedOmx?: ManagedOmxRestart; signal?: AbortSignal } = {}): Promise<boolean> {
+  async restart(id: string, { requireConversation = false, managedOmx, recoverHeldConductor, recoveryProcessKey, heldRecoveryCurrent, signal }: {
+    requireConversation?: boolean; managedOmx?: ManagedOmxRestart; recoverHeldConductor?: true; recoveryProcessKey?: string;
+    heldRecoveryCurrent?(): boolean; signal?: AbortSignal
+  } = {}): Promise<boolean> {
     return await this.withMaintenanceAdmission(id, false, async () => {
       const record = (await this.load()).find(candidate => candidate.id === id);
       const live = this.live.get(id) ?? this.idle();
       if (record === undefined || guardedRetainedOwner(record, live) || live.busy || live.working || record.lifecycle === 'starting') return false;
+      let heldRecovery: RelaunchSettings['heldRecovery'];
+      // an explicit recovery needs current operator authority over the exact failed process
+      if (recoverHeldConductor === true) {
+        if (!codexConductorRole(record.kind, record.role) || record.lifecycle !== 'failed' || live.connection !== undefined
+            || recoveryProcessKey === undefined || this.recoveryProcessKey(record, live) !== recoveryProcessKey
+            || heldRecoveryCurrent?.() !== true) return false;
+        heldRecovery = { key: recoveryProcessKey, current: heldRecoveryCurrent };
+      }
       this.live.set(id, live);
       // a managed target cannot authorize replacing a different source or conversation
       if (managedOmx !== undefined) {
@@ -1581,7 +1592,8 @@ export class StructuredAgents {
       }
       // an interrupted clear may only retire its exact source and retry a fresh owner
       if (record.stockOmxClear !== undefined && (requireConversation || !await this.finishStockOmxClear(record, live))) return false;
-      return await this.relaunch(record, live, record.conversationId, { requireConversation, signal, ...(managedOmx === undefined ? {} : { managedOmx }) }) === true;
+      return await this.relaunch(record, live, record.conversationId, { requireConversation, heldRecovery, signal,
+        ...(managedOmx === undefined ? {} : { managedOmx }) }) === true;
     });
   }
 
@@ -2211,8 +2223,8 @@ export class StructuredAgents {
     const marker = record.conductorRetirement;
     const retirement = holder === undefined ? undefined : codexConductorRetirement(marker, holder);
     const retainedThread = record.conversationId;
-    // only a valid idle marker may ask the provider for exact terminal custody
-    if (provider === undefined || this.protectedStoreUncertain || marker !== undefined && retirement?.idle === undefined
+    // only a valid cold restart marker may ask the provider for exact terminal custody
+    if (provider === undefined || this.protectedStoreUncertain || marker !== undefined && retirement?.idle === undefined && retirement?.heldRevision === undefined
         || record.holder !== undefined && holder === undefined || intent === undefined) return 'unknown';
     const oldBusy = live.busy;
     const generation = live.generation += 1;
@@ -2423,9 +2435,9 @@ export class StructuredAgents {
   }
 
   // revoke only this role's exact physical owner and prove terminal before any replacement allocation
-  private async retireCodexConductor(record: StructuredRecord, live: Live, { sandboxTransition, sourceStillIdle, signal, prepared, closing }: {
+  private async retireCodexConductor(record: StructuredRecord, live: Live, { sandboxTransition, sourceStillIdle, signal, prepared, closing, heldRetirementCurrent }: {
     sandboxTransition?: ConductorSandboxTransition; sourceStillIdle?: () => boolean; signal?: AbortSignal;
-    prepared?: CodexConductorRetirement; closing?: true
+    prepared?: CodexConductorRetirement; closing?: true; heldRetirementCurrent?: () => boolean
   } = {}): Promise<boolean> {
     const provider = this.processes.codexConductor;
     const holder = codexConductorHolderRef(record.holder);
@@ -2450,6 +2462,8 @@ export class StructuredAgents {
       // invalid retained markers stay held and are never reconstructed from a new observation
       const beforePublication = (): boolean => current() && record.conductorRetirement === marker && sourceStillIdle?.() !== false;
       if (proof === undefined || !beforePublication()) return false;
+      // a saved held request confers no dispatch authority to other lifecycle operations
+      if (proof.heldRevision !== undefined && !closing && (heldRetirementCurrent?.() !== true || !isDeepStrictEqual(proof, prepared))) return false;
       // replace only an unpublished idle marker whose newer cut is independently verified
       if (prepared !== undefined && !isDeepStrictEqual(proof, prepared)) {
         if (marker === undefined || proof.idle === undefined || prepared.idle === undefined
@@ -2475,11 +2489,11 @@ export class StructuredAgents {
       const published = record.conductorRetirement;
       const selectedStillCurrent = (): boolean => current() && record.conductorRetirement === published && isDeepStrictEqual(published, proof);
       if (!await this.save() || !selectedStillCurrent()) return false;
-      const scope = this.protectedScope(record, selectedStillCurrent);
+      const scope = Object.freeze({ ...this.protectedScope(record, selectedStillCurrent), ...(heldRetirementCurrent === undefined ? {} : { heldRetirementCurrent }) });
       // admitted Close can settle an already terminal holder without selecting a cold successor
       let retired = closing === true && await provider.settleClosedHolder?.(holder, proof, scope) === true;
-      // advance only while the durable selector still owns this close
-      if (!retired && selectedStillCurrent()) {
+      // recheck operator authority after saving the marker and before any held dispatch
+      if (!retired && selectedStillCurrent() && (proof.heldRevision === undefined || heldRetirementCurrent?.() === true)) {
         retired = await provider.retire(holder, proof, scope) === true;
         // a guarded stop can finish without proving cold custody
         if (!retired && closing && selectedStillCurrent()) {
@@ -2497,7 +2511,7 @@ export class StructuredAgents {
 
   // cold resume or New may start only after the preceding exact writer is known terminal
   private async relaunchCodexConductor(record: StructuredRecord, live: Live, conversation: string | undefined,
-    settings: { commandId?: string; model?: ModelSetting; requireConversation?: boolean; freshConversation?: boolean }, signal?: AbortSignal): Promise<boolean> {
+    settings: { commandId?: string; model?: ModelSetting; requireConversation?: boolean; freshConversation?: boolean; heldRecovery?: RelaunchSettings['heldRecovery'] }, signal?: AbortSignal): Promise<boolean> {
     const provider = this.processes.codexConductor;
     const model = settings.model ?? this.conductor?.model ?? record.model;
     const original = record.conversationId;
@@ -2510,6 +2524,11 @@ export class StructuredAgents {
     const oldBusy = live.busy;
     const source = record.holder;
     const sourceIntent = record.codexConductorIntent;
+    const marker = record.conductorRetirement;
+    const selectedHolder = codexConductorHolderRef(source);
+    const prior = selectedHolder === undefined ? undefined : codexConductorRetirement(marker, selectedHolder);
+    // ordinary restart cannot dispatch a saved explicit recovery request
+    if (prior?.heldRevision !== undefined && settings.heldRecovery === undefined) return false;
     live.busy = true;
     // do not let a read-only history check select another owner while it was awaiting evidence
     const current = (): boolean => signal?.aborted !== true && this.live.get(record.id) === live && live.busy && record.holder === source && record.codexConductorIntent === sourceIntent && record.conversationId === original && !live.working && live.questions.length === 0 && !live.compacting;
@@ -2518,8 +2537,23 @@ export class StructuredAgents {
       // revalidate the exact retained owner and canonical place after the asynchronous lookup
       if (place === undefined || place.home !== record.home || placeHostRoot(place) !== place.home || !current()) return false;
       const pendingMode = record.conductorSandboxTransition;
-      // reconcile a disconnected exact owner before considering a replacement
-      if (record.lifecycle !== 'live' && sourceIntent !== undefined && (record.conductorRetirement === undefined || pendingMode !== undefined)) {
+      // explicit recovery qualifies the same selected thread before requesting retirement
+      if (settings.heldRecovery !== undefined) {
+        const recovery = settings.heldRecovery;
+        const revision = record.turnEventRevision;
+        // hold the presented recovery identity across qualification awaits
+        const heldCurrent = (): boolean => current() && recovery.current() && record.lifecycle === 'failed' && this.recoveryProcessKey(record, live) === recovery.key
+          && record.turnEventRevision === revision && live.connection === undefined && record.conductorSandboxTransition === undefined
+          && record.conductorRetirement === marker;
+        // only a failed selected owner or its saved recovery may enter this path
+        if (selectedHolder === undefined || sourceIntent === undefined || !validCodexConductorThread(conversation) || conversation !== original
+            || marker !== undefined && prior?.heldRevision === undefined || !heldCurrent()) return false;
+        const prepared = await provider.prepareHeldRestart?.(selectedHolder, this.protectedScope(record, heldCurrent), prior);
+        // a generic terminal selector cannot stand in for explicit recovery custody
+        if (!prepared || prepared.heldRevision === undefined || !heldCurrent()
+            || !await this.retireCodexConductor(record, live, { sourceStillIdle: heldCurrent, signal, prepared, heldRetirementCurrent: recovery.current })) return false;
+      } else if (record.lifecycle !== 'live' && sourceIntent !== undefined && (record.conductorRetirement === undefined || pendingMode !== undefined)) {
+        // reconcile a disconnected exact owner before considering a replacement
         const outcome = record.conductorRetirement === undefined
           ? await this.recoverCodexConductor(record, live, settings.freshConversation !== true, signal) : 'unknown';
         if (outcome === 'live') return settings.freshConversation !== true && (conversation === undefined || record.conversationId === conversation);
@@ -2578,7 +2612,7 @@ export class StructuredAgents {
   }
 
   // replace only under the selected launch scope
-  private async relaunchAdmitted(record: StructuredRecord, live: Live, conversationId: string | undefined, { managedOmx, commandId, model: kept, located = false, requireConversation = false, freshConversation = false, retainLaunchRefusal = false, guardedColdResume, signal }: RelaunchSettings): Promise<boolean | undefined> {
+  private async relaunchAdmitted(record: StructuredRecord, live: Live, conversationId: string | undefined, { managedOmx, commandId, model: kept, located = false, requireConversation = false, freshConversation = false, retainLaunchRefusal = false, guardedColdResume, heldRecovery, signal }: RelaunchSettings): Promise<boolean | undefined> {
     // an unresolved retained send still owns its original holder
     const coldSource = (): boolean => guardedColdResume !== undefined && guardedColdResumeLink(record) === guardedColdResume
       && guardedColdResume.successorProof === undefined && guardedColdResume.conversationId === conversationId
@@ -2592,7 +2626,7 @@ export class StructuredAgents {
     }
     // use the protected provider before any ordinary history lookup, native admission or stop
     if (codexConductorRole(record.kind, record.role)) return await this.relaunchCodexConductor(record, live, conversationId,
-      { commandId, model: kept, requireConversation, freshConversation }, signal);
+      { commandId, model: kept, requireConversation, freshConversation, heldRecovery }, signal);
     // a possibly surviving disconnected holder must not be stopped by resume or prompt delivery
     if (live.nativeHolderReconnect === true) return false;
     // only retirement can advance a fenced predecessor

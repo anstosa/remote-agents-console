@@ -68,6 +68,8 @@ export function deferCodexConductorApplicationRuntime() {
     async inspectManagedOmxUpdateScope(holder, scope, footprint) { return await active?.inspectManagedOmxUpdateScope?.(holder, scope, footprint) ?? 'unknown'; },
     // attached replacement qualification never falls back to detached recovery
     async prepareLiveRestart(holder, scope) { return await active?.prepareLiveRestart?.(holder, scope) ?? false; },
+    // only the active provider may qualify explicitly selected held recovery
+    async prepareHeldRestart(holder, scope, prior) { return await active?.prepareHeldRestart?.(holder, scope, prior) ?? false; },
     // withholding an unproved reconnect replacement never authorizes a fresh writer
     async prepareReconnectRestart(holder, scope) { return await active?.prepareReconnectRestart?.(holder, scope) ?? false; },
     // only the installed provider can prove an unpublished idle request
