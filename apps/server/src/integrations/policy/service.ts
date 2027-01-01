@@ -24,7 +24,7 @@ export type IdempotencyClaim =
   | { kind: 'capacity' };
 export type LifecycleCommandInput = { targetAgentId: string; operation: LifecycleOperation; expectedGeneration: number };
 export type LifecycleCommandClaim = IdempotencyClaim & { command?: LifecycleCommandRecord };
-export type LifecycleCommandMarker = { commandId: string; expectedGeneration: number; effectGeneration?: number };
+export type LifecycleCommandMarker = { commandId: string; expectedGeneration: number; effectGeneration?: number; startupAttemptId?: string };
 
 // distinguish a refused stage from a possibly published replay-protection claim
 export class IntegrationPolicyWriteError extends Error {
@@ -134,14 +134,18 @@ export class IntegrationPolicyService {
   }
 
   // reconcile interrupted commands from observed process generations
-  async reconcileLifecycleCommands(generation: (targetAgentId: string) => number | undefined | Promise<number | undefined>, marker?: (targetAgentId: string) => LifecycleCommandMarker | undefined | Promise<LifecycleCommandMarker | undefined>): Promise<void> {
+  async reconcileLifecycleCommands(generation: (targetAgentId: string) => number | undefined | Promise<number | undefined>, marker?: (targetAgentId: string) => LifecycleCommandMarker | undefined | Promise<LifecycleCommandMarker | undefined>, recoveredOnly = false): Promise<void> {
     await this.mutate(async stored => {
       // reconcile every unfinished command against durable generation evidence
       for (const command of stored.lifecycleCommands) {
-        // retain terminal commands
-        if (!['pending', 'running'].includes(command.state)) continue;
+        // only an exact startup completion can later resolve an uncertain claim
+        if (!['pending', 'running', 'unknown'].includes(command.state) || recoveredOnly && command.state !== 'unknown') continue;
         const current = await generation(command.targetAgentId);
         const observed = marker === undefined ? undefined : await marker(command.targetAgentId);
+        const staged = observed?.startupAttemptId !== undefined && observed.commandId === command.id
+          && observed.expectedGeneration === command.expectedGeneration && current === command.expectedGeneration + 1;
+        // ordinary unknown outcomes remain terminal without the exact staged startup claim
+        if (command.state === 'unknown' && !staged) continue;
         command.updatedAt = this.now();
         // retain uncertainty when the target cannot be inspected
         if (current === undefined) command.state = 'unknown';
@@ -149,8 +153,14 @@ export class IntegrationPolicyService {
         else if (observed?.commandId === command.id && observed.expectedGeneration === command.expectedGeneration && observed.effectGeneration === command.expectedGeneration + 1 && current === observed.effectGeneration) {
           command.currentGeneration = current;
           command.state = 'succeeded';
+          delete command.error;
+        // a staged physical generation does not prove that initialization or adoption finished
+        } else if (staged && observed.effectGeneration === undefined) {
+          command.currentGeneration = current;
+          command.state = 'unknown';
+        }
         // retain an unstarted pending command only when no marker claimed its effect
-        } else if (current === command.expectedGeneration && command.state === 'pending' && observed === undefined) command.state = 'pending';
+        else if (current === command.expectedGeneration && command.state === 'pending' && observed === undefined) command.state = 'pending';
         // report uncertainty after a running command crashes before generation evidence persists
         else if (current === command.expectedGeneration) command.state = 'unknown';
         // a next generation without this command's marker cannot prove which effect ran
@@ -166,7 +176,7 @@ export class IntegrationPolicyService {
           command.error = { code: 'target_changed', message: 'The target generation changed independently.' };
         }
         // persist terminal command and replay outcome in the same state replacement
-        settleLifecycleIdempotency(stored, command);
+        settleLifecycleIdempotency(stored, command, staged && command.state === 'succeeded');
       }
     });
   }
@@ -291,12 +301,12 @@ function fitsLifecycleRecord(value: LifecycleCommandRecord): boolean { return Bu
 function lifecycleBytes(values: LifecycleCommandRecord[]): number { return Buffer.byteLength(JSON.stringify(values)); }
 
 // settle the linked idempotency record with the same durable write
-function settleLifecycleIdempotency(stored: StoredPolicy, command: LifecycleCommandRecord): void {
+function settleLifecycleIdempotency(stored: StoredPolicy, command: LifecycleCommandRecord, confirmedRecovery = false): void {
   // leave unfinished commands claimed
   if (command.state === 'pending' || command.state === 'running') return;
   const record = stored.idempotency.find(candidate => candidate.id === command.idempotencyRecordId);
   // retain already-settled or missing replay evidence
-  if (record === undefined || record.state !== 'in_progress') return;
+  if (record === undefined || record.state !== 'in_progress' && !(confirmedRecovery && record.state === 'unknown_outcome')) return;
   record.state = command.state === 'succeeded' ? 'completed' : command.state === 'unknown' ? 'unknown_outcome' : 'failed';
   record.updatedAt = command.updatedAt;
   record.result = { commandId: command.id, state: command.state };

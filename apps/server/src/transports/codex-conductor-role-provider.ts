@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, opendirSync, readFileSync, readlinkSync, readSync, realpathSync, statSync,
   writeFileSync, type BigIntStats } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { codexConductorLaunchPolicyDigest, codexConductorToolMode, isCompiledCodexConductorLaunch, type CodexConductorLaunch,
@@ -122,6 +123,7 @@ type Physical = Readonly<{ row: HolderRow; launch: z.infer<typeof startup>; chil
 type Owned = Readonly<{ reference: CodexConductorHolderRef; allocation: CodexConductorPrivateAllocation;
   head: CodexConductorAdmissionSnapshot; headOptions: CodexConductorAdmissionHostOptions;
   owner: CodexConductorPrivateDirectory; physical: Physical; bootHolder?: ActiveCodexConductorHolderRecord }>;
+type ChargeRetirement = 'terminal' | 'interrupted-cold-boot' | Readonly<{ previousBoot: string }>;
 type SourceFiles = CodexConductorBootstrapDescriptor['containment'];
 type Installation = Readonly<{ image: CodexConductorHostLaunchOptions['image'];
   /** all paths come from the fixed target-host installation, never a Place or browser request */
@@ -547,7 +549,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   const poolKey = createHmac('sha256', master).update('rac-conductor/provider/pool/v1\0').update(instanceId).digest();
   const rac = Object.freeze({ pid: initial.hostPid, startTime: initial.startTime, bootId: initial.bootId });
   let closed = false;
-  const retirementProofs = new WeakMap<object, { owner: Owned; previousBoot?: string }>();
+  const retirementProofs = new WeakMap<object, { owner: Owned; reason: ChargeRetirement }>();
   const startupRefusals = new WeakMap<object, Readonly<{ allocation: CodexConductorPrivateAllocation; current(): boolean }>>();
   const abandonedReservations = new WeakMap<object, Readonly<{ allocation: CodexConductorPrivateUnboundAllocation; current(): boolean }>>();
   const trialStaged = new Map<string, Staged>();
@@ -647,8 +649,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     head: CodexConductorAdmissionSnapshot): ActiveCodexConductorHolderRecord | undefined {
     const { row, child: sealed, launch } = physical;
     const selection = binding.descriptor.selection;
-    // only the sealed permission migration opts into this no-controller terminal path
-    if (row.phase !== 'active' || selection.kind !== 'resume' || selection.sandboxTransition === undefined
+    // account for a sealed cold resume without granting its first controller
+    if (row.phase !== 'active' || selection.kind !== 'resume' || selection.handoff?.threadId !== selection.threadId
         || !codexConductorPristineResumeHead(head) || row.selectionSha256 !== head.scope.selectionSha256
         || row.catalogSha256 !== head.scope.catalogSha256 || !isDeepStrictEqual(head.rac,
           { pid: sealed.caller.hostPid, startTime: sealed.caller.startTime, bootId: sealed.caller.bootId })) return undefined;
@@ -706,6 +708,35 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     return head.holder !== null && (absent(endpoint) || socketCurrent(endpoint, { ...head.holder.endpoint, uid: physical.native.uid }));
   }
 
+  // require the ordinary cold handoff for the retained conversation
+  function selectsColdBoot(scope: CodexConductorProviderScope, reference: CodexConductorHolderRef,
+    binding: CodexConductorHostBootstrapBinding): boolean {
+    const { selection } = binding.descriptor;
+    return reference.read === 0 && scope.sandboxTransition === undefined && selection.kind === 'resume'
+      && selection.sandboxTransition === undefined && selection.handoff?.threadId === selection.threadId && scope.conversation === selection.threadId;
+  }
+
+  // identify a cold resume before selection or effects
+  function unselectedColdBoot(scope: CodexConductorProviderScope, source: Owned, binding: CodexConductorHostBootstrapBinding): boolean {
+    const { head, physical: { row, child }, reference } = source;
+    const { holder } = head;
+    // the sealed thread must still be the original selection
+    if (!selectsColdBoot(scope, reference, binding) || head.scope.selection.method !== 'thread/resume'
+        || head.scope.selection.threadId !== scope.conversation) return false;
+    // a pristine candidate holds only its exact physical startup evidence
+    if (source.bootHolder !== undefined) return codexConductorPristineResumeHead(head);
+    // otherwise require the first lease before any selection or effects
+    if (head.controller !== 'detached' || head.lease?.epoch !== 1 || head.lease.cut !== 0
+        || head.selected !== null || head.activeAnchor !== null || head.bootProposal !== null
+        || head.grants.length !== 0 || head.sidecarGrants.length !== 0 || head.requestGrantHigh !== 0 || head.sidecarRequestHigh !== 0
+        || head.nativeSettlementFrame !== 0 || head.settledCallbacks !== null || holder === null
+        || !isDeepStrictEqual(row.prepared.init.birth, holder.native)
+        || !isDeepStrictEqual(head.rac, { pid: child.caller.hostPid, startTime: child.caller.startTime, bootId: child.caller.bootId })) return false;
+    // a retry keeps the exact previously signed terminal request
+    return head.phase === 'boot-selection' && head.terminal === undefined
+      || head.phase === 'retiring' && head.terminal?.nonce === nonce(source);
+  }
+
   // prove the physical terminal state without settling the owner's effects
   function ended(physical: Physical, head: CodexConductorAdmissionSnapshot): boolean {
     const { row, launch } = physical;
@@ -737,6 +768,15 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     const { physical, head, owner, headOptions } = source;
     return ended(physical, head) && (physical.row.owner.bootId === rac.bootId
       || requestedRetirement(physical, head, { directory: owner, key: headOptions.key, scope: headOptions.scope }) !== undefined);
+  }
+
+  // an interrupted boot must acknowledge the exact terminal request
+  function settledInterruptedColdBoot(source: Owned): boolean {
+    const { physical, head, owner, headOptions } = source;
+    const marker = nonce(source);
+    return head.terminal?.nonce === marker && requestedRetirement(physical, head, {
+      directory: owner, key: headOptions.key, scope: headOptions.scope
+    })?.terminal.nonce === marker && ended(physical, head);
   }
 
   // recognize only a sealed active owner and controller from the same previous kernel boot
@@ -856,11 +896,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       const exact = inspect(retained.owner.headOptions);
       const { binding, owner } = descriptorOf(allocation, instanceId);
       const observed = physical(allocation, binding);
-      // a reboot can discharge only the unchanged head whose effect journals were reconciled
-      return retained.previousBoot === undefined
-        ? isDeepStrictEqual(exact.holder, retained.owner.head.holder) && isDeepStrictEqual(exact.scope, retained.owner.head.scope)
-          && settledTerminal({ physical: observed, head: exact, owner, headOptions: retained.owner.headOptions })
-        : isDeepStrictEqual(exact, retained.owner.head) && rebooted(observed, exact) === retained.previousBoot;
+      return chargeRetired(retained.owner, { ...retained.owner, physical: observed, head: exact, owner }, retained.reason);
     },
   };
   let pool: ReturnType<typeof openCodexConductorPrivatePool>;
@@ -914,7 +950,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // resolve the exact private reservation, then independent signed head and actual bootstrap publications
-  function owned(scope: CodexConductorProviderScope, supplied: CodexConductorHolderRef, terminal = false): Owned {
+  function owned(scope: CodexConductorProviderScope, supplied: CodexConductorHolderRef, terminal = false, recoverColdBoot = false): Owned {
     // retirement checks the original signed place even if it is no longer configured
     parent();
     const place = terminal ? undefined : scopedPlace(scope);
@@ -938,7 +974,9 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     try {
       const head = inspect(selected);
       const observed = physical(allocation, binding);
-      const bootHolder = terminal && head.holder === null && reference.read === 0 && modeCandidateScope(scope, binding, head)
+      // only terminal recovery can use a pristine staged selector
+      const bootHolder = terminal && head.holder === null && reference.read === 0
+        && (modeCandidateScope(scope, binding, head) || recoverColdBoot && selectsColdBoot(scope, reference, binding))
         ? unselectedBootHolder(observed, binding, head) : undefined;
       const ownership = { reference, allocation, head, headOptions: selected, owner, physical: observed,
         ...(bootHolder === undefined ? {} : { bootHolder }) };
@@ -958,7 +996,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           || intent.selection.kind !== (head.scope.selection.method === 'thread/start' ? 'new' : 'resume')
           || intent.selection.kind === 'resume' && (head.scope.selection.method !== 'thread/resume' || intent.selection.threadId !== head.scope.selection.threadId)
           || scope.conversation !== undefined && scope.conversation !== head.selected?.threadId
-            && !pendingMode()
+            && !pendingMode() && !(recoverColdBoot && unselectedColdBoot(scope, ownership, binding))
           || scope.current() !== true) throw new Error(unavailable);
       return ownership;
     } catch (error) { selected.key.fill(0); throw error; }
@@ -1090,10 +1128,21 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     } finally { source.key.fill(0); }
   }
 
+  // recheck terminal evidence with the same proof used to authorize release
+  function chargeRetired(original: Owned, observed: Owned, reason: ChargeRetirement): boolean {
+    // ordinary retirement continues to accept the exact terminal owner
+    if (reason === 'terminal') return isDeepStrictEqual(observed.head.holder, original.head.holder)
+      && isDeepStrictEqual(observed.head.scope, original.head.scope) && settledTerminal(observed);
+    // the cold proof depends on the unchanged head inspected with its journals
+    if (!isDeepStrictEqual(observed.head, original.head)) return false;
+    return reason === 'interrupted-cold-boot' ? settledInterruptedColdBoot(observed)
+      : rebooted(observed.physical, observed.head) === reason.previousBoot;
+  }
+
   // track exactly one terminal proof object only for the duration of the pool transaction
-  function releaseCharge(owner: Owned, previousBoot?: string): boolean {
+  function releaseCharge(owner: Owned, reason: ChargeRetirement = 'terminal'): boolean {
     const proof = Object.freeze({});
-    retirementProofs.set(proof, { owner, previousBoot });
+    retirementProofs.set(proof, { owner, reason });
     try {
       const result = pool.retire(owner.allocation, proof);
       // an already released charge counts only if the independently observed physical terminal evidence persists
@@ -1105,8 +1154,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       const observed = physical(owner.allocation, binding);
       const exact = inspect(owner.headOptions);
       // an idempotent retry still belongs to the same signed head
-      return isDeepStrictEqual(exact, owner.head) && (previousBoot === undefined
-        ? settledTerminal({ ...owner, physical: observed, head: exact }) : rebooted(observed, exact) === previousBoot);
+      return isDeepStrictEqual(exact, owner.head) && chargeRetired(owner, { ...owner, physical: observed, head: exact }, reason);
     } finally { retirementProofs.delete(proof); }
   }
 
@@ -1215,7 +1263,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     // check the authenticated head again after reading the retained journals
     const current = (): boolean => scope.current() === true && isDeepStrictEqual(inspect(source.headOptions), source.head)
       && rebooted(physical(source.allocation, binding), source.head) === boot;
-    return await coldJournals(source, binding, threadId, current) !== undefined && current() && releaseCharge(source, boot);
+    return await coldJournals(source, binding, threadId, current) !== undefined && current() && releaseCharge(source, { previousBoot: boot });
   }
 
   // preserve existing lineage receipts and bind rebooted sources to a distinct kernel proof
@@ -1282,6 +1330,76 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     }
     const latest = selectCodexConductorRetiredTip(candidates);
     return latest?.current() === true ? latest : undefined;
+  }
+
+  // retire an interrupted boot and preserve its original cold history
+  async function retireInterruptedColdBoot(source: Owned, scope: CodexConductorProviderScope,
+    binding: CodexConductorHostBootstrapBinding): Promise<boolean> {
+    const { allocation, head, headOptions, reference } = source;
+    const { selection } = binding.descriptor;
+    // only a sealed cold resume can carry a predecessor
+    if (selection.kind !== 'resume' || selection.handoff === undefined) return false;
+    const { handoff, threadId } = selection;
+    const prior = await coldPredecessor(scope, threadId);
+    // the failed boot cannot replace or redirect its predecessor
+    if (prior === undefined || !isDeepStrictEqual(handoff.predecessor, prior.prior)) return false;
+    const current = (candidate: Owned): boolean => {
+      // repeat the physical and journal checks under the terminal fence
+      if (!prior.current() || !isDeepStrictEqual(descriptorOf(allocation, instanceId, scopedPlace(scope)).binding, binding)
+          || !unselectedColdBoot(scope, candidate, binding)) return false;
+      const intents = privateDirectory(join(allocation.directory.path, 'intents'), allocation.directory);
+      const compaction = privateDirectory(join(allocation.directory.path, 'compaction'), allocation.directory);
+      const initialized = { version: 1, revision: 0, head: null, retiredEpochs: [], records: [] };
+      // require the copied boundary and an empty intent index
+      if (!isDeepStrictEqual(read(intents, 'intents.json').value, initialized)
+          || readCodexConductorRuntimeCompactionBoundary({ directory: compaction, key: headOptions.key, scope: head.scope, threadId })?.digest
+            !== handoff.journal.sha256) return false;
+      const answers = privateDirectory(join(allocation.directory.path, 'answers'), allocation.directory);
+      const entries = opendirSync(answers.path, { bufferSize: 1 });
+      try {
+        // an unselected boot has no decisions to transfer
+        return entries.readSync() === null && isDeepStrictEqual(privateDirectory(answers.path, allocation.directory), answers)
+          && scope.current() === true;
+      } finally { entries.closeSync(); }
+    };
+    // only an acknowledged terminal request can release this boot
+    if (settledInterruptedColdBoot(source)) return current(source) && releaseCharge(source, 'interrupted-cold-boot');
+    const kernel = parent();
+    // an incomplete proc view or surviving original console cannot authorize retirement
+    if (!kernel.completeProc || task(hostProc, kernel, head.rac) !== 'dead') return false;
+    const marker = nonce(source);
+    const boot = source.bootHolder;
+    // the pristine owner uses terminal authority without a controller lease
+    const requested = boot === undefined
+      ? requestCodexConductorAdmissionRetirement(headOptions, head, marker, exact => {
+        // recheck the original first lease under its signed head lock
+        const candidate = { ...source, head: exact, physical: physical(allocation, binding) };
+        return terminalCurrent(candidate) && current(candidate);
+      })
+      : requestCodexConductorUnselectedRetirement(headOptions, head, boot, marker, exact => {
+        // the staged endpoint and native birth must still be physically exact
+        const observed = physical(allocation, binding);
+        const bootHolder = unselectedBootHolder(observed, binding, exact);
+        const candidate = { ...source, head: exact, physical: observed, bootHolder };
+        return isDeepStrictEqual(bootHolder, boot) && terminalCurrent(candidate) && current(candidate);
+      });
+    // no receipt can substitute for an unissued or refused request
+    if (!requested) return false;
+    const deadline = performance.now() + 5000;
+    // allow the surviving host to settle its own exact terminal request
+    while (performance.now() < deadline && scope.current() === true) {
+      await new Promise<void>(resolve => setTimeout(resolve, 40));
+      try {
+        const candidate = owned(scope, reference, true, true);
+        try {
+          // a natural native exit cannot acknowledge this retirement
+          if (candidate.physical.row.phase === 'retired' && candidate.physical.row.reason !== 'requested') return false;
+          // wait for the exact receipt and final supervisor exit
+          if (settledInterruptedColdBoot(candidate) && current(candidate)) return releaseCharge(candidate, 'interrupted-cold-boot');
+        } finally { candidate.headOptions.key.fill(0); }
+      } catch { /* the holder and supervisor can finish at different times */ }
+    }
+    return false;
   }
 
   // follow only this sealed role's exact cold chain, without inferring Watch retirement from Main retirement
@@ -1442,7 +1560,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
   }
 
   // stage the exact sealed bootstrap only after actual source and owner qualification has been established
-  async function stage(input: CodexConductorProviderStart, qualified: QualifiedInstallation,
+  async function stage(input: CodexConductorProviderStart, qualified: QualifiedInstallation, model: ModelSetting,
     cold?: ColdSource): Promise<(Staged & { plan: CodexConductorParentLaunch }) | undefined> {
     const place = scopedPlace(input.scope);
     const intent = codexConductorStartupIntent(input.scope.intent);
@@ -1461,7 +1579,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
     // keep the exact native conversation policy without reusing the predecessor's host package
     if (cold !== undefined && (!cold.current() || !codexConductorColdContinuity({
       model: cold.document.scope, binding: cold.binding, native: cold.activation.nativeSnapshot,
-    }, input.model, qualified, transition))) return undefined;
+    }, model, qualified, transition))) return undefined;
     // the pool independently charges all measured retained predecessor bytes and publication margins
     const reserved = reserveCodexConductorParentRole(pool, input.scope.agentId, intent.attemptId);
     if (!reserved.ok) return undefined;
@@ -1478,7 +1596,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         paths[name] = privateDirectory(path, reservation);
       }
       syncDirectory(reservation);
-      const plan = launchPlan(input.scope, input.model, reservation, qualified.toolMode);
+      const plan = launchPlan(input.scope, model, reservation, qualified.toolMode);
       // the actual allocated storage must be compiled before its exact descriptor can be frozen
       if (plan === undefined || qualified.foundation !== undefined && !codexConductorFoundationMatchesLaunch(qualified.foundation, plan)) return undefined;
       const limits = plan.compiled;
@@ -1522,7 +1640,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           network: 'host-managed-provider' },
         qualification: { ...qualified.policy, policySha256, catalogSha256 },
         ...(limits.source === undefined ? {} : { roleLaunch: { ...limits.source, model: limits.native.model, effort: limits.native.effort, expected: plan.expected } }),
-        selection: handoff === undefined ? { kind: 'start', model: input.model.model, modelProvider: qualified.modelProvider,
+        selection: handoff === undefined ? { kind: 'start', model: model.model, modelProvider: qualified.modelProvider,
           developerInstructions: qualified.developerInstructions } : { kind: 'resume', threadId: handoff.threadId, handoff,
             ...(sandboxTransition === undefined ? {} : { sandboxTransition: sandboxTransition.request }) },
         approvedCatalog,
@@ -1554,7 +1672,7 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         finally { writable.close(); }
         const answerKey = generationKey(master, instanceId, allocation, 'operator');
         const launched = await launchCodexConductorHost({ directory: paths.bootstrap, image: qualified.image, hostProc,
-          descriptor: encoded, controllerKey: Buffer.from(head.key), answerKey, current, environment: installation?.environment });
+          descriptor: encoded, controllerKey: Buffer.from(head.key), answerKey, current, environment: installation?.environment, signal: input.signal });
         // no startup respawn: after a handoff or ambiguous delivery the real reservation remains occupied
         if (launched === undefined || !current()) {
           if (current()) releaseStartupCharge(input.scope, boundIntent);
@@ -1566,14 +1684,14 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           try { got = physical(allocation, binding); }
           catch (error) {
             if (error !== waitingOnHost && (error as NodeJS.ErrnoException).code !== 'ENOENT') return undefined;
-            await new Promise<void>(resolve => setTimeout(resolve, 40));
+            await delay(40, undefined, { signal: input.signal });
             continue;
           }
           const row = got.row;
           // the holder terminal row can precede the matching supervisor reap
           if (row.phase === 'retired' && row.unreleasedMac !== undefined) {
             if (releaseStartupCharge(input.scope, boundIntent)) return undefined;
-            await new Promise<void>(resolve => setTimeout(resolve, 40));
+            await delay(40, undefined, { signal: input.signal });
             continue;
           }
           const native = row.phase === 'active' ? row.active : undefined;
@@ -1588,8 +1706,9 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
             placeId: place.id, attemptId: intent.attemptId, holderId, generation: intent.attemptId, allocation: { id: allocation.id, ...reservation },
             endpoint, host: row.owner, native: native.birth, descriptorSha256: binding.descriptorSha256, evidenceSha256: head.scope.evidenceSha256,
             selectionSha256: head.scope.selectionSha256, read: 0 });
+          // save the exact model used to compile this holder before native initialization
           if (reference === undefined || row.selectionSha256 !== reference.selectionSha256 || row.catalogSha256 !== head.scope.catalogSha256
-              || await input.stageHolder(reference) !== true || !current()) return undefined;
+              || await input.stageHolder(reference, model) !== true || !current()) return undefined;
           return { reference, binding, allocation, plan, ...(cold === undefined ? {} : { cold }) };
         }
         return undefined;
@@ -1991,6 +2110,8 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
           return published;
         },
       });
+      // a canceled provisional client cannot become the live controller
+      if (!current()) { connection.close(); return undefined; }
       opened = true;
       return { holder: reference, connection, cursor: () => cursor };
     } finally { if (!opened) dispose(); }
@@ -2151,7 +2272,11 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
       } catch { return false; }
     },
     // qualify before any allocation, and launch only the exact prebound generation
-    async start(input: CodexConductorProviderStart, emit: (event: StructuredEvent) => void) {
+    async start(request: CodexConductorProviderStart, emit: (event: StructuredEvent) => void) {
+      const { scope, signal } = request;
+      // every startup phase shares the same cancellation fence
+      const input = signal === undefined ? request : { ...request,
+        scope: Object.freeze({ ...scope, current: () => !signal.aborted && scope.current() }) };
       let step: 'scope' | 'qualification' | 'model' | 'cold-source' | 'staging' | 'session' = 'scope';
       let ready = false;
       try {
@@ -2167,12 +2292,12 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
         const cold = input.scope.intent.selection.kind === 'resume' ? await coldPredecessor(input.scope, input.scope.intent.selection.threadId) : undefined;
         if (input.scope.intent.selection.kind === 'resume' && cold === undefined) return undefined;
         step = 'staging';
-        const staged = await stage({ ...input, model }, approved, cold);
+        const staged = await stage(input, approved, model, cold);
         if (staged === undefined) return undefined;
         const selection = codexConductorRuntimeSelection(staged.binding);
         step = 'session';
         const connected = await session(staged, input.scope, model, staged.plan, selection.method === 'thread/start'
-          ? { kind: 'start', params: selection.params } : { kind: 'resume', params: selection.params }, emit);
+          ? { kind: 'start', params: selection.params } : { kind: 'resume', params: selection.params }, emit, signal);
         // a connected trial still needs independently rechecked head, adopted application owner and exact terminal proof
         if (trial !== undefined && connected !== undefined && input.scope.current() === true) trialStaged.set(input.scope.agentId, staged);
         ready = connected !== undefined;
@@ -2232,8 +2357,19 @@ export function openCodexConductorParentProvider(options: CodexConductorParentPr
             && (!row.retired || row.unbound !== true && row.allocation.request.generation === intent.attemptId)) && scope.current() === true
             ? { state: 'no-effect', attemptId: intent.attemptId } : { state: 'unknown' };
         }
-        observed = owned(scope, scope.holder, true);
+        observed = owned(scope, scope.holder, true, true);
         const conversation = observed.head.selected?.threadId;
+        // an ordinary cold boot without a selection needs its own terminal receipt
+        if (conversation === undefined && observed.head.scope.selection.method === 'thread/resume') {
+          const { binding } = descriptorOf(observed.allocation, instanceId);
+          const { selection } = binding.descriptor;
+          // keep the exact retained thread for the next qualified resume
+          if (selection.kind === 'resume' && selection.handoff !== undefined && selection.sandboxTransition === undefined
+              && !unselectedModeCandidate(scope, binding, observed)) {
+            return unselectedColdBoot(scope, observed, binding) && await retireInterruptedColdBoot(observed, scope, binding)
+              ? { state: 'retired', holder: observed.reference, conversation: selection.threadId } : { state: 'unknown' };
+          }
+        }
         // only a settled terminal can discharge the recorded holder
         if (settledTerminal(observed) && scope.current() === true && releaseCharge(observed)) {
           return { state: 'retired', holder: observed.reference, ...(conversation === undefined ? {} : { conversation }) };

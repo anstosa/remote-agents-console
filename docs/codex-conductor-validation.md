@@ -23,7 +23,17 @@ systems.
    conversation after independent history, effect and physical-owner checks.
    Missing history, unresolved effects and stale recovery keys refuse replacement;
    no interrupted prompt is replayed. Natural exits and uncertain command starts
-   must not restart automatically.
+   must not restart automatically. A disconnected holder retries exact attachment
+   every 30 seconds without consuming the crash budget. Its disconnect marker
+   stays visible until recovery is durable. A console restart during an unadmitted
+   cold resume must recover through the original verified handoff and positively
+   retire that incomplete startup before another writer can start, including before
+   its first controller lease. A retained sandbox change keeps its qualified retry.
+   Shutdown cancels and drains automatic recovery before disposing its runtime.
+   Qualification cancellation preserves its metadata signing state until the
+   exact reservation has settled or remains durably held for recovery.
+   Staging persists the successor's model and generation. Reattaching that holder
+   keeps its generation and rejects operations targeting its predecessor.
 4. **Application smoke and deployment:** start and positively retire an isolated
    protected holder using the installed runtime and existing account. Separately
    verify the rendered Settings selector, then build/deploy the current Compose

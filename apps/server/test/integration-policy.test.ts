@@ -98,6 +98,37 @@ describe('IntegrationPolicyService', () => {
     await expect(service.pendingLifecycleCommands()).resolves.toEqual([expect.objectContaining({ id: pending.command.id, state: 'pending' })]);
   });
 
+  // only the matching startup receipt can resolve an uncertain command
+  it('keeps staged restart claims uncertain until exact adoption without touching running work', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'rac-policy-'));
+    const service = new IntegrationPolicyService(join(root, 'policy.json'));
+    const claim = await service.claimLifecycleCommand('owner', 'restart_agent', 'request-stage', digest('restart'),
+      { targetAgentId: 'agent-1', operation: 'restart', expectedGeneration: 4 });
+    if (claim.command === undefined) throw new Error('command unavailable');
+    const commandId = claim.command.id;
+    await service.beginLifecycleCommand(commandId, 4);
+    await service.reconcileLifecycleCommands(() => 5, () => ({ commandId, expectedGeneration: 4, startupAttemptId: 'attempt-one' }));
+    expect(await service.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown', currentGeneration: 5 });
+    const active = await service.claimLifecycleCommand('owner', 'restart_agent', 'request-active', digest('other'),
+      { targetAgentId: 'agent-2', operation: 'restart', expectedGeneration: 7 });
+    if (active.command === undefined) throw new Error('command unavailable');
+    await service.beginLifecycleCommand(active.command.id, 7);
+    // a generic marker or another command cannot settle this startup's uncertainty
+    for (const marker of [
+      { commandId, expectedGeneration: 4, effectGeneration: 5 },
+      { commandId: 'other-command', expectedGeneration: 4, effectGeneration: 5, startupAttemptId: 'attempt-one' }
+    ]) {
+      await service.reconcileLifecycleCommands(id => id === 'agent-1' ? 5 : 7, () => marker, true);
+      expect(await service.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
+    }
+    await service.reconcileLifecycleCommands(id => id === 'agent-1' ? 5 : 7,
+      () => ({ commandId, expectedGeneration: 4, effectGeneration: 5, startupAttemptId: 'attempt-one' }), true);
+    expect(await service.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'succeeded', currentGeneration: 5 });
+    expect(await service.lifecycleCommand('owner', active.command.id)).toMatchObject({ state: 'running' });
+    expect(await service.claimLifecycleCommand('owner', 'restart_agent', 'request-stage', digest('restart'),
+      { targetAgentId: 'agent-1', operation: 'restart', expectedGeneration: 4 })).toMatchObject({ kind: 'replay', state: 'completed' });
+  });
+
   it('migrates legacy confirmation state without retaining it', async () => {
     const root = await mkdtemp(join(tmpdir(), 'rac-policy-'));
     const file = join(root, 'policy.json');

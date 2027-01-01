@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { Conductor } from '../src/conductor/service.js';
+import type { AgentLifecycle } from '../src/domain/models.js';
 
 // model an unresolved prior holder without granting a successor any launch authority
 function fixture(retained = false, target: 'claude' | 'codex' = 'claude', current: 'pi' | 'claude' | 'codex' = 'pi', qualified = true) {
@@ -30,6 +31,34 @@ function fixture(retained = false, target: 'claude' | 'codex' = 'claude', curren
     // explicit observed retirement, not elapsed time, permits the later retry
     confirmRetirement() { retired = true; changed?.(); }
   };
+}
+
+// model notifications and holder recovery through the lifecycle subscription
+function recoveryFixture() {
+  const state: { lifecycle: AgentLifecycle; disconnected: boolean } = { lifecycle: 'live', disconnected: false };
+  let onChange: (() => void) | undefined;
+  const unsubscribe = vi.fn();
+  const notify = vi.fn();
+  const restart = vi.fn(async () => false);
+  const recover = vi.fn<(id: string, options: { signal?: AbortSignal; sandboxed?: boolean }) => Promise<boolean>>(async () => false);
+  const agents = {
+    // capture the listener and return its shutdown callback
+    onChange: (listener: () => void) => { onChange = listener; return unsubscribe; },
+    // keep the same agent across disconnection and reconciliation
+    agents: async () => [{ id: 'same-codex', placeId: 'place', kind: 'codex', sandboxed: true,
+      structured: { role: 'conductor', lifecycle: state.lifecycle, ...(state.disconnected ? { nativeHolderReconnect: true } : {}) } }],
+    restart,
+    recoverConductorConnection: recover,
+    // drain the persistence queue before shutdown completes
+    saved: async () => {},
+    // keep compaction out of the fixture
+    contextTokens: () => 0
+  };
+  const conductor = new Conductor({ kind: 'codex', projectId: 'project' } as never, agents as never, 'place',
+    async () => undefined, notify, async () => '');
+  return { conductor, state, notify, restart, recover, unsubscribe,
+    // publish a change through the registered listener
+    changed: () => onChange?.() };
 }
 
 describe('Conductor predecessor retirement', () => {
@@ -108,6 +137,85 @@ describe('Conductor predecessor retirement', () => {
     expect(f.restart).toHaveBeenCalledWith('kept');
   });
 
+  // repeated changes during one held outage cannot spend the crash budget
+  it('backs off unsuccessful reconnects without spending the crash budget', async () => {
+    const f = recoveryFixture();
+    vi.useFakeTimers();
+    try {
+      await f.conductor.start();
+      Object.assign(f.state, { lifecycle: 'failed', disconnected: true });
+      f.changed();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.recover).toHaveBeenCalledExactlyOnceWith('same-codex', { signal: expect.any(AbortSignal), sandboxed: true });
+      // unrelated changes cannot start a recovery before the deadline
+      for (let index = 1; index <= 4; index += 1) {
+        f.changed();
+        await vi.advanceTimersByTimeAsync(29_999);
+        expect(f.recover).toHaveBeenCalledTimes(index);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(f.recover).toHaveBeenCalledTimes(index + 1);
+      }
+      expect(f.restart).not.toHaveBeenCalled();
+      expect(f.notify).not.toHaveBeenCalled();
+
+      // the recovery marker can clear while the failed lifecycle stays the same
+      f.state.disconnected = false;
+      f.changed();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.restart).toHaveBeenCalledExactlyOnceWith('same-codex', { signal: expect.any(AbortSignal) });
+      expect(f.notify).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await f.conductor.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  // a slow attempt holds its slot and recovery disarms the timer
+  it('serializes retries, recovers without an unrelated change and stops on shutdown', async () => {
+    const f = recoveryFixture();
+    let finishAttempt: ((recovered: boolean) => void) | undefined;
+    // hold the first attempt beyond several retry windows
+    f.recover.mockImplementationOnce(() => new Promise(resolve => { finishAttempt = resolve; }));
+    // the timer drives a second attempt and the provider publishes the recovered state
+    f.recover.mockImplementationOnce(async () => {
+      Object.assign(f.state, { lifecycle: 'live', disconnected: false });
+      f.changed();
+      return true;
+    });
+    vi.useFakeTimers();
+    try {
+      await f.conductor.start();
+      Object.assign(f.state, { lifecycle: 'failed', disconnected: true });
+      f.changed();
+      await vi.advanceTimersByTimeAsync(30_000);
+      f.changed();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(f.recover).toHaveBeenCalledOnce();
+      finishAttempt?.(false);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(f.recover).toHaveBeenCalledTimes(2);
+      expect(vi.getTimerCount()).toBe(0);
+
+      // shutdown cancels a pending retry and fences any previously queued listener
+      Object.assign(f.state, { lifecycle: 'failed', disconnected: true });
+      f.changed();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.recover).toHaveBeenCalledTimes(3);
+      expect(vi.getTimerCount()).toBe(1);
+      await f.conductor.stop();
+      f.changed();
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(f.unsubscribe).toHaveBeenCalledOnce();
+      expect(f.recover).toHaveBeenCalledTimes(3);
+      expect(f.restart).not.toHaveBeenCalled();
+      expect(f.notify).not.toHaveBeenCalled();
+    } finally {
+      await f.conductor.stop();
+      vi.useRealTimers();
+    }
+  });
+
   // mode changes keep the existing actor and retry once its reported state advances
   it('changes the retained sandbox mode without an ordinary close or new launch', async () => {
     const kept = { id: 'same-codex', placeId: 'place', kind: 'codex', sandboxed: true, structured: { role: 'conductor', lifecycle: 'live' } };
@@ -118,7 +226,7 @@ describe('Conductor predecessor retirement', () => {
     const conductor = new Conductor({ kind: 'codex', projectId: 'project', sandbox: false } as never, agents as never, 'place',
       async () => undefined, vi.fn(), async () => '', undefined, undefined, vi.fn(() => false));
     await conductor.start();
-    expect(setConductorSandbox).toHaveBeenCalledWith('same-codex', false);
+    expect(setConductorSandbox).toHaveBeenCalledWith('same-codex', false, expect.any(AbortSignal));
     // a refused transition becomes due again on the next lifecycle change
     setConductorSandbox.mockImplementationOnce(async () => { kept.sandboxed = false; return true; });
     changed?.();

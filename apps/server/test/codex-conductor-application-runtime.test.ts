@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { once } from 'node:events';
 import { existsSync } from 'node:fs';
 import { chmod, copyFile, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -13,14 +14,17 @@ import { IntegrationGateway, type IntegrationGatewayOptions } from '../src/integ
 import { codexConductorLaunchPolicyDigest, type CodexConductorNativeToolMode, type CodexConductorToolMode } from '../src/adapters/codex-conductor-launch.js';
 import { buildCodexConductorApplicationRuntime, codexConductorInstallationKey, deferCodexConductorApplicationRuntime,
   pinCodexConductorApplicationDirectory, readCodexConductorApplicationInstallation } from '../src/transports/codex-conductor-application-runtime.js';
-import { codexConductorStartupSchema } from '../src/transports/codex-conductor-provider-contract.js';
+import { codexConductorStartupSchema, type CodexConductorStartupBinding } from '../src/transports/codex-conductor-provider-contract.js';
 import { codexConductorCatalogFingerprint } from '../src/transports/codex-conductor-holder.js';
+import type { CodexConductorTargetMetadataOptions } from '../src/transports/codex-conductor-host-launcher.js';
+import { codexConductorPrivatePoolPartitions, openCodexConductorPrivatePool } from '../src/transports/codex-conductor-private-pool.js';
 import type { CodexConductorTargetFoundationOptions } from '../src/transports/codex-conductor-target-qualification.js';
 import type { ModelSetting } from '../src/transports/structured.js';
 
 const observations = vi.hoisted(() => ({
   calls: 0,
   producer: undefined as ((options: CodexConductorTargetFoundationOptions) => Promise<unknown>) | undefined,
+  metadata: undefined as ((options: CodexConductorTargetMetadataOptions) => Promise<undefined>) | undefined,
   accepted: new WeakMap<object, { scope: CodexConductorTargetFoundationOptions['scope']; modelToolMode: CodexConductorNativeToolMode;
     observedToolMode: CodexConductorToolMode; effectivePolicySha256: string }>(),
   modelToolMode: 'direct' as CodexConductorNativeToolMode,
@@ -29,6 +33,14 @@ const observations = vi.hoisted(() => ({
     { model: 'alternative-model', defaultReasoningEffort: 'medium', supportedReasoningEfforts: ['medium', 'high'] },
   ],
 }));
+// exercise the real metadata pool before pausing at the host observation boundary
+vi.mock('../src/transports/codex-conductor-host-launcher.js', async load => {
+  const actual = await load<typeof import('../src/transports/codex-conductor-host-launcher.js')>();
+  return { ...actual,
+    // all other host paths keep the real launcher behavior
+    observeCodexConductorTargetMetadata: async (options: CodexConductorTargetMetadataOptions) => observations.metadata === undefined
+      ? await actual.observeCodexConductorTargetMetadata(options) : await observations.metadata(options) };
+});
 vi.mock('../src/transports/codex-conductor-target-qualification.js', async load => {
   const actual = await load<typeof import('../src/transports/codex-conductor-target-qualification.js')>();
   return { ...actual,
@@ -70,6 +82,7 @@ const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   observations.calls = 0;
   observations.producer = undefined;
+  observations.metadata = undefined;
   observations.modelToolMode = 'direct';
   for (const remove of cleanup.splice(0)) await remove();
 });
@@ -91,7 +104,7 @@ function provider() {
 // stable early ports prefer unknown to absence and never fan out to a competing owner
 it('fails closed before installation and forwards only to the installed owner', async () => {
   const deferred = deferCodexConductorApplicationRuntime();
-  const primary = provider();
+  const primary = { ...provider(), cancelQualification: vi.fn() };
   const duplicate = provider();
   const scope = { agentId: 'owner', placeId: 'place', cwd: '/workspace', current: () => true };
   expect(await deferred.readyForCutover()).toBe(false);
@@ -104,6 +117,10 @@ it('fails closed before installation and forwards only to the installed owner', 
   expect(await deferred.readyForCutover()).toBe(true);
   expect(await deferred.role.recover(scope)).toEqual({ state: 'unknown' });
   expect(primary.recover).toHaveBeenCalledExactlyOnceWith(scope);
+  // cancellation keeps the installed provider available until final close
+  deferred.cancelQualification();
+  expect(primary.cancelQualification).toHaveBeenCalledOnce();
+  expect(primary.close).not.toHaveBeenCalled();
   deferred.close();
   expect(primary.close).toHaveBeenCalledOnce();
   expect(await deferred.readyForCutover()).toBe(false);
@@ -280,7 +297,7 @@ it.runIf(existsSync('/usr/bin/tmux'))('gates the production start on scoped evid
       configured = { model: 'alternative-model' };
       expect(await runtime!.readyForCutover()).toBe(true);
       const beforeStage = observations.calls;
-      const bindIntent = vi.fn(async () => false);
+      const bindIntent = vi.fn(async (_binding: CodexConductorStartupBinding) => false);
       const stageHolder = vi.fn(async () => true);
       const scope = { agentId: 'fixture-conductor', placeId: place.id, cwd, current: () => true,
         intent: { schema: codexConductorStartupSchema, attemptId: 'ready-fixture-attempt', selection: { kind: 'new' as const } } };
@@ -289,6 +306,13 @@ it.runIf(existsSync('/usr/bin/tmux'))('gates the production start on scoped evid
       expect(bindIntent).not.toHaveBeenCalled();
       expect(await runtime!.start({ place, scope, nonce: 'fixture', model: configured, bindIntent, stageHolder }, vi.fn())).toBeUndefined();
       expect(bindIntent).toHaveBeenCalledOnce();
+      // the bound production holder already uses the observed native default
+      const bound = bindIntent.mock.calls[0]![0];
+      const allocation = join(rolePool, bound.allocationId);
+      const descriptor = await readFile(join(allocation, 'owner', 'descriptor.json'), 'utf8');
+      expect(sha(descriptor)).toBe(bound.descriptorSha256);
+      expect(JSON.parse(descriptor).roleLaunch).toMatchObject({ model: 'alternative-model', effort: 'medium' });
+      expect(await readFile(join(allocation, 'inputs', 'config'), 'utf8')).toContain('model_reasoning_effort = "medium"');
       expect(stageHolder).not.toHaveBeenCalled();
       expect(observations.calls).toBe(beforeStage);
       // the isolated operator exercises the same declaration, not the old empty metadata path
@@ -306,6 +330,46 @@ it.runIf(existsSync('/usr/bin/tmux'))('gates the production start on scoped evid
         expect(await runtime!.readyForCutover()).toBe(false);
         expect(observations.calls).toBe(beforeStage + 2);
       } finally { preview.mockRestore(); }
+
+      // pause the real uncached production qualification after its metadata reservation is bound
+      const target = await vi.importActual<typeof import('../src/transports/codex-conductor-target-qualification.js')>(
+        '../src/transports/codex-conductor-target-qualification.js');
+      let poolOptions: CodexConductorTargetFoundationOptions | undefined;
+      observations.producer = async options => {
+        poolOptions = options;
+        return await target.observeCodexConductorInstallationFoundation(options);
+      };
+      const enteredHostWait = Promise.withResolvers<CodexConductorTargetMetadataOptions>();
+      observations.metadata = async options => {
+        // install the cancellation listener before notifying the test
+        const cancelled = once(options.signal!, 'abort');
+        enteredHostWait.resolve(options);
+        await cancelled;
+        return undefined;
+      };
+      const deferred = deferCodexConductorApplicationRuntime();
+      expect(deferred.install(runtime!)).toBe(true);
+      const qualifying = deferred.readyForCutover();
+      // fail immediately if setup refused before the metadata wait
+      const host = await Promise.race([enteredHostWait.promise, qualifying.then(() => { throw new Error('metadata wait was not reached'); })]);
+      expect(host.current()).toBe(true);
+      expect(host.signal?.aborted).toBe(false);
+      deferred.cancelQualification();
+      expect(host.signal?.aborted).toBe(true);
+      expect(host.current()).toBe(false);
+      expect(await qualifying).toBe(false);
+
+      // the interrupted reservation stays authenticated and charged until separate retirement proof
+      const metadata = openCodexConductorPrivatePool({ directory: poolOptions!.directory, key: poolOptions!.poolKey,
+        current: () => true, limits: codexConductorPrivatePoolPartitions.metadata,
+        freshDirectory: () => false, verifyRetired: () => false });
+      try {
+        expect(metadata.allocations()).toMatchObject({ ok: true, value: [{ retired: false, allocation: {
+          directory: host.binding.descriptor.allocation, request: { descriptorSha256: host.binding.descriptorSha256 }
+        } }] });
+      } finally { metadata.close(); }
+      deferred.close();
+      expect(poolOptions!.poolKey.equals(Buffer.alloc(poolOptions!.poolKey.length))).toBe(true);
     } finally { runtime?.close(); }
   } finally {
     // stop only this fixture's private tmux server

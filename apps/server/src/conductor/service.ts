@@ -9,6 +9,8 @@ import type { MaintenanceGate } from '../maintenance/gate.js';
 // after this many exits within the window the Conductor stays Exited until the operator resumes it
 const maxExits = 3;
 const exitWindowMs = 10 * 60_000;
+// space out attach retries after a failed connection check
+const reconnectRetryMs = 30_000;
 const down = (lifecycle: AgentLifecycle | undefined): boolean => lifecycle === 'exited' || lifecycle === 'failed';
 // codex cutovers require physical predecessor proof without changing other kinds' stop protocol
 const requiresExactRetirement = (current: AgentKind, next: AgentKind | undefined): boolean => current === 'codex' || next === 'codex';
@@ -63,6 +65,11 @@ export function handoffStateText({ at, workers, dispatches, watches, busy }: Han
 export class Conductor {
   private exits: number[] = [];
   private stopped = false;
+  private closed = false;
+  private removeChangeListener?: () => void;
+  private reconnectTimer?: NodeJS.Timeout;
+  private reconnectAbort?: AbortController;
+  private readonly shutdown = new AbortController();
   // the lifecycle the last reconciliation saw, or `starting` once it (re)started the Conductor
   private seen?: AgentLifecycle;
   private running?: Promise<void>;
@@ -92,6 +99,8 @@ export class Conductor {
 
   // retain one exact admission through a complete automatic lifecycle effect
   private async withMaintenanceAdmission<T>(operation: () => Promise<T>): Promise<{ admitted: true; value: T } | { admitted: false }> {
+    // shutdown fences new lifecycle effects
+    if (this.closed) return { admitted: false };
     // legacy construction remains unchanged until the shared gate is injected
     if (this.maintenance === undefined) return { admitted: true, value: await operation() };
     const admitted = await this.maintenance.withAdmission(operation);
@@ -100,12 +109,45 @@ export class Conductor {
 
   /** Bring the Conductor up as configured, and keep it up from now on. */
   async start(): Promise<void> {
+    // a late startup callback cannot rearm a closed service
+    if (this.closed) return;
     if (this.config?.unavailable !== undefined) {
       console.warn(`[conductor] off: ${this.config.unavailable}`);
       this.notify({ kind: 'conductor', title: 'The Conductor is off', body: `Its Project ${this.config.projectId} is unavailable: ${this.config.unavailable}. Fix it and restart the console.`, tag: 'conductor-off', url: '/' });
     }
-    this.agents.onChange(() => { void this.keep(); void this.compactWhenFull(); });
+    // share reconciliation between structured changes and the retry timer
+    this.removeChangeListener = this.agents.onChange(() => { void this.keep(); void this.compactWhenFull(); });
     await this.keep();
+  }
+
+  // cancel the selected retry and drain its writes before runtime disposal
+  async stop(): Promise<void> {
+    this.closed = true;
+    this.shutdown.abort();
+    this.reconnectAbort?.abort();
+    this.removeChangeListener?.();
+    this.removeChangeListener = undefined;
+    this.clearReconnectTimer();
+    await this.running;
+    await this.agents.saved();
+  }
+
+  // cancel the pending retry when its conductor is no longer eligible
+  private clearReconnectTimer(): void {
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
+  }
+
+  // recheck the same configured role after one backoff window
+  private scheduleReconnect(): void {
+    // an in-flight attempt can finish after shutdown
+    if (this.closed) return;
+    // a fresh observation decides whether the protected holder still needs recovery
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      this.fingerprint = undefined;
+      void this.keep();
+    }, reconnectRetryMs).unref();
   }
 
   /**
@@ -121,7 +163,8 @@ export class Conductor {
   // compact once the context passes the threshold; while the Conductor works it refuses as busy, and
   // the next change tries again
   private async compactWhenFull(): Promise<void> {
-    if (this.compacting || this.id === undefined || (this.agents.contextTokens(this.id) ?? 0) < compactAtTokens) return;
+    // ignore changes already queued at shutdown
+    if (this.closed || this.compacting || this.id === undefined || (this.agents.contextTokens(this.id) ?? 0) < compactAtTokens) return;
     if (this.compactFailedAt !== undefined && this.now() - this.compactFailedAt < compactRetryMs) return;
     this.compacting = true;
     try {
@@ -138,9 +181,12 @@ export class Conductor {
 
   // one reconciliation at a time; a change during one runs another after it
   private keep(): Promise<void> {
+    // ignore any callback already queued at shutdown
+    if (this.closed) return Promise.resolve();
     if (this.running !== undefined) { this.again = true; return this.running; }
     this.running = (async () => {
-      do { this.again = false; await this.reconcile().catch(error => { console.error('[conductor]', error); }); } while (this.again);
+      // finish the current reconciliation without starting another after shutdown
+      do { this.again = false; await this.reconcile().catch(error => { console.error('[conductor]', error); }); } while (this.again && !this.closed);
     })().finally(() => { this.running = undefined; });
     return this.running;
   }
@@ -148,9 +194,16 @@ export class Conductor {
   private async reconcile(): Promise<void> {
     const config = this.config;
     const conductors = (await this.agents.agents()).filter(agent => agent.structured?.role === 'conductor');
+    // the inventory may have resolved after shutdown
+    if (this.closed) return;
     const targetKind = config?.kind as AgentKind | undefined;
     const kept = conductors.find(agent => agent.placeId === this.placeId && agent.kind === config?.kind);
     const replacing = kept === undefined || conductors.some(agent => agent !== kept);
+    const sandboxed = config?.sandbox !== false;
+    const disconnected = kept?.kind === 'codex' && kept.structured?.nativeHolderReconnect === true;
+    const changingSandbox = kept !== undefined && (kept.sandboxed === true) !== sandboxed;
+    // recovery must yield to cutover, mode changes and unavailable projects
+    if (!disconnected || replacing || changingSandbox || config?.unavailable !== undefined) this.clearReconnectTimer();
     const sole = conductors.length === 1 ? conductors[0] : undefined;
     // a codex place move can qualify while the exact departing holder still owns its charge
     const predecessor = sole?.kind === 'codex' && sole.placeId !== undefined && sole !== kept ? { agentId: sole.id, placeId: sole.placeId } : undefined;
@@ -170,9 +223,8 @@ export class Conductor {
     }
     // a successful admission permits a later distinct failure notification
     this.qualificationNotice = false;
-    const sandboxed = config?.sandbox !== false;
-    // mode changes are independent of kind and place cutovers
-    const fingerprint = `${sandboxed}\n${conductors.map(agent => `${agent.id} ${agent.placeId} ${agent.structured?.lifecycle} ${agent.sandboxed === true}`).join('\n')}`;
+    // include recovery because a proved exit can keep the same lifecycle label
+    const fingerprint = `${sandboxed}\n${conductors.map(agent => `${agent.id} ${agent.placeId} ${agent.structured?.lifecycle} ${agent.sandboxed === true} ${agent.structured?.nativeHolderReconnect === true}`).join('\n')}`;
     if (fingerprint === this.fingerprint) return;
     this.fingerprint = fingerprint;
     // at most one, at the configured Project; any other is turned off
@@ -201,12 +253,34 @@ export class Conductor {
       return;
     }
     const before = this.seen;
-    this.seen = lifecycle;
+    // keep the last observed lifecycle while the retained holder is disconnected
+    if (!disconnected) this.seen = lifecycle;
     // qualify and retire the retained idle owner without replacing its actor or thread
-    if (kept !== undefined && (kept.sandboxed === true) !== sandboxed) {
-      const changed = await this.withMaintenanceAdmission(async () => await this.agents.setConductorSandbox(kept.id, sandboxed));
+    if (changingSandbox) {
+      const changed = await this.withMaintenanceAdmission(async () => await this.agents.setConductorSandbox(kept.id, sandboxed,
+        kept.kind === 'codex' ? this.shutdown.signal : undefined));
       // a busy turn or an unproved replacement can be retried on the next observed change
       if (!changed.admitted || !changed.value) this.fingerprint = undefined;
+      return;
+    }
+    // keep exact holder reattachment outside the crash restart budget
+    if (disconnected) {
+      // unrelated changes cannot bypass an already scheduled backoff
+      if (this.reconnectTimer !== undefined) return;
+      const attempt = new AbortController();
+      this.reconnectAbort = attempt;
+      try {
+        // retry only the retained connection under the normal admission fence
+        const result = await this.withMaintenanceAdmission(() => this.agents.recoverConductorConnection(kept.id,
+          { signal: attempt.signal, sandboxed }));
+        // the updated agent snapshot will reflect successful reconciliation
+        if (result.admitted && result.value) return;
+      } catch (error) { console.error('[conductor] reconnect failed:', error); }
+      finally {
+        // only the selected attempt may retire its cancellation handle
+        if (this.reconnectAbort === attempt) this.reconnectAbort = undefined;
+      }
+      this.scheduleReconnect();
       return;
     }
     if (kept !== undefined && !down(lifecycle)) {
@@ -231,8 +305,12 @@ export class Conductor {
     const place = kept === undefined ? await this.place() : undefined;
     const started = await this.withMaintenanceAdmission(async () => {
       // launch a missing Conductor or restart the retained exited one
-      if (place !== undefined) return await this.agents.launch(place, config.kind, { sandboxed, role: 'conductor' });
-      return kept === undefined ? undefined : await this.agents.restart(kept.id);
+      if (place !== undefined) return await this.agents.launch(place, config.kind,
+        { sandboxed, role: 'conductor', ...(config.kind === 'codex' ? { signal: this.shutdown.signal } : {}) });
+      // a retained role keeps its existing restart route and shutdown lifetime
+      if (kept === undefined) return undefined;
+      return kept.kind === 'codex' ? await this.agents.restart(kept.id, { signal: this.shutdown.signal })
+        : await this.agents.restart(kept.id);
     });
     // leave reconciliation due when maintenance refused the lifecycle effect
     if (!started.admitted) { this.fingerprint = undefined; return; }

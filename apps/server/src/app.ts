@@ -1122,6 +1122,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const integrationControl = new IntegrationControlService(() => control.ownerSessionId(), Date.now, 25_000, process.env.RAC_SESSION_SECRET ?? '');
     developerControl = integrationControl;
     developerPolicy = integrationPolicy;
+    // verified recovery can settle its exact uncertain claim without dispatching it again
+    structuredAgents.useLifecycleCommandRecovery(async () => await integrationPolicy.reconcileLifecycleCommands(
+      id => structuredAgents.processGeneration(id), id => structuredAgents.lifecycleCommandMarker(id), true));
     await integrationPolicy.recoverUnknownOutcomes();
     const orchestration = new OrchestrationService({
       config,
@@ -6931,6 +6934,9 @@ Tokens used: ${goal.tokensUsed}`;
       // do not publish optional native app-server methods until proved by the installed schema
       capabilities: agent => ({ attachments: agent.transport !== 'structured' || structuredAdapterFor(agent.kind)?.attachments === true, steer: agent.transport === 'structured' && (codexFamily(agent.kind) ? agent.structured?.nativeCapabilities?.turnSteer === true : structuredAdapterFor(agent.kind)?.steers === true), compact: agent.transport === 'structured' && (!codexFamily(agent.kind) || agent.structured?.nativeCapabilities?.threadCompactStart === true), resume: agent.transport === 'structured', restart: agent.transport === 'structured' }),
       policy: developerPolicy,
+      // settle the race where exact recovery precedes the dispatcher's uncertain outcome
+      reconcileRecoveredLifecycleCommands: async () => await developerPolicy?.reconcileLifecycleCommands(
+        id => structuredAgents.processGeneration(id), id => structuredAgents.lifecycleCommandMarker(id), true),
       review: { tours: reviewTours, tourJobs: reviewJobs, codeJobs: codeReviews, store: reviewStore, asks, generalAsks, resolveWorktree: (principal, id) => developerWorktree(id, principal), currentBranch: reviewBranch },
       extensions: { ...sessionPorts, ...launchPorts, create_pull_request_review_draft: createReviewDraftPort({ worktrees: () => discovery.worktreesNow().filter(worktree => config.projects.some(project => project.id === worktree.projectId)), repositoryAt: originRepository, current: (id, input) => reviewTours.current(id, input), post: (id, input) => pullRequestReviews.post(id, input) }) }
     };
@@ -7110,7 +7116,8 @@ Tokens used: ${goal.tokensUsed}`;
   }
   // close owned Files transport and existing background services on shutdown
   // close both viewer-owned streams and server-owned dashboard connections
-  app.addHook('onClose', async () => { await agentAutomation.close(); await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
+  // cancel qualification before draining recovery and disposing controller state
+  app.addHook('onClose', async () => { const conductorStopped = conductor.stop(); codexConductorRuntime.cancelQualification(); await conductorStopped; await agentAutomation.close(); await watches.close(); codexConductorRuntime.close(); codexConductorBrowserPrompts.close(); buttonActions.close(); scheduler.stop(); reviewJobs.close(); codeReviews.close(); asks.close(); await hostFiles.close(); await accounts.close(); await paneViewports.restoreAll(); paneStream.closeAll(); tmux.closeCommands?.(); dashboardUpdates.close(); await structuredAgents.saved(); });
   // expose the scheduler on the instance (index.ts starts it; the HTTP-seam tests tick it)
   app.decorate('updateNotifications', updateNotifications);
   app.decorate('agentAutomation', agentAutomation);

@@ -2880,10 +2880,12 @@ describe('a structured Agent\'s queued prompts', () => {
           endpoint: { path: `${path}/controller.sock`, device: '1', inode: '3' }, native, host: { ...native, pid: 1235 },
           descriptorSha256: 'a'.repeat(64), evidenceSha256: 'b'.repeat(64), selectionSha256: 'c'.repeat(64), read: 0 };
         expect(await input.bindIntent({ holderId: holder.holderId, generation: holder.generation, allocationId: id, descriptorSha256: holder.descriptorSha256 })).toBe(true);
-        expect(await input.stageHolder(holder)).toBe(true);
+        // resolve the synthetic native default before staging or reporting it
+        const qualified = { ...input.model, effort: input.model.effort ?? 'medium' as const };
+        expect(await input.stageHolder(holder, qualified)).toBe(true);
         emitRole = emit;
         emit({ type: 'conversation', id: 'thread' });
-        emit({ type: 'model', current: input.model });
+        emit({ type: 'model', current: qualified });
         emit({ type: 'report', report: { loaded: true, version: '1.0.0', sandbox: { engaged: true }, nonce: input.nonce } });
         return { holder, connection: { deliver: async () => 'refused', newConversation: async () => false, renameConversation: async () => false,
           compact: async () => undefined, models: async () => [], setModel: async () => false, steer: async () => false,
