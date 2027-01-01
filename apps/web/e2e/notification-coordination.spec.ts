@@ -6,6 +6,7 @@ const origin = 'http://127.0.0.1:4173';
 const harness = { origin, path: '/notification-coordination-harness', title: 'Notification coordination' };
 const epoch = '00000000-0000-4000-8000-000000000001';
 
+type Cursor = { installationId: string; scopeId: string; ordinal: number; eventHash: string; proof: string };
 type Event = {
   schemaVersion: 1;
   eventId: string;
@@ -21,6 +22,7 @@ type Event = {
   url: string;
   title: string;
   body: string;
+  cursor?: Cursor;
 };
 type Ack = { protocolVersion: number; outcome: string; audibleClaim: boolean; eventId?: string };
 type Notice = { tag: string; data: Record<string, unknown> };
@@ -33,6 +35,11 @@ test.use({ channel: 'chromium' });
 function event(sequence = 1, agentId = 'agent-1'): Event {
   const tag = `agent-status-${agentId}`;
   return { schemaVersion: 1, eventId: `completion-${agentId}-${sequence}`, eventEpoch: epoch, eventSequence: sequence, entityId: `agent:${agentId}`, agentId, kind: 'finished', generatedAt: Date.now(), tag, displayTag: `rac-v1-${tag}`, worktreeId: 'shared-worktree', url: `/#agent=${agentId}`, title: `Done ${agentId}`, body: 'A completed turn is ready.' };
+}
+
+// give a fixture alert the opaque identity issued by its simulated server
+function ownedEvent(sequence: number, agentId = 'agent-1'): Event & { cursor: Cursor } {
+  return { ...event(sequence, agentId), cursor: { installationId: 'fixture', scopeId: agentId, ordinal: sequence, eventHash: 'h'.repeat(43), proof: 'a'.repeat(43) } };
 }
 
 // register the worker at the coordination suite's fixed origin
@@ -51,6 +58,11 @@ async function rpc(page: Page, operation: string, values: Record<string, unknown
       // only the matching versioned response may settle this request
       channel.port1.onmessage = message => {
         const ack = message.data;
+        // participate only when the test is acting as a current page
+        if (values.sessionGuard === true && ack?.type === 'confirm-session' && ack.requestId === requestId) {
+          channel.port1.postMessage({ requestId, type: 'session-current', challenge: ack.challenge });
+          return;
+        }
         // unrelated or malformed messages must not count as protocol evidence
         if (ack?.protocolVersion !== 1 || ack.requestId !== requestId) return;
         window.clearTimeout(timer);
@@ -121,7 +133,7 @@ test('delayed push and stale close preserve the newer exact event', async ({ con
   await push(session, registrationId, first);
   await expect.poll(async () => (await notices(page)).find(notice => notice.tag === next.displayTag)?.data.eventId).toBe(next.eventId);
   await expect.poll(async () => (await notices(page)).some(notice => notice.tag.startsWith('rac-v1-compat-'))).toBe(true);
-  await rpc(page, 'close', { event: first });
+  await rpc(page, 'close', { event: first, sessionGuard: true });
   await expect.poll(async () => (await notices(page)).find(notice => notice.tag === next.displayTag)?.data.eventId).toBe(next.eventId);
   await session.detach();
 });
@@ -147,7 +159,10 @@ test('legacy page tags and sibling agents do not replace strict current notifica
 });
 
 // keep backend fixtures isolated while allowing the actual page notification helper to run
-async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unknown>, initialAgents?: Array<Record<string, unknown>>) {
+async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unknown>, initialAgents?: Array<Record<string, unknown>>, notifications?: {
+  dismiss?: (route: Route) => Promise<void>;
+  reconcile?: (route: Route) => Promise<void>;
+}) {
   await installDashboardSocket(page);
   await page.addInitScript(() => {
     Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => true });
@@ -207,7 +222,8 @@ async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unk
     if (path === '/api/push/receipts') return receipts === undefined ? route.fulfill({ status: 204 }) : receipts(route);
     if (path === '/api/dashboard/ticket' || path.endsWith('/tickets')) return route.fulfill({ json: { ticket: 'fixture-ticket' } });
     if (/\/(?:queued-prompts|prompt-history|saved-prompts)$/u.test(path)) return route.fulfill({ json: { prompts: [] } });
-    if (path.endsWith('/notifications/dismiss')) return route.fulfill({ status: 204 });
+    if (path.endsWith('/notifications/dismiss')) return notifications?.dismiss === undefined ? route.fulfill({ status: 204 }) : notifications.dismiss(route);
+    if (path === '/api/notifications/reconcile') return notifications?.reconcile === undefined ? route.fulfill({ json: { entries: [] } }) : notifications.reconcile(route);
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
   await page.goto('/');
@@ -222,7 +238,7 @@ async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unk
   }
   // publish one authoritative completed turn through both HTTP and socket paths
   return async (value: Event) => {
-    dashboard = { generation: 2, serverStartedAt: 100, agents: [{ ...baseAgent, title: 'Ready', attention: 'finished', unread: true, completionId: value.eventId, notificationEvent: value, notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence } }], projects: [] };
+    dashboard = { generation: 2, serverStartedAt: 100, agents: [{ ...baseAgent, title: 'Ready', attention: 'finished', unread: true, completionId: value.eventId, notificationEvent: value, notificationCursor: value.cursor, notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence } }], projects: [] };
     await emitDashboard(page, dashboard);
   };
 }
@@ -231,10 +247,10 @@ async function mountConsole(page: Page, receipts?: (route: Route) => Promise<unk
 test('focusing during completion grace cancels the delayed notification', async ({ context, page }) => {
   await context.grantPermissions(['notifications'], { origin });
   const finish = await mountConsole(page);
-  const completed = event(2);
+  const completed = ownedEvent(2);
   await finish(completed);
   await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
-  await page.getByRole('textbox', { name: 'Prompt' }).focus();
+  await page.getByRole('textbox', { name: 'Prompt' }).click();
   await expect(page.getByRole('tab', { name: /Prompt done$/u })).toBeVisible();
   // replay the same completion after the canceled two-second grace period
   await page.waitForTimeout(2_100);
@@ -248,40 +264,218 @@ test('focusing during completion grace cancels the delayed notification', async 
   expect(await notices(page)).toEqual([]);
 });
 
-// returning to the same selected agent must dismiss its question without answering it
-test('refocusing an agent closes late question pushes and preserves its sibling', async ({ context, page }) => {
+// ongoing prompt focus and window refocus leave a new alert outstanding
+test('prompts must regain deliberate focus before exact question alerts close', async ({ context, page }) => {
   await context.grantPermissions(['notifications'], { origin });
   const session = await context.newCDPSession(page);
   const registrationId = await register(page, session);
-  const question = { ...event(2), kind: 'question' as const };
-  const sibling = { ...event(3, 'agent-2'), kind: 'question' as const };
+  const question = { ...ownedEvent(2), kind: 'question' as const, body: `First\u0000 line\n${'q'.repeat(2200)}` };
+  const sibling = { ...ownedEvent(3, 'agent-2'), kind: 'question' as const };
+  const requests: Cursor[] = [];
   const agents = [question, sibling].map(value => ({
     id: value.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready', attention: 'finished', hasMessageQuestion: true,
     worktreeId: value.worktreeId, queuedPromptCount: 0, notificationEvent: value, notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence }
   }));
-  await mountConsole(page, undefined, agents);
-  await expect(page.getByRole('textbox', { name: 'Prompt' })).toBeVisible();
+  await mountConsole(page, undefined, agents, {
+    // confirm the exact agent frontier before releasing receiver records
+    dismiss: async route => {
+      const { protocolVersion, cursor } = route.request().postDataJSON() as { protocolVersion: number; cursor: Cursor };
+      expect(protocolVersion).toBe(2);
+      requests.push(cursor);
+      await route.fulfill({ json: { frontier: { installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: cursor.ordinal } } });
+    },
+    // release only identities covered by the simulated committed receipt
+    reconcile: async route => {
+      const { entries } = route.request().postDataJSON() as { entries: Array<{ cursor?: Cursor }> };
+      await route.fulfill({ json: { entries: entries.filter(entry => requests.some(cursor => entry.cursor?.scopeId === cursor.scopeId && entry.cursor.ordinal <= cursor.ordinal)) } });
+    }
+  });
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await prompt.click();
+  await expect(prompt).toBeFocused();
+  await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: agents.map((agent, index) => ({ ...agent, notificationCursor: (index === 0 ? question : sibling).cursor })), projects: [] });
   await push(session, registrationId, question);
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId)).toEqual([question.eventId]);
   await push(session, registrationId, sibling);
   await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([question.eventId, sibling.eventId].sort());
-  // simulate the browser's blur and return while its selected Agent stays unchanged
+  const displayedQuestion = (await noticePresentations(page)).find(notice => notice.tag === question.displayTag);
+  expect(displayedQuestion?.body).toBe(`First  line\n${'q'.repeat(2036)}`);
+  // ordinary window refocus and a second click on an already focused prompt do not acknowledge
   await page.evaluate(() => {
     Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => false });
     window.dispatchEvent(new Event('blur'));
     Object.defineProperty(document, 'hasFocus', { configurable: true, value: () => true });
     window.dispatchEvent(new Event('focus'));
   });
+  await prompt.click();
+  expect(requests).toEqual([]);
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([question.eventId, sibling.eventId].sort());
+  await prompt.blur();
+  await prompt.click();
+  await expect.poll(() => requests).toEqual([question.cursor]);
   await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId)).toEqual([sibling.eventId]);
-  const operationsBefore = await page.evaluate(() => (window as typeof window & { __coordinationOperations: unknown[] }).__coordinationOperations.length);
+  await expect.poll(() => page.evaluate(async () => (await caches.match('/__rac/agent-notification-receipts'))?.json())).toEqual([
+    { frontier: { installationId: question.cursor.installationId, scopeId: question.cursor.scopeId, acknowledgedThrough: question.cursor.ordinal }, expiresAt: expect.any(Number) }
+  ]);
   await push(session, registrationId, question);
-  // wait for a fresh close request so an early empty tray cannot satisfy the late-push assertion
-  await expect.poll(() => page.evaluate(({ eventId, operationsBefore }) => {
-    const records = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string; event?: { eventId?: string } } }> }).__coordinationOperations.slice(operationsBefore);
-    return records.some(record => record.direction === 'request' && record.value.operation === 'close' && record.value.event?.eventId === eventId);
-  }, { eventId: question.eventId, operationsBefore })).toBe(true);
+  await rpc(page, 'inventory', {});
+  // durable local acknowledgement prevents reviving the old alert
   await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId)).toEqual([sibling.eventId]);
+  const later = { ...ownedEvent(4), kind: 'question' as const };
+  await push(session, registrationId, later);
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([later.eventId, sibling.eventId].sort());
   await session.detach();
 });
+
+// test the signed-in receiving page even when it cannot take action on an agent
+test('reconciles a closed browser when it next opens signed in on the takeover screen', async ({ context, page }) => {
+  await context.grantPermissions(['notifications'], { origin });
+  const session = await context.newCDPSession(page);
+  const registrationId = await register(page, session);
+  const acknowledged = ownedEvent(2);
+  const sibling = ownedEvent(3, 'agent-2');
+  const late = ownedEvent(4, 'agent-3');
+  const blockedRead = Promise.withResolvers<void>();
+  const releaseRead = Promise.withResolvers<void>();
+  let signedIn = false;
+  const lookups: Cursor[][] = [];
+  await context.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    // only a signed-in visit may inspect its worker inventory on the server
+    if (path === '/api/auth/session') return signedIn
+      ? route.fulfill({ json: { csrfToken: 'fixture-csrf', active: false, deviceName: 'Receiver', controllingDeviceName: 'Controller' } })
+      : route.fulfill({ status: 401, json: {} });
+    if (path === '/api/auth/bootstrap') return route.fulfill({ json: { csrfToken: 'public-csrf' } });
+    if (path === '/api/notifications/reconcile') {
+      const { entries } = route.request().postDataJSON() as { entries: Array<{ cursor: Cursor }> };
+      lookups.push(entries.map(entry => entry.cursor));
+      expect(route.request().headers()['x-csrf-token']).toBe('fixture-csrf');
+      // hold one acknowledged response across session loss
+      if (entries.some(entry => entry.cursor.scopeId === late.cursor.scopeId)) {
+        blockedRead.resolve();
+        await releaseRead.promise;
+        return route.fulfill({ json: { entries: entries.filter(entry => entry.cursor.scopeId === late.cursor.scopeId) } }).catch(() => {});
+      }
+      return route.fulfill({ json: { entries: entries.filter(entry => entry.cursor.proof === acknowledged.cursor.proof && entry.cursor.scopeId === acknowledged.cursor.scopeId) } });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  // the harness keeps the Chromium registration accessible without an open RAC console
+  await push(session, registrationId, acknowledged);
+  await push(session, registrationId, sibling);
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([acknowledged.eventId, sibling.eventId].sort());
+  expect(lookups).toEqual([]);
+
+  await page.goto('/#login');
+  await expect(page.getByLabel('Password')).toBeVisible();
+  await expect.poll(async () => (await notices(page)).length).toBe(2);
+  expect(lookups).toEqual([]);
+
+  signedIn = true;
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Take control' })).toBeVisible();
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId)).toEqual([sibling.eventId]);
+  expect(lookups).toContainEqual([acknowledged.cursor, sibling.cursor]);
+
+  await push(session, registrationId, late);
+  await blockedRead.promise;
+  signedIn = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByLabel('Password')).toBeVisible();
+  releaseRead.resolve();
+  await rpc(page, 'inventory', {});
+  await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([sibling.eventId, late.eventId].sort());
+  await session.detach();
+});
+
+// keep a deliberate prompt target available throughout actual question modes
+for (const mode of ['native fields', 'choice only', 'permission', 'blocked turn'] as const) {
+  test(`acknowledges a ${mode} alert without answering or editing`, async ({ context, page }) => {
+    await context.grantPermissions(['notifications'], { origin });
+    const session = await context.newCDPSession(page);
+    const registrationId = await register(page, session);
+    const first = { ...ownedEvent(2), kind: 'question' as const };
+    const sibling = { ...ownedEvent(3, 'agent-2'), kind: 'question' as const };
+    const question = {
+      id: 'actual-question',
+      text: 'Choose how to continue',
+      source: mode === 'permission' ? 'parsed' : 'structured',
+      field: { kind: 'choice', choices: ['Allow', 'Deny'] },
+      ...(mode === 'permission' ? { permission: true } : {}),
+      ...(mode === 'native fields' ? { nativeFields: [{ id: 'reason', header: 'Reason', question: 'Explain your choice', options: [], isOther: true, isSecret: false }] } : {})
+    };
+    const requests: Cursor[] = [];
+    const mutations: string[] = [];
+    // capture attempts to submit or answer from the readonly focus target
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname;
+      // count only outgoing input mutations for this agent
+      if (request.method() === 'POST' && /^\/api\/agents\/agent-1\/(?:question|prompt|steer|queued-prompts)$/u.test(path)) mutations.push(path);
+    });
+    await mountConsole(page, undefined, [first, sibling].map(value => ({
+      id: value.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready',
+      attention: value === first && mode !== 'choice only' ? 'question' : 'finished', worktreeId: value.worktreeId, queuedPromptCount: 0,
+      ...(value === first ? { question } : {}),
+      notificationEvent: value, notificationCursor: value.cursor, notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence }
+    })), {
+      // model the accepted focus receipt independently of the unanswered question
+      dismiss: async route => {
+        requests.push((route.request().postDataJSON() as { cursor: Cursor }).cursor);
+        await route.fulfill({ status: 204 });
+      },
+      // mirror the server's exact per-agent receipt filtering
+      reconcile: async route => {
+        const { entries } = route.request().postDataJSON() as { entries: Array<{ cursor?: Cursor }> };
+        await route.fulfill({ json: { entries: requests.length === 0 ? [] : entries.filter(entry => entry.cursor?.scopeId === first.cursor.scopeId) } });
+      }
+    });
+    const questionRegion = page.getByRole('region', { name: 'Agent question' });
+    const prompt = questionRegion.getByRole('textbox', { name: 'Prompt' });
+    await expect(prompt).not.toBeEditable();
+    await expect(prompt).toHaveAccessibleDescription(mode === 'choice only'
+      ? 'Switch to normal prompt mode to edit this draft.' : 'Answer the question before sending a new prompt.');
+    await push(session, registrationId, first);
+    await push(session, registrationId, sibling);
+    await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId).sort()).toEqual([first.eventId, sibling.eventId].sort());
+    // touching a native answer input must not acknowledge its alert
+    if (mode === 'native fields') {
+      const answer = questionRegion.getByRole('textbox', { name: 'Reason answer' });
+      await answer.fill('unsent native answer');
+      await questionRegion.getByRole('button', { name: 'Submit answer' }).focus();
+    } else {
+      await questionRegion.getByRole('button', { name: 'Deny', exact: true }).focus();
+    }
+    expect(requests).toEqual([]);
+    // cover both keyboard directions and touch with native browser input
+    if (mode === 'native fields') await page.keyboard.press('Tab');
+    else if (mode === 'choice only') {
+      await prompt.focus();
+      await page.keyboard.press('Tab');
+      await expect(prompt).not.toBeFocused();
+      expect(requests).toEqual([]);
+      await page.keyboard.press('Shift+Tab');
+    } else if (mode === 'permission') {
+      await prompt.scrollIntoViewIfNeeded();
+      const bounds = await prompt.boundingBox();
+      expect(bounds).not.toBeNull();
+      await session.send('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 1 });
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: bounds!.x + 8, y: bounds!.y + 8 }] });
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    } else await prompt.click();
+    await expect(prompt).toBeFocused();
+    await expect.poll(() => requests).toEqual([first.cursor]);
+    await expect.poll(async () => (await notices(page)).map(notice => notice.data.eventId)).toEqual([sibling.eventId]);
+    await prompt.press('Enter');
+    await prompt.press('ArrowUp');
+    await prompt.press('a');
+    await expect(prompt).toHaveValue('');
+    await expect(questionRegion).toBeVisible();
+    // preserve the separate native form draft
+    if (mode === 'native fields') await expect(questionRegion.getByRole('textbox', { name: 'Reason answer' })).toHaveValue('unsent native answer');
+    expect(mutations).toEqual([]);
+    await session.detach();
+  });
+}
 
 // davo-owned questions retain strict reconciliation identity but display only generic davo copy
 test('suppresses ordinary question alerts for Davo-owned work while retaining the generic push', async ({ context, page }) => {
@@ -387,8 +581,16 @@ for (const mode of ['read', 'resolved-question', 'unread', 'pending', 'cross-epo
     await mountConsole(page, route => route.fulfill({ status: 503 }), mode === 'removed' || mode === 'unknown-entity' ? [] : [current]);
     // retained diagnostics prove the post-inventory reconciliation finished before assertions
     await expect.poll(async () => (await journalRecords(page)).some(record => record.stage === 'reconciled'), { timeout: 15_000 }).toBe(true);
-    const retained = mode === 'unread' || mode === 'pending' || mode === 'cross-epoch' || mode === 'future' || mode === 'unknown-entity';
-    await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === stored.eventId), { timeout: 15_000 }).toBe(retained);
+    await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === stored.eventId), { timeout: 15_000 }).toBe(true);
+    // a cold cursorless display could be a downgrade until its exact legacy source is seen
+    if (mode === 'read' || mode === 'resolved-question' || mode === 'removed') {
+      const exactSource = { ...base, attention: stored.kind, unread: true, completionId: stored.eventId, notificationEvent: stored,
+        notificationState: { eventEpoch: stored.eventEpoch, eventSequence: stored.eventSequence }
+      };
+      await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [exactSource], projects: [] });
+      await emitDashboard(page, { generation: 3, serverStartedAt: 100, agents: mode === 'removed' ? [] : [current], projects: [] });
+      await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === stored.eventId)).toBe(false);
+    }
     const ordering = await page.evaluate(() => {
       const fixture = window as typeof window & { __coordinationOperations: Array<{ direction: string; at: number; value: { outcome?: string } }>; __coordinationDashboardReads: number[] };
       return { inventoryAt: fixture.__coordinationOperations.find(record => record.direction === 'ack' && record.value.outcome === 'listed')?.at, dashboardAt: fixture.__coordinationDashboardReads[0] };
@@ -456,7 +658,11 @@ test('recaptures worker inventory after a newer dashboard frame rejects stale ht
   await firstStarted;
   // allow cold production assets and worker startup to settle
   await expect.poll(() => dashboardSocketReady(page), { timeout: 15_000 }).toBe(true);
-  await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [], projects: [] });
+  const exact = { id: stored.agentId, sessionId: 'socket:$1', panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready',
+    attention: 'finished', worktreeId: stored.worktreeId, unread: true, completionId: stored.eventId, notificationEvent: stored,
+    notificationState: { eventEpoch: stored.eventEpoch, eventSequence: stored.eventSequence }, queuedPromptCount: 0
+  };
+  await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [exact], projects: [] });
   releaseFirst();
   await secondStarted;
   // the rejected generation cannot classify its captured worker identity
@@ -468,7 +674,9 @@ test('recaptures worker inventory after a newer dashboard frame rejects stale ht
       exactReconciles: operations.filter(operation => operation.operation === 'reconcile' && operation.entries?.some(entry => entry.eventId === eventId)).length
     };
   }, stored.eventId);
-  expect(beforeAccepted).toEqual({ inventory: 2, exactReconciles: 0 });
+  // the signed-in receiver can independently inspect the same registration
+  expect(beforeAccepted.inventory).toBeGreaterThanOrEqual(2);
+  expect(beforeAccepted.exactReconciles).toBe(0);
   releaseSecond();
   await expect.poll(async () => (await notices(page)).some(notice => notice.data.eventId === stored.eventId), { timeout: 15_000 }).toBe(false);
   const afterAccepted = await page.evaluate(eventId => {
@@ -701,7 +909,7 @@ for (const mode of ['warm', 'cold'] as const) {
     page.on('pageerror', error => { pageErrors.push(error.message); });
     const session = await context.newCDPSession(page);
     const registrationId = await register(page, session);
-    const completed = event(2);
+    const completed = mode === 'cold' ? ownedEvent(2) : event(2);
     const structured = { role: 'conductor', lifecycle: 'live', revision: 1 };
     const base = { id: completed.agentId, kind: 'pi', panel: 'transcript', transport: 'structured', home: '/fixtures/worktree', title: '', worktreeId: completed.worktreeId, queuedPromptCount: 0, structured };
     const unread = { ...base, attention: 'finished', unread: true, completionId: completed.eventId, notificationEvent: completed, notificationState: { eventEpoch: epoch, eventSequence: completed.eventSequence } };
@@ -713,23 +921,303 @@ for (const mode of ['warm', 'cold'] as const) {
     }
     await push(session, registrationId, completed);
     await expect.poll(() => notices(page)).toEqual([{ tag: completed.displayTag, data: expect.objectContaining({ eventId: completed.eventId }) }]);
-    // the cold console never observed the unread event on its dashboard
+    // the cold console uses a committed receipt without an exact dashboard witness
     if (mode === 'cold') {
-      await mountConsole(page, undefined, [readDuringResync]);
+      await mountConsole(page, undefined, [readDuringResync], { reconcile: async route => {
+        const { entries } = route.request().postDataJSON() as { entries: Array<{ cursor?: Cursor }> };
+        await route.fulfill({ json: { entries: entries.filter(entry => entry.cursor?.scopeId === completed.cursor?.scopeId && entry.cursor?.proof === completed.cursor?.proof) } });
+      } });
     } else {
       // this same-process update drops the current completion metadata but preserves freshness
       await emitDashboard(page, { generation: 2, serverStartedAt: 100, agents: [readDuringResync], projects: [] });
     }
     await expect(page.getByRole('tab', { name: / — Working$/u })).toBeVisible();
     await expect.poll(() => notices(page)).toEqual([]);
-    const operations = await page.evaluate(eventId => {
+    const operations = await page.evaluate(({ eventId, operation }) => {
       const records = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string; event?: { eventId?: string }; entries?: Array<{ eventId?: string }> } }> }).__coordinationOperations;
       const requests = records.filter(record => record.direction === 'request').map(record => record.value);
-      return { reconciled: requests.some(request => request.operation === 'reconcile' && request.entries?.some(entry => entry.eventId === eventId)), redisplayed: requests.some(request => request.operation === 'display' && request.event?.eventId === eventId) };
-    }, completed.eventId);
+      return { reconciled: requests.some(request => request.operation === operation && request.entries?.some(entry => entry.eventId === eventId)), redisplayed: requests.some(request => request.operation === 'display' && request.event?.eventId === eventId) };
+    }, { eventId: completed.eventId, operation: mode === 'cold' ? 'acknowledge' : 'reconcile' });
     expect(operations).toEqual({ reconciled: true, redisplayed: false });
     expect(await page.evaluate(() => (window as typeof window & { __coordinationSounds: string[] }).__coordinationSounds)).toEqual([]);
     expect(pageErrors).toEqual([]);
     await session.detach();
   });
 }
+
+// deliver a dashboard frame inside the same native focus task before React can paint
+async function raceRenderedPointerFocus(page: Page, dashboard: object) {
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await prompt.evaluate((element, next) => {
+    element.addEventListener('mousedown', event => {
+      // pointer intent already belongs to this rendered textarea
+      event.preventDefault();
+      (window as typeof window & { __emitDashboard: (payload: unknown) => void }).__emitDashboard(next);
+      (element as HTMLTextAreaElement).focus();
+    }, { once: true });
+  }, dashboard);
+  const box = await prompt.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.click(box!.x + 10, box!.y + 10);
+}
+
+// focus can only acknowledge the literal frontier presented by its composer
+test('focus commits the rendered frontier across a newer frame and owner replacement', async ({ page }) => {
+  const first = ownedEvent(2);
+  const next = ownedEvent(3);
+  const replacement = ownedEvent(4);
+  replacement.cursor.scopeId = 'replacement';
+  const agent = (value: typeof first, title: string) => ({ id: value.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title,
+    attention: 'finished', completionId: value.eventId, unread: true, notificationEvent: value, notificationCursor: value.cursor,
+    notificationState: { eventEpoch: epoch, eventSequence: value.eventSequence }, queuedPromptCount: 0
+  });
+  const frames = [first, next, replacement].map((value, index) => ({ generation: index + 1, serverStartedAt: 100, agents: [agent(value, `Rendered ${index + 1}`)], projects: [] }));
+  const requests: Array<{ cursor: Cursor; completionId: string; includeFrontier: boolean }> = [];
+  await mountConsole(page, undefined, frames[0]!.agents, {
+    // record both focus values before returning a committed receipt
+    dismiss: async route => {
+      const payload = route.request().postDataJSON() as typeof requests[number];
+      requests.push(payload);
+      await route.fulfill({ json: { frontier: { installationId: payload.cursor.installationId, scopeId: payload.cursor.scopeId, acknowledgedThrough: payload.cursor.ordinal } } });
+    }
+  });
+  await page.bringToFront();
+  const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await expect(prompt).toBeVisible();
+  await raceRenderedPointerFocus(page, frames[1]!);
+  await expect.poll(() => requests.map(({ cursor, completionId, includeFrontier }) => ({ cursor, completionId, includeFrontier }))).toEqual([
+    { cursor: first.cursor, completionId: first.eventId, includeFrontier: true }
+  ]);
+  await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
+  await prompt.blur();
+  await prompt.click();
+  await expect.poll(() => requests.map(request => request.cursor)).toEqual([first.cursor, next.cursor]);
+  await expect(page.getByRole('tab', { name: /Prompt done$/u })).toBeVisible();
+  await prompt.blur();
+  await raceRenderedPointerFocus(page, frames[2]!);
+  await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
+  expect(requests.map(request => request.cursor)).toEqual([first.cursor, next.cursor]);
+  await prompt.blur();
+  await prompt.click();
+  await expect.poll(() => requests.map(request => request.cursor)).toEqual([first.cursor, next.cursor, replacement.cursor]);
+  expect(requests.every(request => request.includeFrontier)).toBe(true);
+  await expect(prompt).toHaveValue('');
+});
+
+// hold one tray lookup in the real worker operation queue
+async function holdWorkerEnumeration(page: Page) {
+  const worker = page.context().serviceWorkers().find(candidate => candidate.url() === `${origin}/sw.js`);
+  expect(worker).toBeDefined();
+  await worker!.evaluate(() => {
+    type WorkerProbe = { entered: boolean; release: () => void };
+    const scope = globalThis as unknown as { registration: ServiceWorkerRegistration; __enumProbe?: WorkerProbe };
+    const original = scope.registration.getNotifications;
+    const gate = Promise.withResolvers<void>();
+    const probe = { entered: false, release: gate.resolve };
+    scope.__enumProbe = probe;
+    scope.registration.getNotifications = async function() {
+      // leave subsequent reads on the native path
+      scope.registration.getNotifications = original;
+      probe.entered = true;
+      await gate.promise;
+      return await original.call(this);
+    };
+  });
+  return {
+    entered: () => worker!.evaluate(() => (globalThis as unknown as { __enumProbe: { entered: boolean } }).__enumProbe.entered),
+    release: () => worker!.evaluate(() => (globalThis as unknown as { __enumProbe: { release: () => void } }).__enumProbe.release())
+  };
+}
+
+// revoke a posted receiving-page acknowledgement before its actual mutation
+test('cancels a worker receipt held in enumeration after spectator logout', async ({ context, page }) => {
+  await context.grantPermissions(['notifications'], { origin });
+  const session = await context.newCDPSession(page);
+  const registrationId = await register(page, session);
+  const stored = ownedEvent(2);
+  await push(session, registrationId, stored);
+  await expect.poll(() => notices(page)).toHaveLength(1);
+  let signedIn = true;
+  const inspected = Promise.withResolvers<void>();
+  const releaseReceipt = Promise.withResolvers<void>();
+  let first = true;
+  await page.addInitScript(() => {
+    const sent: Array<{ operation?: string }> = [];
+    const original = ServiceWorker.prototype.postMessage;
+    Object.defineProperty(window, '__sessionWorkerRequests', { value: sent });
+    // observe only requests without intercepting worker application
+    ServiceWorker.prototype.postMessage = function(message: { operation?: string }, transfer?: Transferable[] | StructuredSerializeOptions) {
+      sent.push(message);
+      return Reflect.apply(original, this, [message, transfer]);
+    };
+  });
+  await page.route('**/api/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    // the receiver never takes control
+    if (path === '/api/auth/session') return signedIn
+      ? route.fulfill({ json: { active: false, csrfToken: 'receiver-session', deviceName: 'Receiver' } })
+      : route.fulfill({ status: 401, json: {} });
+    if (path === '/api/auth/bootstrap') return route.fulfill({ json: { csrfToken: 'public' } });
+    if (path === '/api/notifications/reconcile') {
+      const { entries } = route.request().postDataJSON();
+      // block the first receipt so the next lookup belongs to acknowledgement
+      if (first) {
+        first = false;
+        inspected.resolve();
+        await releaseReceipt.promise;
+      }
+      return route.fulfill({ json: { entries, frontiers: [{ installationId: 'fixture', scopeId: 'agent-1', acknowledgedThrough: 5 }] } });
+    }
+    return route.fulfill({ status: 404, json: {} });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: 'Take control' })).toBeVisible();
+  await inspected.promise;
+  const barrier = await holdWorkerEnumeration(page);
+  releaseReceipt.resolve();
+  await expect.poll(() => barrier.entered()).toBe(true);
+  expect(await page.evaluate(() => (window as typeof window & { __sessionWorkerRequests: Array<{ operation?: string }> }).__sessionWorkerRequests.some(request => request.operation === 'acknowledge'))).toBe(true);
+  signedIn = false;
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('button', { name: 'Log in', exact: true }).first()).toBeVisible();
+  await barrier.release();
+  await rpc(page, 'inventory', {});
+  expect((await notices(page)).map(notice => notice.data.eventId)).toEqual([stored.eventId]);
+  const cachePath = '/__rac/agent-notification-receipts';
+  expect(await page.evaluate(path => caches.match(path).then(result => result !== undefined), cachePath)).toBe(false);
+  signedIn = true;
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Take control' })).toBeVisible();
+  await expect.poll(() => notices(page)).toEqual([]);
+  expect(await page.evaluate(path => caches.match(path).then(result => result?.json()), cachePath)).toEqual([
+    { frontier: { installationId: 'fixture', scopeId: 'agent-1', acknowledgedThrough: 5 }, expiresAt: expect.any(Number) }
+  ]);
+  await session.detach();
+});
+
+// prove closed-page delivery ordering with persistent Chromium worker storage
+for (const filled of [false, true]) {
+  test(`retains the committed browser frontier after restart with ${filled ? 'an older notice' : 'an empty tray'}`, async ({ context, page }, testInfo) => {
+    await context.grantPermissions(['notifications'], { origin });
+    const session = await context.newCDPSession(page);
+    const registrationId = await register(page, session);
+    const nativeEvents: Array<{ eventName: string; eventMetadata: unknown }> = [];
+    // record Chromium's notification events as well as the retained tray
+    session.on('BackgroundService.backgroundServiceEventReceived', ({ backgroundServiceEvent: record }) => {
+      // exclude unrelated registrations
+      if (record.service === 'notifications' && record.serviceWorkerRegistrationId === registrationId) nativeEvents.push({ eventName: record.eventName, eventMetadata: record.eventMetadata });
+    });
+    await session.send('BackgroundService.startObserving', { service: 'notifications' });
+    await session.send('BackgroundService.setRecording', { service: 'notifications', shouldRecord: true });
+    const older = ownedEvent(2);
+    const focused = ownedEvent(5);
+    const late = ownedEvent(3);
+    const newer = ownedEvent(6);
+    const sibling = ownedEvent(3, 'agent-2');
+    const frontier = { installationId: 'fixture', scopeId: 'agent-1', acknowledgedThrough: 5 };
+    let committed = false;
+    // one run acknowledges over a native display below the committed ordinal
+    if (filled) {
+      await push(session, registrationId, older);
+      await expect.poll(() => notices(page)).toHaveLength(1);
+    }
+    const receive = async (route: Route) => {
+      const { entries } = route.request().postDataJSON() as { entries: Array<{ cursor?: Cursor }> };
+      await route.fulfill({ json: {
+        entries: committed ? entries.filter(entry => entry.cursor?.scopeId === frontier.scopeId && entry.cursor.ordinal <= frontier.acknowledgedThrough) : [],
+        frontiers: committed && entries.some(entry => entry.cursor?.scopeId === frontier.scopeId) ? [frontier] : []
+      } });
+    };
+    await mountConsole(page, undefined, [{ id: focused.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready',
+      attention: 'finished', unread: true, completionId: focused.eventId, notificationEvent: focused, notificationCursor: focused.cursor,
+      notificationState: { eventEpoch: epoch, eventSequence: focused.eventSequence }, queuedPromptCount: 0
+    }], {
+      // the focusing page learns the committed ordinal independently of inventory
+      dismiss: async route => {
+        expect(route.request().postDataJSON()).toMatchObject({ cursor: focused.cursor, includeFrontier: true });
+        committed = true;
+        await route.fulfill({ json: { frontier } });
+      },
+      reconcile: receive
+    });
+    await page.getByRole('textbox', { name: 'Prompt' }).click();
+    await expect.poll(() => page.evaluate(() => caches.match('/__rac/agent-notification-receipts').then(result => result?.json()))).toEqual([
+      { frontier, expiresAt: expect.any(Number) }
+    ]);
+    await expect.poll(() => notices(page)).toEqual([]);
+
+    const statuses: string[] = [];
+    // verify the worker execution stops and starts with no open RAC page
+    session.on('ServiceWorker.workerVersionUpdated', ({ versions }) => {
+      statuses.push(...versions.filter(version => version.registrationId === registrationId).map(version => version.runningStatus));
+    });
+    await page.goto('about:blank');
+    expect(context.pages().filter(candidate => candidate.url().startsWith(origin))).toHaveLength(0);
+    await session.send('ServiceWorker.stopAllWorkers');
+    await expect.poll(() => statuses.includes('stopped')).toBe(true);
+    statuses.length = 0;
+    await session.send('ServiceWorker.startWorker', { scopeURL: `${origin}/` });
+    await expect.poll(() => statuses.includes('running')).toBe(true);
+    const startOfLatePush = nativeEvents.length;
+    await push(session, registrationId, late);
+    // inspect the real registration before another event can replace a fallback notice
+    await page.goto(harness.path);
+    await rpc(page, 'inventory', {});
+    const lateDisplays = await noticePresentations(page);
+    const lateNativeEvents = nativeEvents.slice(startOfLatePush);
+    await testInfo.attach('late-native-notifications', { contentType: 'application/json', body: JSON.stringify({ tray: lateDisplays, nativeEvents: lateNativeEvents }) });
+    expect(lateDisplays).toEqual([]);
+    expect(lateNativeEvents).toEqual([]);
+    await push(session, registrationId, newer);
+    await push(session, registrationId, sibling);
+    await expect.poll(async () => (await notices(page)).flatMap(notice => notice.data?.eventId ?? []).sort()).toEqual([newer.eventId, sibling.eventId].sort());
+    await expect.poll(() => nativeEvents.length).toBeGreaterThan(startOfLatePush);
+    await session.detach();
+  });
+}
+
+// cancel legacy reconciliation already enqueued by a displaced controller
+test('leaves the worker tray unchanged when control changes ahead of queued reconciliation', async ({ context, page }) => {
+  await context.grantPermissions(['notifications'], { origin });
+  const session = await context.newCDPSession(page);
+  const registrationId = await register(page, session);
+  const stored = event(2);
+  await push(session, registrationId, stored);
+  await expect.poll(() => notices(page)).toHaveLength(1);
+  const prior = { id: stored.agentId, panel: 'terminal', kind: 'codex', home: '/fixtures/worktree', title: 'Ready', attention: 'finished',
+    completionId: stored.eventId, unread: true, notificationEvent: stored, notificationState: { eventEpoch: epoch, eventSequence: 2 }, queuedPromptCount: 0
+  };
+  const progressed = { generation: 2, serverStartedAt: 100, agents: [{ ...prior, notificationEvent: undefined,
+    attention: 'working', unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 }
+  }], projects: [] };
+  await mountConsole(page, undefined, [prior]);
+  await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
+  const barrier = await holdWorkerEnumeration(page);
+  const queuedInventory = rpc(page, 'inventory', {});
+  await expect.poll(() => barrier.entered()).toBe(true);
+  // an older open page posts the exact previous tuple without session support
+  const oldPage = rpc(page, 'reconcile', { snapshotToken: 'old-page',
+    entries: [{ displayTag: stored.displayTag, eventId: stored.eventId, eventEpoch: stored.eventEpoch, eventSequence: stored.eventSequence }]
+  });
+  await emitDashboard(page, progressed);
+  await expect.poll(() => page.evaluate(() => {
+    const operations = (window as typeof window & { __coordinationOperations: Array<{ direction: string; value: { operation?: string; sessionGuard?: boolean } }> }).__coordinationOperations;
+    return operations.some(record => record.direction === 'request' && record.value.operation === 'reconcile' && record.value.sessionGuard);
+  })).toBe(true);
+  await page.route('**/api/auth/session', route => route.fulfill({ json: { active: false, csrfToken: 'fixture-csrf', deviceName: 'Displaced fixture' } }));
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('button', { name: 'Take control' })).toBeVisible();
+  await barrier.release();
+  await queuedInventory;
+  expect(await oldPage).toMatchObject({ outcome: 'invalid' });
+  await rpc(page, 'inventory', {});
+  expect((await notices(page)).map(notice => notice.data.eventId)).toEqual([stored.eventId]);
+  // a freshly authorized page can resolve the same exact legacy notice
+  await page.unroute('**/api/auth/session');
+  await page.reload();
+  await expect(page.getByRole('tab', { name: /Prompt done — Unread/u })).toBeVisible();
+  await expect.poll(() => dashboardSocketReady(page)).toBe(true);
+  await emitDashboard(page, progressed);
+  await expect.poll(() => notices(page)).toEqual([]);
+  await session.detach();
+});

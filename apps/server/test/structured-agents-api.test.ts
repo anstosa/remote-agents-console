@@ -4134,7 +4134,15 @@ describe('the Conductor\'s dispatches', () => {
 
   // structured completions must stay read after the browser reloads
   it.each(['conductor', 'worker'] as const)('dismisses the exact unread completion of a structured %s', async role => {
-    const fake = fakeAgent();
+    const fake = fakeAgent({ distinctHolders: true });
+    const start = fake.processes.start.bind(fake.processes);
+    // keep the fake holder's immutable birth available across separate focus reads
+    fake.processes.start = async (...args) => {
+      const started = await start(...args);
+      return started === undefined ? undefined : {
+        ...started, holder: { ...started.holder, pid: 2_000_000_000, startTime: String(fake.launches.length) }
+      };
+    };
     const notifications = new AgentNotificationCoordinator(() => {}, 0);
     const { app, headers, conductor, worker, tick, dashboardAgent } = await conducting(fake, { deps: { notifications } });
     try {
@@ -4151,10 +4159,13 @@ describe('the Conductor\'s dispatches', () => {
         return await dashboardAgent(id);
       };
       // send the exact identity supplied to the browser
-      const dismiss = async (completionId: string) => await app.inject({ method: 'POST', url: `/api/agents/${id}/notifications/dismiss`, headers, payload: { completionId } });
+      const dismiss = async (snapshot: Awaited<ReturnType<typeof finish>>) => await app.inject({ method: 'POST', url: `/api/agents/${id}/notifications/dismiss`, headers, payload: { protocolVersion: 2, cursor: snapshot.notificationCursor, completionId: snapshot.completionId } });
       const first = await finish();
       expect(first).toMatchObject({ unread: true, completionId: expect.any(String) });
-      expect((await dismiss(first.completionId)).statusCode).toBe(204);
+      // legacy selection receipts cannot clear the new focus-bound lifecycle
+      expect((await app.inject({ method: 'POST', url: `/api/agents/${id}/notifications/dismiss`, headers, payload: { completionId: first.completionId } })).statusCode).toBe(400);
+      expect(await dashboardAgent(id)).toMatchObject({ unread: true });
+      expect((await dismiss(first)).statusCode).toBe(204);
       expect(await dashboardAgent(id)).toMatchObject({ unread: false });
       expect((await dashboardAgent(id)).completionId).toBeUndefined();
     } finally {

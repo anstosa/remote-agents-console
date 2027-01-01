@@ -288,44 +288,51 @@ export class PushSubscriptionLifecycle {
     }
   };
 
-  // prove the active worker supports ordered updates for this exact subscription
-  private systemUpdateProtocol = async (subscription: PushSubscription, generation: number): Promise<boolean> => {
+  // prove active worker capability for this exact subscription
+  private notificationProtocols = async (subscription: PushSubscription, generation: number): Promise<{ updates: boolean; owned: boolean } | undefined> => {
     const registration = await this.currentRegistration(generation);
     const worker = registration?.active;
     // an older or absent worker must remain eligible for ordinary alerts only
-    if (registration === undefined || worker === undefined || worker === null || typeof worker.postMessage !== 'function' || typeof MessageChannel !== 'function') return false;
+    if (registration === undefined || worker === undefined || worker === null || typeof worker.postMessage !== 'function' || typeof MessageChannel !== 'function') return undefined;
     const supported = await this.boundedOperation(async signal => {
       const current = await registration.pushManager.getSubscription();
       // never attach proof from another credential generation
-      if (!sameSubscription(current, subscription) || signal.aborted) return false;
-      return await new Promise<boolean>(resolve => {
+      if (!sameSubscription(current, subscription) || signal.aborted) return undefined;
+      return await new Promise<{ updates: boolean; owned: boolean } | undefined>(resolve => {
         const channel = new MessageChannel();
         const requestId = crypto.randomUUID();
         // release the channel on completion or lifecycle cancellation
-        const finish = (value: boolean) => { signal.removeEventListener('abort', aborted); channel.port1.close(); resolve(value); };
+        const finish = (value?: { updates: boolean; owned: boolean }) => { signal.removeEventListener('abort', aborted); channel.port1.close(); resolve(value); };
         // an expired proof cannot authorize a later enrollment
-        const aborted = () => { finish(false); };
+        const aborted = () => { finish(); };
         signal.addEventListener('abort', aborted, { once: true });
         // accept only the correlated capability reply from this active worker
         channel.port1.onmessage = event => {
           const value = event.data;
           // unrelated acknowledgements cannot establish update support
           if (value?.protocolVersion !== 1 || value.requestId !== requestId) return;
-          finish(value.outcome === 'capable' && value.systemUpdateProtocol === 1 && registration.active === worker);
+          // bound both proofs to the exact still-active worker
+          finish(value.outcome === 'capable' && registration.active === worker
+            ? { updates: value.systemUpdateProtocol === 1, owned: value.agentNotificationProtocol === 2 }
+            : undefined);
         };
         try { worker.postMessage({ protocolVersion: 1, requestId, operation: 'capabilities' }, [channel.port2]); }
-        catch { finish(false); }
+        catch { finish(); }
       });
     }, registrationTimeoutMs, generation);
-    return supported === true && this.isCurrent(generation);
+    return this.isCurrent(generation) ? supported : undefined;
   };
 
   // post one generation with one bounded auth refresh
   private postSubscription = async (subscription: PushSubscription, repair: { authRefreshed: boolean }, generation: number): Promise<SubscriptionPostResult | undefined> => {
-    const protocol = await this.systemUpdateProtocol(subscription, generation);
+    const protocols = await this.notificationProtocols(subscription, generation);
     // disposal during worker proof cannot admit a later subscription write
     if (!this.isCurrent(generation)) return undefined;
-    const headers = { 'content-type': 'application/json', ...(protocol ? { 'x-rac-system-update-protocol': '1' } : {}) };
+    const headers = {
+      'content-type': 'application/json',
+      ...(protocols?.updates ? { 'x-rac-system-update-protocol': '1' } : {}),
+      ...(protocols?.owned ? { 'x-rac-agent-notification-protocol': '2' } : {})
+    };
     // reuse this exact proof through the bounded authentication retry
     const post = () => this.enrollmentRequest('/api/push/subscriptions', { method: 'POST', headers, body: JSON.stringify(subscription) }, generation);
     const response = await post();
@@ -426,7 +433,7 @@ export class PushSubscriptionLifecycle {
       if (!keyResponse.ok) return keyResponse.status === 408 || keyResponse.status === 429 || keyResponse.status >= 500 ? 'transient' : keyResponse.status === 401 || keyResponse.status === 403 ? 'auth' : 'failed';
       const payload = keyResponse.payload as { publicKey?: unknown; notificationChannel?: unknown } | undefined;
       // retain browser subscriptions while another channel is effective
-      if (payload?.notificationChannel === 'apprise') return 'unsupported';
+      if (payload?.notificationChannel === 'join' || payload?.notificationChannel === 'disabled' || payload?.notificationChannel === 'apprise') return 'unsupported';
       const key = typeof payload?.publicKey === 'string' ? decodePublicKey(payload.publicKey) : undefined;
       // reject malformed key responses without rotating a valid identity
       if (key === undefined) return 'failed';

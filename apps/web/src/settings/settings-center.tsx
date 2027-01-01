@@ -6,6 +6,7 @@ import { settingsDefaultPatches } from './schema-defaults.js';
 import { applicationPreferences, type ApplicationPreferencePage } from './application-preferences.js';
 import { AgentAutomationStatus } from './agent-automation-status.js';
 import { NotificationTest } from './notification-test.js';
+import { NotificationHealth } from './notification-health.js';
 import { applyAuthoredProjectPatch } from '../../../server/src/settings/project-normalization.js';
 import { invalidServerNameMessage, normalizeSettingsServerName, serverNameMaxLength } from '../../../server/src/settings/server-name.js';
 import type { LaunchKindManifest, LaunchOptionsResponse } from '../../../server/src/launch/options-types.js';
@@ -1975,7 +1976,7 @@ function VoiceEditor({ source, voice, draft, disabled, disclosures, issues, onPa
 }
 
 // coordinate staged browser preferences and one validated file transaction
-export function SettingsCenter({ active, browser, voice, notificationChannel, notificationAvailable, onSaved, onSaveNotice, requestedSection, onSectionSelected, remoteServers = [], closeGuardRef, session }: { active: boolean; browser: BrowserSettingsIdentity; voice: VoiceSettings; notificationChannel: 'browser' | 'apprise'; notificationAvailable: boolean; onSaved: () => Promise<void>; onSaveNotice: (tone: 'success' | 'error', detail: string) => void; requestedSection?: { id: string; request: number }; onSectionSelected: (request: number) => void; remoteServers?: readonly RemoteServerDefaults[]; closeGuardRef?: Ref<SettingsCloseGuard>; session: ReturnType<typeof useSettingsSession> }) {
+export function SettingsCenter({ active, browser, voice, notificationChannel, notificationAvailable, onSaved, onSaveNotice, requestedSection, onSectionSelected, remoteServers = [], closeGuardRef, session }: { active: boolean; browser: BrowserSettingsIdentity; voice: VoiceSettings; notificationChannel: 'browser' | 'join' | 'disabled'; notificationAvailable: boolean; onSaved: () => Promise<void>; onSaveNotice: (tone: 'success' | 'error', detail: string) => void; requestedSection?: { id: string; request: number }; onSectionSelected: (request: number) => void; remoteServers?: readonly RemoteServerDefaults[]; closeGuardRef?: Ref<SettingsCloseGuard>; session: ReturnType<typeof useSettingsSession> }) {
   const runtime = useSettingsRuntime();
   const workspaceEditor = useSettingsTerminalEditor();
   const [instanceIcons, setInstanceIcons] = useState<LibraryIcon[]>([{ name: 'terminal', valid: true }]);
@@ -2826,37 +2827,55 @@ export function SettingsCenter({ active, browser, voice, notificationChannel, no
 
   const notificationsSchema = voiceSource?.schema?.properties?.notifications;
   const notificationPath = ['notifications', 'channel'];
-  const apprisePath = ['notifications', 'apprise'];
-  const channelOptions = [{ value: 'browser', label: 'Browser push' }, { value: 'apprise', label: 'Apprise' }];
+  const retiredNotificationPath = ['notifications', 'apprise'];
+  const joinPath = ['notifications', 'join'];
+  const channelLabels = { browser: 'Browser push', join: 'Join', disabled: 'Disabled' };
+  const channelOptions = [{ value: 'browser', label: channelLabels.browser }, { value: 'join', label: channelLabels.join }];
   const savedNotificationSource = snapshot?.sources.find(source => source.id === 'app')?.value;
-  const savedChannel = savedNotificationSource === undefined ? undefined : valueAt(savedNotificationSource, notificationPath) === 'apprise' ? 'apprise' : 'browser';
-  const selectedChannel = valueAt(voiceSource?.value, notificationPath) === 'apprise' ? 'apprise' : 'browser';
-  const showApprise = selectedChannel === 'apprise' || valueAt(voiceSource?.value, apprisePath) !== undefined;
+  // display retired source as disabled without choosing its replacement
+  const notificationChannelFromSource = (value: unknown) => {
+    const channel = valueAt(value, notificationPath);
+    return channel === 'apprise' ? 'disabled' : channel === 'join' ? 'join' : 'browser';
+  };
+  const savedChannel = savedNotificationSource === undefined ? undefined : notificationChannelFromSource(savedNotificationSource);
+  const selectedChannel = notificationChannelFromSource(voiceSource?.value);
+  const showJoin = selectedChannel === 'join' || valueAt(voiceSource?.value, joinPath) !== undefined;
   const notificationsDisabled = applicationFieldsDisabled || applicationRaw;
+  // replace retired fields only when the operator chooses a supported channel
+  const stageNotificationChannel = (source: SettingsSource, value: string) => {
+    patch(source, { op: 'set', path: notificationPath, value });
+    // discard old connection fields on the same explicit save
+    if (valueAt(source.value, retiredNotificationPath) !== undefined) {
+      hideCollection(source, retiredNotificationPath);
+      patch(source, { op: 'remove', path: retiredNotificationPath });
+    }
+  };
   const notificationSettings = <section className="settings-schema-section" aria-label="Server notification settings">
-    <p className="settings-preference-description">Active channel: <strong>{notificationChannel === 'apprise' ? 'Apprise' : 'Browser push'}</strong>. One channel serves every device.</p>
-    {!notificationAvailable && <p role="status">{notificationChannel === 'apprise' ? 'Apprise unavailable' : 'Browser push unavailable'}. This server cannot deliver alerts through the selected channel.</p>}
-    {savedChannel !== undefined && savedChannel !== notificationChannel && <p role="status">Saved channel: {savedChannel === 'apprise' ? 'Apprise' : 'Browser push'}. Restart RAC to apply.</p>}
+    <p className="settings-preference-description">Active channel: <strong>{channelLabels[notificationChannel]}</strong>. One channel serves every device.</p>
+    {notificationChannel === 'disabled' && <p role="status">Apprise delivery has been retired. Choose Browser push or Join, then save and restart RAC.</p>}
+    {!notificationAvailable && notificationChannel !== 'disabled' && <p role="status">{channelLabels[notificationChannel]} unavailable. This server cannot deliver alerts through the selected channel.</p>}
+    {savedChannel !== undefined && savedChannel !== notificationChannel && <p role="status">Saved channel: {channelLabels[savedChannel]}. Restart RAC to apply.</p>}
     <NotificationTest request={runtime.request} disabled={loading || saving || !runtime.canMutate || runtime.restartPending || !notificationAvailable} />
     {voiceSource !== undefined && notificationsSchema !== undefined ? <>
       <div className="settings-field" data-settings-path={notificationPath.join('.')} data-settings-search-path={JSON.stringify(notificationPath)}>
         <span className="settings-field-heading"><strong>Delivery channel</strong></span>
-        <SettingsSelect label="Delivery channel" value={selectedChannel} options={channelOptions} disabled={notificationsDisabled} onChange={value => { /* stage the channel for the next restart */ patch(voiceSource, { op: 'set', path: notificationPath, value }); }} />
+        <SettingsSelect label="Delivery channel" value={selectedChannel} options={channelOptions} disabled={notificationsDisabled} placeholder="Choose a delivery channel" onChange={value => { /* stage the next active channel */ stageNotificationChannel(voiceSource, value); }} />
         <FieldIssues issues={issues} sourceId={voiceSource.id} path={notificationPath} />
       </div>
-      {showApprise && <section className="settings-schema-section" data-settings-path="notifications.apprise" aria-label="Apprise connection">
-        <header><div><h3>Apprise connection</h3><p>Use a saved configuration on your existing Apprise service.</p></div>
-          {selectedChannel === 'browser' && <SettingsRemoveButton ariaLabel="Remove Apprise connection" title="Remove Apprise connection" disabled={notificationsDisabled} onClick={() => { /* revoke disclosures before removing the saved connection */ hideCollection(voiceSource, apprisePath); patch(voiceSource, { op: 'remove', path: apprisePath }); }} />}
+      {showJoin && <section className="settings-schema-section" data-settings-path="notifications.join" aria-label="Join connection">
+        <header><div><h3>Join connection</h3><p>Use an API key and device IDs from your Join account.</p></div>
+          {selectedChannel === 'browser' && <SettingsRemoveButton ariaLabel="Remove Join connection" title="Remove Join connection" disabled={notificationsDisabled} onClick={() => { /* revoke disclosures before removing the saved connection */ hideCollection(voiceSource, joinPath); patch(voiceSource, { op: 'remove', path: joinPath }); }} />}
         </header>
-        {Object.entries(notificationsSchema.properties?.apprise?.properties ?? {}).map(([key, schema]) => {
-          const fieldPath = [...apprisePath, key];
+        {Object.entries(notificationsSchema.properties?.join?.properties ?? {}).map(([key, schema]) => {
+          const fieldPath = [...joinPath, key];
           // keep credential controls in the protected settings flow
           return <SchemaField key={`${key}:${catalogEditorEpoch}`} source={voiceSource} schema={schema} value={valueAt(voiceSource.value, fieldPath)} path={fieldPath} draft={voiceFileDraft} disclosures={disclosures} issues={issues} disabled={notificationsDisabled} onPatch={patch} onReveal={reveal} onRemask={remask} />;
         })}
-        <FieldIssues issues={issues} sourceId={voiceSource.id} path={apprisePath} />
+        <FieldIssues issues={issues} sourceId={voiceSource.id} path={joinPath} />
       </section>}
     </> : <p role="note">Load Application settings to edit the delivery channel.</p>}
     {applicationRaw && <p role="note">Switch Application back to the structured editor to edit these settings here.</p>}
+    <NotificationHealth request={runtime.request} disabled={loading || saving || !runtime.canMutate || runtime.restartPending} />
   </section>;
 
   // retain environment rows when their alternative editor is unavailable or raw
@@ -2869,7 +2888,7 @@ export function SettingsCenter({ active, browser, voice, notificationChannel, no
     { id: 'voice', group: 'Console', label: 'Voice', keywords: `davo voice assistant name context enable write tools advanced OpenAI realtime MCP ${[...voiceEnvironmentKeys].join(' ')}`, content: <>{voiceEditor}{voiceFieldsEditor}{voiceEnvironmentEditor}</> },
     { id: 'keyboard', group: 'Console', label: 'Keyboard shortcuts', keywords: 'keyboard shortcuts bindings keys prefix terminal command', content: keyboardSettings },
     { id: 'interface', group: 'Application', label: 'Interface', keywords: 'screensaver screen saver idle inactivity automatic workspace overview custom buttons actions slots shell command appearance terminal font theme dark light reduced motion notification sounds audio mute flyout markers resource monitoring cpu memory disk storage wsl', content: interfaceEditor },
-    { id: 'notifications', group: 'Application', label: 'Notifications', keywords: 'alerts Apprise browser push delivery connection configuration key destination tags', content: notificationSettings },
+    { id: 'notifications', group: 'Application', label: 'Notifications', keywords: 'alerts Join browser push delivery connection API key device IDs notification group', content: notificationSettings },
     { id: 'notes', group: 'Application', label: 'Notes', keywords: 'sent queued unlocked locked notes cleanup auto delete undo', content: renderApplicationPreferences('notes') },
     { id: 'files', group: 'Application', label: 'Files', keywords: 'default file action open preview edit editor', content: renderApplicationPreferences('files') },
     { id: 'projects', group: 'Application', label: 'Projects', keywords: 'projects repositories directories dynamic worktrees launcher paths overrides commands tasks button overrides', content: projectsEditor },

@@ -37,11 +37,13 @@ const withProject = async (path: string, extra: Record<string, unknown> = {}) =>
 describe('notification channel configuration', () => {
   const input = { publicOrigin: 'https://agents.example.com' };
   const apprise = { url: 'http://apprise.example.test:8000/services/notify-base/', configKey: 'Team_42-RAC' };
+  const join = { apiKey: 'fixture-api-key', deviceIds: ['android-fixture', 'browser-fixture'] };
 
   // adopt the existing browser channel when the installation has no policy yet
-  it('defaults to browser and carries dormant Apprise settings through a channel switch', async () => {
+  it('defaults to browser, retains dormant Join and reads a retired Apprise source', async () => {
     expect((await validateConfig(input)).notifications).toEqual({ channel: 'browser' });
-    expect((await validateConfig({ ...input, notifications: { apprise } })).notifications).toEqual({ channel: 'browser', apprise });
+    expect((await validateConfig({ ...input, notifications: { join } })).notifications).toEqual({ channel: 'browser', join: { ...join, group: 'RAC' } });
+    expect((await validateConfig({ ...input, notifications: { channel: 'join', join } })).notifications).toEqual({ channel: 'join', join: { ...join, group: 'RAC' } });
     const authenticated = { ...apprise, tag: ' team,ops ', username: 'rac-example', password: 'example:fixture' };
     expect((await validateConfig({ ...input, notifications: { channel: 'apprise', apprise: authenticated } })).notifications).toEqual({
       channel: 'apprise', apprise: { ...authenticated, tag: 'team,ops' }
@@ -72,6 +74,15 @@ describe('notification channel configuration', () => {
 
   // require a saved key and complete authentication without accepting destination URLs
   it.each([
+    { channel: 'join' },
+    { channel: 'join', join: { ...join, apiKey: '' } },
+    { channel: 'join', join: { ...join, apiKey: 'spaces in key' } },
+    { channel: 'join', join: { ...join, deviceIds: [] } },
+    { channel: 'join', join: { ...join, deviceIds: ['group.all'] } },
+    { channel: 'join', join: { ...join, deviceIds: ['id-one,id-two'] } },
+    { channel: 'join', join: { ...join, deviceIds: ['same-id', ' same-id '] } },
+    { channel: 'join', join: { ...join, group: 'RAC\nalerts' } },
+    { channel: 'join', join: { ...join, url: 'https://destination.example.test' } },
     { channel: 'apprise' },
     { channel: 'both', apprise },
     { channel: 'apprise', apprise: { url: apprise.url } },

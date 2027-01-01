@@ -8,8 +8,9 @@ import type { DavoNotification, PushMessage } from './notifications.js';
 import type { NotificationEvent } from './notification-events.js';
 import { defaultPushDiagnosticsFile, PushDiagnostics, type PushDiagnosticRecord, type PushDiagnosticStage } from './push-diagnostics.js';
 import { loadVapidKeys } from './push-vapid.js';
+import type { NotificationLifecycle } from './notification-lifecycle.js';
 
-type StoredSubscription = PushSubscription & { systemUpdateProtocol?: 1 };
+type StoredSubscription = PushSubscription & { systemUpdateProtocol?: 1; agentNotificationProtocol?: 2 };
 type Stored = Record<string, StoredSubscription>;
 // inspect provider failures without logging response contents
 type DeliveryFailure = { headers?: Record<string, string>; statusCode?: number };
@@ -32,7 +33,7 @@ type DavoPushEvent = { eventId: string; messageDigest: string; createdAt: string
 type DavoPushStore = { schemaVersion: 1; events: DavoPushEvent[] };
 
 export type PushDeliveryOutcome = { outcome: 'not-sent' | 'accepted' | 'ambiguous'; attempted?: boolean };
-type TestDelivery = { agent: Agent; deadline: number; signal: AbortSignal; stopped: Promise<void>; attempted: boolean };
+type TestDelivery = { agent: Agent; deadline: number; signal: AbortSignal; stopped: Promise<void>; attempted: boolean; admission?: () => boolean };
 export type DavoPushDeliveryCounts = { definitelyNotSent: number; acceptedAtLeastOnce: number; ambiguous: number };
 export type DavoPushErrorCode = 'davo_push_conflict' | 'davo_push_capacity' | 'davo_push_expired' | 'davo_push_invalid';
 
@@ -57,6 +58,31 @@ const maximumDavoPushEvents = 4_096;
 
 // derive a provider-safe coalescing key without exposing the application tag
 const messageTopic = (tag: string): string => createHash('sha256').update(tag).digest('base64url').slice(0, 32);
+
+// shorten only presentation text while retaining the immutable owned-event envelope
+export function boundedPushPayload<T extends { title: string; body: string }>(message: T, sentAt: number): string | undefined {
+  // provider payload budgets count utf8 bytes and json escapes rather than javascript characters
+  const text = (value: string, bytes: number): string => {
+    const normalized = value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/gu, ' ');
+    let result = '';
+    let length = 0;
+    for (const character of normalized) {
+      const size = Buffer.byteLength(character);
+      if (length + size > bytes) break;
+      result += character; length += size;
+    }
+    return result;
+  };
+  const value = { ...message, title: text(message.title, 256), body: text(message.body, 2048), sentAt };
+  let payload = JSON.stringify(value);
+  // leave encryption overhead within the ordinary four-kilobyte web push budget
+  while (Buffer.byteLength(payload) > 3800 && (value.body.length > 0 || value.title.length > 0)) {
+    if (value.body.length > 0) value.body = text(value.body, Math.floor(Buffer.byteLength(value.body) / 2));
+    else value.title = text(value.title, Math.floor(Buffer.byteLength(value.title) / 2));
+    payload = JSON.stringify(value);
+  }
+  return Buffer.byteLength(payload) <= 3800 ? payload : undefined;
+}
 
 // derive a short diagnostic identity without exposing the push endpoint
 const endpointFingerprint = (endpoint: string): string => createHash('sha256').update(endpoint).digest('base64url').slice(0, 12);
@@ -118,6 +144,7 @@ const davoCounts = (event: DavoPushEvent | undefined): DavoPushDeliveryCounts =>
 
 // manage ordered push delivery and persisted subscriptions
 export class PushService {
+  private notificationLifecycle?: NotificationLifecycle;
   private keys?: { publicKey: string; privateKey: string };
   private readonly shutdown = new AbortController();
   private initialization?: Promise<void>;
@@ -143,6 +170,9 @@ export class PushService {
     this.generationKey = options.generationKey ?? randomBytes(32);
     this.diagnostics = options.diagnostics ?? new PushDiagnostics({ file: defaultPushDiagnosticsFile(this.file) });
   }
+
+  // share committed receipt guards without owning their persistence
+  useNotificationLifecycle(lifecycle: NotificationLifecycle): void { this.notificationLifecycle = lifecycle; }
 
   // reuse one durable identity before exposing keys or delivering notifications
   async initialize(): Promise<void> {
@@ -194,7 +224,8 @@ export class PushService {
         endpoint: subscription.endpoint,
         keys: { auth: subscription.keys.auth, p256dh: subscription.keys.p256dh },
         ...(subscription.expirationTime === undefined ? {} : { expirationTime: subscription.expirationTime }),
-        ...(sameSubscription(current, subscription) && current?.systemUpdateProtocol === 1 ? { systemUpdateProtocol: 1 } : {})
+        ...(sameSubscription(current, subscription) && current?.systemUpdateProtocol === 1 ? { systemUpdateProtocol: 1 } : {}),
+        ...(sameSubscription(current, subscription) && current?.agentNotificationProtocol === 2 ? { agentNotificationProtocol: 2 } : {})
       };
     });
     // a replacement clears advice only for older generations at this endpoint
@@ -219,13 +250,27 @@ export class PushService {
     return confirmed;
   }
 
+  // bind owned-event support only to the exact enrolled credential generation
+  async confirmAgentNotificationProtocol(subscription: PushSubscription): Promise<boolean> {
+    let confirmed = false;
+    await this.mutate(all => {
+      const current = all[subscription.endpoint];
+      // a late worker proof cannot authorize replacement encryption credentials
+      if (current === undefined || !sameSubscription(current, subscription)) return false;
+      confirmed = true;
+      if (current.agentNotificationProtocol === 2) return false;
+      current.agentNotificationProtocol = 2;
+    });
+    return confirmed;
+  }
+
   // deliver one coalesced event to the current subscription snapshot
   async notify(message: PushMessage): Promise<void> {
     await this.notifyWithOutcome(message);
   }
 
   // distinguish definite no-send from provider acceptance and uncertainty
-  async notifyWithOutcome(message: PushMessage): Promise<PushDeliveryOutcome> {
+  async notifyWithOutcome(message: PushMessage, testAdmission?: () => boolean): Promise<PushDeliveryOutcome> {
     // keep davo off the retrying and coalescing path
     if (message.kind === 'davo') throw new DavoPushError('davo_push_invalid');
     // shutdown cannot admit another ordinary provider request
@@ -241,7 +286,7 @@ export class PushService {
     const stopped = new Promise<void>(resolve => {
       controller.signal.addEventListener('abort', () => { agent.destroy(); resolve(); }, { once: true });
     });
-    const test: TestDelivery = { agent, deadline, signal: controller.signal, stopped, attempted: false };
+    const test: TestDelivery = { agent, deadline, signal: controller.signal, stopped, attempted: false, admission: testAdmission };
     // only delivery work already admitted can leave an uncertain receipt
     const interrupted = (): PushDeliveryOutcome => ({ outcome: test.attempted ? 'ambiguous' : 'not-sent', attempted: test.attempted });
     try {
@@ -263,15 +308,17 @@ export class PushService {
     const topic = messageTopic(message.tag);
     // the update envelope requires a worker that can reconcile its exact identity
     const subscriptions = Object.values(await this.snapshot()).filter(subscription => message.kind !== 'update' || subscription.systemUpdateProtocol === 1);
-    // a timed out test cannot supersede a newer notification
-    if (test !== undefined && (test.signal.aborted || performance.now() >= test.deadline)) return { outcome: 'not-sent', attempted: false };
+    // an expired or displaced test cannot supersede a newer notification
+    if (test !== undefined && (test.signal.aborted || performance.now() >= test.deadline || test.admission?.() === false)) return { outcome: 'not-sent', attempted: false };
     const event = new AbortController();
     const previous = this.latestEvents.get(topic);
     this.latestEvents.set(topic, event);
     // interrupt only retry backoff for the superseded event
     if (previous !== undefined) previous.abort();
     try {
-      const payload = JSON.stringify({ ...message, sentAt: this.now() });
+      const payload = boundedPushPayload(message, this.now());
+      // an oversized immutable envelope is a definite local no-send
+      if (payload === undefined) return { outcome: 'not-sent', attempted: false };
       this.recordDiagnostic('generated', message);
       const options: DeliveryOptions = {
         TTL: message.kind === 'finished' ? 15 * 60 : 60 * 60,
@@ -283,7 +330,22 @@ export class PushService {
         vapidDetails: { subject: 'mailto:admin@localhost', publicKey: this.keys!.publicKey, privateKey: this.keys!.privateKey }
       };
       // deliver to independent endpoints concurrently
-      const results = await Promise.all(subscriptions.map(async subscription => await this.queuedDelivery(subscription, payload, options, message.kind, event, test)));
+      const results = await Promise.all(subscriptions.map(async subscription => {
+        let wirePayload = payload;
+        // old workers retain their compatible envelope rather than learning unknown metadata
+        if (subscription.agentNotificationProtocol !== 2 && 'cursor' in message && message.cursor !== undefined) {
+          const { cursor: _cursor, ...legacy } = message;
+          // extended owned kinds were formerly ordinary loose notifications
+          const legacyMessage = message.kind === 'disconnected' || message.kind === 'schedule'
+            ? { kind: message.kind, title: message.title, body: message.body, tag: message.tag, url: message.url, ...('worktreeId' in message && message.worktreeId !== undefined ? { worktreeId: message.worktreeId } : {}), sentAt: this.now() }
+            : { ...legacy, sentAt: this.now() };
+          const bounded = boundedPushPayload(legacyMessage, this.now());
+          // no legacy provider attempt is made with an excessive immutable envelope
+          if (bounded === undefined) return { outcome: 'superseded' as const, subscription };
+          wirePayload = bounded;
+        }
+        return await this.queuedDelivery(subscription, wirePayload, options, message.kind, event, test, message);
+      }));
       const rejected = results.filter(result => result.outcome === 'expired' || result.outcome === 'auth_rejected');
       // bind provider advice to generations still current after delivery settles
       if (rejected.length > 0) await this.applyRepairAdvice(rejected);
@@ -504,7 +566,7 @@ export class PushService {
   }
 
   // serialize provider requests that can coalesce each other
-  private async queuedDelivery(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery): Promise<DeliveryResult> {
+  private async queuedDelivery(subscription: StoredSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery, sourceMessage?: RetryingPushMessage): Promise<DeliveryResult> {
     const key = `${options.topic}\0${subscription.endpoint}`;
     const previous = this.deliveryQueues.get(key) ?? Promise.resolve();
     let release!: () => void;
@@ -526,7 +588,7 @@ export class PushService {
       });
       // the queue stops admitting work once the service fences shutdown
       if (!ready) return { outcome: 'superseded', subscription };
-      return await this.deliver(subscription, payload, options, kind, event, test);
+      return await this.deliver(subscription, payload, options, kind, event, test, sourceMessage);
     } finally {
       release();
       // delete only the final queue position
@@ -535,15 +597,21 @@ export class PushService {
   }
 
   // send with bounded transient retries while this event remains newest
-  private async deliver(subscription: PushSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery): Promise<DeliveryResult> {
+  private async deliver(subscription: StoredSubscription, payload: string, options: DeliveryOptions, kind: RetryingPushMessage['kind'], event: AbortController, test?: TestDelivery, sourceMessage?: RetryingPushMessage): Promise<DeliveryResult> {
     const message = JSON.parse(payload) as RetryingPushMessage;
     const retrySignal = test === undefined ? event.signal : AbortSignal.any([event.signal, test.signal]);
     // later endpoint rejection cannot erase an earlier uncertain attempt
     let possiblySent = false;
     // cap provider attempts for one endpoint
     for (let attempt = 1; attempt <= deliveryAttempts; attempt += 1) {
+      // committed focus retires every later retry without an asynchronous admission gap
+      if (this.notificationLifecycle !== undefined && 'cursor' in (sourceMessage ?? message) && !this.notificationLifecycle.allows(sourceMessage ?? message)) return { outcome: 'superseded', subscription, possiblySent };
       // suppress an older event before any later attempt
       if (this.shutdown.signal.aborted || this.latestEvents.get(options.topic) !== event || test !== undefined && (test.signal.aborted || performance.now() >= test.deadline)) return { outcome: 'superseded', subscription, possiblySent };
+      // test authority must still hold on this endpoint and on every retry
+      if (test?.admission?.() === false) return { outcome: 'superseded', subscription, possiblySent };
+      // record downgraded identity only when this endpoint can reach the provider
+      if (attempt === 1 && subscription.agentNotificationProtocol !== 2 && sourceMessage !== undefined && this.notificationLifecycle?.trackLegacy(sourceMessage) === false) return { outcome: 'superseded', subscription };
       this.recordDiagnostic('send_started', message, subscription, attempt);
       let pendingTimer: ReturnType<typeof setTimeout> | undefined;
       try {

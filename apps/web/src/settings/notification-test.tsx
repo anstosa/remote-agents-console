@@ -23,7 +23,7 @@ export function NotificationTest({ request, disabled }: { request: SettingsReque
       const response = await request('/api/notifications/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: controller.signal });
       const payload: unknown = await response.json().catch(() => undefined);
       const value = payload !== null && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
-      const channel = value?.channel === 'apprise' ? 'Apprise' : value?.channel === 'browser' ? 'browser push' : undefined;
+      const channel = value?.channel === 'join' ? 'Join' : value?.channel === 'browser' ? 'browser push' : undefined;
       // provider acceptance does not promise receipt on a particular device
       if (response.ok && value?.outcome === 'accepted' && channel !== undefined) {
         setResult({ error: false, message: `Test notification accepted by ${channel}. Check your notifications.` });

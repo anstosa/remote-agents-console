@@ -7,6 +7,7 @@ import { worktreePlace } from '../src/places/places.js';
 import { AuthService } from '../src/auth/service.js';
 import { ControlService } from '../src/auth/control.js';
 import { AgentNotificationCoordinator } from '../src/notifications.js';
+import { NotificationLifecycle } from '../src/notification-lifecycle.js';
 import { AgentConnectionNotifications } from '../src/agent-connection-notifications.js';
 import { stated } from './helpers/agent.js';
 import { testProject, testWorktree } from './helpers/config.js';
@@ -939,16 +940,19 @@ describe('client control', () => {
     const subscribed: unknown[] = [];
     const messages: unknown[] = [];
     const worktree = { id: 'cora', projectId: 'cora', label: 'Cora', path: '/worktrees/cora', identity: '/worktrees/cora', available: true };
-    const agent = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', worktreeId: 'cora', title: 'Ready' });
+    const agent = { ...stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: '/worktrees/cora', worktreeId: 'cora', title: 'Ready' }), recoveryProcessKey: 'first-birth' };
     const socket = { fingerprint: 'socket', path: '/tmp/tmux', device: 1, inode: 2 };
     // model readiness before the public-key endpoint responds
     const push = { initialize: async () => {}, enabled: true, publicKey: 'public-key', subscribe: async (subscription: unknown) => { subscribed.push(subscription); return true; }, notify: async (message: unknown) => { messages.push(message); } };
     const notifications = new AgentNotificationCoordinator(() => {}, 0);
+    const notificationLifecycle = new NotificationLifecycle(null);
+    notifications.useLifecycle(notificationLifecycle);
+    notificationLifecycle.observe([agent]);
     notifications.observe(stated({ ...agent, title: '⠋ Working' }));
     notifications.observe(agent);
     await new Promise(resolve => setTimeout(resolve, 0));
     const discovery = { worktreesNow: () => [worktree], target: async (id: string) => id === agent.id ? { agent, socket } : undefined, dashboard: async () => ({ generation: 1, places: [], agents: [agent], projects: [] }) };
-    const pushApp = await buildApp({ ...config }, { auth: new AuthService(hash, Buffer.alloc(32, 6).toString('base64url')), discovery: discovery as never, push: push as never, notifications });
+    const pushApp = await buildApp({ ...config }, { auth: new AuthService(hash, Buffer.alloc(32, 6).toString('base64url')), discovery: discovery as never, push: push as never, notifications, notificationLifecycle });
     const login = async () => {
       const boot = await pushApp.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const response = await pushApp.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': boot.json().csrfToken }, payload: { password: 'synthetic-password' } });
@@ -961,7 +965,7 @@ describe('client control', () => {
     expect(key.json()).toEqual({ publicKey: 'public-key', notificationChannel: 'browser' });
     const registration = await pushApp.inject({ method: 'POST', url: '/api/push/subscriptions', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: inactive.cookie, 'x-csrf-token': inactive.response.json().csrfToken }, payload: { endpoint: 'https://push.example.com/subscription', keys: { p256dh: 'key', auth: 'auth' } } });
     const unreadDashboard = await pushApp.inject({ method: 'GET', url: '/api/dashboard', headers: { host: 'agents.example.com', cookie: active.cookie } });
-    const dismissal = await pushApp.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: active.cookie, 'x-csrf-token': active.response.json().csrfToken }, payload: { completionId: unreadDashboard.json().agents[0].completionId } });
+    const dismissal = await pushApp.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers: { host: 'agents.example.com', origin: 'https://agents.example.com', cookie: active.cookie, 'x-csrf-token': active.response.json().csrfToken }, payload: { protocolVersion: 2, cursor: unreadDashboard.json().agents[0].notificationCursor, completionId: unreadDashboard.json().agents[0].completionId } });
     const viewedDashboard = await pushApp.inject({ method: 'GET', url: '/api/dashboard', headers: { host: 'agents.example.com', cookie: active.cookie } });
     expect(registration.statusCode).toBe(204);
     expect(subscribed).toHaveLength(1);
@@ -995,14 +999,17 @@ describe('client control', () => {
   // the old page suppression bit fences external-channel duplicates without losing identities
   it('suppresses legacy dashboard alerts while preserving exact reconciliation metadata', async () => {
     vi.stubEnv('RAC_DAVO_STATE_FILE', join(queueDirectory!, 'davo-state.json'));
-    const agent = stated({ id: 'legacy-page:%1', pane: { paneId: '%1', sessionId: 'legacy-page:$1', socketFingerprint: 'legacy-page' }, home: '/fixture', title: 'Ready' });
+    const agent = { ...stated({ id: 'legacy-page:%1', pane: { paneId: '%1', sessionId: 'legacy-page:$1', socketFingerprint: 'legacy-page' }, home: '/fixture', title: 'Ready' }), recoveryProcessKey: 'first-birth' };
     const notifications = new AgentNotificationCoordinator(() => {}, 0);
+    const notificationLifecycle = new NotificationLifecycle(null);
+    notifications.useLifecycle(notificationLifecycle);
+    notificationLifecycle.observe([agent]);
     notifications.observe(stated({ ...agent, title: '⠋ Working' }));
     notifications.observe(agent);
     await new Promise(resolve => setTimeout(resolve, 0));
     // isolate the dashboard from host panes and provider requests
     const discovery = { worktreesNow: () => [], dashboard: async () => ({ generation: 1, places: [], agents: [agent], projects: [] }) };
-    const pushApp = await buildApp({ ...config, notifications: { channel: 'apprise', apprise: { url: 'http://127.0.0.1:9', configKey: 'legacy-fixture' } } }, { auth: await testAuthService(), discovery: discovery as never, notifications });
+    const pushApp = await buildApp({ ...config, notifications: { channel: 'join', join: { apiKey: 'fixture-key', deviceIds: ['fixture-device'], group: 'RAC' } } }, { auth: await testAuthService(), discovery: discovery as never, notifications, notificationLifecycle });
     try {
       const headers = await authenticatedHeaders(pushApp);
       const response = await pushApp.inject({ method: 'GET', url: '/api/dashboard', headers });
@@ -1357,8 +1364,11 @@ describe('dashboard status updates', () => {
     const hash = await argon2.hash('synthetic-password', { type: argon2.argon2id });
     const worktree = testWorktree({ id: 'cora', projectId: 'app', path: '/worktrees/cora', identity: '/worktrees/cora' });
     const other = testWorktree({ id: 'other', projectId: 'app', path: '/worktrees/other', identity: '/worktrees/other' });
-    const agent = stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: worktree.identity, placeId: worktree.id, worktreeId: worktree.id, title: 'Ready' });
+    const agent = { ...stated({ id: 'socket:%1', pane: { paneId: '%1', sessionId: 'socket:$1', socketFingerprint: 'socket' }, home: worktree.identity, placeId: worktree.id, worktreeId: worktree.id, title: 'Ready' }), recoveryProcessKey: 'first-birth' };
     const notifications = new AgentNotificationCoordinator(() => {}, 0);
+    const notificationLifecycle = new NotificationLifecycle(null);
+    notifications.useLifecycle(notificationLifecycle);
+    notificationLifecycle.observe([agent]);
     notifications.observe(stated({ ...agent, title: '⠋ Working' }));
     notifications.observe(agent);
     await new Promise(resolve => setTimeout(resolve, 0));
@@ -1370,7 +1380,7 @@ describe('dashboard status updates', () => {
       // publish the session's canonical workspace just as discovery does
       dashboard: async () => ({ generation: 1, places: [], adapters: {}, agents: [agent], projects: [] })
     };
-    const app = await buildApp(config, { auth: new AuthService(hash, Buffer.alloc(32, 37).toString('base64url')), discovery: discovery as never, notifications });
+    const app = await buildApp(config, { auth: new AuthService(hash, Buffer.alloc(32, 37).toString('base64url')), discovery: discovery as never, notifications, notificationLifecycle });
     try {
       const bootstrap = await app.inject({ method: 'GET', url: '/api/auth/bootstrap', headers: { host: 'agents.example.com' } });
       const login = await app.inject({ method: 'POST', url: '/api/auth/login', headers: { host: 'agents.example.com', origin: 'https://agents.example.com', 'x-csrf-token': bootstrap.json().csrfToken }, payload: { password: 'synthetic-password' } });
@@ -1378,7 +1388,7 @@ describe('dashboard status updates', () => {
       const before = await app.inject({ method: 'GET', url: '/api/dashboard', headers });
       expect(before.json().agents[0].unread).toBe(true);
       expect(before.json().agents[0].completionId).toEqual(expect.any(String));
-      const dismissal = await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers, payload: { completionId: before.json().agents[0].completionId } });
+      const dismissal = await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers, payload: { protocolVersion: 2, cursor: before.json().agents[0].notificationCursor, completionId: before.json().agents[0].completionId } });
       expect(dismissal.statusCode).toBe(204);
       const after = await app.inject({ method: 'GET', url: '/api/dashboard', headers });
       expect(after.json().agents[0].unread).toBe(false);
@@ -1388,7 +1398,7 @@ describe('dashboard status updates', () => {
       notifications.observe(agent);
       await new Promise(resolve => setTimeout(resolve, 0));
       const nextId = notifications.completionId(agent);
-      const delayed = await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers, payload: { completionId: before.json().agents[0].completionId } });
+      const delayed = await app.inject({ method: 'POST', url: `/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, headers, payload: { protocolVersion: 2, cursor: before.json().agents[0].notificationCursor, completionId: before.json().agents[0].completionId } });
       expect(delayed.statusCode).toBe(204);
       const latest = await app.inject({ method: 'GET', url: '/api/dashboard', headers });
       expect(latest.json().agents[0]).toMatchObject({ unread: true, completionId: nextId });

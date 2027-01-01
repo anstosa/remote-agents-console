@@ -54,9 +54,9 @@ async function addChoice(current: Fixture, id: string, delivery: Pick<DavoNotifi
   return event;
 }
 
-// prepare an apprise route without a live provider or browser authority
-function appriseRouter(fetcher: typeof fetch) {
-  return new NotificationDelivery({ channel: 'apprise', apprise: { url: 'https://apprise.example.test', configKey: 'fixture' } }, origin, { notify: vi.fn(), notifyDavo: vi.fn() }, fetcher);
+// prepare a join route without a live provider or browser authority
+function joinRouter(fetcher: typeof fetch) {
+  return new NotificationDelivery({ channel: 'join', join: { apiKey: 'fixture-key', deviceIds: ['fixture-device'], group: 'RAC' } }, origin, { notify: vi.fn(), notifyDavo: vi.fn() }, fetcher);
 }
 
 // use a real retained choice predicate at the serialized boundary
@@ -106,8 +106,13 @@ describe('Davo notification channel', () => {
       import { NotificationDelivery } from ${JSON.stringify(new URL('../src/notification-delivery.ts', import.meta.url).href)};
       const [mode, url] = process.argv.slice(1);
       const origin = new URL('https://rac.example.test');
-      const notifications = { channel: 'apprise', apprise: { url, configKey: 'startup' } };
-      const delivery = new NotificationDelivery(notifications, origin, {});
+      const notifications = { channel: 'join', join: { apiKey: 'startup-key', deviceIds: ['startup-device'], group: 'RAC' } };
+      // redirect only the injected transport to this isolated receiver
+      const fixtureFetch = (endpoint, options) => {
+        if (String(endpoint) !== 'https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush') throw new Error('unexpected join destination');
+        return fetch(new URL(new URL(endpoint).pathname, url), options);
+      };
+      const delivery = new NotificationDelivery(notifications, origin, {}, fixtureFetch);
       const app = await buildApp({
         name: 'Startup fixture', publicOrigin: origin, listen: { host: '127.0.0.1', port: 0 },
         remoteServers: [], trustedProxyIps: new Set(), pollIntervalMs: 500, adapters: {}, projects: [],
@@ -151,11 +156,12 @@ describe('Davo notification channel', () => {
 
       const restarted = run('ready');
       await vi.waitFor(() => expect(posts).toHaveLength(1), { timeout: 10_000 });
-      expect(await outboxRow()).toMatchObject({ state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
-      posts[0]!.reply.writeHead(200).end();
+      expect(await outboxRow()).toMatchObject({ state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
+      expect(posts[0]!.body).toMatchObject({ apikey: 'startup-key', deviceIds: 'startup-device', group: 'RAC', notificationId: expect.any(String) });
+      posts[0]!.reply.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ success: true }));
       // a received post is not settlement, so allow the transport deadline for durable acknowledgement
       await vi.waitFor(async () => expect(await outboxRow()).toMatchObject({
-        state: 'attempted', attempts: 1, deliveryChannel: 'apprise',
+        state: 'attempted', attempts: 1, deliveryChannel: 'join',
         certaintyCounts: { acceptedAtLeastOnce: 1, definitelyNotSent: 0, ambiguous: 0 }
       }), { timeout: 10_000 });
       expect(restarted.child.kill('SIGTERM')).toBe(true);
@@ -183,14 +189,16 @@ describe('Davo notification channel', () => {
     await addChoice(current, 'all-unsent', { state: 'ready', attempts: 1, deliveryChannel: 'browser', certaintyCounts: unsentCounts });
     await addChoice(current, 'ambiguous-retry', { state: 'ready', attempts: 1, deliveryChannel: 'browser', certaintyCounts: ambiguousCounts });
     await addChoice(current, 'unproved-retry', { state: 'ready', attempts: 1, deliveryChannel: 'browser' });
+    await addChoice(current, 'retired-provider-accepted', { state: 'attempted', attempts: 1, deliveryChannel: 'apprise', certaintyCounts });
+    await addChoice(current, 'retired-provider-in-flight', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
     const untouched = await addChoice(current, 'untouched', { state: 'ready', attempts: 0 });
     const newBoot = current.reopen();
-    const router = appriseRouter(vi.fn<typeof fetch>());
-    expect(router.available).toBe(false);
+    const router = joinRouter(vi.fn<typeof fetch>());
+    expect(router.davoAvailable).toBe(false);
     // activate only after the real store has persisted the channel transition
     await router.initialize(channel => newBoot.reconcileNotificationChannel(channel));
-    expect(router.available).toBe(true);
-    expect((await newBoot.read()).notificationOutbox).toContainEqual(expect.objectContaining({ requestId: 'all-unsent', state: 'ready', deliveryChannel: 'apprise', certaintyCounts: unsentCounts }));
+    expect(router.davoAvailable).toBe(true);
+    expect((await newBoot.read()).notificationOutbox).toContainEqual(expect.objectContaining({ requestId: 'all-unsent', state: 'ready', deliveryChannel: 'join', certaintyCounts: unsentCounts }));
 
     const browserBoot = current.reopen();
     await browserBoot.reconcileNotificationChannel('browser');
@@ -200,6 +208,8 @@ describe('Davo notification channel', () => {
       expect.objectContaining({ requestId: 'all-unsent', state: 'ready', deliveryChannel: 'browser', certaintyCounts: unsentCounts }),
       expect.objectContaining({ requestId: 'ambiguous-retry', state: 'ambiguous', deliveryChannel: 'browser', certaintyCounts: ambiguousCounts }),
       expect.objectContaining({ requestId: 'unproved-retry', state: 'attempted', deliveryChannel: 'browser' }),
+      expect.objectContaining({ requestId: 'retired-provider-accepted', state: 'attempted', deliveryChannel: 'apprise', certaintyCounts }),
+      expect.objectContaining({ requestId: 'retired-provider-in-flight', state: 'ambiguous', deliveryChannel: 'apprise' }),
       untouched
     ]);
     const bytes = await readFile(current.file, 'utf8');
@@ -212,40 +222,56 @@ describe('Davo notification channel', () => {
     const legacy = { id: 'outbox', requestId: 'request', kind: 'choice', tag: 'davo-choice', state: 'dispatching', eventId: 'choice', attempts: 1, createdAt: new Date().toISOString() };
     expect(davoNotificationOutboxSchema.parse(legacy)).toEqual(legacy);
     expect(davoNotificationOutboxSchema.parse({ ...legacy, deliveryChannel: 'browser' })).toHaveProperty('deliveryChannel', 'browser');
+    expect(davoNotificationOutboxSchema.parse({ ...legacy, deliveryChannel: 'join' })).toHaveProperty('deliveryChannel', 'join');
     expect(davoNotificationOutboxSchema.parse({ ...legacy, deliveryChannel: 'apprise' })).toHaveProperty('deliveryChannel', 'apprise');
     expect(davoNotificationOutboxSchema.safeParse({ ...legacy, deliveryChannel: 'both' }).success).toBe(false);
   });
 
-  // keep unused installs out of davo storage and fail closed on a damaged store
-  it('does not create an unused outbox or activate against unreadable retained state', async () => {
+  // isolate ordinary transport admission from retained davo cutover
+  it('keeps ordinary Join and Browser delivery available with an unreadable Davo outbox', async () => {
     const current = await fixture();
-    const fetcher = vi.fn<typeof fetch>();
-    const pristine = appriseRouter(fetcher);
-    // a missing outbox does not delay ordinary apprise activation
+    const fetcher = vi.fn<typeof fetch>().mockImplementation(async () => Response.json({ success: true }));
+    const pristine = joinRouter(fetcher);
+    // a missing outbox does not delay ordinary join activation
     await pristine.initialize(channel => current.store.reconcileNotificationChannel(channel));
     expect(pristine.available).toBe(true);
     await expect(stat(current.file)).rejects.toMatchObject({ code: 'ENOENT' });
     expect(current.store.currentGeneration).toBeUndefined();
 
     await writeFile(current.file, 'not a durable outbox');
-    const damaged = appriseRouter(fetcher);
+    const damaged = joinRouter(fetcher);
     const reopened = current.reopen();
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // an activation failure cannot issue davo sends
     await damaged.initialize(channel => reopened.reconcileNotificationChannel(channel));
-    expect(damaged.available).toBe(false);
+    expect(damaged.available).toBe(true);
+    expect(damaged.davoAvailable).toBe(false);
     const guard = vi.fn();
-    await expect(damaged.notifyDavo('choice', davoNotification('choice', 'choice'), current.expiresAt, guard)).resolves.toEqual({ channel: 'apprise', outcome: 'not-sent', attempted: false });
+    await expect(damaged.notifyDavo('choice', davoNotification('choice', 'choice'), current.expiresAt, guard)).resolves.toEqual({ channel: 'join', outcome: 'not-sent', attempted: false });
     expect(guard).not.toHaveBeenCalled();
     expect(fetcher).not.toHaveBeenCalled();
+
+    const ordinary = { kind: 'test' as const, title: 'Test', body: 'Ordinary notification', tag: 'fixture', url: '/#settings' as const };
+    await expect(damaged.notify(ordinary)).resolves.toEqual({ outcome: 'accepted', attempted: true });
+    expect(fetcher).toHaveBeenCalledOnce();
+    const browser = { notify: vi.fn(), notifyWithOutcome: vi.fn().mockResolvedValue({ outcome: 'accepted' }), notifyDavo: vi.fn() };
+    const browserRouter = new NotificationDelivery({ channel: 'browser' }, origin, browser, fetcher);
+    await browserRouter.initialize(channel => reopened.reconcileNotificationChannel(channel));
+    expect(browserRouter.davoAvailable).toBe(false);
+    await expect(browserRouter.notifyDavo('choice', davoNotification('choice', 'choice'), current.expiresAt, guard)).resolves.toMatchObject({ channel: 'browser' });
+    expect(browser.notifyDavo).not.toHaveBeenCalled();
+    await expect(browserRouter.notify(ordinary)).resolves.toEqual({ outcome: 'accepted' });
+    expect(browser.notifyWithOutcome).toHaveBeenCalledExactlyOnceWith(ordinary);
+    expect(fetcher).toHaveBeenCalledOnce();
+    expect(await readFile(current.file, 'utf8')).toBe('not a durable outbox');
   });
 
   // simulate revocation while a caller waits to enter the final send boundary
   it.each(['consumed', 'expired'] as const)('does not start the POST after choice authority is %s', async reason => {
     const current = await fixture();
-    const event = await addChoice(current, 'held', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
+    const event = await addChoice(current, 'held', { state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
     const fetcher = vi.fn<typeof fetch>();
-    const router = appriseRouter(fetcher);
+    const router = joinRouter(fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     let guardTime = Date.parse(current.now);
     // queue the revocation before the guard after the caller has captured its claim
@@ -262,7 +288,7 @@ describe('Davo notification channel', () => {
     const result = router.notifyDavo(event.eventId, davoNotification(event.eventId, 'choice'), current.expiresAt, start => current.store.guardedEffect(state => choiceCanSend(state, event.eventId, guardTime), start));
     await revocation;
     const delivery = await result;
-    expect(delivery).toEqual({ channel: 'apprise', outcome: 'expired', attempted: false });
+    expect(delivery).toEqual({ channel: 'join', outcome: 'expired', attempted: false });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await current.store.settleNotificationAttempt(event, delivery)).toMatchObject({ retry: false });
     expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'expired', attempts: 1 });
@@ -271,9 +297,9 @@ describe('Davo notification channel', () => {
   // reopen only a claim whose provider request never started
   it('sends a claim once after shutdown before post admission', async () => {
     const current = await fixture();
-    const event = await addChoice(current, 'shutdown', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 200 }));
-    const closing = appriseRouter(fetcher);
+    const event = await addChoice(current, 'shutdown', { state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ success: true }));
+    const closing = joinRouter(fetcher);
     await closing.initialize(vi.fn().mockResolvedValue(undefined));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // fence the router after it enters the guard and before the durable frontier starts the request
@@ -281,7 +307,7 @@ describe('Davo notification channel', () => {
       closing.close();
       return current.store.guardedEffect(state => choiceCanSend(state, event.eventId, Date.now()), start);
     });
-    expect(unsent).toEqual({ channel: 'apprise', outcome: 'not-sent', attempted: false });
+    expect(unsent).toEqual({ channel: 'join', outcome: 'not-sent', attempted: false });
     expect(fetcher).not.toHaveBeenCalled();
     expect(await current.store.settleNotificationAttempt(event, unsent)).toEqual({
       retry: true,
@@ -289,7 +315,7 @@ describe('Davo notification channel', () => {
     });
 
     const restarted = current.reopen();
-    const nextRouter = appriseRouter(fetcher);
+    const nextRouter = joinRouter(fetcher);
     await nextRouter.initialize(channel => restarted.reconcileNotificationChannel(channel));
     const ready = (await restarted.read()).notificationOutbox[0]!;
     expect(ready).toMatchObject({ eventId: event.eventId, state: 'ready', attempts: 0 });
@@ -298,48 +324,52 @@ describe('Davo notification channel', () => {
     const claim = await restarted.transact(state => {
       const exact = state.notificationOutbox[0]!;
       exact.state = 'dispatching';
-      exact.deliveryChannel = 'apprise';
+      exact.deliveryChannel = 'join';
       exact.attempts += 1;
       return exact;
     });
     const accepted = await notifyChoice(restarted, nextRouter, claim.eventId, current.expiresAt);
-    expect(accepted).toEqual({ channel: 'apprise', outcome: 'accepted', attempted: true });
-    expect(fetcher).toHaveBeenCalledExactlyOnceWith(expect.any(URL), expect.objectContaining({ method: 'POST' }));
+    expect(accepted).toEqual({ channel: 'join', outcome: 'accepted', attempted: true });
+    expect(fetcher).toHaveBeenCalledExactlyOnceWith('https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush', expect.objectContaining({ method: 'POST' }));
     expect(await restarted.settleNotificationAttempt(claim, accepted)).toEqual({
       retry: false,
       counts: { definitelyNotSent: 0, acceptedAtLeastOnce: 1, ambiguous: 0 }
     });
-    expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'attempted', attempts: 1, deliveryChannel: 'apprise' });
+    expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'attempted', attempts: 1, deliveryChannel: 'join' });
   });
 
-  // record provider rejection without authorizing replay on a different route
-  it('persists a definite Apprise refusal without reopening the claim', async () => {
+  // retain dispatched uncertainty across rejected and unreadable responses
+  it.each([
+    ['HTTP refusal', () => new Response(null, { status: 401 })],
+    ['auth-shaped JSON', () => Response.json({ success: false, userAuthError: true })],
+    ['malformed JSON', () => new Response('invalid JSON')]
+  ] as const)('persists Join ambiguity for %s without reopening the claim', async (_description, response) => {
     const current = await fixture();
-    const event = await addChoice(current, 'refused', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
-    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 401 }));
-    const router = appriseRouter(fetcher);
+    const event = await addChoice(current, 'refused', { state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
+    const fetcher = vi.fn<typeof fetch>().mockResolvedValue(response());
+    const router = joinRouter(fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
     const refused = await notifyChoice(current.store, router, event.eventId, current.expiresAt);
-    expect(refused).toEqual({ channel: 'apprise', outcome: 'not-sent', attempted: true });
+    expect(refused).toEqual({ channel: 'join', outcome: 'ambiguous', attempted: true });
     expect(fetcher).toHaveBeenCalledOnce();
-    const counts = { definitelyNotSent: 1, acceptedAtLeastOnce: 0, ambiguous: 0 };
+    const counts = { definitelyNotSent: 0, acceptedAtLeastOnce: 0, ambiguous: 1 };
     expect(await current.store.settleNotificationAttempt(event, refused)).toEqual({ retry: false, counts });
     const browserBoot = current.reopen();
     await browserBoot.reconcileNotificationChannel('browser');
-    expect((await browserBoot.read()).notificationOutbox[0]).toMatchObject({ state: 'attempted', attempts: 1, deliveryChannel: 'apprise', certaintyCounts: counts });
+    expect((await browserBoot.read()).notificationOutbox[0]).toMatchObject({ state: 'ambiguous', attempts: 1, deliveryChannel: 'join', certaintyCounts: counts });
   });
 
   // keep an interrupted provider request fenced after restarting
   it('preserves delivery ambiguity when shutdown interrupts an active post', async () => {
     const current = await fixture();
-    const event = await addChoice(current, 'interrupted', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
+    const event = await addChoice(current, 'interrupted', { state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
     // hold the provider response until the router cancels its own request
     const fetcher = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => await new Promise<Response>((_resolve, reject) => {
       init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true });
     }));
-    const router = appriseRouter(fetcher);
+    const router = joinRouter(fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     vi.spyOn(console, 'warn').mockImplementation(() => undefined);
 
@@ -348,36 +378,36 @@ describe('Davo notification channel', () => {
       await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
     } finally { router.close(); }
     const interrupted = await pending;
-    expect(interrupted).toEqual({ channel: 'apprise', outcome: 'ambiguous', attempted: true });
+    expect(interrupted).toEqual({ channel: 'join', outcome: 'ambiguous', attempted: true });
     const counts = { definitelyNotSent: 0, acceptedAtLeastOnce: 0, ambiguous: 1 };
     expect(await current.store.settleNotificationAttempt(event, interrupted)).toEqual({ retry: false, counts });
     const browserBoot = current.reopen();
     await browserBoot.reconcileNotificationChannel('browser');
-    expect((await browserBoot.read()).notificationOutbox[0]).toMatchObject({ state: 'ambiguous', attempts: 1, deliveryChannel: 'apprise', certaintyCounts: counts });
+    expect((await browserBoot.read()).notificationOutbox[0]).toMatchObject({ state: 'ambiguous', attempts: 1, deliveryChannel: 'join', certaintyCounts: counts });
   });
 
   // request initiation holds the frontier only until the network promise is obtained
   it('allows another durable transaction while the authorized POST response is pending', async () => {
     const current = await fixture();
-    const event = await addChoice(current, 'current', { state: 'dispatching', attempts: 1, deliveryChannel: 'apprise' });
+    const event = await addChoice(current, 'current', { state: 'dispatching', attempts: 1, deliveryChannel: 'join' });
     let finish!: (response: Response) => void;
     // defer the network response independently of the store frontier
     const response = new Promise<Response>(resolve => { finish = resolve; });
     const fetcher = vi.fn<typeof fetch>().mockReturnValue(response);
-    const router = appriseRouter(fetcher);
+    const router = joinRouter(fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     // the effect begins at the frontier before its pending result is awaited
     const delivery = notifyChoice(current.store, router, event.eventId, current.expiresAt);
     try {
       await vi.waitFor(() => expect(fetcher).toHaveBeenCalledOnce(), { timeout: 3000 });
       const message = davoNotification(event.eventId, 'choice');
-      expect(JSON.parse(fetcher.mock.calls[0]![1]!.body as string)).toMatchObject({ body: message.body, template: { icon_url: new URL('/notification-badge.png', origin).href, large_icon_url: new URL('/favicon.png', origin).href, target_url: new URL(message.url, origin).href } });
+      expect(JSON.parse(fetcher.mock.calls[0]![1]!.body as string)).toMatchObject({ text: message.body, smallicon: new URL('/notification-badge.png', origin).href, icon: new URL('/favicon.png', origin).href, url: new URL(message.url, origin).href, group: 'RAC', deviceIds: 'fixture-device', notificationId: expect.any(String) });
       // publish a later exact change while the network operation is still pending
       await current.store.transact(state => { state.notificationOutbox[0]!.state = 'expired'; });
       expect((await current.store.read()).notificationOutbox[0]?.state).toBe('expired');
-    } finally { finish(new Response(null, { status: 200 })); }
+    } finally { finish(Response.json({ success: true })); }
     const accepted = await delivery;
-    expect(accepted).toEqual({ channel: 'apprise', outcome: 'accepted', attempted: true });
+    expect(accepted).toEqual({ channel: 'join', outcome: 'accepted', attempted: true });
     expect(await current.store.settleNotificationAttempt(event, accepted)).toMatchObject({ retry: false });
     expect((await current.reopen().read()).notificationOutbox[0]).toMatchObject({ state: 'expired' });
   });

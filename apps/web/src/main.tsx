@@ -69,7 +69,7 @@ import { useLineAsks } from './ask-thread.js';
 import { VoiceDialog, type VoiceWorktree } from './voice/voice-dialog.js';
 import { AdaptersContext, agentCapability, AgentLaunchSettingsContext, AgentAccountsMenuContext, LaunchOptionsContext, agentKindGlyph, agentKindLabel, agentKinds, configuredKinds, defaultSandboxed, launchOptionsRefreshEvent, LaunchMenu, LaunchSplitButton, LaunchTabBadge, launchRequestInit, originCopy, resolvedLaunchChoice, sandboxCopy, type AdapterCapabilities, type AgentKind, type AgentUpdateStatus, type LaunchMenuEntry, type LaunchResolution, type LaunchChoice } from './launch-profile.js';
 import type { LaunchSelectionTarget } from '../../server/src/launch/options-types.js';
-import type { NotificationEvent, NotificationState } from '../../server/src/notification-events.js';
+import type { NotificationCursor, NotificationEvent, NotificationState } from '../../server/src/notification-events.js';
 import { ScheduleEditor, defaultScheduleCron, lastRunNeedsAttention, scheduleInvalid, type Schedule, type ScheduleAdapterOption, type ScheduleSetBody, type ScheduleTarget, type ScheduleTargetOption } from './schedule-editor.js';
 import { useBrowserPermissionBroker } from './browser-permissions.js';
 import { FilesPanel } from './files-panel/files-panel.js';
@@ -93,7 +93,7 @@ import { CodeLoading } from './code-panel/loading.js';
 import { ModelChip, type AgentModel } from './model-picker.js';
 import { BackgroundTasksButton, type BackgroundTask } from './background-tasks.js';
 import { WatchesButton, type WatchSummary } from './watches-button.js';
-import { captureNotificationInventory, closeNotificationEvent, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, type CapturedNotificationInventory } from './notification-coordinator.js';
+import { captureNotificationInventory, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, refreshNotificationAcknowledgements, revokeNotificationSession, startNotificationReconciliation, type CapturedNotificationInventory } from './notification-coordinator.js';
 import { flushNotificationJournal, recordNotificationJournal } from './notification-journal.js';
 import { useSystemUpdateReconciliation } from './system-update-reconciliation.js';
 import { PushSubscriptionLifecycle, type PushEnrollmentHealth } from './push-subscription-lifecycle.js';
@@ -227,7 +227,7 @@ function CleanupSkeletons() {
 // `worktreeLabel`/`worktreeOrder` are no longer on the wire (the server carries them on the
 // Worktree); they remain as optional read-only fallbacks the tab bar consults when an Agent's
 // Worktree is not present in the payload, absent from the real server.
-type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; handoverPending?: boolean; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; messageReplySuggestions?: ReplySuggestionSnapshot; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
+type Agent = { id: string; analyticsScopeId?: string; previewIdentity?: string; recoveryProcessKey?: string; panel: 'terminal' | 'transcript'; pane?: { paneMode?: string }; manualInputOnly?: true; handoverPending?: boolean; structured?: StructuredAgentState; spawnedBy?: string; home: string; reviewRun?: string; branch?: string; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; title: string; kind?: AgentKind; attention?: AttentionState; hasMessageQuestion?: true; messageReplySuggestionKey?: string; messageReplySuggestions?: ReplySuggestionSnapshot; sandboxed?: boolean; conversationId?: string; displayLabel?: string; placeId?: string; projectId?: string; worktreeId?: string; worktreeLabel?: string; worktreeOrder?: number; newTaskConfigured?: boolean; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; question?: InlineQuestion; stack?: Stack; unread?: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationCursor?: NotificationCursor; notificationState?: NotificationState; notificationSuppressed?: boolean; queuedPromptCount: number; launch?: LaunchResolution; watches?: WatchSummary[] };
 type Worktree = { id: string; analyticsScopeId?: string; projectId: string; label: string; customLabel?: boolean; path: string; main: boolean; detached: boolean; locked: boolean; branch?: string; sha?: string; consoleShells?: number; gitStatus?: GitStatusSummary; gitPrStatus?: GitComparisonSummary; gitUpstream?: GitUpstreamSummary; available: boolean; pinned: boolean; order: number; projectUrl?: string; projectProxied?: boolean; pullRequest?: PullRequestSummary; stack?: Stack; launch?: LaunchResolution };
 // `mode: 'directory'` marks a non-git Project the console launches in place (like Scratch);
 // `launch` is its resolved Launch profile for the Project-level Launch button. A git
@@ -418,7 +418,7 @@ type ServerInfo = { name: string; url: string; icon?: string; remotes: RemoteSer
 type InstanceAttention = 'idle'|'working'|'question'|'completed'|'unavailable';
 type InstanceStatus = RemoteServer & { attention: InstanceAttention };
 type DavoSettings = { enabled: boolean; available: boolean; name: string; context: string };
-type NotificationChannel = 'browser' | 'apprise';
+type NotificationChannel = 'browser' | 'join' | 'disabled';
 type SessionInfo = { notificationChannel?: NotificationChannel; notificationAvailable?: boolean; csrfToken: string; active: boolean; deviceName?: string; controllingDeviceName?: string; defaultAgent?: AgentKind; resourceMonitoring?: boolean; fileOpenAction?: FileOpenAction; flyoutMarkers?: boolean; dynamicWorktrees?: boolean; usagePace?: boolean; replySuggestions?: boolean; davo?: DavoSettings; server?: ServerInfo };
 type NotificationReadiness = { notificationChannel: NotificationChannel; notificationAvailable: boolean };
 type CodexLimitWindow = { usedPercent: number; windowDurationMins?: number; resetsAt?: number };
@@ -927,6 +927,13 @@ const choiceQuestionFromInline = (question: InlineQuestion): ChoiceQuestion => {
 };
 
 let csrf = '';
+let notificationControlEpoch = 0;
+
+// revoke ordinary relevance requests without dropping a signed-in receiver
+function revokeNotificationControl(): void {
+  notificationControlEpoch += 1;
+  disposeNotificationCoordinator();
+}
 const currentUiVersion = (() => {
   const script = document.querySelector<HTMLScriptElement>('script[type="module"][src]');
   return script === null ? undefined : new URL(script.src).pathname;
@@ -1105,7 +1112,7 @@ function useComposerInView(ref: React.RefObject<HTMLElement | null>): boolean {
 function readNotificationReadiness(payload: { notificationChannel?: unknown; notificationAvailable?: unknown } | undefined): NotificationReadiness | undefined {
   const channel = payload?.notificationChannel;
   const available = payload?.notificationAvailable;
-  return (channel === 'browser' || channel === 'apprise') && typeof available === 'boolean'
+  return (channel === 'browser' || channel === 'join' || channel === 'disabled') && typeof available === 'boolean'
     ? { notificationChannel: channel, notificationAvailable: available }
     : undefined;
 }
@@ -1338,7 +1345,6 @@ const flushPreparingPrompts = async (agent: Pick<Agent, 'id' | 'placeId' | 'work
     syncPromptReloadBlocker();
   }
 };
-const agentNotificationTag = (agent: Pick<Agent, 'id' | 'worktreeId'>) => agent.worktreeId === undefined ? `agent-status-${agent.id}` : `worktree-status-${agent.worktreeId}`;
 const reviewNotificationTag = (worktreeId: string) => `review-ready-${worktreeId}`;
 // One Worktree's guided review: a fresh start (`start` counts it, so each mounts a fresh panel) or a
 // restored `initialTour` with its stored Code review or the job still running one
@@ -1356,16 +1362,6 @@ const dismissNotification = async (tag: string) => {
     // leave versioned identities to the worker arbiter
     for (const notification of notifications) notification.close();
   } catch { /* notification access must not interfere with navigation */ }
-};
-
-// bind server acknowledgement to the completed turn visible in this snapshot
-const dismissAgentNotifications = (agent: Pick<Agent, 'id' | 'worktreeId' | 'completionId' | 'notificationEvent' | 'attention'>) => {
-  const tags = new Set([agentNotificationTag(agent), `agent-status-${agent.id}`]);
-  // close only legacy local notifications directly
-  for (const tag of tags) void dismissNotification(tag);
-  // serialize strict exact closure through the worker
-  if (agent.notificationEvent !== undefined) void closeNotificationEvent(agent.notificationEvent);
-  void request(`/api/agents/${encodeURIComponent(agent.id)}/notifications/dismiss`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ completionId: agent.completionId }) });
 };
 
 // finish only after a successful clipboard write
@@ -3185,7 +3181,7 @@ function ControlScreen({ session, claimed }: { session: SessionInfo; claimed: (n
     }
   };
   const controlLabel = session.controllingDeviceName === undefined ? 'Take control of this console' : `${session.controllingDeviceName} is active`;
-  return <main className="auth-screen loading-screen" aria-live="polite"><div className="auth-glow" /><section className="loading-console console-recovery"><ServerSwitcher className="auth-server-switcher" /><strong className={namingOnly ? undefined : 'control-owner'}>{namingOnly ? 'Name this device.' : controlLabel}</strong>{namingOnly && <span>Give this device a name before continuing.</span>}{needsName && <label>Device name<input autoFocus type="text" value={deviceName} maxLength={64} autoComplete="nickname" placeholder="e.g. Kitchen iPad" onChange={event => setDeviceName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && deviceName.trim()) void takeControl(); }} /></label>}{error && <span className="auth-error" role="alert">{error}</span>}<button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || (needsName && !deviceName.trim())} onClick={() => void takeControl()}><ProgressRing busy={pending} />{pending ? namingOnly ? 'Saving name' : 'Taking control' : namingOnly ? 'Save device name' : 'Take control'}</button><RecoveryNotificationControl active={session.notificationChannel !== 'apprise'} /></section></main>;
+  return <main className="auth-screen loading-screen" aria-live="polite"><div className="auth-glow" /><section className="loading-console console-recovery"><ServerSwitcher className="auth-server-switcher" /><strong className={namingOnly ? undefined : 'control-owner'}>{namingOnly ? 'Name this device.' : controlLabel}</strong>{namingOnly && <span>Give this device a name before continuing.</span>}{needsName && <label>Device name<input autoFocus type="text" value={deviceName} maxLength={64} autoComplete="nickname" placeholder="e.g. Kitchen iPad" onChange={event => setDeviceName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && deviceName.trim()) void takeControl(); }} /></label>}{error && <span className="auth-error" role="alert">{error}</span>}<button type="button" className={pending ? 'progress-border progress-blue' : undefined} aria-busy={pending || undefined} disabled={pending || (needsName && !deviceName.trim())} onClick={() => void takeControl()}><ProgressRing busy={pending} />{pending ? namingOnly ? 'Saving name' : 'Taking control' : namingOnly ? 'Save device name' : 'Take control'}</button><RecoveryNotificationControl active={session.notificationChannel === undefined || session.notificationChannel === 'browser'} /></section></main>;
 }
 
 class ConsoleBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -3938,7 +3934,6 @@ function Prompt({ id, workspaceKey, transcript = false, commandRevision, onLocal
     focusPromptAtEnd.current = true;
     setValue(next);
     exitTerminalInput.get(id)?.();
-    onPromptFocus();
     promptInput.current?.focus();
     promptInput.current?.setSelectionRange(next.length, next.length);
   };
@@ -4481,9 +4476,57 @@ function Prompt({ id, workspaceKey, transcript = false, commandRevision, onLocal
     window.requestAnimationFrame(() => promptInput.current?.setSelectionRange(edit.cursor, edit.cursor));
     return true;
   };
-  const composer = <div className="prompt-composer" ref={commandAnchorRef} onAnimationEnd={finishVoiceBounce}><textarea ref={promptInput} data-prompt-id={id} className={listening ? 'voice-listening' : undefined} aria-label="Prompt" aria-description={supportsSpeechRecognition ? 'Swipe up to toggle dictation. Swipe down to unfocus.' : 'Swipe down to unfocus.'} aria-autocomplete="list" data-context-flyout aria-expanded={commandToken !== undefined} aria-controls={commandToken === undefined ? undefined : `prompt-commands-${id}`} aria-activedescendant={commandOptions[activeCommand] === undefined ? undefined : `prompt-command-${id}-${activeCommand}`} value={value} onFocus={() => { exitTerminalInput.get(id)?.(); onPromptFocus(); }} onBlur={() => setCommandToken(undefined)} onCopy={flashCopiedPromptSelection} onPaste={pasteAttachments} onPointerDownCapture={event => { /* acknowledge a prompt that already owns focus */ if (event.button === 0 && document.activeElement === event.currentTarget) onPromptFocus(); /* preserve desktop context menus */ if (!phone) preserveContextMenuPress(event); }} onMouseDownCapture={phone ? undefined : preserveContextMenuPress} onTouchStart={beginPromptSwipe} onTouchEnd={endPromptSwipe} onTouchCancel={cancelPromptSwipe} onScroll={cancelPromptSwipe} onContextMenu={event => { /* native text editing cancels pending prompt gestures */ cancelPromptSwipe(); openPromptContextMenu(event); }} onKeyDown={event => { if (handleVimKey(event)) return; const plainArrow = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowDown') { event.preventDefault(); setActiveCommand(current => (current + 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowUp') { event.preventDefault(); setActiveCommand(current => (current + commandOptions.length - 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'Enter') { event.preventDefault(); selectCommand(commandOptions[activeCommand] ?? commandOptions[0]!); } else if (plainArrow && event.key === 'ArrowUp' && (historyIndex.current !== undefined || event.currentTarget.selectionStart === event.currentTarget.selectionEnd && !value.slice(0, event.currentTarget.selectionStart).includes('\n'))) { event.preventDefault(); recallPrompt(-1); } else if (plainArrow && event.key === 'ArrowDown' && historyIndex.current !== undefined) { event.preventDefault(); recallPrompt(1); } else if (event.key === 'Escape' && commandToken !== undefined) { event.preventDefault(); setCommandToken(undefined); } else if (event.key === 'Tab') { event.preventDefault(); setValue(current => current + '\t'); } else if (event.key === 'Enter') { event.preventDefault(); /* disabled or remapped modified enter must never submit a prompt */ if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && steering !== undefined) { void steerPrompt(); return; } if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return; /* forward plain blank Enter to output */ else if (!event.metaKey && !event.altKey && !value && attachments.length === 0) terminalInputs.get(id)?.('\r'); /* preserve mobile multiline entry */ else if (window.matchMedia('(max-width: 600px)').matches) insertPromptText(event.currentTarget, '\n'); else void submit(); } }} onChange={updatePrompt} />{vimMode !== undefined && <button type="button" className="composer-vim-indicator" aria-label="Disable Vim-style editing" title="Disable Vim-style editing; i enters insert mode and Escape enters normal mode" onClick={toggleVim}>Vim · {vimMode}</button>}{listening && <span className="prompt-recording-indicator" role="status" aria-label="Dictation recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V5ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" /></svg><span className="sr-only">Dictation recording</span></span>}{commandToken !== undefined && <FlyoutPortal onDismiss={() => setCommandToken(undefined)}><div ref={commandFlyoutRef} className="command-menu" style={commandFlyoutStyle} id={`prompt-commands-${id}`} role="listbox" aria-label={`${commandToken.prefix} commands`}>{commandOptions.length > 0 ? commandOptions.map((command, index) => <button key={command.value} id={`prompt-command-${id}-${index}`} type="button" role="option" aria-selected={index === activeCommand} disabled={command.unavailable !== undefined} title={command.unavailable} className={index === activeCommand ? 'active' : ''} onMouseDown={event => event.preventDefault()} onClick={() => selectCommand(command)}><code>{command.value}</code><span>{command.unavailable ?? command.description}</span></button>) : <span className="command-menu-empty">No matching commands</span>}</div></FlyoutPortal>}{steerBar}</div>;
+  const promptPointer = useRef<{ input: HTMLTextAreaElement; until: number } | undefined>(undefined);
+  const tabFocus = useRef<{ from: EventTarget | null; until: number } | undefined>(undefined);
+  useEffect(() => {
+    // recognize sequential keyboard navigation without acknowledging programmatic focus
+    const captureTab = (event: KeyboardEvent) => {
+      tabFocus.current = event.isTrusted && event.key === 'Tab' && !event.ctrlKey && !event.altKey && !event.metaKey
+        ? { from: event.target, until: performance.now() + 100 }
+        : undefined;
+    };
+    // discard pointer intent when a different control is pressed
+    const clearPointer = () => { promptPointer.current = undefined; };
+    document.addEventListener('keydown', captureTab, true);
+    document.addEventListener('pointerdown', clearPointer, true);
+    document.addEventListener('pointercancel', clearPointer, true);
+    return () => {
+      document.removeEventListener('keydown', captureTab, true);
+      document.removeEventListener('pointerdown', clearPointer, true);
+      document.removeEventListener('pointercancel', clearPointer, true);
+    };
+  }, []);
+  // associate mouse and touch focus with the actual pressed textarea
+  const rememberPromptPointer = (event: React.PointerEvent<HTMLTextAreaElement>) => {
+    // a second click on the continuously focused field is not a focus transition
+    if (!event.isTrusted || !event.isPrimary || event.button !== 0 || document.activeElement === event.currentTarget) return;
+    promptPointer.current = { input: event.currentTarget, until: performance.now() + 500 };
+  };
+  // run the notification effect only for deliberate pointer or keyboard focus
+  const focusPrompt = (event: React.FocusEvent<HTMLTextAreaElement>) => {
+    const pointer = promptPointer.current;
+    const tab = tabFocus.current;
+    promptPointer.current = undefined;
+    tabFocus.current = undefined;
+    exitTerminalInput.get(id)?.();
+    const now = performance.now();
+    const deliberatePointer = pointer?.input === event.currentTarget && pointer.until >= now;
+    const deliberateTab = tab !== undefined && tab.until >= now && (tab.from === event.relatedTarget || tab.from === document.body && event.relatedTarget === null);
+    // remount, restore, and unrelated synthetic focus never acknowledge an alert
+    if (deliberatePointer || deliberateTab) onPromptFocus();
+  };
+  const composer = <div className="prompt-composer" ref={commandAnchorRef} onAnimationEnd={finishVoiceBounce}><textarea ref={promptInput} data-prompt-id={id} className={listening ? 'voice-listening' : undefined} aria-label="Prompt" aria-description={supportsSpeechRecognition ? 'Swipe up to toggle dictation. Swipe down to unfocus.' : 'Swipe down to unfocus.'} aria-autocomplete="list" data-context-flyout aria-expanded={commandToken !== undefined} aria-controls={commandToken === undefined ? undefined : `prompt-commands-${id}`} aria-activedescendant={commandOptions[activeCommand] === undefined ? undefined : `prompt-command-${id}-${activeCommand}`} value={value} onFocus={focusPrompt} onBlur={() => setCommandToken(undefined)} onCopy={flashCopiedPromptSelection} onPaste={pasteAttachments} onPointerDownCapture={event => { /* distinguish pointer focus from restoration */ rememberPromptPointer(event); if (!phone) preserveContextMenuPress(event); }} onPointerUpCapture={rememberPromptPointer} onMouseDownCapture={phone ? undefined : preserveContextMenuPress} onTouchStart={beginPromptSwipe} onTouchEnd={endPromptSwipe} onTouchCancel={cancelPromptSwipe} onScroll={cancelPromptSwipe} onContextMenu={event => { /* native text editing cancels pending prompt gestures */ cancelPromptSwipe(); openPromptContextMenu(event); }} onKeyDown={event => { if (handleVimKey(event)) return; const plainArrow = !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey; if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowDown') { event.preventDefault(); setActiveCommand(current => (current + 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'ArrowUp') { event.preventDefault(); setActiveCommand(current => (current + commandOptions.length - 1) % commandOptions.length); } else if (commandOptions.length > 0 && plainArrow && event.key === 'Enter') { event.preventDefault(); selectCommand(commandOptions[activeCommand] ?? commandOptions[0]!); } else if (plainArrow && event.key === 'ArrowUp' && (historyIndex.current !== undefined || event.currentTarget.selectionStart === event.currentTarget.selectionEnd && !value.slice(0, event.currentTarget.selectionStart).includes('\n'))) { event.preventDefault(); recallPrompt(-1); } else if (plainArrow && event.key === 'ArrowDown' && historyIndex.current !== undefined) { event.preventDefault(); recallPrompt(1); } else if (event.key === 'Escape' && commandToken !== undefined) { event.preventDefault(); setCommandToken(undefined); } else if (event.key === 'Tab') { event.preventDefault(); setValue(current => current + '\t'); } else if (event.key === 'Enter') { event.preventDefault(); /* disabled or remapped modified enter must never submit a prompt */ if (event.altKey && !event.ctrlKey && !event.shiftKey && !event.metaKey && steering !== undefined) { void steerPrompt(); return; } if (event.ctrlKey || event.shiftKey || event.metaKey || event.altKey) return; /* forward plain blank Enter to output */ else if (!event.metaKey && !event.altKey && !value && attachments.length === 0) terminalInputs.get(id)?.('\r'); /* preserve mobile multiline entry */ else if (window.matchMedia('(max-width: 600px)').matches) insertPromptText(event.currentTarget, '\n'); else void submit(); } }} onChange={updatePrompt} />{vimMode !== undefined && <button type="button" className="composer-vim-indicator" aria-label="Disable Vim-style editing" title="Disable Vim-style editing; i enters insert mode and Escape enters normal mode" onClick={toggleVim}>Vim · {vimMode}</button>}{listening && <span className="prompt-recording-indicator" role="status" aria-label="Dictation recording"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0V5ZM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8" /></svg><span className="sr-only">Dictation recording</span></span>}{commandToken !== undefined && <FlyoutPortal onDismiss={() => setCommandToken(undefined)}><div ref={commandFlyoutRef} className="command-menu" style={commandFlyoutStyle} id={`prompt-commands-${id}`} role="listbox" aria-label={`${commandToken.prefix} commands`}>{commandOptions.length > 0 ? commandOptions.map((command, index) => <button key={command.value} id={`prompt-command-${id}-${index}`} type="button" role="option" aria-selected={index === activeCommand} disabled={command.unavailable !== undefined} title={command.unavailable} className={index === activeCommand ? 'active' : ''} onMouseDown={event => event.preventDefault()} onClick={() => selectCommand(command)}><code>{command.value}</code><span>{command.unavailable ?? command.description}</span></button>) : <span className="command-menu-empty">No matching commands</span>}</div></FlyoutPortal>}{steerBar}</div>;
   // keep permission consent inside its explicit answer controls
   const questionModeToggle = question === undefined || turnBlocked || question.permission === true ? null : <button type="button" className="question-mode-toggle" aria-label={`Switch to ${answerMode ? 'normal prompt' : 'answer'} mode`} onClick={() => { /* toggle detected question mode */ setNormalPromptQuestionId(answerMode ? question.id : undefined); }}>{answerMode ? 'Normal prompt' : 'Answer mode'}</button>;
+  // keep a focusable prompt outside the question form without enabling a blocked send
+  const promptReadOnlyMessage = questionModeToggle !== null && question?.nativeFields === undefined
+    ? 'Switch to normal prompt mode to edit this draft.'
+    : 'Answer the question before sending a new prompt.';
+  const promptReadOnlyDescriptionId = `prompt-readonly-${id}`;
+  const readOnlyQuestionPrompt = <div className="prompt-composer"><textarea data-prompt-id={id} aria-label="Prompt" aria-describedby={promptReadOnlyDescriptionId} value={value} readOnly onFocus={focusPrompt} onPointerDownCapture={rememberPromptPointer} onPointerUpCapture={rememberPromptPointer} onKeyDown={event => {
+    // keep Enter out of question forms and terminal controls
+    if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); }
+  }} onDrop={event => { /* leave the prompt draft and attachments untouched */ event.preventDefault(); event.stopPropagation(); }} /><small id={promptReadOnlyDescriptionId}>{promptReadOnlyMessage}</small></div>;
   const questionNotesId = `question-notes-${id}`;
   const questionNotes = questionNotesOpen ? <div className="question-notes" id={questionNotesId}><textarea aria-label="Reply" maxLength={32_000} placeholder="Answer in your own words…" value={value} onFocus={() => { /* leave terminal input */ exitTerminalInput.get(id)?.(); }} onChange={event => { /* update note draft */ setValue(event.target.value); }} /><div className="question-notes-actions"><button type="button" className={questionPending ? 'progress-border progress-blue' : undefined} aria-busy={questionPending || undefined} disabled={questionPending || !value.trim()} aria-label="Send reply" onClick={() => { /* answer the active question directly */ void answer(value); }}><ProgressRing busy={questionPending} />{questionPending ? 'Sending' : 'Send reply'}</button></div></div> : null;
   const queueLabel = promptPending ? 'Queueing' : 'Queue';
@@ -4510,9 +4553,9 @@ function Prompt({ id, workspaceKey, transcript = false, commandRevision, onLocal
   const questionSubmissionControls = (submittingPrompt || queuedPrompts.length > 0) && <div className="question-tools" ref={queuedPromptAnchorRef} role="group" aria-label="Prompt submission controls">{queuedToggle}{submittingPrompt && sendButton}{queuePanel}</div>;
   // native app-server questions accept only one complete explicit answer set
   // preserve the exact native approval detail alongside the one-shot decision controls
-  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label={question.permission ? "Permission request" : "Agent question"}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? "Permission request" : "Agent question"}</strong>{question.permission && question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div></div>{questionSubmissionControls}<NativeQuestionForm key={question.id} fields={question.nativeFields} pending={questionPending} onAnswer={answers => answer({ answers })} /></section>;
+  if (question?.nativeFields !== undefined) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label={question.permission ? "Permission request" : "Agent question"}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? "Permission request" : "Agent question"}</strong>{question.permission && question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div></div>{questionSubmissionControls}<NativeQuestionForm key={question.id} fields={question.nativeFields} pending={questionPending} onAnswer={answers => answer({ answers })} />{readOnlyQuestionPrompt}</section>;
   // render numbered answers
-  if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onFocusCapture={event => { /* acknowledge entry to the question controls */ if (!event.currentTarget.contains(event.relatedTarget)) onPromptFocus(); }} onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={questionPending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={questionPending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={questionPending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{questionSubmissionControls}</section>;
+  if (question && answerMode) return <section ref={composerVisibilityRef} tabIndex={-1} className="prompt question-prompt" aria-label="Agent question" onDragEnter={dragAttachments} onDragOver={dragAttachments} onDragLeave={leaveAttachmentDrag} onDragEnd={clearAttachmentDrag} onDrop={dropAttachments}><div className="question-heading"><div className="question-copy"><strong>{question.permission ? 'Permission request' : 'Agent question'}{question.page !== undefined && <span className="question-page"> · {question.page.index + 1} of {question.page.count} · <button type="button" className="question-page-next" onClick={question.page.next}>next</button></span>}{question.expiresAt !== undefined && <QuestionCountdown key={question.id} expiresAt={question.expiresAt} />}</strong><span>{question.text}</span>{question.detail !== undefined && <pre className="question-detail">{question.detail}</pre>}</div><div className="question-tools">{!choiceOnlyParsedPermission && <button type="button" className="question-notes-toggle" aria-controls={questionNotesId} data-context-flyout aria-expanded={questionNotesOpen} onClick={() => { /* toggle answer notes */ setNotesQuestionId(questionNotesOpen ? undefined : question.id); }}>{questionNotesOpen ? 'Hide reply' : 'Reply in your own words'}</button>}{questionModeToggle}</div></div>{question.textAnswer !== undefined && <QuestionTextAnswer key={question.id} field={question.textAnswer} pending={questionPending} onAnswer={text => void answer(text)} />}{question.dismissable && <button type="button" className="question-dismiss" disabled={questionPending} onClick={() => void answer({ dismiss: true })}>Dismiss</button>}<div className="question-choices">{question.choices.map(choice => <button key={`${choice.answerIndex}-${choice.label}`} className="question-choice" disabled={questionPending} onClick={() => void answer(choice.answerIndex)}><b aria-hidden="true">{choice.number}</b><span>{choice.label}{choice.description && <small>{choice.description}</small>}</span></button>)}</div>{questionNotes}{questionSubmissionControls}{readOnlyQuestionPrompt}</section>;
   const suggestedReplies = goalResumeAvailable || proseReplies?.length || replySuggestionStatus !== null ? <div className="prompt-reply-suggestions" role="group" aria-label="Suggested replies">
     {goalResumeAvailable && <SuggestedReplyPill key={`${id}:goal-resume`} label={goalResumeCommand} text={goalResumeCommand} onFocusHandoff={handoffSuggestionFocus} disabled={!ready || pending || !canDraftGoalResume || !panelVisible} {...(!canDraftGoalResume ? { disabledReason: 'Clear the draft and attachments to insert /goal resume' } : {})} onEdit={() => { /* keep the command standalone */ selectSuggestedReply(goalResumeCommand, true); }} onSend={() => { /* queue the standalone command */ void submit(goalResumeCommand); }} />}
     {replySuggestionStatus}
@@ -12154,7 +12197,7 @@ function DashboardTabSlot({ host }: { host: HTMLElement }) {
   return <span ref={slot} hidden aria-hidden="true" />;
 }
 
-function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdateError, fullscreenBlocked, notificationChannel }: { notificationChannel: NotificationChannel; onUnauthorized: () => void; onInactive: () => void; updateError?: string; onDismissUpdateError: () => void; fullscreenBlocked: boolean }) {
+function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdateError, fullscreenBlocked, notificationChannel, notificationControlOwner }: { notificationChannel: NotificationChannel; notificationControlOwner: number; onUnauthorized: () => void; onInactive: () => void; updateError?: string; onDismissUpdateError: () => void; fullscreenBlocked: boolean }) {
   const requestWithHookTrust = useHookTrustRequest(request);
   const serverInfo = useContext(ServerContext) ?? fallbackServerInfo();
   const clientSettings = useContext(ClientSettingsContext);
@@ -12576,48 +12619,43 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     switchRecoveryPrompts.delete(input.id);
     setData(current => current === undefined ? current : { ...current });
   }, [confirmedSwitchAgent, flushAgentPrompts]);
-  // remember the completion before clearing its optimistic highlight
-  const viewAgent = useCallback((agent: Pick<Agent, 'id' | 'worktreeId' | 'completionId' | 'notificationEvent' | 'attention'>) => {
-    // observation must not acknowledge completions or notifications
-    if (!canAcknowledge()) return;
-    const latest = dashboardSnapshot.current?.agents.find(candidate => candidate.id === agent.id);
-    // ignore callbacks rendered for an older completed turn or removed agent
-    if (latest === undefined || latest.completionId !== agent.completionId) return;
-    // ignore callbacks rendered for an older question or notification event
-    if (latest.notificationEvent?.eventEpoch !== agent.notificationEvent?.eventEpoch || latest.notificationEvent?.eventSequence !== agent.notificationEvent?.eventSequence || latest.notificationEvent?.eventId !== agent.notificationEvent?.eventId) return;
-    // only identified completions can suppress a later replay
-    if (agent.completionId !== undefined) viewedCompletions.current.set(agent.id, agent.completionId);
-    setData(current => {
-      // preserve a newer completion queued after this callback's snapshot check
-      if (current === undefined || !current.agents.some(candidate => candidate.id === agent.id && candidate.completionId === agent.completionId && candidate.unread)) return current;
-      return { ...current, agents: current.agents.map(candidate => candidate.id === agent.id && candidate.completionId === agent.completionId ? { ...candidate, unread: false } : candidate) };
+  // acknowledge only the frontier rendered by the deliberately focused composer
+  const acknowledgePromptFocus = useCallback((key: string, { id, notificationCursor: cursor, completionId }: Pick<Agent, 'id' | 'notificationCursor' | 'completionId'>) => {
+    const current = () => dashboardMounted.current && notificationControlOwner === notificationControlEpoch;
+    // cover, background, and minimized views cannot acknowledge alerts
+    if (!current() || !canAcknowledge() || !pageFocused() || selectedItemKey.current !== key || agentSplitHidden(key) || viewedAgentId.current !== id) return;
+    // a snapshot without a known frontier cannot acknowledge future alerts
+    if (cursor === undefined) return;
+    const latestCursor = dashboardSnapshot.current?.agents.find(candidate => candidate.id === id)?.notificationCursor;
+    // a replacement cannot inherit focus on the prior composer's lifetime
+    if (latestCursor !== undefined && (latestCursor.installationId !== cursor.installationId || latestCursor.scopeId !== cursor.scopeId)) return;
+    void request(`/api/agents/${encodeURIComponent(id)}/notifications/dismiss`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ protocolVersion: 2, cursor, completionId, includeFrontier: true })
+    }).then(async response => {
+      // only a committed receipt can clear the local exact completion
+      if (!current() || response.status !== 200 && response.status !== 204) return;
+      const receipt = response.status === 200 ? await response.json().catch(() => undefined) as { frontier?: unknown } | undefined : undefined;
+      // a pending response cannot apply to a revoked controller
+      if (!current()) return;
+      refreshNotificationAcknowledgements(receipt?.frontier, cursor, current);
+      // questions carry no completion highlight to clear
+      if (completionId === undefined) return;
+      const latest = dashboardSnapshot.current?.agents.find(candidate => candidate.id === id);
+      // preserve a different turn published while the receipt was pending
+      if (latest?.completionId !== completionId) return;
+      // a new owner may present an identically named completion
+      if (latest.notificationCursor?.scopeId !== cursor.scopeId || latest.notificationCursor.installationId !== cursor.installationId) return;
+      viewedCompletions.current.set(id, completionId);
+      setData(current => current === undefined ? current : {
+        ...current,
+        agents: current.agents.map(candidate => candidate.id === id && candidate.completionId === completionId
+          && candidate.notificationCursor?.scopeId === cursor.scopeId && candidate.notificationCursor.installationId === cursor.installationId
+          ? { ...candidate, unread: false } : candidate)
+      });
     });
-    dismissAgentNotifications(agent);
-  }, [canAcknowledge]);
-  // returning to the active agent is a view even when its prompt retained DOM focus
-  useEffect(() => {
-    let wasAway = !pageFocused();
-    const resumeAgent = () => {
-      // distinguish a real return from initial mount and duplicate visibility events
-      if (!pageFocused()) { wasAway = true; return; }
-      if (!wasAway) return;
-      wasAway = false;
-      const key = selectedItemKey.current;
-      // passive cover restoration and minimized panels are not agent views
-      if (!canAcknowledge() || key === undefined || agentSplitHidden(key)) return;
-      const agent = dashboardSnapshot.current?.agents.find(candidate => candidate.id === viewedAgentId.current);
-      // acknowledge only an alert that is currently known to this selected agent
-      if (agent !== undefined && (agent.notificationEvent !== undefined || agent.unread === true || agent.completionId !== undefined)) viewAgent(agent);
-    };
-    window.addEventListener('blur', resumeAgent);
-    window.addEventListener('focus', resumeAgent);
-    document.addEventListener('visibilitychange', resumeAgent);
-    return () => {
-      window.removeEventListener('blur', resumeAgent);
-      window.removeEventListener('focus', resumeAgent);
-      document.removeEventListener('visibilitychange', resumeAgent);
-    };
-  }, [canAcknowledge, viewAgent]);
+  }, [canAcknowledge, notificationControlOwner]);
   // dismiss fallback launch notices when their countdown reaches zero
   useEffect(() => {
     // leave empty or persistent notices without a timer
@@ -12633,7 +12671,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     // cancel only countdowns created from this feedback snapshot
     return () => timers.forEach(timer => window.clearTimeout(timer));
   }, [clearOperationFeedback, operationFeedbackByScope]);
-  const agentStates = useRef(new Map<string, AgentState>());
   // release launch state when the dashboard leaves
   useEffect(() => () => {
     dashboardMounted.current = false;
@@ -12719,7 +12756,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     notificationSnapshotRevision.current += 1;
     const notificationSnapshotToken = `${nextPayload.serverStartedAt ?? 'legacy'}:${nextPayload.generation ?? 'unordered'}:${notificationSnapshotRevision.current}`;
     // reconcile only after this ordered snapshot is accepted
-    void reconcileNotificationSnapshot(nextPayload.agents, notificationSnapshotToken, inventory);
+    if (notificationControlOwner === notificationControlEpoch) void reconcileNotificationSnapshot(nextPayload.agents, notificationSnapshotToken, inventory);
     const activeAgentIds = new Set(nextPayload.agents.map(agent => agent.id));
     // recover failed restart input without addressing an unrelated replacement
     for (const [placeId, sourceId] of failedRestartPrompts) {
@@ -12895,7 +12932,7 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     setUnavailable(false);
     return true;
-  }, [confirmedSwitchAgent, flushAgentPrompts, flushSwitchPrompts, showOperationFeedback, updatePendingSessionLaunches]);
+  }, [confirmedSwitchAgent, flushAgentPrompts, flushSwitchPrompts, notificationControlOwner, showOperationFeedback, updatePendingSessionLaunches]);
   const refresh: () => Promise<void> = useCallback(async () => {
     if (refreshInFlight.current) return;
     refreshInFlight.current = true;
@@ -13127,27 +13164,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       socket?.close();
     };
   }, [applyDashboard]);
-  // reconcile a question that the operator is already looking at
-  useEffect(() => {
-    // wait for authoritative agent state
-    if (data === undefined) return;
-    const next = new Map<string, AgentState>();
-    // keep attention tracking independent of notification delivery
-    for (const agent of data.agents) {
-      const previous = agentStates.current.get(agent.id);
-      const observed = agentState(agent);
-      const state = observed === 'working' && agent.structured?.resyncing === true ? previous : observed;
-      // cold reconnect uncertainty cannot establish a baseline
-      if (state === undefined) continue;
-      const focused = canAcknowledge() && viewedAgentId.current === agent.id && pageFocused();
-      // preserve existing focus based acknowledgement for new questions
-      if (previous !== undefined && previous !== 'action-required' && state === 'action-required' && focused) dismissAgentNotifications(agent);
-      // clear old local question notices while strict entries reconcile separately
-      if (previous === 'action-required' && state !== 'action-required') void dismissNotification(agentNotificationTag(agent));
-      next.set(agent.id, state);
-    }
-    agentStates.current = next;
-  }, [data, canAcknowledge]);
   const worktrees = data === undefined ? [] : allWorktrees(data);
   // a Place tab shows and orders by its Worktree (the server no longer stamps the label/order on
   // the agent); a directory-Project or Scratch Place, and an Agent placed nowhere, sort last
@@ -13319,18 +13335,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
     }
     catch { /* browser storage is optional */ }
   }, [activeItemKey, activePlaceExplicitlyOpen]);
-  // when the switcher's Agent goes (turned off) and the panel falls back to a sibling, the
-  // operator is now looking at the sibling's output: mark it read, as choosing it would
-  const shownAgentId = viewedAgentId.current;
-  const lastShown = useRef<{ key?: string; agentId?: string }>({});
-  useEffect(() => {
-    const previous = lastShown.current;
-    lastShown.current = { key: activeItemKey, agentId: shownAgentId };
-    const agents = items[visibleActive]?.agents ?? [];
-    if (previous.key !== activeItemKey || previous.agentId === undefined || previous.agentId === shownAgentId || agents.some(agent => agent.id === previous.agentId)) return;
-    const shown = agents.find(agent => agent.id === shownAgentId);
-    if (shown !== undefined) viewAgent(shown);
-  }, [activeItemKey, shownAgentId]);
   // a Place opened from + closes once the operator leaves its tab; a pin, shell or Agent there
   // keeps it by the usual rules instead
   const previousActiveKey = useRef<string | undefined>(undefined);
@@ -13411,14 +13415,11 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
         setAgentSplitHidden(linkedItem.key, false);
       }
       setActive(linked);
-      // clear the selected notification state
-      const viewed = linkedItem.agents.find(agent => agent.id === linkedAgentId) ?? currentAgentOf(linkedItem);
-      if (viewed !== undefined) viewAgent(viewed);
     };
     activateLinkedItem();
     window.addEventListener('hashchange', activateLinkedItem);
     return () => window.removeEventListener('hashchange', activateLinkedItem);
-  }, [tabKey, linkedAgentKey, viewAgent]);
+  }, [tabKey, linkedAgentKey]);
   // select a stable dashboard item (and, given `agentId`, that Agent in its switcher) and publish
   // its deep link
   const select = (index: number, agentId?: string) => {
@@ -13435,8 +13436,6 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
       requestWorkspaceJump(item.key, 'agent');
     }
     const agent = chosen ?? currentAgentOf(item);
-    // explicit tab selection also acknowledges an already selected agent
-    if (agent !== undefined) viewAgent(agent);
     let target = `tab=${encodeURIComponent(item.label)}`;
     // keep pending launches distinct from same-label sessions
     if (item.pendingLaunch !== undefined) target = `launch=${encodeURIComponent(item.pendingLaunch.id)}`;
@@ -14562,8 +14561,14 @@ function DashboardView({ onUnauthorized, onInactive, updateError, onDismissUpdat
   const consoleClass = `console${davo.enabled && voiceOpen ? ' voice-visible' : ''}`;
   // keep analytics independent of which workspace card is mounted
   const analyticsDialog = analyticsTarget === undefined || coverActive || screensaver.active ? null : <AnalyticsDialog target={analyticsTarget} request={requestRecovery} onUnauthorized={onUnauthorized} onClose={closeAnalytics} />;
+  // copy the notification frontier from this exact rendered composer
+  const renderedNotificationFocus = agent === undefined ? undefined : {
+    id: agent.id,
+    completionId: agent.completionId,
+    notificationCursor: agent.notificationCursor === undefined ? undefined : { ...agent.notificationCursor }
+  };
   if (items.length === 0) return withConfiguredButtons(<EditorConfiguredContext.Provider value={data.editor === true}><AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><ProjectsContext.Provider value={data.projects}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt, refresh: refreshAfterMutation, worktreeAgent, confirmedSwitchAgent, flushSwitchPrompts }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey="dashboard"><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<article className="agent-view cleanup-empty-view">{<section className="log-shell"><div className="log inactive-log"><ResizableLogSplit withSettings empty={<div className="empty-workspace"><h2>No sessions</h2></div>} /></div></section>}{tabBar}{<WorkspaceToolbar cleanupControl={cleanupControl} />}{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</article></main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></ProjectsContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider></EditorConfiguredContext.Provider>);
-  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt, refresh: refreshAfterMutation, worktreeAgent, confirmedSwitchAgent, flushSwitchPrompts }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{recoveryControls}{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} analyticsActions={[...analyticsAction('worktree', activeWorktree), ...analyticsAction('agent', agent)]} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refreshAfterMutation} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => viewAgent(agent)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} analyticsActions={analyticsAction('worktree', item.worktree)} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
+  return withConfiguredButtons(<AdaptersContext.Provider value={data.adapters}><LaunchOptionsContext.Provider value={request}><EditorConfiguredContext.Provider value={data.editor === true}><ProjectsContext.Provider value={data.projects}><OpenAgentContext.Provider value={setActivateAgentId}><RemoveWorktreeContext.Provider value={setRemoveWorktreeId}><DashboardGenerationContext.Provider value={{ generation: dashboardGeneration, notesRevision: data.notesRevision, githubRevision: data.githubRevision, githubBadge: data.githubBadge, serverStartedAt: data.serverStartedAt, refresh: refreshAfterMutation, worktreeAgent, confirmedSwitchAgent, flushSwitchPrompts }}><VoiceTriggerContext.Provider value={voiceTrigger}><OptionalClientSettingsLayout settings={clientSettings} onOperationFeedback={showOperationFeedback} workspaceKey={activeItemKey ?? 'dashboard'}><GlobalLaunchContext.Provider value={globalLaunch}><main className={consoleClass}>{voiceDialog}{analyticsDialog}{tabPortal}<section className="panel" role="tabpanel" id={`panel-${visibleActive}`} aria-labelledby={`tab-${visibleActive}`} tabIndex={0}>{recoveryControls}{<>{item !== undefined && agent !== undefined && <AgentPlaceCard key={item.key} agent={agent} analyticsActions={[...analyticsAction('worktree', activeWorktree), ...analyticsAction('agent', agent)]} agents={item.agents} onSelectAgent={agentId => select(visibleActive, agentId)} active={agentState(agent) === 'working'} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} reviewCapability={data.reviewTour} review={activeReview} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onReview={setReviewStart} onDeleted={refreshAfterMutation} onSelectTarget={selectTarget} onNewWorktree={openNewWorktreeFor(agent.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onPromptFocus={() => { /* bind focus to this rendered row and panel */ if (renderedNotificationFocus !== undefined) acknowledgePromptFocus(item.key, renderedNotificationFocus); }} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: agent.projectId ?? (activePlace?.kind === 'directory' ? activePlace.projectId : undefined) })} launch={activeLaunch} {...(activeWorktree !== undefined || activePlace === undefined ? {} : { pinned: activePlace.pinned, onTogglePin: () => void togglePin(activePlace) })} {...(activeWorktree === undefined ? {} : { worktreeLabel: activeWorktree.label, ...(activeWorktree.main ? {} : { onRemoveWorktree: () => setRemoveWorktreeId(activeWorktree.id), removeDisabledReason: 'Turn off the agents here before removing this worktree' }) })} />}{item?.worktree !== undefined && agent === undefined && <WorktreeCard key={item.worktree.id} worktree={item.worktree} analyticsActions={analyticsAction('worktree', item.worktree)} tabBar={tabBar} renderNotifications={renderNotifications} cleanupControl={cleanupControl} transient={item.transient === true} reviewCapability={data.reviewTour} review={activeReview} onReview={setReviewStart} onCloseReview={worktreeId => { /* bulk close already owns the guard or deliberate-empty bypass */ minimizeReview(worktreeId, true); }} onLaunched={worktreeLaunched} onOperationFeedback={showOperationFeedback} onNewWorktree={openNewWorktreeFor(item.worktree.projectId)} onNavigateWorktree={navigateToWorktree} onOpenWorktreeStack={openWorktreeStack} onOpenGithub={openGithubItem} onTogglePin={() => void togglePin(item.worktree!)} schedulePrefill={resolveSchedulePrefill({ projectId: item.worktree.projectId })} {...(item.worktree.main ? {} : { onRemove: () => setRemoveWorktreeId(item.worktree!.id), ...(worktreeRemoveDisabledReason(item.worktree, activeProject) === undefined ? {} : { removeDisabledReason: worktreeRemoveDisabledReason(item.worktree, activeProject) }) })} />}{item?.place !== undefined && agent === undefined && <PlaceCard key={item.place.id} place={item.place} tabBar={tabBar} cleanupControl={cleanupControl} transient={item.transient === true} launchDisabled={creatingAgent} launch={placeLaunch(item.place)} onLaunched={worktreeLaunched} onTogglePin={() => void togglePin(item.place!)} onOperationFeedback={showOperationFeedback} schedulePrefill={resolveSchedulePrefill({ projectId: item.place.kind === 'directory' ? item.place.projectId : undefined })} />}{item?.pendingLaunch && <PendingSessionCard key={item.pendingLaunch.id} launch={item.pendingLaunch} tabBar={tabBar} cleanupControl={cleanupControl} retrying={creatingAgent} onRetry={choice => { /* retain the same pending draft on retry */ void runPendingSessionLaunch(item.pendingLaunch!, choice); }} onDiscard={() => { /* discard only the selected failed placeholder */ discardPendingSessionLaunch(item.pendingLaunch!.id); }} onOperationFeedback={showOperationFeedback} />}</>}</section>{cleanupDialog}{worktreeManagementDialogs}{keyboardOverlays}{reviewPanel}{reviewStartSheet}</main></GlobalLaunchContext.Provider></OptionalClientSettingsLayout></VoiceTriggerContext.Provider></DashboardGenerationContext.Provider></RemoveWorktreeContext.Provider></OpenAgentContext.Provider></ProjectsContext.Provider></EditorConfiguredContext.Provider></LaunchOptionsContext.Provider></AdaptersContext.Provider>);
 }
 
 // coordinate console session and update lifecycle
@@ -14572,6 +14577,7 @@ function App() {
   const { action, begin: beginFullscreenAction, finish: finishFullscreenAction, entered: fullscreenActionEntered } = useFullscreenAction();
   const [state, setState] = useState<'checking' | 'login' | 'naming' | 'ready' | 'inactive'>('checking');
   const [sessionInfo, setSessionInfo] = useState<SessionInfo>();
+  const previousNotificationSession = useRef<SessionInfo | undefined>(undefined);
   const [serverInfo, setServerInfo] = useState<ServerInfo>(fallbackServerInfo);
   const [serverStatuses, setServerStatuses] = useState<Record<string, InstanceAttention>>({});
   const [error, setError] = useState('');
@@ -14613,7 +14619,14 @@ function App() {
   const [reconnectAttempt, setReconnectAttempt] = useState(0);
   const colorTheme = useColorTheme();
   // older servers do not expose the ordered notification snapshot endpoint
-  useSystemUpdateReconciliation(request, sessionInfo?.notificationChannel === 'browser' || sessionInfo?.notificationChannel === 'apprise', reconnectAttempt, agentVersionEvidenceRevision.current);
+  useSystemUpdateReconciliation(request, sessionInfo?.notificationChannel === 'browser' || sessionInfo?.notificationChannel === 'join', reconnectAttempt, agentVersionEvidenceRevision.current);
+  // a signed-in receiving page can reconcile even while waiting to take control
+  const notificationSession = state === 'ready' || state === 'inactive' || state === 'naming' ? sessionInfo?.csrfToken : undefined;
+  useEffect(() => {
+    // a login screen or unchecked session cannot read acknowledgement state
+    if (notificationSession === undefined || !('serviceWorker' in navigator)) return;
+    return startNotificationReconciliation(requestRecovery);
+  }, [notificationSession]);
   // keep the reload guidance current when another tab changes a saved prompt
   useEffect(() => {
     const changed = (event: StorageEvent) => {
@@ -14631,6 +14644,13 @@ function App() {
   const applySession = useCallback((current: SessionInfo) => {
     // fence readiness reads started before this session was applied
     fenceNotificationSessionReads();
+    const previous = previousNotificationSession.current;
+    // revoke when the signed session changes or its controlling lease is lost
+    if (previous !== undefined && previous.csrfToken !== current.csrfToken) {
+      revokeNotificationSession();
+      revokeNotificationControl();
+    } else if (previous?.active && !current.active) revokeNotificationControl();
+    previousNotificationSession.current = current;
     csrf = current.csrfToken;
     // retain validated server identity
     if (isServerInfo(current.server)) setServerInfo(current.server);
@@ -15066,6 +15086,9 @@ function App() {
       // retire background reads from an expired session
       if (response.status === 401) {
         fenceNotificationSessionReads();
+        revokeNotificationSession();
+        revokeNotificationControl();
+        previousNotificationSession.current = undefined;
         setSessionInfo(undefined);
         setState('login');
         return;
@@ -15207,11 +15230,15 @@ function App() {
   // return an expired session to login
   const handleUnauthorized = useCallback(() => {
     fenceNotificationSessionReads();
+    revokeNotificationSession();
+    revokeNotificationControl();
+    previousNotificationSession.current = undefined;
     setSessionInfo(undefined);
     setState('login');
   }, []);
   // refresh ownership after losing control
   const handleInactive = useCallback(() => {
+    revokeNotificationControl();
     setState('checking');
     void refreshSession();
   }, [refreshSession]);
@@ -15401,7 +15428,13 @@ function App() {
       } catch {
         if (active) setError('Unable to connect to the console');
       }
-      if (active) setState('login');
+      // invalidate requests from the authenticated document before switching to login
+      if (active) {
+        revokeNotificationSession();
+        revokeNotificationControl();
+        previousNotificationSession.current = undefined;
+        setState('login');
+      }
     })();
     return () => { active = false; };
   }, [applySession, reconnectAttempt]);
@@ -15416,7 +15449,7 @@ function App() {
   const screen = state === 'checking'
       ? <LoadingScreen />
       : state === 'ready'
-        ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView notificationChannel={sessionInfo?.notificationChannel ?? 'browser'} onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
+        ? <NoteFeedbackProvider><HookTrustActionProvider request={request}><DashboardView notificationControlOwner={notificationControlEpoch} notificationChannel={sessionInfo?.notificationChannel ?? 'browser'} onUnauthorized={handleUnauthorized} onInactive={handleInactive} updateError={agentUpdateError} fullscreenBlocked={reconnecting || action !== undefined} onDismissUpdateError={() => { /* dismiss only the agent update failure */ setAgentUpdateError(''); }} /></HookTrustActionProvider></NoteFeedbackProvider>
         : controlScreenVisible
           ? <ControlScreen session={sessionInfo} claimed={claimSession} />
           : <PublicEntry initialError={error} done={applySession} />;

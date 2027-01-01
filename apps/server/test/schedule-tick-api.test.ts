@@ -10,6 +10,8 @@ import { MaintenanceGate, type MaintenanceCloseProof, type MaintenanceQueueEntry
 import { WorktreeNoteService } from '../src/notes/service.js';
 import { QueuedPromptService, promptScope } from '../src/prompts/queue.js';
 import type { PushMessage } from '../src/notifications.js';
+import { NotificationLifecycle } from '../src/notification-lifecycle.js';
+import { createAgentNotificationEvent } from '../src/notification-events.js';
 import type { Schedule, ScheduleLastRun, ScheduleTarget } from '../src/schedule/types.js';
 import type { Agent } from '../src/domain/models.js';
 import { worktreePlace } from '../src/places/places.js';
@@ -129,23 +131,81 @@ describe('scheduler tick fires Schedules unattended', () => {
     } finally { await server.close(); }
   }, 15_000);
 
-  // both pastes (`/rename`, then the note) landed but tmux refused each Enter ("client is
-  // read-only"), so the run sat unsent until the reconciler recorded it `completed`
-  it('presses Enter again and fails the Run, keeping the pane, when the fresh agent never starts the note', async () => {
-    const discovery = appearingDiscovery({ worktree, agent: { ...codexPane, attention: 'finished' }, socket: testSocket });
+  // keep failure alerts scoped only while their proven launch owner is still live
+  it.each(['live', 'attended', 'replaced', 'gone'] as const)('publishes a fresh delivery failure with the %s target', async targetState => {
+    const owner: Agent = { ...codexPane, attention: 'finished', recoveryProcessKey: 'launch-owner' };
+    const successor: Agent = { ...owner, recoveryProcessKey: 'replacement-owner' };
+    const base = appearingDiscovery({ worktree, agent: owner, socket: testSocket });
+    const lifecycle = new NotificationLifecycle(null);
+    lifecycle.observe([owner]);
+    const earlier = createAgentNotificationEvent({
+      agentId: owner.id, eventId: 'earlier', eventEpoch: 'fixture-schedule-epoch', eventSequence: 1,
+      generatedAt: Date.now(), kind: 'question', url: '/#agent=agent-1'
+    });
+    const original = { ...lifecycle.reserve(owner, earlier)!, title: 'Earlier alert', body: 'Fixture' };
+    let changed = false;
+    const discovery = {
+      ...base,
+      // make the exact replacement visible only after the result reaches persistence
+      dashboard: async () => {
+        const snapshot = await base.dashboard();
+        return changed ? { ...snapshot, agents: targetState === 'replaced' ? [successor] : [] } : snapshot;
+      }
+    };
     const { messages, push } = pushRecorder();
     const { notes, queued, noteId } = await seed({ target: { worktreeId: 'wt-main' } });
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const record = notes.recordLastRun.bind(notes);
+    // hold the failed run across a new physical observation
+    vi.spyOn(notes, 'recordLastRun').mockImplementation(async (...args) => {
+      entered.resolve();
+      await finish.promise;
+      return await record(...args);
+    });
     const tmux = recordingTmux();
     const prompts = { submit: async () => true, beginAgentMutation: () => () => {} };
-    const server = await tickApp({ notes, queued, tmux, launch: launchFake(), discovery, push, prompts });
+    const server = await tickApp({
+      notes, queued, tmux, launch: launchFake(), discovery, push, prompts, notificationLifecycle: lifecycle,
+      control: { connect: () => true, reservationGeneration: () => 'fixture-generation' }
+    });
     try {
-      await server.scheduler.tick(tickNow);
-      expect(await lastRunOf(notes, noteId)).toMatchObject({ at: dueInstant, status: 'failed' });
+      const running = targetState === 'attended' ? server.inject(runNow(noteId)) : server.scheduler.tick(tickNow);
+      await entered.promise;
+      let replacement;
+      // reserve a later real event before the delayed publisher resumes
+      if (targetState === 'replaced') {
+        lifecycle.observe([successor]);
+        replacement = { ...lifecycle.reserve(successor, { ...earlier, eventId: 'replacement', eventSequence: 2 })!, title: 'Successor', body: 'Fixture' };
+      }
+      changed = targetState === 'replaced' || targetState === 'gone';
+      finish.resolve();
+      await running;
+      expect(await lastRunOf(notes, noteId)).toMatchObject({ status: 'failed', agentId: owner.id });
       expect(tmux.submits).toBeGreaterThan(1);
       // the unsent note stays visible in its pane, and the operator is told
       expect(tmux.closed).toEqual([]);
       expect(messages).toHaveLength(1);
-    } finally { await server.close(); }
+      expect(messages[0]).toMatchObject({ kind: 'schedule', url: '/#agent=agent-1' });
+      // the same live owner can acknowledge the failed delivery from the prompt
+      if (targetState === 'live' || targetState === 'attended') {
+        const message = messages[0]!;
+        expect(message).toMatchObject({ agentId: owner.id, cursor: { scopeId: original.cursor!.scopeId } });
+        const focus = await server.inject({
+          method: 'POST', url: '/api/agents/agent-1/notifications/dismiss', headers: mutate,
+          payload: { protocolVersion: 2, cursor: 'cursor' in message ? message.cursor : undefined }
+        });
+        expect(focus.statusCode).toBe(204);
+        expect(lifecycle.allows(message)).toBe(false);
+      } else {
+        expect(messages[0]).not.toHaveProperty('cursor');
+      }
+      // the old publication cannot fence or reuse the replacement's scope
+      if (replacement !== undefined) {
+        expect(lifecycle.allows(original)).toBe(false);
+        expect(lifecycle.allows(replacement)).toBe(true);
+      }
+    } finally { finish.resolve(); await server.close(); }
   }, 15_000);
 
   it('records running once a re-pressed Enter starts the note', async () => {
@@ -160,6 +220,41 @@ describe('scheduler tick fires Schedules unattended', () => {
       expect(tmux.submits).toBe(1);
     } finally { await server.close(); }
   }, 15_000);
+
+  // a reused pane retains dismissal authority only for its exact physical process
+  it('attaches a rejected Run now prompt to the verified reused agent', async () => {
+    const idle: Agent = { ...codexPane, attention: 'finished', recoveryProcessKey: 'reused-owner' };
+    const { notes, queued, noteId } = await seed({ target: { worktreeId: 'wt-main' } }, { previousAgentId: idle.id });
+    const lifecycle = new NotificationLifecycle(null);
+    const { messages, push } = pushRecorder();
+    const launch = launchFake();
+    let polls = 0;
+    const base = staticDiscovery(idle);
+    const prompts = {
+      // report the spinner and its completion after the reset is accepted
+      submitReset: vi.fn(async () => { polls = 1; return true; }),
+      submit: vi.fn().mockResolvedValue(false)
+    };
+    const discovery = {
+      ...base,
+      // the reset changes attention but preserves physical ownership
+      target: async (id: string) => {
+        const current = await base.target(id);
+        return current !== undefined && polls > 0 && polls++ === 1 ? { ...current, agent: { ...idle, attention: 'working' as const } } : current;
+      }
+    };
+    const server = await tickApp({ notes, queued, tmux: recordingTmux(), launch, discovery, push, prompts, notificationLifecycle: lifecycle });
+    try {
+      const response = await server.inject(runNow(noteId));
+      expect(response.statusCode).toBe(200);
+      expect(response.json().schedule.lastRun).toMatchObject({ status: 'failed', agentId: idle.id, detail: 'the note could not be delivered' });
+      expect(prompts.submitReset).toHaveBeenCalledExactlyOnceWith(idle.id, '/new');
+      expect(prompts.submit).toHaveBeenCalledOnce();
+      expect(launch.kinds).toEqual([]);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatchObject({ kind: 'schedule', agentId: idle.id, url: '/#agent=agent-1', cursor: { ordinal: 1 } });
+    } finally { await server.close(); }
+  });
 
   it('never pastes the note after a rename the fresh agent did not take', async () => {
     const configDir = await mkdtemp(join(tmpdir(), 'rac-schedule-rename-')); dirs.push(configDir);
@@ -487,7 +582,7 @@ describe('scheduler tick fires Schedules unattended', () => {
     const { messages, push } = pushRecorder();
     const { notes, queued, noteId } = await seedRunning({ sawWorking: true });
     const tmux = recordingTmux();
-    let observed: Agent = { ...codexPane, attention: 'question' };
+    let observed: Agent = { ...codexPane, attention: 'question', recoveryProcessKey: 'question-owner' };
     const base = staticDiscovery(observed);
     const discovery = { ...base, target: async (id: string) => (id === observed.id ? { agent: observed, socket: testSocket } : undefined) };
     const server = await tickApp({ notes, queued, tmux, launch: launchFake(), discovery, push });
@@ -495,7 +590,10 @@ describe('scheduler tick fires Schedules unattended', () => {
       await server.scheduler.tick(tickNow);
       expect(await lastRunOf(notes, noteId)).toMatchObject({ at: dueInstant, status: 'needs-input', detail: 'the run is waiting for an answer', agentId: 'agent-1' });
       expect(tmux.closed).toEqual([]);
-      expect(messages).toEqual([{ kind: 'schedule', title: 'Scheduled run needs input in Proj', body: 'Weekly report · the run is waiting for an answer', tag: `schedule-${noteId}`, url: '/#agent=agent-1' }]);
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toMatchObject({ kind: 'schedule', title: 'Scheduled run needs input in Proj', body: 'Weekly report · the run is waiting for an answer', tag: `schedule-${noteId}`, url: '/#agent=agent-1', agentId: 'agent-1', cursor: { ordinal: 1, proof: expect.any(String), eventHash: expect.any(String) } });
+      // the exact question target must not be replaced by its worktree destination
+      expect(messages[0]).not.toHaveProperty('worktreeId');
 
       // repeated ticks preserve the unanswered question without duplicate notifications
       await server.scheduler.tick(tickNow);

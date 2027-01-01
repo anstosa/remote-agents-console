@@ -291,7 +291,7 @@ describe('agent updates', () => {
     });
     const service = new AgentUpdateService(configured(), '/home/test', runner, testCheckout);
     const observer = new UpdateNotificationObserver({
-      file: join(testCheckout, 'update-notifications.json'), channel: 'apprise', autoUpdate: false,
+      file: join(testCheckout, 'update-notifications.json'), channel: 'join', autoUpdate: false,
       statuses: () => service.statuses(), updatePreview: async () => undefined,
       // accept the first synthetic update without using an external provider
       deliver: async () => ({ outcome: 'accepted' })

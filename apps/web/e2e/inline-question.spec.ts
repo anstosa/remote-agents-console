@@ -184,7 +184,8 @@ for (const scenario of folderTrustScenarios) for (const viewport of hookApproval
     // retain native choice order and exact provider labels
     await expect(choices).toHaveText(scenario.question.field.choices.map((label, index) => `${index + 1}${label}`));
     await expect(page.getByRole('button', { name: 'Switch to normal prompt mode' })).toHaveCount(0);
-    await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveCount(0);
+    // the prompt remains a focus target without permitting new input
+    await expect(page.getByRole('textbox', { name: 'Prompt' })).toHaveAttribute('readonly', '');
     await expect(question.getByRole('button', { name: 'Reply in your own words' })).toHaveCount(0);
     await expect(question.getByRole('textbox', { name: 'Reply' })).toHaveCount(0);
     await expect(question.getByRole('button', { name: 'Send reply' })).toHaveCount(0);

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { captureNotificationInventory, closeNotificationEvent, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot } from '../../web/src/notification-coordinator.js';
+import { captureNotificationInventory, disposeNotificationCoordinator, listenForWorkerNotificationDisplays, reconcileNotificationSnapshot, startNotificationReconciliation } from '../../web/src/notification-coordinator.js';
 
 const epoch = '11111111-1111-4111-8111-111111111111';
 const otherEpoch = '22222222-2222-4222-8222-222222222222';
@@ -18,19 +18,21 @@ const browser = (respond: (message: Message) => Reply | Promise<Reply>) => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
   const messages: Message[] = [];
   class Channel {
-    port1 = { onmessage: null as ((message: { data: unknown }) => void) | null, close: vi.fn() };
+    port1 = { onmessage: null as ((message: { data: unknown }) => void) | null, close: vi.fn(), postMessage: vi.fn() };
     port2 = { postMessage: (data: unknown) => { queueMicrotask(() => this.port1.onmessage?.({ data })); } };
   }
   const registration = {
     active: { postMessage: (message: Message, ports: Channel['port2'][]) => {
       messages.push(structuredClone(message));
-      void Promise.resolve(respond(message)).then(reply => ports[0]!.postMessage({ protocolVersion: 1, requestId: message.requestId, ...reply }));
+      const response = message.operation === 'capabilities' ? { outcome: 'capable', audibleClaim: false, systemUpdateProtocol: 1, agentNotificationProtocol: 2, agentReconciliationProtocol: 2 } : respond(message);
+      void Promise.resolve(response).then(reply => ports[0]!.postMessage({ protocolVersion: 1, requestId: message.requestId, ...reply }));
     } },
     getNotifications: vi.fn(async () => []),
     showNotification: vi.fn(async () => undefined)
   };
   class NotificationFixture { static permission = 'granted'; }
-  vi.stubGlobal('window', globalThis);
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { setTimeout, clearTimeout }));
+  vi.stubGlobal('document', new EventTarget());
   vi.stubGlobal('MessageChannel', Channel);
   vi.stubGlobal('Notification', NotificationFixture);
   const serviceWorkers = Object.assign(new EventTarget(), { getRegistration: async () => registration, ready: Promise.resolve(registration) });
@@ -40,6 +42,12 @@ const browser = (respond: (message: Message) => Reply | Promise<Reply>) => {
 
 // acknowledge exact closure with the caller's snapshot boundary
 const reconciled = (message: Message): Reply => ({ outcome: 'closed', audibleClaim: false, snapshotToken: message.snapshotToken });
+
+// project exact unowned identities from an authoritative legacy dashboard
+const legacyAgents = (entries: ReturnType<typeof entry>[]) => entries.map(value => ({
+  id: value.entityId.slice('agent:'.length), attention: value.kind, unread: true, completionId: value.eventId,
+  notificationEvent: event({ ...value, agentId: value.entityId.slice('agent:'.length) }), notificationState: value
+}));
 
 // release page-owned requests before restoring the browser globals
 afterEach(() => {
@@ -58,7 +66,7 @@ describe('cold notification inventory', () => {
     if (known) await reconcileNotificationSnapshot([{ id: 'one', attention: kind, unread: true, notificationEvent: current, notificationState: current }], 'known');
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', structured: { resyncing: true }, unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'cancelled-or-read', inventory);
     const closed = harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []);
-    expect(closed.map(value => value.eventId)).toEqual(kind === 'finished' ? ['turn-one'] : []);
+    expect(closed.map(value => value.eventId)).toEqual(kind === 'finished' && known ? ['turn-one'] : []);
   });
 
   // reconnect uncertainty cannot retire an unanswered question or its inventory identity
@@ -88,14 +96,17 @@ describe('cold notification inventory', () => {
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: otherEpoch, eventSequence: 3 } }], 'real-work');
     const finished = { ...next, eventId: 'real-turn', eventSequence: 4 };
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, notificationEvent: finished, notificationState: finished }], 'real-completion');
-    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toContainEqual(expect.objectContaining({ eventId: 'turn-one' }));
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).some(value => value.eventId === 'turn-one')).toBe(known);
   });
 
   // a remotely read turn loses its completion id but advances its same-process revision
-  it('closes a cold exact-read completion without page enumeration', async () => {
+  it('requires an exact legacy witness before a cold read can close without page enumeration', async () => {
     const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry()] } : reconciled(message));
     const inventory = await captureNotificationInventory();
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'fresh-after-inventory', inventory);
+    expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
+    await reconcileNotificationSnapshot(legacyAgents([entry()]), 'exact-origin', inventory);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: false, notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'read-after-origin');
     expect(harness.messages.filter(message => message.operation === 'reconcile').map(message => message.entries)).toEqual([[entry()]].map(entries => entries.map(({ entityId: _entity, kind: _kind, ...exact }) => exact)));
     expect(harness.registration.getNotifications).not.toHaveBeenCalled();
   });
@@ -104,7 +115,8 @@ describe('cold notification inventory', () => {
   it('closes a resolved cold question and a removed Agent', async () => {
     const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry({ kind: 'question' }), entry({ displayTag: 'rac-v1-agent-status-removed', entityId: 'agent:removed', eventId: 'removed-question', kind: 'question' })] } : reconciled(message));
     const inventory = await captureNotificationInventory();
-    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'resolved', inventory);
+    await reconcileNotificationSnapshot(legacyAgents([entry({ kind: 'question' }), entry({ displayTag: 'rac-v1-agent-status-removed', entityId: 'agent:removed', eventId: 'removed-question', kind: 'question' })]), 'known-exact', inventory);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 3 } }], 'resolved');
     expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toHaveLength(2);
   });
 
@@ -134,7 +146,8 @@ describe('cold notification inventory', () => {
     });
     const inventory = await captureNotificationInventory();
     expect(harness.messages.map(message => message.operation)).toEqual(['inventory', 'inventory', 'inventory']);
-    await reconcileNotificationSnapshot([], 'after-all-pages', inventory);
+    await reconcileNotificationSnapshot(legacyAgents(entries), 'known-pages', inventory);
+    await reconcileNotificationSnapshot([], 'after-all-pages');
     expect(harness.messages.filter(message => message.operation === 'reconcile').map(message => message.entries?.length)).toEqual([100, 100, 5]);
   });
 
@@ -174,7 +187,8 @@ describe('cold notification inventory', () => {
     expect(harness.messages[restartedAt]?.cursor).toBeUndefined();
     expect(inventory?.entries[0]).toEqual(lower);
     const agents = mode === 'removed' ? [] : [{ id: 'one', attention: 'working' as const, notificationState: { eventEpoch: epoch, eventSequence: 3 } }];
-    await reconcileNotificationSnapshot(agents, `after-lower-${mode}`, inventory);
+    await reconcileNotificationSnapshot(legacyAgents([lower]), 'known-lower', inventory);
+    await reconcileNotificationSnapshot(agents, `after-lower-${mode}`);
     expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).map(value => value.displayTag)).toEqual([lower.displayTag]);
     stop();
   });
@@ -192,7 +206,8 @@ describe('cold notification inventory', () => {
       return reconciled(message);
     });
     const inventory = await captureNotificationInventory();
-    await reconcileNotificationSnapshot([], 'unicode', inventory);
+    await reconcileNotificationSnapshot(legacyAgents(entries), 'known-unicode', inventory);
+    await reconcileNotificationSnapshot([], 'unicode');
     const closes = harness.messages.filter(message => message.operation === 'reconcile');
     expect(closes.flatMap(message => message.entries ?? [])).toHaveLength(100);
     expect(closes.every(message => Buffer.byteLength(JSON.stringify(message)) <= 65_536)).toBe(true);
@@ -209,22 +224,27 @@ describe('cold notification inventory', () => {
     expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
   });
 
-  // a cold unknown epoch becomes superseded only after a separately observed working bridge
-  it('retains an unknown epoch until its observed working turn produces a new identity', async () => {
+  // a working bridge orders an exact legacy identity across process epochs
+  it('retains an unknown epoch until both its legacy source and working bridge are observed', async () => {
     const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [entry()] } : reconciled(message));
     const inventory = await captureNotificationInventory();
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: otherEpoch, eventSequence: 1 } }], 'cold-working', inventory);
     expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
     await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, completionId: 'new-turn', notificationEvent: event({ eventId: 'new-turn', eventEpoch: otherEpoch }), notificationState: { eventEpoch: otherEpoch, eventSequence: 2 } }], 'new-turn');
-    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).map(value => value.eventId)).toEqual(['turn-one']);
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).some(value => value.eventId === 'turn-one')).toBe(false);
+    await reconcileNotificationSnapshot(legacyAgents([entry()]), 'witness-on-old-process', inventory);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: otherEpoch, eventSequence: 3 } }], 'working-after-restart');
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'finished', unread: true, completionId: 'later-turn', notificationEvent: event({ eventId: 'later-turn', eventEpoch: otherEpoch, eventSequence: 4 }), notificationState: { eventEpoch: otherEpoch, eventSequence: 4 } }], 'later-turn');
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).some(value => value.eventId === 'turn-one')).toBe(true);
   });
 
   // comparable equal-sequence conflicts cannot borrow cross-epoch bridge authority
   it.each(['finished', 'question'] as const)('retains an inventoried %s conflict until strictly newer progression', async kind => {
-    const stored = entry({ kind });
+    const stored = entry({ kind, displayTag: 'rac-v1-compat-exact-conflict' });
     const harness = browser(message => message.operation === 'inventory' ? { outcome: 'listed', audibleClaim: false, entries: [stored] } : reconciled(message));
     const inventory = await captureNotificationInventory();
-    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 1 } }], 'older-working', inventory);
+    await reconcileNotificationSnapshot(legacyAgents([entry({ kind })]), 'known-conflict', inventory);
+    await reconcileNotificationSnapshot([{ id: 'one', attention: 'working', notificationState: { eventEpoch: epoch, eventSequence: 1 } }], 'older-working');
     const conflicting = event({ kind, eventId: 'equal-conflicting-turn' });
     await reconcileNotificationSnapshot([{ id: 'one', attention: kind, unread: true, completionId: conflicting.eventId, notificationEvent: conflicting, notificationState: { eventEpoch: epoch, eventSequence: 2 } }], 'equal-conflict');
     expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
@@ -251,7 +271,8 @@ describe('cold notification inventory', () => {
       return reconciled(message);
     });
     const inventory = await captureNotificationInventory();
-    const old = reconcileNotificationSnapshot([], 'old', inventory);
+    await reconcileNotificationSnapshot(legacyAgents(entries), 'known-before-old', inventory);
+    const old = reconcileNotificationSnapshot([], 'old');
     await vi.waitFor(() => expect(harness.messages.some(message => message.snapshotToken === 'old')).toBe(true));
     await reconcileNotificationSnapshot([], 'new');
     release();
@@ -270,104 +291,112 @@ describe('cold notification inventory', () => {
   });
 });
 
-describe('viewed notification ownership', () => {
-  // reconcile exact late pushes without retiring a newer question
-  it('closes a repeated viewed question and keeps the next server event', async () => {
-    const question = event({ kind: 'question', eventId: 'question-one' });
-    const agent = { id: 'one', attention: 'question' as const, notificationEvent: question, notificationState: question };
-    const harness = browser(message => ({ ...reconciled(message), ...message.event }));
-    await reconcileNotificationSnapshot([agent], 'question');
-    await closeNotificationEvent(question);
-    await reconcileNotificationSnapshot([agent], 'repeated-question');
-    const late = entry({ kind: 'question', eventId: question.eventId, displayTag: 'rac-v1-compat-late' });
-    await reconcileNotificationSnapshot([agent], 'late-question', { entries: [late] });
-    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).toContainEqual(expect.objectContaining({ displayTag: late.displayTag, eventId: question.eventId }));
+describe('server notification acknowledgement', () => {
+  const cursor = { installationId: 'installation', scopeId: 'agent-one', ordinal: 2, eventHash: 'h'.repeat(43), proof: 'a'.repeat(43) };
+  const stored = entry({ kind: 'question', cursor });
+  const sibling = entry({ displayTag: 'rac-v1-agent-status-two', entityId: 'agent:two', eventId: 'turn-two', cursor: { ...cursor, scopeId: 'agent-two', proof: 'b'.repeat(43) } });
 
-    const next = { ...question, eventId: 'question-two', eventSequence: 3 };
-    await reconcileNotificationSnapshot([{ ...agent, notificationEvent: next, notificationState: next }], 'new-question', { entries: [entry({ kind: 'question', eventId: next.eventId, eventSequence: next.eventSequence })] });
-    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? [])).not.toContainEqual(expect.objectContaining({ eventId: next.eventId }));
-  });
-
-  // a late worker push must close only the exact already-viewed question
-  it('recloses a delayed display notification without waiting for the dashboard', async () => {
-    const question = event({ kind: 'question' });
-    const harness = browser(message => ({ outcome: 'closed', audibleClaim: false, ...message.event }));
-    await closeNotificationEvent(question);
-    harness.messages.length = 0;
-    const refresh = vi.fn();
-    const stop = listenForWorkerNotificationDisplays(refresh);
-    const late = { type: 'rac-notification-displayed', protocolVersion: 1, entityId: question.entityId, eventId: question.eventId, eventEpoch: question.eventEpoch, eventSequence: question.eventSequence, displayTag: 'rac-v1-compat-late' };
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: late }));
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: { ...late, entityId: 'agent:two', eventId: 'sibling-question', displayTag: 'rac-v1-agent-status-two' } }));
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'close' && message.event?.displayTag === late.displayTag)).toBe(true));
-    expect(harness.messages.every(message => message.event?.eventId === question.eventId)).toBe(true);
-    expect(refresh).toHaveBeenCalledTimes(2);
+  // a signed-in page forwards only the exact server-proved subset to its worker
+  it('applies acknowledged entries and preserves sibling displays', async () => {
+    const harness = browser(message => message.operation === 'inventory'
+      ? { outcome: 'listed', audibleClaim: false, entries: [stored, sibling] }
+      : reconciled(message));
+    const frontier = { installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: 5 };
+    const request = vi.fn(async (_url: string, _init: RequestInit) => Response.json({ entries: [stored], frontiers: [frontier] }));
+    const stop = startNotificationReconciliation(request);
+    await vi.waitFor(() => expect(harness.messages.find(message => message.operation === 'acknowledge')?.entries).toEqual([stored]));
+    expect(harness.messages.find(message => message.operation === 'acknowledge')).toMatchObject({ frontiers: [frontier], sessionGuard: true });
+    expect(JSON.parse(String(request.mock.calls[0]![1].body))).toEqual({ entries: [stored, sibling] });
     stop();
   });
 
-  // an overlapping view must not abandon either close or forget the first exact receipt
-  it.each([epoch, otherEpoch])('retains both viewed events when their closes overlap (%s)', async secondEpoch => {
-    const first = event({ kind: 'question', eventId: 'question-one' });
-    const second = { ...first, eventId: 'question-two', eventEpoch: secondEpoch, eventSequence: 3 };
-    const harness = browser(message => ({ outcome: 'closed', audibleClaim: false, ...message.event }));
-    await Promise.all([closeNotificationEvent(first), closeNotificationEvent(second)]);
-    expect(harness.messages.filter(message => message.operation === 'close').map(message => message.event?.eventId)).toEqual(expect.arrayContaining([first.eventId, second.eventId]));
-
-    harness.messages.length = 0;
-    const refresh = vi.fn();
-    const stop = listenForWorkerNotificationDisplays(refresh);
-    const late = { type: 'rac-notification-displayed', protocolVersion: 1, entityId: first.entityId, eventId: first.eventId, eventEpoch: first.eventEpoch, eventSequence: first.eventSequence, displayTag: 'rac-v1-compat-late' };
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: late }));
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: { ...late, entityId: 'agent:two', eventId: 'sibling-question', displayTag: 'rac-v1-agent-status-two' } }));
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'close' && message.event?.displayTag === late.displayTag)).toBe(true));
-    expect(harness.messages.every(message => message.event?.eventId === first.eventId && message.event?.eventEpoch === first.eventEpoch)).toBe(true);
-    expect(refresh).toHaveBeenCalledTimes(2);
+  // substituted identities and mixed proof must not mutate the worker
+  it('rejects a response with a cursor outside the inspected inventory', async () => {
+    const harness = browser(message => message.operation === 'inventory'
+      ? { outcome: 'listed', audibleClaim: false, entries: [stored] }
+      : reconciled(message));
+    const request = vi.fn(async () => Response.json({ entries: [{ ...stored, cursor: { ...cursor, ordinal: 3 } }] }));
+    const stop = startNotificationReconciliation(request);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(50);
+    expect(harness.messages.map(message => message.operation)).toEqual(['capabilities', 'inventory']);
     stop();
   });
 
-  // expired historical receipts can retire without rearming a still-current question
-  it('prunes old view history while retaining the currently viewed event', async () => {
-    const first = event({ kind: 'question', eventId: 'question-one' });
-    const second = { ...first, eventId: 'question-two', eventEpoch: otherEpoch, eventSequence: 3 };
-    const current = { id: 'one', attention: 'question' as const, notificationEvent: second, notificationState: second };
-    const harness = browser(message => ({ outcome: 'closed', audibleClaim: false, ...message.event }));
-    await closeNotificationEvent(first);
-    await closeNotificationEvent(second);
-    await reconcileNotificationSnapshot([current], 'current-question');
-    vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1_000 + 1);
-    await reconcileNotificationSnapshot([current], 'aged-question');
-    harness.messages.length = 0;
-    const stop = listenForWorkerNotificationDisplays(() => undefined);
-    const late = { type: 'rac-notification-displayed', protocolVersion: 1, entityId: first.entityId, eventId: first.eventId, eventEpoch: first.eventEpoch, eventSequence: first.eventSequence, displayTag: 'rac-v1-compat-first' };
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: late }));
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: { ...late, eventId: second.eventId, eventEpoch: second.eventEpoch, eventSequence: second.eventSequence, displayTag: 'rac-v1-compat-second' } }));
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'close' && message.event?.displayTag === 'rac-v1-compat-second')).toBe(true));
-    expect(harness.messages.every(message => message.event?.eventId === second.eventId)).toBe(true);
+  // invalidate an authenticated response that completes after session disposal
+  it('discards a pending receipt when the signed-in page loses its session', async () => {
+    const harness = browser(message => message.operation === 'inventory'
+      ? { outcome: 'listed', audibleClaim: false, entries: [stored] }
+      : reconciled(message));
+    const pending = Promise.withResolvers<Response>();
+    const request = vi.fn(() => pending.promise);
+    const stop = startNotificationReconciliation(request);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+    stop();
+    pending.resolve(Response.json({ entries: [stored] }));
+    await vi.advanceTimersByTimeAsync(50);
+    expect(harness.messages.map(message => message.operation)).toEqual(['capabilities', 'inventory']);
+  });
+
+  // ordinary attention snapshots cannot acknowledge a lifetime-bound display
+  it('retains owned alerts without a committed focus receipt', async () => {
+    const harness = browser(message => message.operation === 'inventory'
+      ? { outcome: 'listed', audibleClaim: false, entries: [stored] }
+      : reconciled(message));
+    const inventory = await captureNotificationInventory();
+    await reconcileNotificationSnapshot([], 'removed-before-focus', inventory);
+    expect(harness.messages.map(message => message.operation)).toEqual(['inventory']);
+  });
+
+  // a frozen worker's invalid retained tag cannot strand the next valid page
+  it('quarantines a C1 title-independent tuple while authenticating later inventory', async () => {
+    const poison = { ...stored, displayTag: 'rac-v1-poison-\u0085' };
+    const undefinedCursor = { ...stored, displayTag: 'rac-v1-undefined-cursor', cursor: undefined };
+    const later = { ...stored, displayTag: 'rac-v1-z-valid', eventId: 'later-valid', cursor: { ...cursor, ordinal: 3 } };
+    const harness = browser(message => {
+      // advance over a preexisting legacy worker cursor without forwarding it as an identity
+      if (message.operation === 'inventory') return message.cursor === undefined
+        ? { outcome: 'listed', audibleClaim: false, entries: [stored, sibling, poison], nextCursor: poison.displayTag }
+        : { outcome: 'listed', audibleClaim: false, entries: [undefinedCursor, later] };
+      return reconciled(message);
+    });
+    const sent: unknown[] = [];
+    const request = async (_url: string, init: RequestInit) => {
+      const { entries } = JSON.parse(String(init.body)) as { entries: Array<{ displayTag: string }> };
+      sent.push(...entries);
+      return Response.json({ entries: entries.filter(value => value.displayTag !== sibling.displayTag),
+        frontiers: [{ installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: 5 }]
+      });
+    };
+    const stop = startNotificationReconciliation(request);
+    await vi.waitFor(() => expect(harness.messages.filter(message => message.operation === 'acknowledge')).toHaveLength(2));
+    expect(sent).toEqual([stored, sibling, later]);
+    expect(harness.messages.filter(message => message.operation === 'acknowledge').flatMap(message => message.entries ?? [])).toEqual([stored, later]);
     stop();
   });
 
-  // worker deliveries cannot renew a historical receipt or bypass expiry between snapshots
-  it('expires historical views from local view time without another dashboard snapshot', async () => {
-    const first = event({ kind: 'question', eventId: 'historical-question' });
-    const second = { ...first, eventId: 'current-question', eventEpoch: otherEpoch, eventSequence: 3 };
-    const harness = browser(message => ({ outcome: 'closed', audibleClaim: false, ...message.event }));
-    await closeNotificationEvent(first);
-    await closeNotificationEvent(second);
-    await reconcileNotificationSnapshot([{ id: 'one', attention: 'question', notificationEvent: second, notificationState: second }], 'current-question');
-    const stop = listenForWorkerNotificationDisplays(() => undefined);
-    const historical = { type: 'rac-notification-displayed', protocolVersion: 1, entityId: first.entityId, eventId: first.eventId, eventEpoch: first.eventEpoch, eventSequence: first.eventSequence, displayTag: 'rac-v1-compat-historical' };
-    vi.setSystemTime(Date.now() + 119 * 60 * 1_000);
-    harness.messages.length = 0;
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: historical }));
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'close' && message.event?.displayTag === historical.displayTag)).toBe(true));
-    // the late delivery must not renew the two-hour view receipt
-    vi.setSystemTime(Date.now() + 2 * 60 * 1_000);
-    harness.messages.length = 0;
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: historical }));
-    harness.serviceWorkers.dispatchEvent(new MessageEvent('message', { data: { ...historical, eventId: second.eventId, eventEpoch: second.eventEpoch, eventSequence: second.eventSequence, displayTag: 'rac-v1-compat-current' } }));
-    await vi.waitFor(() => expect(harness.messages.some(message => message.operation === 'close' && message.event?.displayTag === 'rac-v1-compat-current')).toBe(true));
-    expect(harness.messages.every(message => message.event?.eventId === second.eventId)).toBe(true);
-    stop();
+  // repeated reuse of one owned display slot never accumulates local legacy candidates
+  it('keeps successive owned displays separate from one legacy relevance slot', async () => {
+    let current = stored;
+    const harness = browser(message => message.operation === 'inventory'
+      ? { outcome: 'listed', audibleClaim: false, entries: [current] }
+      : reconciled(message));
+    // repeatedly replace the same slot in one mounted coordinator
+    for (let index = 1; index <= 150; index += 1) {
+      current = { ...stored, eventId: `turn-${index}`, eventSequence: index,
+        cursor: { ...cursor, ordinal: index }
+      };
+      const inventory = await captureNotificationInventory();
+      expect(inventory?.entries).toEqual([]);
+      await reconcileNotificationSnapshot(legacyAgents([current]), `owned-${index}`, inventory);
+    }
+    expect(harness.messages.filter(message => message.operation === 'reconcile')).toEqual([]);
+    const legacy = entry();
+    Object.assign(current, legacy);
+    Reflect.deleteProperty(current, 'cursor');
+    const inventory = await captureNotificationInventory();
+    await reconcileNotificationSnapshot(legacyAgents([legacy]), 'legacy-replacement', inventory);
+    await reconcileNotificationSnapshot([], 'legacy-removed');
+    expect(harness.messages.filter(message => message.operation === 'reconcile').flatMap(message => message.entries ?? []).map(value => value.eventId)).toEqual([legacy.eventId]);
   });
-
 });

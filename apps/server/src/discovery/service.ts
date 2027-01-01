@@ -17,7 +17,7 @@ import { gitCommonDir, listWorktrees, type WorktreeEntry } from '../git/worktree
 import { worktreeManagementAvailability } from '../worktrees/management.js';
 import type { WorktreeLaunchStore } from '../worktrees/store.js';
 import { codexFamily, type Adapter, type AdapterConfigs, type AgentKind, type AttentionState, type Conversation, type ConversationSummary, type InlineQuestion } from '../adapters/types.js';
-import type { Agent, AgentPane, Dashboard, DashboardPlace, DashboardProject, DashboardWorktree, GitComparisonSummary, GitStatusSummary, GitUpstreamSummary, Pane, Project, PullRequestSummary, SocketRef, TmuxAgent, Worktree } from '../domain/models.js';
+import { notificationOwner, type Agent, type AgentPane, type Dashboard, type DashboardPlace, type DashboardProject, type DashboardWorktree, type GitComparisonSummary, type GitStatusSummary, type GitUpstreamSummary, type Pane, type Project, type PullRequestSummary, type SocketRef, type TmuxAgent, type Worktree } from '../domain/models.js';
 import { agentPanel } from '../transports/transport.js';
 import { withQuestionShape } from '../adapters/inline-questions.js';
 import { addUntrackedLineStats, comparisonAgainst, prComparisonCandidates, workingStatus } from '../git/comparison.js';
@@ -32,7 +32,12 @@ import { recoveryProcessKey } from '../server-admin/recovery-proc.js';
 // share the adapter's environment-aware listing contract
 type ConversationList = NonNullable<NonNullable<Adapter['conversations']>['list']>;
 
-export interface SocketFinder { find(): Promise<SocketRef[]>; }
+export interface SocketFinder {
+  find(): Promise<SocketRef[]>;
+  notificationEndedSockets?(sockets: readonly SocketRef[]): ReadonlySet<string> | undefined;
+}
+type NotificationScanEvidence = { panes: ReadonlySet<string>; sockets: ReadonlySet<string>; endedSockets: ReadonlySet<string>; generation: number };
+type NotificationDashboardEvidence = NotificationScanEvidence & { observation: number };
 // project inventory is private and deliberately omits display metadata
 export type WorktreeInventory = {
   revision: number;
@@ -73,24 +78,31 @@ export type TmuxReplySuggestionTarget = {
 };
 
 // a socket file can disappear or outlive its listener
-function socketIsAbandoned(path: string): Promise<boolean> {
+function socketIsAbandoned(path: string): Promise<'refused' | 'missing' | 'unknown'> {
   // older node runtimes can truncate paths past linux's unix address limit
-  if (Buffer.byteLength(path) > 107) return Promise.resolve(false);
+  if (Buffer.byteLength(path) > 107) return Promise.resolve('unknown');
   // keep the path if the probe cannot establish whether a listener exists
   return new Promise(resolve => {
     const connection = createConnection({ path });
     // close the probe without sending a tmux command
-    const finish = (refused: boolean) => { connection.destroy(); resolve(refused); };
-    connection.once('connect', () => { /* listening does not imply tmux is responsive */ finish(false); });
+    const finish = (evidence: 'refused' | 'missing' | 'unknown') => { connection.destroy(); resolve(evidence); };
+    connection.once('connect', () => { /* listening does not imply tmux is responsive */ finish('unknown'); });
     connection.once('error', (error: NodeJS.ErrnoException) => {
       // do not mistake permission or resource errors for a missing listener
-      finish(error.code === 'ECONNREFUSED' || error.code === 'ENOENT');
+      finish(error.code === 'ECONNREFUSED' ? 'refused' : error.code === 'ENOENT' ? 'missing' : 'unknown');
     });
-    connection.setTimeout(500, () => { /* leave timeouts to normal tmux health checks */ finish(false); });
+    connection.setTimeout(500, () => { /* leave timeouts to normal tmux health checks */ finish('unknown'); });
   });
 }
 
 export class ProcSocketFinder implements SocketFinder {
+  private readonly endedNotifications = new WeakMap<readonly SocketRef[], ReadonlySet<string>>();
+
+  // keep exact refused endpoints tied to the scan that actually probed them
+  notificationEndedSockets(sockets: readonly SocketRef[]): ReadonlySet<string> | undefined {
+    return this.endedNotifications.get(sockets);
+  }
+
   private async socket(path: string, uid: number, resolveEntry = true): Promise<SocketRef | undefined> {
     try {
       const info = await lstat(path);
@@ -102,9 +114,9 @@ export class ProcSocketFinder implements SocketFinder {
   }
 
   // check a mounted name without attributing its probe to a replacement inode
-  private async mountedSocket(socket: SocketRef, uid: number): Promise<SocketRef | undefined> {
+  private async mountedSocket(socket: SocketRef, uid: number, ended: Set<string>): Promise<SocketRef | undefined> {
     // keep the configured default in recovery even without a listener
-    if (basename(socket.path) === 'default') return socket;
+    const retainDefault = basename(socket.path) === 'default';
     let candidate = socket;
     // retry one verified replacement without chasing a rapidly changing name
     for (let attempt = 0; attempt < 2; attempt += 1) {
@@ -113,10 +125,14 @@ export class ProcSocketFinder implements SocketFinder {
       // a vanished or ineligible entry no longer identifies a tmux server
       if (current === undefined) return undefined;
       // apply the result only to the inode that was checked
-      if (current.fingerprint === candidate.fingerprint) return abandoned ? undefined : current;
+      if (current.fingerprint === candidate.fingerprint) {
+        // a verified endpoint refused the probe while retaining its original inode
+        if (abandoned === 'refused') ended.add(current.fingerprint);
+        return retainDefault || abandoned === 'unknown' ? current : undefined;
+      }
       candidate = current;
     }
-    return undefined;
+    return retainDefault ? candidate : undefined;
   }
 
   async find(): Promise<SocketRef[]> {
@@ -130,8 +146,11 @@ export class ProcSocketFinder implements SocketFinder {
       const sockets = (await Promise.all(entries.map(entry => { /* check the final component directly */ return this.socket(join(mount, entry.name), uid, false); }))).filter((socket): socket is SocketRef => socket !== undefined);
       // probe the mount directly because the host's socket table need not be readable
       if (sockets.length > 0) {
-        const admitted = await Promise.all(sockets.map(socket => { /* probe only mounted candidates */ return this.mountedSocket(socket, uid); }));
-        return admitted.filter((socket): socket is SocketRef => socket !== undefined);
+        const ended = new Set<string>();
+        const admitted = await Promise.all(sockets.map(socket => { /* check exact mounted candidates */ return this.mountedSocket(socket, uid, ended); }));
+        const present = admitted.filter((socket): socket is SocketRef => socket !== undefined);
+        this.endedNotifications.set(present, ended);
+        return present;
       }
     }
 
@@ -266,6 +285,9 @@ export class DiscoveryService {
   private refreshEpoch = -1;
   private snapshotEpoch = -1;
   private socketSnapshot: SocketRef[] = [];
+  private readonly notificationScanEvidence = new WeakMap<readonly Agent[], NotificationScanEvidence>();
+  private readonly notificationDashboardEvidence = new WeakMap<Dashboard, NotificationDashboardEvidence>();
+  private notificationObservation = 0;
   private socketsRefreshedAt = 0;
   private socketRefreshInFlight?: Promise<SocketRef[]>;
   private unavailableSocketFingerprints = new Set<string>();
@@ -475,6 +497,14 @@ export class DiscoveryService {
   get tmuxDiscoverySockets(): ReadonlySet<string> | undefined {
     return this.tmuxOutageSince === undefined ? new Set(this.socketSnapshot.map(socket => socket.fingerprint)) : undefined;
   }
+
+  // expose physical absence separately from optional agent process recognition
+  notificationPhysicalPaneCensus(dashboard: Dashboard): Omit<NotificationDashboardEvidence, 'generation'> | undefined {
+    const evidence = this.notificationDashboardEvidence.get(dashboard);
+    // a newer scan invalidates old absence proof instead of mixing two observations
+    return evidence === undefined || evidence.generation !== this.generation || evidence.observation !== this.notificationObservation ? undefined
+      : { panes: new Set(evidence.panes), sockets: new Set(evidence.sockets), endedSockets: new Set(evidence.endedSockets), observation: evidence.observation };
+  }
   // share root resolution across panes without retaining stale checkout identities
   private cachedWorkspaceRoot(path: string): Promise<string> {
     const now = Date.now();
@@ -524,6 +554,9 @@ export class DiscoveryService {
     }
     // incomplete listings cannot publish targets, even when some rows parsed successfully
     const panes = listings.flatMap(({ socket, inventory }) => inventory.status === 'available' ? inventory.panes.filter(pane => pane.dead !== true).map(pane => ({ ...pane, socket })) : []);
+    // only a successful read of the same socket can prove physical pane absence
+    const notificationSockets = new Set(listings.filter(({ inventory }) => inventory.status === 'available').map(({ socket }) => socket.fingerprint));
+    const notificationPanes = new Set(panes.map(pane => JSON.stringify([pane.socket.fingerprint, pane.paneId])));
     const panePids = new Map<string, number>();
     const restartPanes = new Map<string, Pane>();
     const agentPids = new Map<string, number>();
@@ -578,7 +611,10 @@ export class DiscoveryService {
       }
       const agentPane: AgentPane = { paneId: pane.paneId, sessionId: `${pane.socket.fingerprint}:${pane.sessionId}`, socketFingerprint: pane.socket.fingerprint, ...(pane.paneMode === undefined ? {} : { paneMode: pane.paneMode }) };
       // expose only an opaque match hint when discovery proved one exact process lifetime
-      const processKey = recognized.startTime === undefined ? {} : { recoveryProcessKey: recoveryProcessKey(recognized.kind, recognized.pid, recognized.startTime) };
+      const processKey = recognized.startTime === undefined ? {} : {
+        recoveryProcessKey: recoveryProcessKey(recognized.kind, recognized.pid, recognized.startTime),
+        [notificationOwner]: { key: createHash('sha256').update(JSON.stringify([recognized.kind, recognized.pid, recognized.startTime])).digest('base64url') }
+      };
       // only the deliberately launched lifetime can restore managed terminal input
       const terminal = ordinaryCodexPane && (pane.restartRelease === undefined || exactRestart) ? await this.paneTerminalReceipt(pane, recognized) : undefined;
       const manualInputOnly = ordinaryCodexPane && terminal === undefined;
@@ -638,6 +674,8 @@ export class DiscoveryService {
     this.refreshedAt = Date.now();
     this.snapshotEpoch = epoch;
     this.generation++;
+    // retain physical completeness with this exact recognized-agent snapshot
+    this.notificationScanEvidence.set(agents, { panes: notificationPanes, sockets: notificationSockets, endedSockets: this.finder.notificationEndedSockets?.(sockets) ?? new Set(), generation: this.generation });
     return agents;
   }
 
@@ -1164,7 +1202,8 @@ export class DiscoveryService {
     // reuse only ordinary dashboard refreshes
     if (!force && !freshAgents && !separate && this.dashboardRefreshInFlight !== undefined) return this.dashboardRefreshInFlight;
     const startedAt = Date.now();
-    const value = this.buildDashboard(force, freshAgents, steps, separate)
+    const observation = ++this.notificationObservation;
+    const value = this.buildDashboard(observation, force, freshAgents, steps, separate)
       .then(dashboard => {
         // publish only the newest build without re-aging an older agent snapshot
         if (this.dashboardRefreshInFlight === value) {
@@ -1274,14 +1313,14 @@ export class DiscoveryService {
   }
 
   // enrich live agent state with independently cached worktree metadata
-  private async buildDashboard(force = false, freshAgents = false, steps?: Record<string, number>, separate = false): Promise<Dashboard> {
+  private async buildDashboard(observation: number, force = false, freshAgents = false, steps?: Record<string, number>, separate = false): Promise<Dashboard> {
     const paneAgents = await timed(steps, 'discovery.paneScan', () => this.refresh(force, freshAgents, separate ? 'dashboard' : false));
     const capturedTargets = this.replyTargetGenerations.get(paneAgents);
     const discovered = [...paneAgents, ...await timed(steps, 'discovery.structuredAgents', () => this.structuredAgents())];
     // do not make the recovery screen wait for git, question or place enrichment
     if (this.tmuxOutageSince !== undefined) {
       const previous = this.dashboardSnapshot?.value;
-      return {
+      return this.notificationDashboard({
         generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: discovered,
         projects: previous?.projects ?? [], places: previous?.places ?? [],
         tmuxOutage: {
@@ -1291,7 +1330,7 @@ export class DiscoveryService {
         },
         tmuxLastKnownAgents: [...this.lastKnownTmuxAgents.values()].filter(agent => this.unavailableSocketFingerprints.has(agent.pane.socketFingerprint))
           .map(agent => ({ ...agent, stale: true }))
-      };
+      }, paneAgents, observation);
     }
     let worktrees = await timed(steps, 'discovery.worktrees', () => this.worktrees(force));
     // a `git worktree add` from a terminal appears within one tick: if a live agent sits
@@ -1429,7 +1468,16 @@ export class DiscoveryService {
       const completed = agent.manualInputOnly === true ? undefined : this.replySuggestions?.completed(agent.id, sourceKey);
       return { ...withQuestion, messageReplySuggestionKey: sourceKey, ...(completed === undefined ? {} : { messageReplySuggestions: completed }) };
     }));
-    return { generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: presentedAgents, projects, places: listed.map(place => this.placeView(place, shellCounts)) };
+    const dashboard = { generation: this.generation, serverStartedAt: this.serverStartedAt, adapters: adapterCapabilities(this.adapters), agents: presentedAgents, projects, places: listed.map(place => this.placeView(place, shellCounts)) };
+    return this.notificationDashboard(dashboard, paneAgents, observation);
+  }
+
+  // bind healthy sources and exact failures to this dashboard even during a partial outage
+  private notificationDashboard(dashboard: Dashboard, paneAgents: Agent[], observation: number): Dashboard {
+    const evidence = this.notificationScanEvidence.get(paneAgents);
+    // concurrent enrichment cannot lend a later scan's physical facts to this dashboard
+    if (evidence !== undefined) this.notificationDashboardEvidence.set(dashboard, { ...evidence, observation });
+    return dashboard;
   }
 
   // cache current healthy rows and retained unavailable rows for display, never targeting

@@ -180,7 +180,7 @@ function validAppriseBase(value: string): boolean {
   }
 }
 
-// keep keyed delivery and its optional basic credentials in one closed block
+// recognize retired source without activating its connection
 const appriseSchema = z.object({
   url: z.string().max(2048).refine(validAppriseBase, 'Choose an HTTP or HTTPS service URL without credentials, query, fragment, or ambiguous path segments.'),
   configKey: z.string().regex(/^[A-Za-z0-9_-]{1,128}$/u, 'Use 1–128 letters, digits, underscores, or hyphens.'),
@@ -192,13 +192,23 @@ const appriseSchema = z.object({
   if ((value.username === undefined) !== (value.password === undefined)) context.addIssue({ code: z.ZodIssueCode.custom, path: [value.username === undefined ? 'username' : 'password'], message: 'Supply both Basic authentication fields.' });
 });
 
-// existing installations use browser push until they choose apprise
+// accept explicit devices only and keep notification grouping independent
+const joinSchema = z.object({
+  apiKey: z.string().min(1).max(1024).regex(/^[^\s\p{Cc}]+$/u, 'Enter a Join API key without spaces or control characters.'),
+  deviceIds: z.array(z.string().trim().regex(/^[A-Za-z0-9_-]{1,128}$/u, 'Enter an individual Join device ID.')).min(1).max(32).refine(ids => new Set(ids).size === ids.length, 'Enter each Join device ID once.'),
+  group: z.string().trim().min(1).max(64).regex(/^[^\p{Cc}]+$/u, 'Enter a notification group without control characters.').default('RAC')
+}).strict();
+
+// default new configurations to browser and retain the old shape for upgrade
 const notificationSchema = z.object({
-  channel: z.enum(['browser', 'apprise']).default('browser'),
-  apprise: appriseSchema.optional()
+  channel: z.enum(['browser', 'join', 'apprise']).default('browser'),
+  apprise: appriseSchema.optional(),
+  join: joinSchema.optional()
 }).strict().superRefine((value, context) => {
-  // require a complete external connection for the apprise channel
+  // distinguish a complete retired configuration from other invalid source
   if (value.channel === 'apprise' && value.apprise === undefined) context.addIssue({ code: z.ZodIssueCode.custom, path: ['apprise'], message: 'Enter the Apprise service URL and saved configuration key.' });
+  // require a complete connection before activating join
+  if (value.channel === 'join' && value.join === undefined) context.addIssue({ code: z.ZodIssueCode.custom, path: ['join'], message: 'Enter a Join API key and at least one device ID.' });
 }).default({});
 
 // the conductor is sandboxed by default in a directory project, with the

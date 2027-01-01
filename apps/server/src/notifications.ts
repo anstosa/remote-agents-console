@@ -5,6 +5,7 @@ import type { AttentionState } from './adapters/types.js';
 import type { ConsoleEvents } from './events.js';
 import { agentLogicalTag, createAgentNotificationEvent, type NotificationEvent, type NotificationState } from './notification-events.js';
 import { AgentConnectionNotifications, type AgentConnectionNotification } from './agent-connection-notifications.js';
+import type { NotificationLifecycle } from './notification-lifecycle.js';
 
 export type AgentAttentionState = AttentionState;
 export type AgentNotificationContext = {
@@ -143,6 +144,8 @@ export function agentNotification(previous: AgentAttentionState | undefined, cur
 }
 
 export class AgentNotificationCoordinator {
+  private lifecycle?: NotificationLifecycle;
+  private readonly owners = new Map<string, string>();
   private readonly states = new Map<string, AgentAttentionState>();
   private readonly semanticStates = new Map<string, string>();
   private readonly pendingCompletions = new Map<string, { id: string; timer: ReturnType<typeof setTimeout> }>();
@@ -155,9 +158,36 @@ export class AgentNotificationCoordinator {
 
   constructor(private readonly deliver: NotificationDelivery, private readonly completionDelayMs = 2_000) {}
 
+  // share durable receipts without changing producer baseline semantics
+  useLifecycle(lifecycle: NotificationLifecycle): void { this.lifecycle = lifecycle; }
+
+  // expose the committed frontier even when the latest event is no longer current
+  notificationCursor(agent: Agent) { return this.lifecycle?.frontier(agent); }
+
+  // attach exact lifetime metadata to an existing agent-owned producer
+  owned(agent: Agent, message: AgentConnectionNotification | ScheduleNotification): AgentNotification | undefined {
+    // narrow legacy dependency doubles retain their ordinary message path
+    if (this.lifecycle === undefined) return message as AgentNotification;
+    this.eventSequence += 1;
+    const worktreeId = 'worktreeId' in message ? message.worktreeId : undefined;
+    // preserve the producer's exact agent click target instead of adding a worktree override
+    const event = createAgentNotificationEvent({ agentId: agent.id, eventId: randomUUID(), eventEpoch: this.eventEpoch, eventSequence: this.eventSequence, generatedAt: Date.now(), kind: message.kind, tag: message.tag, url: message.url, ...(worktreeId === undefined ? {} : { worktreeId }) });
+    const reserved = this.lifecycle.reserve(agent, event);
+    return reserved === undefined ? undefined : { ...message, ...reserved };
+  }
+
   // track agents independently and keep automated conductor turns out of operator unread status
   observe(agent: Agent, hasQueuedPrompt = false, context?: AgentNotificationContext, quiet = false, davoOwned = false): void {
     const key = agent.id;
+    // a new physical owner starts with a fresh attention baseline
+    if (this.lifecycle !== undefined) {
+      const owner = this.lifecycle.currentOwner(agent);
+      // an unproven snapshot cannot replace existing producer state
+      if (owner === undefined) return;
+      // clear only the former owner's local timers and badges
+      if (this.owners.get(key) !== owner) this.clearAgent(key);
+      this.owners.set(key, owner);
+    }
     const observed = agentPresentationAttentionState(agent);
     const previous = this.states.get(key);
     const resyncing = observed === 'working' && agent.structured?.resyncing === true;
@@ -236,7 +266,7 @@ export class AgentNotificationCoordinator {
     const timer = setTimeout(() => {
       this.pendingCompletions.delete(key);
       // discard a completion superseded during its grace period
-      if (this.states.get(key) !== 'finished') return;
+      if (this.states.get(key) !== 'finished' || this.lifecycle !== undefined && this.lifecycle.currentOwner(agent) !== this.owners.get(key)) return;
       this.unread.set(key, id);
       const currentPolicy = this.deliveryPolicies.get(key);
       // suppress current Davo ownership explicitly, including when policy changed during grace
@@ -257,7 +287,9 @@ export class AgentNotificationCoordinator {
 
   // expose the current exact event for authoritative reconciliation
   notificationEvent(agent: Pick<Agent, 'id'>): NotificationEvent | undefined {
-    return this.events.get(agent.id);
+    const event = this.events.get(agent.id);
+    // a reservation failure cannot publish a purported legacy dashboard event
+    return this.lifecycle === undefined || event?.cursor !== undefined ? event : undefined;
   }
 
   // expose freshness even when the current state is not alertable
@@ -284,16 +316,22 @@ export class AgentNotificationCoordinator {
   retain(agents: Iterable<Pick<Agent, 'id'>>): void {
     const retained = new Set(Array.from(agents, agent => agent.id));
     // clear state and timers belonging to removed panes
-    for (const key of this.states.keys()) {
-      if (retained.has(key)) continue;
-      this.cancelCompletion(key);
-      this.states.delete(key);
-      this.semanticStates.delete(key);
-      this.unread.delete(key);
-      this.events.delete(key);
-      this.revisions.delete(key);
-      this.deliveryPolicies.delete(key);
+    for (const key of new Set([...this.states.keys(), ...this.owners.keys()])) {
+      // absent ids can no longer publish a delayed local completion
+      if (!retained.has(key)) this.clearAgent(key);
     }
+  }
+
+  // clear attention state before another owner uses the same agent id
+  private clearAgent(key: string): void {
+    this.owners.delete(key);
+    this.cancelCompletion(key);
+    this.states.delete(key);
+    this.semanticStates.delete(key);
+    this.unread.delete(key);
+    this.events.delete(key);
+    this.revisions.delete(key);
+    this.deliveryPolicies.delete(key);
   }
 
   // release timers and unread identities when the coordinator stops
@@ -325,7 +363,7 @@ export class AgentNotificationCoordinator {
 
   // bind visible content to one stable event identity and revision
   private eventFor(agent: Agent, notification: AgentNotificationContent, eventId: string, revision: NotificationState): NotificationEvent {
-    return createAgentNotificationEvent({
+    const event = createAgentNotificationEvent({
       agentId: agent.id,
       eventId,
       eventEpoch: revision.eventEpoch,
@@ -335,10 +373,13 @@ export class AgentNotificationCoordinator {
       url: notification.url,
       ...(notification.worktreeId === undefined ? {} : { worktreeId: notification.worktreeId })
     });
+    return this.lifecycle?.reserve(agent, event) ?? event;
   }
 
   // isolate delivery failures from observation state
   private deliverSafely(notification: AgentNotification): void {
+    // failed identity admission cannot send an unaddressable agent alert
+    if (this.lifecycle !== undefined && notification.cursor === undefined) return;
     void Promise.resolve(this.deliver(notification)).catch(() => {});
   }
 }
@@ -348,7 +389,11 @@ export class AgentNotificationCoordinator {
  * through the coordinator, which diffs them, a ready review, and a Schedule Run that needs the operator.
  */
 export function pushNotifications(events: ConsoleEvents, coordinator: AgentNotificationCoordinator, deliver: (message: PushMessage) => Promise<void>): () => void {
-  const connections = new AgentConnectionNotifications(deliver);
+  // retain the exact observed lifetime when a disconnect alert is issued
+  const connections = new AgentConnectionNotifications(async (message, agent) => {
+    const owned = agent === undefined ? message : coordinator.owned(agent, message);
+    if (owned !== undefined) await deliver(owned);
+  });
   // observe connection health independently of attention and queue ownership
   events.on('agent-connections', ({ agents, observedAt }) => connections.observe(agents, observedAt));
   // isolate push failures from the console event subscriber
@@ -358,7 +403,14 @@ export function pushNotifications(events: ConsoleEvents, coordinator: AgentNotif
     coordinator.retain(agents.map(({ agent }) => agent));
   });
   events.on('review-ready', ({ worktreeId, projectName, worktreeName }) => send(reviewNotification(worktreeId, projectName, worktreeName)));
-  events.on('schedule-run', ({ type: _type, ...run }) => send(scheduleNotification(run)));
+  events.on('schedule-run', ({ type: _type, notificationAgent, ...run }) => {
+    // ownership comes from the producer's observed lifetime rather than a later pane lookup
+    const message = scheduleNotification(run);
+    if (notificationAgent !== undefined && notificationAgent.id === run.agentId) {
+      const owned = coordinator.owned(notificationAgent, message);
+      if (owned !== undefined) send(owned);
+    } else send(message);
+  });
   // expose lifecycle cleanup to the application that owns this subscription
   return () => connections.stop();
 }

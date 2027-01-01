@@ -14,7 +14,7 @@ type UpdateComparison = { fingerprint: string; title: string; body: string; vers
 export type UpdateNotificationOutcome = { outcome: 'not-sent' | 'accepted' | 'ambiguous'; attempted?: boolean };
 type UpdateNotificationOptions = {
   file: string;
-  channel: 'browser' | 'apprise';
+  channel: 'browser' | 'join' | 'disabled';
   autoUpdate: boolean;
   statuses: () => Promise<AgentUpdateStatus[]>;
   updatePreview: () => Promise<ServerUpdatePreview | undefined>;

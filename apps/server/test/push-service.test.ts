@@ -17,9 +17,11 @@ vi.mock('web-push', async importOriginal => {
   return { default: { ...original.default, ...webpush } };
 });
 
-import { PushService } from '../src/push-service.js';
+import { PushService, boundedPushPayload } from '../src/push-service.js';
 import { PushDiagnostics } from '../src/push-diagnostics.js';
 import { davoNotification } from '../src/notifications.js';
+import { NotificationLifecycle } from '../src/notification-lifecycle.js';
+import type { Agent } from '../src/domain/models.js';
 
 const savedEnvironment = {
   attemptsFile: process.env.RAC_DAVO_PUSH_ATTEMPTS_FILE,
@@ -51,6 +53,18 @@ const eventMessage = (agentId: string, eventSequence = 1) => ({
   body: 'Choose',
   url: `/#agent=${agentId}`,
   worktreeId: 'shared'
+});
+
+// encoded transport budgets preserve owned identities even for multibyte and escaped copy
+it('bounds web push utf8 bytes without losing exact event metadata', () => {
+  const cursor = { installationId: 'installation', scopeId: 'scope', ordinal: 1, eventHash: 'h'.repeat(43), proof: 'p'.repeat(43) };
+  const event = { ...eventMessage('agent'), cursor, title: '😀'.repeat(300), body: '😀\n"\u0001'.repeat(2000) };
+  const payload = boundedPushPayload(event, 123);
+  expect(payload).toBeDefined();
+  expect(Buffer.byteLength(payload!)).toBeLessThanOrEqual(3800);
+  expect(JSON.parse(payload!)).toMatchObject({ eventId: event.eventId, eventEpoch: event.eventEpoch, eventSequence: event.eventSequence, entityId: event.entityId, cursor });
+  expect(JSON.parse(payload!).body).not.toContain('\u0001');
+  expect(boundedPushPayload({ ...event, url: '/'.repeat(5000) }, 123)).toBeUndefined();
 });
 
 // build one isolated enabled service
@@ -492,6 +506,84 @@ describe('PushService', () => {
     await Promise.all([old, current]);
     const titles = webpush.sendNotification.mock.calls.map(call => JSON.parse(call[1] as string).title as string);
     expect(titles).toEqual(['Old', 'Current']);
+  });
+
+  // preserve certainty from an admitted test while fencing its retry
+  it('rechecks controlling test authority after a transient provider failure', async () => {
+    const { service } = await enabledService();
+    await service.subscribe(subscription('controller-retry'));
+    let current = true;
+    let fail!: (error: unknown) => void;
+    webpush.sendNotification.mockReturnValueOnce(new Promise((_resolve, reject) => { fail = reject; }));
+    webpush.sendNotification.mockResolvedValue({ statusCode: 201, body: '', headers: {} });
+    const message = { kind: 'test' as const, title: 'Test', body: 'Fixture', tag: 'rac-notification-test', url: '/#settings' as const };
+    const pending = service.notifyWithOutcome(message, () => current);
+    await waitForCalls(1);
+    current = false;
+    fail(providerFailure(503, { 'Retry-After': '0' }));
+    await expect(pending).resolves.toMatchObject({ outcome: 'ambiguous' });
+    expect(webpush.sendNotification).toHaveBeenCalledOnce();
+    await expect(service.notifyWithOutcome(message, () => true)).resolves.toMatchObject({ outcome: 'accepted' });
+    expect(webpush.sendNotification).toHaveBeenCalledTimes(2);
+  });
+
+  // keep capacity for provider-admitted legacy fanout only
+  it.each(['focus', 'supersession', 'shutdown'] as const)('does not track a queued legacy envelope canceled by %s', async cancellation => {
+    const { service } = await enabledService();
+    const lifecycle = new NotificationLifecycle(null, { legacyLimit: 1 });
+    service.useNotificationLifecycle(lifecycle);
+    const agent: Agent = {
+      id: 'queued', kind: 'codex', transport: 'tmux', panel: 'terminal', home: '/fixture', title: 'Fixture',
+      attention: 'question', recoveryProcessKey: 'verified-birth'
+    };
+    lifecycle.observe([agent]);
+    const endpoints = [subscription('legacy-a'), subscription('legacy-b'), subscription('extended')];
+    // enroll two legacy workers and one current worker on the same topic
+    for (const endpoint of endpoints) await service.subscribe(endpoint);
+    expect(await service.confirmAgentNotificationProtocol(endpoints[2]!)).toBe(true);
+    const hold = Promise.withResolvers<{ statusCode: number; body: string; headers: Record<string, string> }>();
+    webpush.sendNotification.mockReturnValue(hold.promise);
+    const track = vi.spyOn(lifecycle, 'trackLegacy');
+    const { title, body, ...source } = eventMessage(agent.id);
+    const blocker = service.notify({ kind: 'question', title: 'Already admitted', body: 'Fixture', tag: source.tag, url: '/' });
+    let current: ReturnType<PushService['notifyWithOutcome']> | undefined;
+    await waitForCalls(3);
+    const queuedMessage = { ...lifecycle.reserve(agent, source)!, title, body };
+    expect(queuedMessage.cursor).toBeDefined();
+    const queued = service.notifyWithOutcome(queuedMessage);
+    try {
+      await vi.waitFor(async () => {
+        expect((await service.diagnostics.snapshot()).filter(record => record.stage === 'generated').length).toBeGreaterThanOrEqual(2);
+      });
+      expect(lifecycle.health().counts.legacy).toBe(0);
+      // commit the displayed owner's focus frontier before queue admission
+      if (cancellation === 'focus') expect(lifecycle.acknowledge(agent, queuedMessage.cursor!)).toBe(true);
+      // shutdown must settle the queue without allocating downgrade capacity
+      if (cancellation === 'shutdown') service.close();
+      // supersede the queued position before freeing its endpoint slots
+      if (cancellation === 'supersession') {
+        const newer = { ...source, eventId: 'question-2', eventSequence: 2 };
+        current = service.notifyWithOutcome({ ...lifecycle.reserve(agent, newer)!, title, body });
+        await vi.waitFor(async () => {
+          expect((await service.diagnostics.snapshot()).filter(record => record.stage === 'generated').length).toBeGreaterThanOrEqual(3);
+        });
+      }
+    } finally {
+      hold.resolve({ statusCode: 201, body: '', headers: {} });
+      // settle all queued work before inspecting fanout or removing fixture storage
+      await Promise.all([blocker, queued, current]);
+    }
+    expect((await queued).outcome).toBe('not-sent');
+    const sent = webpush.sendNotification.mock.calls.map(([, payload]) => JSON.parse(payload as string));
+    expect(sent.some(payload => payload.eventId === queuedMessage.eventId)).toBe(false);
+    expect(track.mock.calls.some(([message]) => 'eventId' in message && message.eventId === queuedMessage.eventId)).toBe(false);
+    expect(lifecycle.health().counts.legacy).toBe(cancellation === 'supersession' ? 1 : 0);
+    // the newest real fanout consumes one shared mapping
+    if (current !== undefined) {
+      expect((await current).outcome).toBe('accepted');
+      expect(sent.filter(payload => payload.eventId === 'question-2')).toHaveLength(3);
+      expect(sent.filter(payload => payload.cursor !== undefined)).toHaveLength(1);
+    }
   });
 
   // separate Agent topics while preserving retry event metadata
