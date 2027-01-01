@@ -10,7 +10,8 @@ import { codexConductorLaunchPolicyDigest, compileCodexConductorLaunch } from '.
 import { CodexConductorIntentIndex } from '../src/integrations/mcp/codex-conductor-intents.js';
 import { IntegrationGateway } from '../src/integrations/mcp/gateway.js';
 import { CodexConductorAcceptedAnswers } from '../src/transports/codex-conductor-accepted-answers.js';
-import { openCodexConductorAdmissionRac, type CodexConductorAdmissionSnapshot } from '../src/transports/codex-conductor-admission-head.js';
+import { openCodexConductorAdmissionRac, requestCodexConductorAdmissionRetirement,
+  type CodexConductorAdmissionSnapshot } from '../src/transports/codex-conductor-admission-head.js';
 import { stageCodexConductorColdHandoff } from '../src/transports/codex-conductor-cold-handoff.js';
 import { createCodexConductorCompactionCoordinator } from '../src/transports/codex-conductor-compaction-coordinator.js';
 import { connectCodexConductorChannel } from '../src/transports/codex-conductor-channel.js';
@@ -22,9 +23,11 @@ import type { CodexConductorHostRuntimeOptions } from '../src/transports/codex-c
 import type { CodexConductorHolderRef } from '../src/transports/codex-conductor-provider-contract.js';
 import type { CodexConductorCachedPolicyReadback } from '../src/transports/codex-conductor-readback.js';
 import { connectCodexConductorRoleSession } from '../src/transports/codex-conductor-role-session.js';
+import type { StructuredConnection } from '../src/transports/structured.js';
 import { codexConductorInstalledPackageDigest } from '../src/transports/codex-conductor-host-sources.js';
 import { codexConductorRuntimeNativeSnapshotDigest, codexConductorRuntimeScope, publishCodexConductorRuntimeActivation, publishCodexConductorRuntimeRetirement,
-  readCodexConductorRuntimeCompactionBoundary, readCodexConductorRuntimeCredentialGeneration,
+  readCodexConductorRuntimeAbandonedObserver, readCodexConductorRuntimeActivation, readCodexConductorRuntimeCompactionBoundary,
+  readCodexConductorRuntimeCredentialGeneration, readCodexConductorRuntimeIdle,
   type CodexConductorRuntimeNativeSnapshot } from '../src/transports/codex-conductor-runtime-receipts.js';
 import { checkpoint, coldFixture, relative, threadId as coldThread } from './helpers/codex-conductor-cold-fixture.js';
 
@@ -76,6 +79,7 @@ function birthOf(pid: number) {
 const nativeFixture = String.raw`
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 int main(void) {
   char in[65536];
   char resume_id[128] = "";
@@ -113,12 +117,22 @@ int main(void) {
     }
     /* respond only with the fixture's fixed metadata and terminal turn */
     const int turn = strstr(in, "turn/start") || strstr(end + 1, "turn/start");
+    const int wait_turn = strstr(end+1, "fixture waiting turn") != NULL;
     const int name = strstr(in, "thread/name/set") || strstr(end + 1, "thread/name/set");
     const char *reply = strstr(end+1,"thread/turns/list") ? "{\"data\":[{\"id\":\"compact-turn\",\"status\":\"completed\",\"items\":[]}],\"nextCursor\":null}" :
       strstr(in, "thread/start") || strstr(end+1,"thread/start")
-      ? "{\"thread\":{\"id\":\"fixture-thread\"}}" : turn ? "{\"turn\":{\"id\":\"fixture-turn\"}}" : name ? "{}" : "{\"codexHome\":\"/role/home\"}";
+      ? "{\"thread\":{\"id\":\"fixture-thread\"}}" : wait_turn ? "{\"turn\":{\"id\":\"fixture-turn\",\"status\":\"inProgress\"}}"
+      : turn ? "{\"turn\":{\"id\":\"fixture-turn\"}}" : name ? "{}" : "{\"codexHome\":\"/role/home\"}";
     printf("{\"id\":\"%s\",\"result\":%s}\n", id, reply);
-    if (turn) puts("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"fixture-thread\",\"turn\":{\"id\":\"fixture-turn\",\"status\":\"completed\"}}}");
+    if (turn) {
+      /* let the host settle the rpc while the fixture deliberately retains the turn */
+      fflush(stdout);
+      if (wait_turn) {
+        while (access("complete-turn", F_OK) != 0) usleep(10000);
+      }
+      printf("{\"method\":\"turn/completed\",\"params\":{\"threadId\":\"%s\",\"turn\":{\"id\":\"fixture-turn\",\"status\":\"completed\"}}}\n",
+        resume_id[0] ? "${coldThread}" : "fixture-thread");
+    }
     fflush(stdout);
   }
   return 0;
@@ -141,7 +155,7 @@ process.on('message', async command => {
   }
   // consume only the fixed exact retirement request prepared on the real host head
   if (command.kind === 'retire') {
-    const selector = runtime?.retirementRequest();
+    const selector = runtime?.retirementRequest(owned?.nativeIdle());
     const terminal = selector === undefined ? undefined : await owned?.retire(selector);
     process.send({phase:'terminal',terminal});
     return;
@@ -374,11 +388,108 @@ async function readHead(f: Awaited<ReturnType<typeof fixture>>): Promise<CodexCo
   });
 }
 
+// exercise an acknowledged turn before and after the native terminal event
+async function checkIdleRecovery(f: Awaited<ReturnType<typeof fixture>>, holder: ActiveCodexConductorHolderRecord,
+  role: StructuredConnection, intents: CodexConductorIntentIndex, mode: string) {
+  const scope = codexConductorRuntimeScope(f.options.binding, instanceId);
+  const admission = { directory: f.directories.admission!, scope, key: controllerKey, rac: f.options.caller, hostProc: '/proc' };
+  const receipt = { directory: f.directories.owner!, key: controllerKey, scope };
+  expect(await role.deliver('fixture waiting turn')).toBe('started');
+  // a settled rpc retains only the original cold boot refresh
+  await vi.waitFor(async () => expect((await readHead(f)).grants).toEqual([
+    expect.objectContaining({ status: 'spent', refresh: expect.any(Object) })
+  ]));
+  role.close();
+  // wait for the actual socket detach to own the observed head
+  const detached = async () => await vi.waitFor(async () => {
+    const found = await readHead(f);
+    expect(found.controller).toBe('detached');
+    return found;
+  });
+  await detached();
+  // acquire an observer without activating a replacement writer
+  const observe = async () => {
+    const observer = await connectCodexConductorChannel({ path: join(f.directories.native!.path, 'controller.sock'),
+      holderId: holder.holderId, generation: holder.generation, key: controllerKey, after: 0, metadataMs: 4000,
+      attestPeer: peer => attestCodexConductorControlPeer(peer.socket, holder.owner, peer.signal),
+      observe: () => undefined, revoke: () => undefined });
+    residue.push(() => observer.close());
+    return observer;
+  };
+  const observer = await observe();
+  const occupied = await readHead(f);
+  const anchor = occupied.activeAnchor!;
+  const original = readCodexConductorRuntimeActivation({ ...receipt, rac: anchor.rac, holder: occupied.holder,
+    lease: anchor.lease, headRevision: occupied.revision, slot: anchor.slot })!;
+  // a signed observer draft can advance an empty intent epoch while the old native turn is still active
+  if (mode === 'idle-recovery-draft') {
+    const committed = (await intents.inspect())!;
+    const target = { ...committed.epoch!, controllerEpoch: occupied.lease!.epoch };
+    const draft = await intents.activate(target, occupied);
+    expect(draft).toBeDefined();
+    const revision = (await intents.inspect())!.revision;
+    expect(publishCodexConductorRuntimeActivation({ ...receipt, slot: anchor.slot === 0 ? 1 : 0, proposal: occupied, row: {
+      ...original, rac: occupied.rac, lease: occupied.lease!, headRevision: occupied.revision,
+      originSelectionReceiptSha256: original.selectionReceiptSha256, intentRevision: revision,
+      intentEpochDigest: createHash('sha256').update(JSON.stringify(target)).digest('base64url')
+    } })).toBe(true);
+  }
+  observer.close();
+  const active = await detached();
+  expect(readCodexConductorRuntimeAbandonedObserver({ ...receipt, head: active, intents: f.directories.intents! })).toEqual(original);
+  // exercise the host's regular poll and stop sequence without sending another native request
+  const poll = async () => {
+    const answer = f.host.read('terminal');
+    f.host.child.send({ kind: 'retire' });
+    return await answer;
+  };
+  expect(await poll()).toMatchObject({ terminal: undefined });
+  expect(readCodexConductorRuntimeIdle({ ...receipt, head: active })).toBeUndefined();
+  expect((await intents.inspect())?.unresolved).toBe(false);
+  expect((await readHead(f)).phase).toBe('effects-released');
+  expect(birthOf(holder.active.birth.pid)).toEqual(holder.active.birth);
+  const marker = '6'.repeat(64);
+  // the host independently refuses an authenticated terminal request while native remains active
+  if (mode === 'idle-stop-recheck') {
+    const idle = { headRevision: active.revision, frontier: Math.max(active.nativeSettlementFrame, active.lease!.cut) };
+    expect(requestCodexConductorAdmissionRetirement(admission, active, marker, () => true, idle)).toBe(true);
+    expect(await poll()).toMatchObject({ terminal: undefined });
+    expect(birthOf(holder.active.birth.pid)).toEqual(holder.active.birth);
+  }
+  await writeFile(join(f.workspace.path, 'complete-turn'), 'release synthetic turn');
+  // only the actual completed native frontier may qualify a fresh terminal request
+  if (mode !== 'idle-stop-recheck') {
+    const idle = await vi.waitFor(async () => {
+      expect(await poll()).toMatchObject({ terminal: undefined });
+      const proved = readCodexConductorRuntimeIdle({ ...receipt, head: active });
+      expect(proved).toBeDefined();
+      return proved!;
+    });
+    const nextObserver = await observe();
+    nextObserver.close();
+    const latest = await detached();
+    expect(latest.revision).toBeGreaterThan(active.revision);
+    expect(readCodexConductorRuntimeIdle({ ...receipt, head: latest })).toBeUndefined();
+    expect(requestCodexConductorAdmissionRetirement(admission, latest, marker, () => true, idle)).toBe(false);
+    expect(await poll()).toMatchObject({ terminal: undefined });
+    const nowIdle = readCodexConductorRuntimeIdle({ ...receipt, head: latest })!;
+    expect(nowIdle.headRevision).toBe(latest.revision);
+    expect(requestCodexConductorAdmissionRetirement(admission, latest, marker, () => true, nowIdle)).toBe(true);
+  }
+  // a retry cannot remove the signed idle-only requirement
+  const stopping = await readHead(f);
+  expect(requestCodexConductorAdmissionRetirement(admission, stopping, marker, () => true)).toBe(false);
+  await vi.waitFor(async () => expect(await poll()).toMatchObject({ terminal: { phase: 'retired', reason: 'requested' } }));
+  expect((await readHead(f)).selected?.threadId).toBe(coldThread);
+}
+
 describe('actual Codex Conductor host role runtime', () => {
   // launch a separate real contained host and drive its one exact cold context restore over unix stdio
-  it.runIf(canBoot).each(['retained', 'tampered', 'empty'] as const)('rebinds the private cold journal before host confirmation (%s)', async mode => {
+  it.runIf(canBoot).each(['retained', 'tampered', 'empty', 'idle-recovery', 'idle-recovery-draft', 'idle-stop-recheck'] as const)('rebinds the private cold journal before host confirmation (%s)', async mode => {
     const tampered = mode === 'tampered';
-    const f = await fixture(true, mode === 'empty' ? 'empty' : true);
+    const recovering = mode.startsWith('idle-');
+    const empty = recovering || mode === 'empty';
+    const f = await fixture(true, empty ? 'empty' : true);
     expect(f.rac.initialize().ok).toBe(true);
     const boot = await f.run('boot');
     expect(boot.ok, String(boot.reason)).toBe(true);
@@ -395,7 +506,10 @@ describe('actual Codex Conductor host role runtime', () => {
     });
     residue.push(() => answers.close());
     const intents = new CodexConductorIntentIndex({ directory: f.directories.intents!, freshDirectory: () => true,
-      verifyEpoch: (candidate, prior) => prior === null && candidate.threadId === coldThread, verifyResolution: () => undefined });
+      // the draft variant uses its actual selected observer epoch
+      verifyEpoch: (candidate, prior, observed) => candidate.threadId === coldThread && (prior === null
+        || mode === 'idle-recovery-draft' && candidate.controllerEpoch === (observed as CodexConductorAdmissionSnapshot).lease?.epoch),
+      verifyResolution: () => undefined });
     expect(await intents.initialize()).toBe(true);
     const model = { model: 'fixture-model', effort: 'medium' };
     // this fixture verifies no business route and exposes no real provider credentials
@@ -458,7 +572,7 @@ describe('actual Codex Conductor host role runtime', () => {
       async publishActivation(observation, committed) {
         const actual = readCodexConductorRuntimeCompactionBoundary(boundaryOptions)!;
         expect(actual.document.cold).toMatchObject({ applied: { generation: f.handoff!.restoreGeneration,
-          historicalDigest: mode === 'empty' ? null : digest(checkpoint),
+          historicalDigest: empty ? null : digest(checkpoint),
           nativeRequestId: 17, windowId: 'cold-fixture-window' }, selectionDigest: checked.receiptSha256 });
         // even a new signed digest cannot replace the actual cold applied generation
         if (tampered) {
@@ -491,11 +605,14 @@ describe('actual Codex Conductor host role runtime', () => {
       residue.push(() => role.close());
       expect(emissions).toContain('history');
       expect((await readHead(f)).activeAnchor).not.toBeNull();
+      // use the real cold boot journal and holder for reconnect retirement
+      if (recovering) await checkIdleRecovery(f, holder, role, intents, mode);
     }
     const physical = (await readFile(join(f.workspace.path, 'physical-writes.log'), 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    expect(physical.map(row => row.method)).toEqual(['initialize', 'initialized', 'thread/resume', undefined, 'thread/turns/list', codexConductorCachedReadback]);
+    expect(physical.map(row => row.method)).toEqual(['initialize', 'initialized', 'thread/resume', undefined, 'thread/turns/list',
+      codexConductorCachedReadback, ...(recovering ? ['turn/start'] : [])]);
     // no synthetic checkpoint replaces the real rollout when the manual history is absent
-    if (mode === 'empty') {
+    if (empty) {
       expect(physical[3].result).not.toHaveProperty('historicalContext');
       expect(await readFile(join(f.directories.home!.path, relative), 'utf8')).toBe(f.cold!.rollout);
     } else expect(physical[3]).toMatchObject({ id: 17, result: { historicalContext: { kind: 'untrusted', value: checkpoint } } });

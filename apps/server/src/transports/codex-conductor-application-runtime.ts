@@ -59,7 +59,7 @@ export function deferCodexConductorApplicationRuntime() {
     // retired or absent ports cannot attach by other holder kinds
     async attach(input, emit) { return await active?.attach(input, emit); },
     // missing authority is neither no effect nor retirement
-    async recover(scope) { return await active?.recover(scope) ?? unknownRecovery; },
+    async recover(...args) { return await active?.recover(...args) ?? unknownRecovery; },
     // retain independently required physical status
     async status(holder, scope) { return await active?.status(holder, scope) ?? 'unknown'; },
     // absent protected custody cannot prove an install is disjoint
@@ -70,10 +70,16 @@ export function deferCodexConductorApplicationRuntime() {
     async prepareLiveRestart(holder, scope) { return await active?.prepareLiveRestart?.(holder, scope) ?? false; },
     // withholding an unproved reconnect replacement never authorizes a fresh writer
     async prepareReconnectRestart(holder, scope) { return await active?.prepareReconnectRestart?.(holder, scope) ?? false; },
+    // only the installed provider can prove an unpublished idle request
+    async refreshReconnectRetirement(holder, prior, next, scope) {
+      return await active?.refreshReconnectRetirement?.(holder, prior, next, scope) ?? false;
+    },
     // return only independently qualified exact custody for an explicit mode transition
     async prepareSandboxChange(holder, scope, target) { return await active?.prepareSandboxChange?.(holder, scope, target); },
     // no guessed retirement selector from the control plane
     async prepareRetirement(holder, scope) { return await active?.prepareRetirement(holder, scope); },
+    // an unavailable provider cannot settle already terminal accounting
+    async settleClosedHolder(holder, proof, scope) { return await active?.settleClosedHolder?.(holder, proof, scope) ?? false; },
     // never infer physical retirement from missing runtime
     async retire(holder, proof, scope) { return await active?.retire(holder, proof, scope) ?? false; },
     // ordinary conversations are not protected private histories

@@ -36,7 +36,8 @@ const app: Readonly<Record<string, readonly string[]>> = {
   'transports/codex-conductor-bootstrap-channel.js': ['node:crypto', 'node:fs', 'node:net', './codex-conductor-control-socket.js', './codex-conductor-peer.js'],
   'transports/codex-conductor-host-runtime.js': ['node:crypto', 'node:fs', 'node:path', 'node:util', './codex-conductor-accepted-answers.js',
     './codex-conductor-admission-head.js', './codex-conductor-context.js', './codex-conductor-control-socket.js',
-    './codex-conductor-host-bootstrap.js', './codex-conductor-host-sources.js', './codex-conductor-runtime-receipts.js', './codex-conductor-host-policy.js', './codex-conductor-host-sidecars.js', './codex-conductor-host-helper.js', './codex-conductor-cold-handoff.js'],
+    './codex-conductor-holder-control.js', './codex-conductor-host-bootstrap.js', './codex-conductor-host-sources.js', './codex-conductor-runtime-receipts.js',
+    './codex-conductor-host-policy.js', './codex-conductor-host-sidecars.js', './codex-conductor-host-helper.js', './codex-conductor-cold-handoff.js'],
   // cold history staging copies only the verified private rollout and inactive journal
   'transports/codex-conductor-cold-handoff.js': ['node:crypto', 'node:fs', 'node:fs/promises', 'node:path', 'zod',
     './codex-conductor-compaction.js', './codex-conductor-handoff.js', './codex-conductor-holder.js'],

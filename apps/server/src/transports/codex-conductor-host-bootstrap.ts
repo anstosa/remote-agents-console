@@ -12,7 +12,7 @@ import { codexConductorPrivateTempCurrent, type CodexConductorBirth, type CodexC
   type CodexConductorPrepared } from './codex-conductor-containment.js';
 import { codexConductorCatalogFingerprint, startCodexConductorHostHolder, type ActiveCodexConductorHolderRecord,
   type CodexConductorHostControllerAdmission, type CodexConductorHostHolder, type CodexConductorNativeWrite, type RetiredCodexConductorHolderRecord } from './codex-conductor-holder.js';
-import type { CodexConductorLease, CodexConductorNativeSettlement, CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
+import type { CodexConductorLease, CodexConductorNativeIdle, CodexConductorNativeSettlement, CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
 import { codexConductorQuestionReplyFields, type CodexConductorPermitDirectory } from './codex-conductor-operator-permits.js';
 import { CodexConductorAcceptedAnswers, codexConductorQuestionPresentation } from './codex-conductor-accepted-answers.js';
 import { isObject } from './structured.js';
@@ -102,7 +102,7 @@ export type CodexConductorHostBootstrapAdmission = Readonly<{
   sidecar?(holder: ActiveCodexConductorHolderRecord, request: CodexConductorHostSidecarRequest): Promise<CodexConductorSidecarResult>;
   /** root-owned terminal path only; controller detach never calls this */
   stopSidecars?(): Promise<boolean>;
-  retirement(holder: ActiveCodexConductorHolderRecord, observation: unknown): boolean;
+  retirement(holder: ActiveCodexConductorHolderRecord, observation: unknown, idle?: CodexConductorNativeIdle): boolean;
   revoke(lease: CodexConductorLease): undefined;
 }>;
 export type CodexConductorHostBootstrapOptions = Readonly<{
@@ -115,6 +115,7 @@ export type CodexConductorHostBootstrapOptions = Readonly<{
 export type CodexConductorHostBootstrap = Readonly<{
   path: string;
   observe(): ActiveCodexConductorHolderRecord | undefined;
+  nativeIdle(): CodexConductorNativeIdle | undefined;
   retire(observation: unknown): Promise<RetiredCodexConductorHolderRecord | undefined>;
   waitForExit(): Promise<RetiredCodexConductorHolderRecord>;
 }>;
@@ -571,9 +572,11 @@ export async function startCodexConductorHostBootstrap(options: CodexConductorHo
           return holder !== undefined && live(holder) && admission.observation(holder) === true && live(holder) ? holder : undefined;
         } catch { return undefined; }
       },
+      // report only the still-owned physical control's idle observation
+      nativeIdle: () => disposed ? undefined : host.nativeIdle(),
       async retire(observation: unknown) {
         // only the already-owned physical object may be stopped
-        try { if (disposed || admission.retirement(original, observation) !== true) return undefined; }
+        try { if (disposed || admission.retirement(original, observation, host.nativeIdle()) !== true) return undefined; }
         catch { return undefined; }
         authorized = false;
         try { return await host.stop(); } catch { return undefined; } finally { dispose(); }

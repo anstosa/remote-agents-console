@@ -194,7 +194,7 @@ export async function runCodexConductorHostBootstrapReceiver(options: CodexCondu
     // losing rac or bootstrap eof does not own this persistent native lifetime
     while (!exited) {
       // only a signed exact terminal head can request ordinary retirement
-      const request = runtime.retirementRequest();
+      const request = runtime.retirementRequest(host.nativeIdle());
       if (request !== undefined) await host.retire(request);
       // a changed sealed launcher boundary is fatal, never a fresh launch or replay
       if (!launchCurrent(options, launch)) throw new Error(unavailable);

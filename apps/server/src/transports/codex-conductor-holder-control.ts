@@ -39,10 +39,12 @@ declare const settlementBrand: unique symbol;
 declare const settlementSourceBrand: unique symbol;
 declare const admissionProofBrand: unique symbol;
 declare const sidecarAdmissionBrand: unique symbol;
+declare const nativeIdleBrand: unique symbol;
 export type CodexConductorNativeSettlement = Readonly<{ [settlementBrand]: never }>;
 export type CodexConductorNativeSettlementSource = Readonly<{ [settlementSourceBrand]: never }>;
 export type CodexConductorControlAdmission = Readonly<{ [admissionProofBrand]: never }>;
 export type CodexConductorSidecarAdmission = Readonly<{ [sidecarAdmissionBrand]: never }>;
+export type CodexConductorNativeIdle = Readonly<{ [nativeIdleBrand]: never }>;
 export type CodexConductorSidecarAdmissionProjection = Readonly<{
   holderId: string; generation: string; lease: Readonly<{epoch: number; cut: number}>;
   frame: CodexConductorSidecarFrame; current(): boolean;
@@ -100,6 +102,16 @@ export function takeCodexConductorControlAdmission(source: CodexConductorNativeS
 const nativeSettlements = new WeakMap<CodexConductorNativeSettlement, Readonly<{
   source: CodexConductorNativeSettlementSource; projection: CodexConductorNativeSettlementProjection;
 }>>();
+const nativeIdle = new WeakMap<CodexConductorNativeIdle, Readonly<{
+  source: CodexConductorNativeSettlementSource; threadId: string; frontier: number; current(): boolean
+}>>();
+
+// take idle evidence only from the exact retained native control
+export function readCodexConductorNativeIdle(source: CodexConductorNativeSettlementSource | undefined, proof: CodexConductorNativeIdle):
+  Readonly<{ threadId: string; frontier: number }> | undefined {
+  const row = nativeIdle.get(proof);
+  return row !== undefined && row.source === source && row.current() ? { threadId: row.threadId, frontier: row.frontier } : undefined;
+}
 
 // only the exact retained control source can consume this one-use native observation
 export function takeCodexConductorNativeSettlement(source: CodexConductorNativeSettlementSource, proof: CodexConductorNativeSettlement): CodexConductorNativeSettlementProjection | undefined {
@@ -417,6 +429,19 @@ export class CodexConductorHolderControl {
 
   // bind the real host assembly to this control without exporting a projection-minting capability
   nativeSettlementSource(): CodexConductorNativeSettlementSource { return this.#settlementSource; }
+
+  // attest a detached native with no unfinished work
+  nativeIdle(): CodexConductorNativeIdle | undefined {
+    const threadId = this.threadId;
+    const frontier = this.sequence;
+    // a live writer or incomplete lifecycle prevents an idle observation
+    const current = () => this.threadId === threadId && this.sequence === frontier && this.writer === undefined
+      && !this.held && this.execution === undefined && this.pending.size === 0 && this.callbacks.size === 0 && this.helper === undefined;
+    if (threadId === undefined || !current()) return undefined;
+    const proof = Object.freeze(Object.create(null)) as CodexConductorNativeIdle;
+    nativeIdle.set(proof, { source: this.#settlementSource, threadId, frontier, current });
+    return proof;
+  }
 
   // bind one host-local sidecar proof until exact receipt or detach without retaining any Head lock
   claimSidecarAdmission(lease: CodexConductorLease, supplied: CodexConductorSidecarFrame): CodexConductorSidecarControlClaim | undefined {

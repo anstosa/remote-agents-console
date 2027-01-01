@@ -62,6 +62,8 @@ const selectionProofSchema = z.object({ threadId: id, receiptSha256: digest }).s
 const settledCallbacksSchema = z.object({ highId: counter, ids: z.array(counter).max(nativeCallbackWindow + 1) }).strict();
 const sidecarGrantSchema = codexConductorSidecarMutationSchema.omit({ requestSha256: true }).extend({ frameCommitment: digest,
   lease: leaseSchema, decisionSha256: digest, status: z.enum(['dispatch-unknown', 'spent']), helperInferenceCommitment: digest.optional() }).strict();
+const retirementIdle = z.object({ headRevision: revision, frontier: counter }).strict();
+const terminalSchema = z.object({ rac: birth, nonce: digest, idle: retirementIdle.optional() }).strict();
 const stateSchema = z.object({
   schema: z.literal('rac-codex-conductor-admission-head/v5'), revision,
   scope: scopeSchema, directory: directoryIdentity.extend({ pathSha256: digest }), file: inode, rac: birth,
@@ -71,7 +73,7 @@ const stateSchema = z.object({
   selected: selectionProofSchema.nullable(), grants: z.array(grantSchema).max(maximumGrants),
   requestGrantHigh: counter, nativeSettlementFrame: counter, settledCallbacks: settledCallbacksSchema.nullable(),
   sidecarGrants: z.array(sidecarGrantSchema).max(maximumSidecarGrants), sidecarRequestHigh: counter,
-  terminal: z.object({ rac: birth, nonce: digest }).strict().optional(),
+  terminal: terminalSchema.optional(),
 }).strict();
 const diskSchema = z.object({ state: stateSchema, mac: digest }).strict();
 const metadata = new Set(['config/read', 'account/read', 'model/list', 'experimentalFeature/list',
@@ -92,8 +94,9 @@ export type CodexConductorAdmissionGrant = Readonly<z.infer<typeof grantInputSch
 export type CodexConductorAdmissionLease = Readonly<z.infer<typeof leaseSchema>>;
 export type CodexConductorActivationAnchor = Readonly<z.infer<typeof anchorSchema>>;
 export type CodexConductorAdmissionBootRefresh = Readonly<z.infer<typeof bootRefreshSchema>>;
+export type CodexConductorRetirementIdle = Readonly<z.infer<typeof retirementIdle>>;
 type Outcome = Readonly<{ ok: true; head: CodexConductorAdmissionSnapshot }> | Readonly<{ ok: false; reason: Failure }>;
-const terminalSnapshots = new WeakMap<CodexConductorAdmissionSnapshot, Readonly<{ rac: CodexConductorBirth; nonce: string }>>();
+const terminalSnapshots = new WeakMap<CodexConductorAdmissionSnapshot, Readonly<z.infer<typeof terminalSchema>>>();
 export type CodexConductorAdmissionHostOptions = Readonly<{
   directory: Readonly<z.infer<typeof directoryIdentity> & { path: string }>;
   scope: CodexConductorAdmissionScope;
@@ -232,7 +235,8 @@ function snapshot(state: State): CodexConductorAdmissionSnapshot {
   const { schema: _schema, file: _file, directory: _directory, ...safe } = stateSchema.parse(state);
   const result = Object.freeze(safe);
   // freeze and brand only terminal selectors from verified admission transactions
-  if (safe.terminal !== undefined) terminalSnapshots.set(result, Object.freeze({ rac: Object.freeze({ ...safe.terminal.rac }), nonce: safe.terminal.nonce }));
+  if (safe.terminal !== undefined) terminalSnapshots.set(result, Object.freeze({ rac: Object.freeze({ ...safe.terminal.rac }),
+    nonce: safe.terminal.nonce, ...(safe.terminal.idle === undefined ? {} : { idle: Object.freeze({ ...safe.terminal.idle }) }) }));
   return result;
 }
 
@@ -304,6 +308,10 @@ function coherent(state: State): boolean {
   if (state.terminal !== undefined && (state.phase !== 'retiring' || state.holder === null
       || state.terminal.rac.bootId !== state.rac.bootId || state.terminal.rac.pid === state.holder.owner.pid
       || state.terminal.rac.pid === state.holder.native.pid)) return false;
+  // a reconnect terminal retains the exact detached native cut
+  if (state.terminal?.idle !== undefined && (state.controller !== 'detached' || state.selected === null
+      || state.lease === null || state.terminal.idle.headRevision >= state.revision
+      || state.terminal.idle.frontier < Math.max(state.lease.cut, state.nativeSettlementFrame))) return false;
   // an unbound head has no selected conversation, controller or effects
   if ((state.holder === null) !== (state.lease === null) || state.lease === null && (state.controller !== 'detached'
         || state.grants.length > 0 || state.sidecarGrants.length > 0 || state.sidecarRequestHigh !== 0 || state.selected !== null
@@ -363,7 +371,8 @@ function coherent(state: State): boolean {
 
 // authorize only the terminal transition, never observer promotion, model reads or effect grants
 export function requestCodexConductorAdmissionRetirement(options: CodexConductorAdmissionHostOptions,
-  expected: CodexConductorAdmissionSnapshot, nonce: string, current: (head: CodexConductorAdmissionSnapshot) => boolean): boolean {
+  expected: CodexConductorAdmissionSnapshot, nonce: string, current: (head: CodexConductorAdmissionSnapshot) => boolean,
+  idle?: CodexConductorRetirementIdle): boolean {
   const head = new Head(options);
   try {
     return head.locked(lock => {
@@ -374,9 +383,13 @@ export function requestCodexConductorAdmissionRetirement(options: CodexConductor
           || !current(expected) || lock.marker.reentered || !head.racCurrent()) return failure('refused');
       const before = prior.state.terminal;
       // a retry may only adopt the same terminal nonce, never replace its selected operation
-      if (before !== undefined && before.nonce !== nonce) return failure('refused');
+      if (before !== undefined && (before.nonce !== nonce || !isDeepStrictEqual(before.idle, idle))) return failure('refused');
+      // keep the approved idle cut bound to the exact pre-retirement head
+      if (before === undefined && idle !== undefined && (prior.state.phase !== 'effects-released'
+          || idle.headRevision !== prior.state.revision)) return failure('refused');
       if (isDeepStrictEqual(before?.rac, head.rac)) return { ok: true, head: snapshot(prior.state) };
-      return head.publish(lock, prior, { ...prior.state, phase: 'retiring', terminal: { rac: head.rac, nonce } });
+      return head.publish(lock, prior, { ...prior.state, phase: 'retiring',
+        terminal: { rac: head.rac, nonce, ...(idle === undefined ? {} : { idle }) } });
     }).ok;
   } finally { head.close(); }
 }
