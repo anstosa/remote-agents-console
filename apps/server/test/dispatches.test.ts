@@ -111,7 +111,8 @@ describe('the Conductor\'s dispatches', () => {
     advance(30_000);
     await service.sweep(agents);
     await settle();
-    expect(told()).toContain('prompt-000000000003 completed.');
+    // wait for the durable report instead of assuming filesystem latency
+    await vi.waitFor(() => expect(told()).toContain('prompt-000000000003 completed.'));
     // each once, and the waiting one not at all
     expect(reports).toHaveLength(5);
     await service.sweep(agents);
