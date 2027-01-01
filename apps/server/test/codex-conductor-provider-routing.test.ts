@@ -9,7 +9,7 @@ import { AgentNotificationCoordinator } from '../src/notifications.js';
 import * as privateFiles from '../src/settings/files.js';
 import { adhocScratchPlace } from '../src/places/places.js';
 import { codexConductorHolderRef, CodexConductorProviderUnavailable, type CodexConductorHolderRef,
-  type CodexConductorProviderStart, type CodexConductorRoleProvider } from '../src/transports/codex-conductor-provider-contract.js';
+  type CodexConductorProviderStart, type CodexConductorRetirement, type CodexConductorRoleProvider } from '../src/transports/codex-conductor-provider-contract.js';
 import { holderProcesses, StructuredAgents, type ConductorHolderRetirement, type HolderWindows, type StructuredProcesses, type StructuredRecord } from '../src/transports/structured-agents.js';
 import type { StructuredConnection, StructuredEvent } from '../src/transports/structured.js';
 
@@ -31,6 +31,14 @@ function holder(input: CodexConductorProviderStart, number: number): CodexConduc
     endpoint: { path: `${base}/holder/controller.sock`, device: '1', inode: String(300 + number) },
     host: { pid: 10_000 + number, startTime: '2000', bootId }, native: { pid: 20_000 + number, startTime: '3000', bootId },
     descriptorSha256: 'a'.repeat(64), evidenceSha256: 'b'.repeat(64), selectionSha256: 'c'.repeat(64), read: 0 };
+}
+
+// model a trusted provider selector without borrowing production authority
+function retirement(ref: CodexConductorHolderRef, idle = false): CodexConductorRetirement {
+  return { schema: 'rac-codex-conductor-retirement/v1', agentId: ref.agentId, placeId: ref.placeId,
+    holderId: ref.holderId, generation: ref.generation, attemptId: ref.attemptId,
+    descriptorSha256: ref.descriptorSha256, receiptSha256: 'd'.repeat(64),
+    ...(idle ? { idle: { headRevision: 7, frontier: 23 } } : {}) };
 }
 
 // emit only the selected role conversation, bounded synthetic history and model
@@ -80,11 +88,13 @@ async function fixture(nativeDefault = false) {
 
   const provider = {
     // first contact for a new attempt requires a persisted selector even though no native process exists
-    recover: vi.fn<CodexConductorRoleProvider['recover']>(async scope => {
+    recover: vi.fn<CodexConductorRoleProvider['recover']>(async (scope, retirement) => {
       steps.push(`recover:${scope.holder === undefined ? 'unbound' : scope.holder.generation}`);
       expect(scope.current()).toBe(true);
       const retained = (await saved()).find(row => row.id === scope.agentId);
       expect(retained?.codexConductorIntent?.attemptId).toBe(scope.intent?.attemptId);
+      // terminal recovery must receive the same selector that reached durable storage
+      if (retirement !== undefined) expect(retained?.conductorRetirement).toEqual(retirement);
       // uncertainty is never inferred away from an absent holder parameter
       if (recoveryMode === 'unknown') return { state: 'unknown' };
       if (scope.holder === undefined && scope.intent !== undefined && scope.intent.binding === undefined) return { state: 'no-effect', attemptId: scope.intent.attemptId };
@@ -145,15 +155,15 @@ async function fixture(nativeDefault = false) {
     status: vi.fn<CodexConductorRoleProvider['status']>(async () => recoveryMode === 'same-live' ? 'active' : recoveryMode),
     // explicit live restart qualification is distinct from detached reconnect
     prepareLiveRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareLiveRestart']>>(async () => true),
-    prepareReconnectRestart: vi.fn(async () => false),
+    prepareReconnectRestart: vi.fn<NonNullable<CodexConductorRoleProvider['prepareReconnectRestart']>>(async () => false),
+    refreshReconnectRetirement: vi.fn<NonNullable<CodexConductorRoleProvider['refreshReconnectRetirement']>>(async () => false),
     // keep mode preflight independent of exact physical retirement
     prepareSandboxChange: vi.fn<NonNullable<CodexConductorRoleProvider['prepareSandboxChange']>>(async (ref, scope) => {
       expect(scope.current()).toBe(true);
       return sandboxChangeReady && ref !== undefined ? scope.intent?.binding : undefined;
     }),
-    prepareRetirement: vi.fn<CodexConductorRoleProvider['prepareRetirement']>(async ref => ({ schema: 'rac-codex-conductor-retirement/v1',
-      agentId: ref.agentId, placeId: ref.placeId, holderId: ref.holderId, generation: ref.generation,
-      attemptId: ref.attemptId, descriptorSha256: ref.descriptorSha256, receiptSha256: 'd'.repeat(64) })),
+    prepareRetirement: vi.fn<CodexConductorRoleProvider['prepareRetirement']>(async ref => retirement(ref)),
+    settleClosedHolder: vi.fn<NonNullable<CodexConductorRoleProvider['settleClosedHolder']>>(async () => false),
     // verify revocation and retry identity reached durable storage before acknowledging physical retirement
     retire: vi.fn<CodexConductorRoleProvider['retire']>(async (ref, proof, scope) => {
       steps.push(`retire:${ref.generation}`);
@@ -407,7 +417,7 @@ describe('protected codex conductor provider routing', () => {
     expect(f.provider.retire).toHaveBeenCalledOnce();
 
     // a positive provider gate alone is insufficient if the exact candidate has not proved terminal
-    f.provider.prepareReconnectRestart.mockResolvedValue(true);
+    f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
     f.allowRetire(false);
     expect(await restarted.restart(id)).toBe(false);
     const [terminalPending] = await f.saved();
@@ -448,7 +458,7 @@ describe('protected codex conductor provider routing', () => {
     f.recoveryMode('unknown');
     // retain an already requested terminal operation as a separate retry boundary
     if (terminal) {
-      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
       f.allowRetire(false);
       expect(await first.restart(id)).toBe(false);
     }
@@ -461,7 +471,7 @@ describe('protected codex conductor provider routing', () => {
       await conductor.start();
       expect(f.provider.start).toHaveBeenCalledTimes(2);
       expect((await f.saved())[0]?.conductorSandboxTransition).toEqual(pending.conductorSandboxTransition);
-      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
       f.allowRetire(true);
       const retire = f.provider.retire.getMockImplementation()!;
       // only positive retirement permits the retained source to start another candidate
@@ -539,7 +549,7 @@ describe('protected codex conductor provider routing', () => {
     const pending = (await f.saved())[0]!;
     f.startMode('ready');
     f.recoveryMode('unknown');
-    f.provider.prepareReconnectRestart.mockResolvedValue(true);
+    f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
     const retire = f.provider.retire.getMockImplementation()!;
     // exact retirement makes one new successor eligible
     f.provider.retire.mockImplementation(async (...args) => {
@@ -683,7 +693,7 @@ describe('protected codex conductor provider routing', () => {
       expect((await f.saved())[0]?.lifecycleCommand?.effectGeneration).toBeUndefined();
       expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
       expect(reconcile).not.toHaveBeenCalled();
-      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
       f.provider.prepareReconnectRestart.mockClear();
       f.provider.retire.mockClear();
       // a receipt failure must stop the browser reconnect before replacement qualification
@@ -739,7 +749,7 @@ describe('protected codex conductor provider routing', () => {
       expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
       // boot creates the held view while the verified custody write still cannot sync
       await boot.reattach();
-      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => retirement(ref, scope.sandboxTransition === undefined));
       f.provider.prepareReconnectRestart.mockClear();
       f.provider.retire.mockClear();
       expect(await boot.reconnectHolder(id, (await boot.agent(id))!.recoveryProcessKey!)).toBe(false);
@@ -1276,7 +1286,7 @@ describe('protected codex conductor provider routing', () => {
     await vi.waitFor(async () => expect(await agents.agent(id)).toMatchObject({ structured: { nativeHolderReconnect: true } }));
     const before = (await f.saved())[0]!;
     const key = (await agents.agent(id))!.recoveryProcessKey!;
-    f.provider.prepareReconnectRestart.mockResolvedValue(mode !== 'unresolved');
+    f.provider.prepareReconnectRestart.mockImplementation(async (ref, scope) => mode === 'unresolved' ? false : retirement(ref, scope.sandboxTransition === undefined));
     const retire = f.provider.retire.getMockImplementation()!;
     // a proved retirement permits the independently admitted successor, never an uncertain stop
     f.provider.retire.mockImplementation(async (...args) => {
@@ -1316,6 +1326,98 @@ describe('protected codex conductor provider routing', () => {
     }
     noLegacy(f.processes);
     await agents.saved();
+  });
+
+  // exercise the crash boundary after the console checkpoint and before the host request
+  it.each(['unpublished-new-cut', 'uncertain-new-cut', 'unrequested-exit', 'prior-boot'] as const)('reconciles a saved idle retirement after restart (%s)', async mode => {
+    const { f, agents, id } = await disconnectedConductor();
+    f.provider.prepareReconnectRestart.mockImplementation(async ref => retirement(ref, true));
+    const write = privateFiles.writePrivate;
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      await write(path, value);
+      // lose the console after publishing its marker without attempting any host terminal cas
+      if (path === f.file && (JSON.parse(value) as StructuredRecord[]).some(row => row.conductorRetirement !== undefined)) {
+        throw new Error('fixture interrupted after the retirement checkpoint');
+      }
+    });
+    try {
+      expect(await agents.reconnectHolder(id, (await agents.agent(id))!.recoveryProcessKey!)).toBe(false);
+    } finally { persist.mockRestore(); }
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    const previous = (await f.saved())[0]!;
+    const retained = previous.conductorRetirement as CodexConductorRetirement;
+    expect(retained.idle).toEqual({ headRevision: 7, frontier: 23 });
+    const restarted = f.console();
+    await restarted.reattach();
+    expect(await restarted.agent(id)).toMatchObject({ structured: { nativeHolderReconnect: true } });
+    const next = { ...retained, receiptSha256: 'e'.repeat(64), idle: { headRevision: 10, frontier: 27 } };
+    f.provider.prepareReconnectRestart.mockClear();
+    f.provider.prepareReconnectRestart.mockResolvedValue(mode === 'unrequested-exit' ? false : next);
+    // the exact prior boot can settle custody without sending another terminal request
+    if (mode === 'prior-boot') f.recoveryMode('retired');
+    f.provider.refreshReconnectRetirement.mockImplementation(async (holder, before, after, scope) => {
+      expect(scope.current()).toBe(true);
+      expect(holder).toEqual(previous.holder);
+      expect(before).toEqual(retained);
+      expect(after).toEqual(next);
+      expect((await f.saved())[0]?.conductorRetirement).toEqual(retained);
+      return mode === 'unpublished-new-cut';
+    });
+    const retire = f.provider.retire.getMockImplementation()!;
+    f.provider.retire.mockImplementation(async (...args) => {
+      const stopped = await retire(...args);
+      if (stopped) f.recoveryMode('same-live');
+      return stopped;
+    });
+    const resumed = mode === 'unpublished-new-cut' || mode === 'prior-boot';
+    expect(await restarted.reconnectHolder(id, (await restarted.agent(id))!.recoveryProcessKey!)).toBe(resumed);
+    expect(f.provider.recover.mock.calls.some(([scope, proof]) => scope.holder?.generation === 'generation-1'
+      && proof?.receiptSha256 === retained.receiptSha256)).toBe(true);
+    expect(f.provider.attach).not.toHaveBeenCalled();
+    // the new cut can only dispatch after the updated checkpoint is durable
+    if (mode === 'unpublished-new-cut') {
+      expect(f.provider.refreshReconnectRetirement).toHaveBeenCalledOnce();
+      expect(f.provider.retire.mock.calls.map(([, proof]) => proof)).toEqual([next]);
+    } else expect(f.provider.retire).not.toHaveBeenCalled();
+    // retain ownership if the terminal publication or cold custody is missing
+    if (!resumed) {
+      expect(f.provider.refreshReconnectRetirement).toHaveBeenCalledTimes(mode === 'uncertain-new-cut' ? 1 : 0);
+      expect(f.provider.start).toHaveBeenCalledOnce();
+      expect((await f.saved())[0]).toMatchObject({ holder: previous.holder, conductorRetirement: retained, conversationId: previous.conversationId });
+    } else {
+      if (mode === 'prior-boot') {
+        expect(f.provider.prepareReconnectRestart).not.toHaveBeenCalled();
+        expect(f.provider.refreshReconnectRetirement).not.toHaveBeenCalled();
+      }
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+      expect(f.provider.start.mock.calls[1]?.[0].scope.intent.selection).toEqual({ kind: 'resume', threadId: previous.conversationId });
+      expect((await f.saved())[0]).toMatchObject({ id, conversationId: previous.conversationId, processGeneration: 2 });
+      expect((await f.saved())[0]?.conductorRetirement).toBeUndefined();
+    }
+    // only an admitted close can remove a physically retired holder with no cold predecessor
+    if (mode === 'unrequested-exit') {
+      expect(await restarted.close(id)).toBe(false);
+      expect(f.provider.settleClosedHolder).not.toHaveBeenCalled();
+      const options = { retired: true, requireConductorRetirement: true as const };
+      f.allowRetire(false);
+      expect(await restarted.close(id, options)).toBe(false);
+      expect(f.provider.retire.mock.calls.map(([, proof]) => proof)).toEqual([retained]);
+      expect((await f.saved())[0]).toMatchObject({ holder: previous.holder, conductorRetirement: retained });
+      f.provider.settleClosedHolder.mockImplementation(async (ref, proof, scope) => {
+        expect(ref).toEqual(previous.holder);
+        expect(proof).toEqual(retained);
+        expect(scope.current()).toBe(true);
+        expect((await f.saved())[0]?.conductorRetirement).toEqual(retained);
+        return true;
+      });
+      expect(await restarted.close(id, options)).toBe(true);
+      expect(f.provider.retire).toHaveBeenCalledOnce();
+      expect(f.provider.start).toHaveBeenCalledOnce();
+      expect(await f.saved()).toEqual([]);
+      expect(await restarted.agent(id)).toBeUndefined();
+    }
+    for (const connection of f.connections) expect(connection.deliver).not.toHaveBeenCalled();
+    noLegacy(f.processes);
   });
 
   // New is a same-agent exact replacement and preserves the predecessor's storage identity externally

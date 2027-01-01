@@ -1,11 +1,12 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { lstat, mkdir, mkdtemp, readFile, rm, truncate, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rename, rm, truncate, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { Place } from '../src/places/places.js';
 import { CodexConductorIntentIndex } from '../src/integrations/mcp/codex-conductor-intents.js';
+import { writePrivate } from '../src/settings/files.js';
 import { buildCodexConductorRetirementRuntime, codexConductorInstallationKey, readCodexConductorApplicationInstallation } from '../src/transports/codex-conductor-application-runtime.js';
 import { openCodexConductorAdmissionRac } from '../src/transports/codex-conductor-admission-head.js';
 import { connectCodexConductorChannel } from '../src/transports/codex-conductor-channel.js';
@@ -15,19 +16,31 @@ import { codexConductorCatalogFingerprint } from '../src/transports/codex-conduc
 import { codexConductorPrivatePoolLimits, codexConductorPrivatePoolPartitions, openCodexConductorPrivatePool,
   type CodexConductorPrivateDirectory } from '../src/transports/codex-conductor-private-pool.js';
 import { codexConductorColdRolloutMaximum, stageCodexConductorColdHandoff } from '../src/transports/codex-conductor-cold-handoff.js';
-import { codexConductorHolderRef, codexConductorHolderRefSchema, codexConductorStartupSchema } from '../src/transports/codex-conductor-provider-contract.js';
+import { codexConductorHolderRef, codexConductorHolderRefSchema, codexConductorStartupSchema,
+  type CodexConductorHolderRef, type CodexConductorRetirement } from '../src/transports/codex-conductor-provider-contract.js';
 import { codexConductorColdContinuity, codexConductorRoleInstructions, openCodexConductorParentProvider, reserveCodexConductorParentRole, selectCodexConductorRetiredTip,
   type CodexConductorParentServices } from '../src/transports/codex-conductor-role-provider.js';
 import { conductorPrompt } from '../src/adapters/conductor-role.js';
 import { codexConductorLaunchPolicyDigest, compileCodexConductorLaunch } from '../src/adapters/codex-conductor-launch.js';
 import { compileCodexConductorPolicy } from '../src/adapters/codex-conductor-policy.js';
 import { codexConductorRuntimeNativeSnapshotDigest, codexConductorRuntimeScope, codexConductorRuntimeSelection,
-  publishCodexConductorRuntimeActivation, readCodexConductorRuntimeActivation,
+  publishCodexConductorRuntimeActivation, publishCodexConductorRuntimeIdle, readCodexConductorRuntimeActivation,
   selectCodexConductorRuntimeRetirement } from '../src/transports/codex-conductor-runtime-receipts.js';
+import { StructuredAgents, type StructuredRecord } from '../src/transports/structured-agents.js';
 
 const origin = 'https://conductor-retirement.test';
 const instanceId = 'rac-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
 const agentId = 'parent-fixture-owner';
+
+// model the console's durable preterminal checkpoint with this fixture's exact holder key
+function idleMarker(holder: CodexConductorHolderRef, key: Buffer, idle: NonNullable<CodexConductorRetirement['idle']>): CodexConductorRetirement {
+  const nonce = createHmac('sha256', key).update('rac-conductor/provider/terminal-idle/v1\0')
+    .update(JSON.stringify([holder.allocation.id, holder.holderId, holder.host, holder.native, holder.descriptorSha256,
+      idle.headRevision, idle.frontier])).digest('hex');
+  return { schema: 'rac-codex-conductor-retirement/v1', agentId: holder.agentId, placeId: holder.placeId,
+    attemptId: holder.attemptId, holderId: holder.holderId, generation: holder.generation, descriptorSha256: holder.descriptorSha256,
+    receiptSha256: createHash('sha256').update(nonce).digest('hex'), idle };
+}
 const attemptId = randomUUID();
 const secret = Buffer.alloc(32, 73).toString('base64url');
 const sha = '6'.repeat(64);
@@ -442,15 +455,18 @@ function providerAfterReboot(f: Awaited<ReturnType<typeof fixture>>) {
 
 // all cases use actual process births and an authenticated signed head
 // verify both graceful and abrupt loss against the same retained holder and journal setup
-it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'unreleased-startup', 'held-listener', 'previous-boot',
-  'native-exited-previous-boot', 'unselected-mode-candidate', 'pristine-mode-candidate', 'interrupted-cold-boot',
+it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'unreleased-startup', 'held-listener', 'idle-reconcile', 'previous-boot',
+  'idle-exit-before-signing', 'idle-exit-after-signing', 'idle-close-without-place', 'idle-exit-during-close', 'native-exited-previous-boot', 'unselected-mode-candidate',
+  'pristine-mode-candidate', 'interrupted-cold-boot',
   'interrupted-cold-boot-prelease', 'interrupted-cold-boot-natural-exit', 'interrupted-cold-boot-exit-during-retirement',
   'interrupted-cold-boot-wrong-predecessor', 'interrupted-cold-boot-with-grant'] as const)('checks exact physical retirement with %s', async outcome => {
   const pristine = outcome === 'pristine-mode-candidate';
   const unselected = outcome === 'unselected-mode-candidate' || pristine;
   const priorBoot = outcome === 'previous-boot' || outcome === 'native-exited-previous-boot';
   const interruptedColdBoot = outcome.startsWith('interrupted-cold-boot');
-  const journaled = outcome === 'held-listener' || priorBoot || interruptedColdBoot;
+  const closeWithoutPlace = outcome === 'idle-close-without-place';
+  const idleReconnect = outcome === 'idle-reconcile' || closeWithoutPlace || outcome.startsWith('idle-exit-');
+  const journaled = outcome === 'held-listener' || idleReconnect || priorBoot || interruptedColdBoot;
   const f = await fixture(outcome === 'prior-console-exited', journaled || unselected, !unselected);
   expect(f.pool.initialize().ok).toBe(true);
   const pending = f.pool.reserveUnbound({ ownerAgentId: agentId, generation: attemptId, retainedBytes: 1024 * 1024, peakBytes: 2 * 1024 * 1024 });
@@ -729,6 +745,15 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
   }
   // only an exact previous boot with settled effects can preserve cold resume custody
   if (priorBoot) {
+    client?.close();
+    // capture the original detached revision before simulating kernel loss
+    const checkpoint = await vi.waitFor(() => {
+      const found = writer?.inspect();
+      if (found?.ok !== true || found.head.controller !== 'detached') throw new Error('fixture detach unavailable');
+      return found.head;
+    });
+    const retained = idleMarker(holder, key, { headRevision: checkpoint.revision,
+      frontier: Math.max(checkpoint.lease!.cut, checkpoint.nativeSettlementFrame) });
     // stage one unresolved effect against the original controller epoch
     if (intentEpoch === undefined) throw new Error('fixture intent activation unavailable');
     const businessHash = createHash('sha256').update('fixture').digest('base64url');
@@ -746,7 +771,7 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
       expect(await f.provider.recover(scope)).toEqual({ state: 'unknown' });
     }
     const rebooted = providerAfterReboot(f);
-    expect(await rebooted.recover(scope)).toEqual({ state: 'unknown' });
+    expect(await rebooted.recover(scope, retained)).toEqual({ state: 'unknown' });
     expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
     // a native exit may account for its socket while its unsettled charge stays held
     if (nativeExited) {
@@ -755,8 +780,9 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
       return;
     }
     expect(await intents.finish(reserved.intent, 'not-dispatched')).toBe(true);
-    expect(await rebooted.recover({ ...scope, conversation: 'wrong-thread' })).toEqual({ state: 'unknown' });
-    expect(await rebooted.recover(scope)).toEqual({ state: 'retired', holder, conversation: threadId });
+    expect(await rebooted.recover({ ...scope, conversation: 'wrong-thread' }, retained)).toEqual({ state: 'unknown' });
+    expect(await rebooted.recover(scope, { ...retained, receiptSha256: '8'.repeat(64) })).toEqual({ state: 'unknown' });
+    expect(await rebooted.recover(scope, retained)).toEqual({ state: 'retired', holder, conversation: threadId });
     expect(await rebooted.recover(scope)).toEqual({ state: 'retired', holder, conversation: threadId });
     expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
     const historyScope = { ...scope, holder: undefined, intent: undefined };
@@ -778,6 +804,121 @@ it.each(['proved-retirement', 'lost-native-terminal', 'prior-console-exited', 'u
       }
       await writeFile(record, original);
     }
+    return;
+  }
+  // refresh only an unpublished cut while retaining the original physical holder
+  if (idleReconnect) {
+    const detachedCut = async () => {
+      const observed = await vi.waitFor(() => {
+        const state = writer?.inspect();
+        if (state?.ok !== true || state.head.controller !== 'detached') throw new Error('fixture detached head unavailable');
+        return state.head;
+      });
+      const frontier = Math.max(observed.lease!.cut, observed.nativeSettlementFrame);
+      // publish the synthetic host observation under the exact fixture key
+      expect(publishCodexConductorRuntimeIdle({ directory: paths.owner!, key, scope: head.scope, head: observed, threadId, frontier })).toBe(true);
+      return idleMarker(holder, key, { headRevision: observed.revision, frontier });
+    };
+    client?.close();
+    const prior = await detachedCut();
+    // the accounting path cannot authorize a stop or occupy a live head
+    expect(await f.provider.settleClosedHolder?.(holder, prior, scope)).toBe(false);
+    expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'effects-released', revision: prior.idle?.headRevision } });
+    // both an unpublished marker and a signed request must survive a natural same-boot exit
+    if (outcome === 'idle-exit-before-signing' || outcome === 'idle-exit-after-signing') {
+      const pending = outcome === 'idle-exit-after-signing' ? f.provider.retire(holder, prior, scope) : undefined;
+      // the host has not supplied a requested stop acknowledgement
+      if (pending !== undefined) {
+        await vi.waitFor(() => expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'retiring', terminal: { idle: prior.idle } } }));
+      } else expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'effects-released' } });
+      owned.proc.send({ action: 'stop', reason: 'native-exited' });
+      expect(await owned.exited).toEqual([0, null]);
+      // the original holder is physically gone but its cold retirement remains unproved
+      expect(await f.provider.status(holder, scope)).toBe('retired');
+      if (pending !== undefined) expect(await pending).toBe(false);
+      expect(await f.provider.recover(scope, prior)).toEqual({ state: 'unknown' });
+      expect(await f.provider.retire(holder, prior, scope)).toBe(false);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+      // a missing supervisor exit leaves Close in doubt despite the native row
+      const terminalFile = join(paths.bootstrap!.path, 'terminal.json');
+      const hidden = terminalFile + '.hidden';
+      await rename(terminalFile, hidden);
+      expect(await f.provider.settleClosedHolder?.(holder, prior, scope)).toBe(false);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+      await rename(hidden, terminalFile);
+      expect(await f.provider.settleClosedHolder?.(holder, { ...prior, receiptSha256: '8'.repeat(64) }, scope)).toBe(false);
+      expect(await f.provider.settleClosedHolder?.(holder, prior, scope)).toBe(true);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+      return;
+    }
+    // one admitted close can account for the exit it observes after losing its place
+    if (outcome === 'idle-exit-during-close') {
+      const accounting = buildCodexConductorRetirementRuntime(origin, f.environment);
+      if (accounting === undefined) throw new Error('fixture accounting runtime unavailable');
+      fixtureCleanup.push(() => accounting.close());
+      const file = join(f.root, 'owners.json');
+      const record = { id: agentId, kind: 'codex', placeId: f.place.id, home: f.place.home, sandboxed: true,
+        role: 'conductor', origin: 'operator', lifecycle: 'failed', launchedAt: 1, processGeneration: 1,
+        holder, codexConductorIntent: scope.intent, conversationId: threadId, conductorRetirement: prior } satisfies StructuredRecord;
+      await writePrivate(file, JSON.stringify([record]));
+      const fallback = vi.fn(async () => undefined);
+      const provider = { ...accounting, start: vi.fn(accounting.start), attach: vi.fn(accounting.attach),
+        retire: vi.fn(accounting.retire), settleClosedHolder: vi.fn(accounting.settleClosedHolder!) };
+      const agents = new StructuredAgents({ codexConductor: provider, start: fallback, attach: fallback, stop: fallback, stderr: fallback }, { file });
+      const closed = agents.close(agentId, { retired: true, requireConductorRetirement: true });
+      // hold the live host until the same close publishes its exact guarded request
+      await vi.waitFor(() => expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'retiring', terminal: { idle: prior.idle } } }));
+      expect(await provider.settleClosedHolder.mock.results[0]?.value).toBe(false);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: false }] });
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual([record]);
+      owned.proc.send({ action: 'watch-retirement' });
+      expect(await owned.exited).toEqual([0, null]);
+      expect(await closed).toBe(true);
+      expect(await provider.retire.mock.results[0]?.value).toBe(false);
+      expect(provider.settleClosedHolder.mock.calls.map(([ref, proof]) => [ref, proof])).toEqual([[holder, prior], [holder, prior]]);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+      expect(JSON.parse(await readFile(file, 'utf8'))).toEqual([]);
+      expect(provider.start).not.toHaveBeenCalled();
+      expect(provider.attach).not.toHaveBeenCalled();
+      expect(fallback).not.toHaveBeenCalled();
+      return;
+    }
+    const observer = await connectCodexConductorChannel({ path: endpoint.path, holderId, generation: attemptId, key, after: 0,
+      attestPeer: () => ({ current: () => true }), observe: () => undefined, revoke: () => undefined });
+    fixtureCleanup.push(() => observer.close());
+    observer.close();
+    const next = await detachedCut();
+    expect(next.idle!.headRevision).toBeGreaterThan(prior.idle!.headRevision);
+    expect(await f.provider.recover(scope, prior)).toEqual({ state: 'unknown' });
+    expect(await f.provider.retire(holder, prior, scope)).toBe(false);
+    expect(await f.provider.refreshReconnectRetirement?.(holder, { ...prior, receiptSha256: '8'.repeat(64) }, next, scope)).toBe(false);
+    expect(await f.provider.refreshReconnectRetirement?.(holder, prior, next, { ...scope, current: () => false })).toBe(false);
+    expect(await f.provider.refreshReconnectRetirement?.(holder, prior, next, scope)).toBe(true);
+    expect(await f.provider.status(holder, scope)).toBe('active');
+    let requesting = true;
+    const retirement = f.provider.retire(holder, next, { ...scope, current: () => requesting });
+    // a signed terminal request can only keep its original selector, even before physical stop
+    await vi.waitFor(() => expect(writer?.inspect()).toMatchObject({ ok: true, head: { phase: 'retiring', terminal: { idle: next.idle } } }));
+    expect(await f.provider.refreshReconnectRetirement?.(holder, prior, next, scope)).toBe(false);
+    expect(await f.provider.recover(scope, prior)).toEqual({ state: 'unknown' });
+    expect(await f.provider.settleClosedHolder?.(holder, next, scope)).toBe(false);
+    // model the old console losing authority before the host acknowledges its request
+    if (closeWithoutPlace) requesting = false;
+    owned.proc.send({ action: 'watch-retirement' });
+    expect(await retirement).toBe(!closeWithoutPlace);
+    expect(await owned.exited).toEqual([0, null]);
+    // a retired holder can be closed by the installation runtime after its place disappears
+    if (closeWithoutPlace) {
+      const accounting = buildCodexConductorRetirementRuntime(origin, f.environment);
+      if (accounting === undefined) throw new Error('fixture accounting runtime unavailable');
+      fixtureCleanup.push(() => accounting.close());
+      expect(await accounting.retire(holder, next, scope)).toBe(false);
+      expect(await accounting.settleClosedHolder?.(holder, prior, scope)).toBe(false);
+      expect(await accounting.settleClosedHolder?.(holder, next, scope)).toBe(true);
+      expect(f.pool.allocations()).toEqual({ ok: true, value: [{ allocation: bound.value, retired: true }] });
+      return;
+    }
+    expect(await f.provider.recover(scope, next)).toEqual({ state: 'retired', holder, conversation: threadId });
     return;
   }
   const provider = previous === undefined ? f.provider : buildCodexConductorRetirementRuntime(origin, f.environment, 'qualification');

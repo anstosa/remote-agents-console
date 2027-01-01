@@ -5,18 +5,18 @@ import { basename, isAbsolute, join, normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { CodexConductorAcceptedAnswers } from './codex-conductor-accepted-answers.js';
 import { codexCompactionColdParent, codexConductorColdPredecessorHolder, verifyCodexConductorColdHandoff } from './codex-conductor-cold-handoff.js';
-import { codexConductorActivationSlot, openCodexConductorAdmissionHost, type CodexConductorAdmissionHost, type CodexConductorAdmissionLease,
+import { codexConductorActivationSlot, codexConductorAdmissionTerminal, openCodexConductorAdmissionHost, type CodexConductorAdmissionHost, type CodexConductorAdmissionLease,
   type CodexConductorAdmissionScope, type CodexConductorAdmissionSnapshot } from './codex-conductor-admission-head.js';
 import type { CodexConductorBirth, CodexConductorNamespaceObservation, CodexConductorPrepared } from './codex-conductor-containment.js';
 import { codexConductorCachedReadback } from './codex-conductor-context.js';
 import { attestCodexConductorControlPeer, readCodexConductorControlPeer, type CodexConductorControlPeer, type CodexConductorHostSidecarRequest } from './codex-conductor-control-socket.js';
-import type { CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
+import { readCodexConductorNativeIdle, type CodexConductorNativeIdle, type CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
 import type { ActiveCodexConductorHolderRecord, CodexConductorNativeWrite } from './codex-conductor-holder.js';
 import { bindCodexConductorHostBootstrapDescriptor, type CodexConductorBootstrapLocationProof, type CodexConductorHostBootstrapAdmission, type CodexConductorHostBootstrapBinding } from './codex-conductor-host-bootstrap.js';
 import { captureCodexConductorHostSources, codexConductorInstalledPackageDigest, isCodexConductorHostSources,
   type CodexConductorHostSourceExpectation } from './codex-conductor-host-sources.js';
 import { openCodexConductorHostPolicy, type CodexConductorHostPolicy } from './codex-conductor-host-policy.js';
-import { codexConductorRuntimeScope, readCodexConductorRuntimeActivation, readCodexConductorRuntimeCandidate,
+import { codexConductorRuntimeScope, publishCodexConductorRuntimeIdle, readCodexConductorRuntimeActivation, readCodexConductorRuntimeCandidate,
   readCodexConductorRuntimeCompactionBoundary, readCodexConductorRuntimeCredentialGeneration, readCodexConductorRuntimeRetirement,
   selectCodexConductorRuntimeRetirement, verifyCodexConductorRuntimeIntentEpoch,
   verifyCodexConductorRuntimeNativeSnapshot, type CodexConductorRuntimeActivation, type CodexConductorRuntimeCandidate } from './codex-conductor-runtime-receipts.js';
@@ -228,7 +228,7 @@ export type CodexConductorHostRuntime = Readonly<{
   admission: CodexConductorHostBootstrapAdmission;
   policy?: CodexConductorHostPolicy;
   proveLocation(binding: CodexConductorHostBootstrapBinding, directory: CodexConductorPermitDirectory): CodexConductorBootstrapLocationProof | undefined;
-  retirementRequest(): Readonly<{ nonce: string }> | undefined;
+  retirementRequest(idle?: CodexConductorNativeIdle): Readonly<{ nonce: string }> | undefined;
   stopSidecars(): Promise<boolean>;
   close(): void;
 }>;
@@ -331,6 +331,8 @@ export function openCodexConductorHostRuntime(options: CodexConductorHostRuntime
   let sources: ReturnType<typeof captureCodexConductorHostSources>;
   let view: CodexConductorAdmissionHost | undefined;
   let head: CodexConductorAdmissionHost | undefined;
+  let nativeSource: CodexConductorNativeSettlementSource | undefined;
+  let idleRevision: number | undefined;
   let answers: CodexConductorAcceptedAnswers | undefined;
   let sidecars: CodexConductorHostSidecars | undefined;
   let staged: CodexConductorPrepared | undefined;
@@ -592,6 +594,7 @@ export function openCodexConductorHostRuntime(options: CodexConductorHostRuntime
           current: (candidateScope, holder, rac) => isDeepStrictEqual(candidateScope, scope) && birthCurrent(rac) && holderCurrent(holder),
           reconciled: reconcile,
         }, actors.source);
+        nativeSource = source;
         view?.close();
         view = undefined;
         return undefined;
@@ -641,9 +644,14 @@ export function openCodexConductorHostRuntime(options: CodexConductorHostRuntime
       // only the bound actual native correlator can settle a spent grant
       nativeSettlement(holder, proof) { return holderCurrent(holder) && head?.settleNative(holder, proof) === true; },
       // require the exact signed parent terminal transition without granting browse or execution
-      retirement(holder, observation) {
+      retirement(holder, observation, idle) {
         const terminal = head?.inspect();
-        return !closed && terminal?.ok === true && terminal.head.phase === 'retiring' && ownsHead(terminal.head, holder)
+        // an idle-only stop must recheck the physical native before retirement
+        if (closed || terminal?.ok !== true || terminal.head.phase !== 'retiring' || !ownsHead(terminal.head, holder)) return false;
+        const required = codexConductorAdmissionTerminal(terminal.head)?.idle;
+        const current = idle === undefined ? undefined : readCodexConductorNativeIdle(nativeSource, idle);
+        return (required === undefined || current !== undefined && current.threadId === terminal.head.selected?.threadId
+            && current.frontier >= required.frontier)
           // terminal authority is separate from the productive controller's former birth
           && birthCurrent(terminal.head.terminal?.rac ?? terminal.head.rac) && stillPinned(pins.root) && stillPinned(pins.directories.owner)
           && readCodexConductorRuntimeRetirement({ directory: ownerDirectory, scope, key: controllerKey,
@@ -655,15 +663,24 @@ export function openCodexConductorHostRuntime(options: CodexConductorHostRuntime
     return Object.freeze({ admission: Object.freeze(admission), close, ...(policy === undefined ? {} : { policy }),
       // the sealed receiver shares the same exact terminal sidecar operation
       stopSidecars: () => actors.stop(),
-      // poll only an exact signed selector for this already-owned host's terminal head
-      retirementRequest() {
+      // poll terminal requests and publish the detached native's observed idle cut
+      retirementRequest(idle) {
         try {
-          const terminal = head?.inspect();
-          // the parent transition, role birth and retained location must still exist
-          if (closed || terminal?.ok !== true || terminal.head.phase !== 'retiring' || terminal.head.holder === null
-              || !isDeepStrictEqual(terminal.head.holder.owner, owner) || !birthCurrent(terminal.head.terminal?.rac ?? terminal.head.rac)
+          const found = head?.inspect();
+          // preserve only this holder's pinned authorization directory
+          if (closed || found?.ok !== true || found.head.holder === null || !isDeepStrictEqual(found.head.holder.owner, owner)
               || !stillPinned(pins.root) || !stillPinned(pins.directories.owner)) return undefined;
-          return selectCodexConductorRuntimeRetirement({ directory: ownerDirectory, key: controllerKey, scope, head: terminal.head });
+          const receipt = { directory: ownerDirectory, key: controllerKey, scope, head: found.head };
+          // a terminal request needs the exact requesting console birth
+          if (found.head.phase === 'retiring') return birthCurrent(found.head.terminal?.rac ?? found.head.rac)
+            ? selectCodexConductorRuntimeRetirement(receipt) : undefined;
+          const current = idle === undefined ? undefined : readCodexConductorNativeIdle(nativeSource, idle);
+          // keep one stable idle cut for each detached revision
+          if (current !== undefined && idleRevision !== found.head.revision
+              && publishCodexConductorRuntimeIdle({ ...receipt, ...current })) {
+            idleRevision = found.head.revision;
+          }
+          return undefined;
         } catch { return undefined; }
       },
       // only the current parent-selected allocation may retain its sealed bootstrap publication

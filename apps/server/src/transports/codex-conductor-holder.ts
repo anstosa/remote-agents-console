@@ -13,7 +13,8 @@ import {
   type CodexConductorPrepared,
 } from './codex-conductor-containment.js';
 import { listenCodexConductorControl, type CodexConductorControlAdmissionHooks, type CodexConductorControlSocket, type CodexConductorControlSocketOptions, type CodexConductorHostSidecarRequest } from './codex-conductor-control-socket.js';
-import { CodexConductorHolderControl, type CodexConductorControlAdmission, type CodexConductorLease, type CodexConductorQuestionProjection, type CodexConductorNativeSettlement, type CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
+import { CodexConductorHolderControl, type CodexConductorControlAdmission, type CodexConductorLease, type CodexConductorNativeIdle,
+  type CodexConductorQuestionProjection, type CodexConductorNativeSettlement, type CodexConductorNativeSettlementSource } from './codex-conductor-holder-control.js';
 import { isObject } from './structured.js';
 import type { CodexConductorSidecarResult } from './codex-conductor-sidecar-control.js';
 
@@ -131,6 +132,7 @@ export type CodexConductorHostHolder = Readonly<{
   path: string;
   /** diagnostic identity only; does not grant controller, tool or operator authority */
   observe(): ActiveCodexConductorHolderRecord | undefined;
+  nativeIdle(): CodexConductorNativeIdle | undefined;
   stop(): Promise<RetiredCodexConductorHolderRecord>;
   waitForExit(): Promise<RetiredCodexConductorHolderRecord>;
 }>;
@@ -723,7 +725,13 @@ export async function startCodexConductorHostHolder(options: CodexConductorHostH
     retained.stdout.on('end', () => hold('native-transport-lost'));
     // natural exit still requires kernel retirement proof, never inferred absence
     void retained.waitForExit().then(() => stop('native-exited')).catch(() => undefined);
-    return Object.freeze({ path: listener.path, observe, stop: () => stop('requested'), waitForExit: () => exit });
+    return Object.freeze({ path: listener.path, observe,
+      // only the verified physical holder can attest its retained native lifecycle
+      nativeIdle() {
+        const idle = control.nativeIdle();
+        return idle !== undefined && observe() === liveProof ? idle : undefined;
+      },
+      stop: () => stop('requested'), waitForExit: () => exit });
   } catch {
     // staging or activation failure never authorizes a replacement holder
     if (stagedRetirement !== undefined) await stop('startup-refused').catch(() => undefined);

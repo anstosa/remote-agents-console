@@ -5,6 +5,7 @@ import { fstatSync, fsyncSync, renameSync } from 'node:fs';
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CodexConductorIntentIndex, type CodexConductorIntentEpoch } from '../src/integrations/mcp/codex-conductor-intents.js';
 import { codexConductorActivationSlot, type CodexConductorAdmissionScope, type CodexConductorAdmissionSnapshot } from '../src/transports/codex-conductor-admission-head.js';
 import { bindCodexConductorHostBootstrapDescriptor } from '../src/transports/codex-conductor-host-bootstrap.js';
 import { codexConductorCatalogFingerprint } from '../src/transports/codex-conductor-holder.js';
@@ -228,6 +229,88 @@ describe('Codex Conductor private host runtime receipts', () => {
     await writeFile(name, (await readFile(name, 'utf8')).trimEnd() + ' \n');
     expect(readCodexConductorRuntimeActivation({ ...options, ...second })).toBeUndefined();
     expect(publishCodexConductorRuntimeActivation({ ...options, row: second })).toBe(false);
+  });
+
+  // retain the signed anchor when a cold resume loses its observer before publishing an intent epoch
+  it('recovers a detached observer with the committed journal and its spent cold refresh', async () => {
+    const { options, intentOptions } = await fixture();
+    const resumeScope: CodexConductorAdmissionScope = { ...scope, selection: { method: 'thread/resume', threadId: 'thread' } };
+    const resume = { ...options, scope: resumeScope };
+    const boot = { ...activation(1), compactionBaselineDigest: 'e'.repeat(64) };
+    const committed = { ...activation(4), rac: { ...rac, pid: 23 }, compactionBaselineDigest: 'e'.repeat(64) };
+    const selected = { threadId: 'thread', receiptSha256: boot.selectionReceiptSha256 };
+    const refresh = { threadId: selected.threadId, sourceId: 'rac.console', requestId: 0, windowId: 'window', generation: 'restore',
+      checkpointSha256: null, decisionSha256: 'f'.repeat(64) };
+    const grant = { method: null, id: refresh.requestId, lineCommitment: '3'.repeat(64), lease: boot.lease,
+      decisionSha256: refresh.decisionSha256, status: 'spent' as const, refresh };
+    const proposal: CodexConductorAdmissionSnapshot = { ...terminalHead().head, scope: resumeScope, revision: committed.headRevision,
+      phase: 'effects-released', controller: 'observer', rac: committed.rac, lease: committed.lease, selected, grants: [grant],
+      bootProposal: { rac, lease: boot.lease, headRevision: boot.headRevision }, activeAnchor: { rac, lease: boot.lease, slot: 0 } };
+    expect(publishCodexConductorRuntimeActivation({ ...resume, row: boot })).toBe(true);
+    expect(publishCodexConductorRuntimeActivation({ ...resume, slot: 1, proposal, row: committed })).toBe(true);
+    const head: CodexConductorAdmissionSnapshot = { ...proposal, revision: committed.headRevision + 3, controller: 'detached',
+      rac: { ...rac, pid: 24 }, lease: { ...committed.lease, epoch: 5 }, activeAnchor: { rac: committed.rac, lease: committed.lease, slot: 1 } };
+    const attempt = { ...resume, intents: intentOptions.directory, head };
+    const journal = { version: 1, revision: committed.intentRevision, head: { binding: { ownerAgentId: scope.ownerAgentId, placeId: scope.placeId,
+      projectId: scope.projectId, holderId: scope.holderId, holderGeneration: scope.generation, controllerEpoch: committed.lease.epoch,
+      threadId: selected.threadId }, digest: committed.intentEpochDigest, turn: null }, retiredEpochs: [boot.intentEpochDigest], records: [] };
+    const intentFile = join(intentOptions.directory.path, 'intents.json');
+    await writeFile(intentFile, JSON.stringify(journal), { mode: 0o600 });
+    expect(readCodexConductorRuntimeAbandonedObserver(attempt)).toEqual(committed);
+
+    // a detached observer cannot inherit unsettled grants or change the committed selection
+    for (const changed of [
+      { ...head, grants: [{ ...grant, refresh: null }] },
+      { ...head, grants: [{ ...grant, status: 'dispatch-unknown' as const }] },
+      { ...head, grants: [{ ...grant, lease: committed.lease }] },
+      { ...head, grants: [{ ...grant, lease: head.lease! }] },
+      { ...head, scope: { ...head.scope, placeId: 'foreign' } },
+      { ...head, selected: { ...selected, threadId: 'foreign' } },
+      { ...head, lease: { ...head.lease!, cut: committed.lease.cut - 1 } }
+    ]) expect(readCodexConductorRuntimeAbandonedObserver({ ...attempt, head: changed })).toBeUndefined();
+
+    // a later revision cannot impersonate the original empty cut
+    await writeFile(intentFile, JSON.stringify({ ...journal, revision: journal.revision + 1 }));
+    expect(readCodexConductorRuntimeAbandonedObserver(attempt)).toBeUndefined();
+
+    // the genuine older signed slot verifies itself but cannot replace the selected anchor
+    const older = { ...journal, revision: boot.intentRevision,
+      head: { ...journal.head, binding: { ...journal.head.binding, controllerEpoch: boot.lease.epoch }, digest: boot.intentEpochDigest },
+      retiredEpochs: [] };
+    await writeFile(intentFile, JSON.stringify(older));
+    expect(readCodexConductorRuntimeActivation({ ...resume, ...boot, slot: 0 })).toEqual(boot);
+    expect(verifyCodexConductorRuntimeIntentEpoch({ ...intentOptions, scope: resumeScope, activation: boot })).toBe(true);
+    expect(readCodexConductorRuntimeAbandonedObserver({ ...attempt,
+      head: { ...head, activeAnchor: { rac: boot.rac, lease: boot.lease, slot: 0 } } })).toEqual(boot);
+    expect(readCodexConductorRuntimeAbandonedObserver(attempt)).toBeUndefined();
+
+    // construct a canonical unresolved journal through the production writer
+    await rm(intentFile);
+    const epochProof = Symbol('fixture native epoch');
+    const index = new CodexConductorIntentIndex({ directory: intentOptions.directory, freshDirectory: () => true,
+      verifyEpoch: (_candidate, _prior, proof) => proof === epochProof, verifyResolution: () => undefined });
+    expect(await index.initialize()).toBe(true);
+    expect(await index.inspect()).toMatchObject({ revision: 0, epoch: null, unresolved: false });
+    let epoch: CodexConductorIntentEpoch | undefined;
+    // preserve the committed revision and digest before reserving the unfinished call
+    for (const controllerEpoch of [1, 2, 3, 4]) {
+      epoch = await index.activate({ ...journal.head.binding, controllerEpoch }, epochProof);
+      expect(epoch).toBeDefined();
+    }
+    expect(verifyCodexConductorRuntimeIntentEpoch({ ...intentOptions, scope: resumeScope, activation: committed })).toBe(true);
+    // require the writer's actual opaque epoch rather than a copied binding
+    if (epoch === undefined) throw new Error('fixture native epoch unavailable');
+    const digest = createHash('sha256').update('fixture call').digest('base64url');
+    const reserved = await index.reserve(epoch, { binding: { ...journal.head.binding, turnId: 'unfinished', turnSequence: 1,
+      callId: 'unfinished-call', tool: 'report', nativeRequestId: 7 }, scopeDigest: digest, definitionDigest: digest,
+      argumentsDigest: digest, correlationId: 'fixture_audit_01' }, () => true);
+    expect(reserved.kind).toBe('reserved');
+    // arm only a genuine reservation emitted by the production index
+    if (reserved.kind !== 'reserved') throw new Error('fixture call unavailable');
+    expect(await index.arm(reserved.intent)).toBe(true);
+    expect(await index.inspect()).toMatchObject({ unresolved: true, records: [{ record: { state: 'dispatch-unknown' } }] });
+    expect(readCodexConductorRuntimeAbandonedObserver(attempt)).toBeUndefined();
+    index.close(reserved.intent);
   });
 
   // an abandoned observer authenticates an empty journal without becoming the lineage source

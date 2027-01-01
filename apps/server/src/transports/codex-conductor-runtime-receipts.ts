@@ -5,7 +5,7 @@ import { isAbsolute, join, normalize } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
 import { codexConductorAdmissionTerminal, type CodexConductorAdmissionLease, type CodexConductorAdmissionScope,
-  type CodexConductorAdmissionSnapshot } from './codex-conductor-admission-head.js';
+  type CodexConductorAdmissionSnapshot, type CodexConductorRetirementIdle } from './codex-conductor-admission-head.js';
 import { codexConductorContextSource } from './codex-conductor-context.js';
 import { parseCodexConductorCompactionDocument, type CodexCompactionDocument } from './codex-conductor-compaction.js';
 import type { CodexConductorHostBootstrapBinding } from './codex-conductor-host-bootstrap.js';
@@ -40,8 +40,9 @@ const activation = z.object({ rac: birth, holder, lease, headRevision: ordinal.p
 const nonce = z.string().regex(/^[a-f0-9]{64}$/u);
 const retirement = z.object({ rac: birth, holder, headRevision: ordinal.positive(), nonce }).strict();
 const retirementSelector = z.object({ nonce }).strict();
+const nativeIdle = z.object({ holder, threadId: id, lease, headRevision: ordinal.positive(), frontier: ordinal }).strict();
 const fileNames = { candidate: 'candidate.json', activation: 'activation.json', activationAlternate: 'activation-alternate.json',
-  retirement: 'retirement.json' } as const;
+  retirement: 'retirement.json', nativeIdle: 'native-idle.json' } as const;
 type Purpose = keyof typeof fileNames;
 type PrivateLocation = Pick<CodexConductorRuntimeReceiptOptions, 'directory' | 'key'>;
 type InternalPin = Readonly<{ fd: number; path: string; anchor: string; stamp: BigIntStats }>;
@@ -459,6 +460,32 @@ export function selectCodexConductorRuntimeRetirement(options: CodexConductorRun
   return row === undefined ? undefined : Object.freeze({ nonce: row.nonce });
 }
 
+type NativeIdleOptions = CodexConductorRuntimeReceiptOptions & Readonly<{ head: CodexConductorAdmissionSnapshot }>;
+
+// bind host idle evidence to one detached signed head
+function nativeIdleRow(options: NativeIdleOptions, threadId: string, frontier: number): z.infer<typeof nativeIdle> | undefined {
+  const { head, scope } = options;
+  // spent boot refresh is the only native grant an idle head can retain
+  if (head.phase !== 'effects-released' || head.controller !== 'detached' || head.holder === null || head.lease === null
+      || head.selected?.threadId !== threadId || head.sidecarGrants.length !== 0
+      || head.grants.some(grant => grant.refresh === null || grant.status !== 'spent') || !isDeepStrictEqual(head.scope, scope)
+      || frontier < Math.max(head.lease.cut, head.nativeSettlementFrame)) return undefined;
+  return { holder: head.holder, threadId, lease: head.lease, headRevision: head.revision, frontier };
+}
+
+// publish only the host's current detached native lifecycle observation
+export function publishCodexConductorRuntimeIdle(options: NativeIdleOptions & Readonly<{ threadId: string; frontier: number }>): boolean {
+  const row = nativeIdleRow(options, options.threadId, options.frontier);
+  return row !== undefined && publish(options, 'nativeIdle', nativeIdle, row, (before, after) => after.headRevision > before.headRevision);
+}
+
+// an older host or admission revision cannot prove a live native idle
+export function readCodexConductorRuntimeIdle(options: NativeIdleOptions): CodexConductorRetirementIdle | undefined {
+  const row = inspect(options, 'nativeIdle', nativeIdle);
+  return row !== undefined && isDeepStrictEqual(row, nativeIdleRow(options, row.threadId, row.frontier))
+    ? Object.freeze({ headRevision: row.headRevision, frontier: row.frontier }) : undefined;
+}
+
 const intentBinding = z.object({ ownerAgentId: id, placeId: z.string().min(1).max(4096),
   projectId: id, holderId: id, holderGeneration: id, controllerEpoch: ordinal.positive(), threadId: id }).strict();
 const committedIntents = z.object({ version: z.literal(1), revision: ordinal.positive(),
@@ -515,32 +542,38 @@ export function verifyCodexConductorRuntimeIntentEpoch(options: CodexConductorRu
   } catch { return false; }
 }
 
-// preserve the host-activated anchor when a later detached observer committed only an empty intent epoch
+// preserve the active anchor when a detached observer left the original journal or an empty draft
 export function readCodexConductorRuntimeAbandonedObserver(options: CodexConductorRuntimeReceiptOptions &
   Readonly<{ head: CodexConductorAdmissionSnapshot; intents: CodexConductorPermitDirectory }>): CodexConductorRuntimeActivation | undefined {
   try {
     const { head, scope } = options;
     const anchor = head.activeAnchor;
     const lease = head.lease;
-    // the later observer must never have committed a productive lease or retained a write
+    // only the spent boot refresh can survive into an abandoned observer
     if (!isDeepStrictEqual(head.scope, scope) || head.controller !== 'detached' || head.holder === null || head.selected === null
       || anchor === null || lease === null || lease.epoch <= anchor.lease.epoch || lease.cut < anchor.lease.cut
-      || head.grants.length !== 0 || head.sidecarGrants.length !== 0 || head.requestGrantHigh !== 0 || head.sidecarRequestHigh !== 0
+      || head.grants.some(grant => grant.refresh === null || grant.status !== 'spent' || grant.method !== null
+        || grant.lease.epoch > anchor.lease.epoch || !isDeepStrictEqual(grant.lease, head.bootProposal?.lease))
+      || head.sidecarGrants.length !== 0 || head.requestGrantHigh !== 0 || head.sidecarRequestHigh !== 0
       || head.phase !== 'effects-released' && (head.phase !== 'retiring' || selectCodexConductorRuntimeRetirement(options) === undefined)) return undefined;
     const previous = readCodexConductorRuntimeActivation({ ...options, rac: anchor.rac, holder: head.holder,
       lease: anchor.lease, headRevision: head.revision, slot: anchor.slot });
-    const draft = inspect(options, activationPurpose(anchor.slot === 0 ? 1 : 0), activation);
     const origin = previous?.originSelectionReceiptSha256 ?? previous?.selectionReceiptSha256;
+    // both journal paths must use the same signed selection and restoration baseline
+    if (previous === undefined || origin !== head.selected.receiptSha256 || previous.nativeSnapshot.threadId !== head.selected.threadId
+      || previous.compactionBaselineDigest === null) return undefined;
+    const journal = { ...options, directory: options.intents };
+    // an unchanged empty journal needs no receipt from the failed observer
+    if (verifyCodexConductorRuntimeIntentEpoch({ ...journal, activation: previous })) return previous;
+    const draft = inspect(options, activationPurpose(anchor.slot === 0 ? 1 : 0), activation);
     // a prospective cut may move forward but is never the host's committed cut
-    if (previous === undefined || draft === undefined || !validActivation(options, draft)
+    if (draft === undefined || !validActivation(options, draft)
       || !isDeepStrictEqual(draft.rac, head.rac) || !isDeepStrictEqual(draft.holder, head.holder)
       || draft.lease.epoch !== lease.epoch || draft.lease.cut < lease.cut
       || draft.headRevision <= previous.headRevision || draft.headRevision >= head.revision
-      || draft.intentRevision <= previous.intentRevision || origin !== head.selected.receiptSha256 || draft.originSelectionReceiptSha256 !== origin
-      || previous.nativeSnapshot.threadId !== head.selected.threadId || draft.nativeSnapshotDigest !== previous.nativeSnapshotDigest
-      || previous.compactionBaselineDigest === null || draft.compactionBaselineDigest !== previous.compactionBaselineDigest
-      || !verifyCodexConductorRuntimeIntentEpoch({ ...options, directory: options.intents, activation: draft,
-        retiredIntentEpoch: previous.intentEpochDigest })) return undefined;
+      || draft.intentRevision <= previous.intentRevision || draft.originSelectionReceiptSha256 !== origin
+      || draft.nativeSnapshotDigest !== previous.nativeSnapshotDigest || draft.compactionBaselineDigest !== previous.compactionBaselineDigest
+      || !verifyCodexConductorRuntimeIntentEpoch({ ...journal, activation: draft, retiredIntentEpoch: previous.intentEpochDigest })) return undefined;
     return previous;
   } catch { return undefined; }
 }

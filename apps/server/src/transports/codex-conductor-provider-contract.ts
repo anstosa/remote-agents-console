@@ -29,7 +29,8 @@ const selection = z.discriminatedUnion('kind', [z.object({ kind: z.literal('new'
   z.object({ kind: z.literal('resume'), threadId: identifier }).strict()]);
 const startup = z.object({ schema: z.literal(codexConductorStartupSchema), attemptId: identifier, selection, binding: binding.optional() }).strict();
 const retirement = z.object({ schema: z.literal(retirementSchema), agentId: identifier, placeId, attemptId: identifier,
-  holderId: identifier, generation: identifier, descriptorSha256: digest, receiptSha256: digest }).strict();
+  holderId: identifier, generation: identifier, descriptorSha256: digest, receiptSha256: digest,
+  idle: z.object({ headRevision: counter.positive(), frontier: counter }).strict().optional() }).strict();
 
 export type CodexConductorHolderRef = Readonly<z.infer<typeof holderRef>>;
 export type CodexConductorStartupBinding = Readonly<z.infer<typeof binding>>;
@@ -63,7 +64,7 @@ export interface CodexConductorRoleProvider {
   /** attach to a previously verified same-physical holder without minting a new native writer */
   attach(input: CodexConductorProviderAttach, emit: (event: StructuredEvent) => void): Promise<StructuredProcess<CodexConductorHolderRef> | undefined>;
   /** independently adjudicate the exact startup reservation and host state, including unbound fresh intents */
-  recover(scope: CodexConductorProviderScope): Promise<CodexConductorProviderRecovery>;
+  recover(scope: CodexConductorProviderScope, retirement?: CodexConductorRetirement): Promise<CodexConductorProviderRecovery>;
   /** only a positively observed terminal physical holder can return retired */
   status(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<'active' | 'retired' | 'unknown'>;
   /** read-only installation scope never grants control, retirement or restart authority */
@@ -73,11 +74,16 @@ export interface CodexConductorRoleProvider {
     footprint: CodexConductorManagedOmxFootprint): Promise<CodexConductorUpdateScope>;
   /** qualify an explicit live same-profile replacement before taking away its writer */
   prepareLiveRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<boolean>;
-  /** prove that a detached or held original can be retired for this exact cold resume */
-  prepareReconnectRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<boolean>;
+  /** qualify and bind the retirement selector for this exact cold resume */
+  prepareReconnectRestart?(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<CodexConductorRetirement | false>;
+  /** prove the old idle request was never signed and the newer cut still belongs to this holder */
+  refreshReconnectRetirement?(holder: CodexConductorHolderRef, prior: CodexConductorRetirement, next: CodexConductorRetirement,
+    scope: CodexConductorProviderScope): Promise<boolean>;
   /** qualify the explicit new mode while the exact old holder still owns custody */
   prepareSandboxChange?(holder: CodexConductorHolderRef | undefined, scope: CodexConductorProviderScope, target: boolean): Promise<CodexConductorStartupBinding | undefined>;
   prepareRetirement(holder: CodexConductorHolderRef, scope: CodexConductorProviderScope): Promise<CodexConductorRetirement | undefined>;
+  /** settle an admitted Close only for an already physically retired holder */
+  settleClosedHolder?(holder: CodexConductorHolderRef, proof: CodexConductorRetirement, scope: CodexConductorProviderScope): Promise<boolean>;
   /** validate the retained selector and prove exact physical retirement; never infer it from a lost reply */
   retire(holder: CodexConductorHolderRef, proof: CodexConductorRetirement, scope: CodexConductorProviderScope): Promise<boolean>;
   /** resolve only this role's approved private history, not a general worker conversation profile */
@@ -141,7 +147,7 @@ export function codexConductorRetirement(value: unknown, holder: CodexConductorH
   const row = parsed.data;
   return row.agentId === holder.agentId && row.placeId === holder.placeId && row.attemptId === holder.attemptId
     && row.holderId === holder.holderId && row.generation === holder.generation && row.descriptorSha256 === holder.descriptorSha256
-    ? Object.freeze(row) : undefined;
+    ? Object.freeze({ ...row, ...(row.idle === undefined ? {} : { idle: Object.freeze(row.idle) }) }) : undefined;
 }
 
 // apply the same bounded thread selector to provider recovery and reports
