@@ -27,6 +27,7 @@ export type AgentOperationDependencies = {
   capabilities: (agent: Agent) => { attachments: boolean; steer: boolean; compact: boolean; resume: boolean; restart: boolean };
   createdAt: (agentId: string, itemId: string) => string | undefined;
   policy?: Pick<IntegrationPolicyService, 'claimLifecycleCommand' | 'beginLifecycleCommand' | 'finishLifecycleCommand' | 'lifecycleCommand' | 'pendingLifecycleCommands'>;
+  reconcileRecoveredLifecycleCommands?: () => Promise<void>;
   review?: {
     tours: Pick<ReviewTourService, 'prepare' | 'current' | 'capability'>;
     tourJobs: Pick<ReviewTourJobs, 'startPrepared' | 'get' | 'cancel'>;
@@ -138,7 +139,14 @@ async function runRestart(deps: AgentOperationDependencies, command: LifecycleCo
     await deps.policy.finishLifecycleCommand(command.id, 'failed', observed, { code: 'target_changed', message: 'The target generation changed before execution.' });
     return;
   }
-  await deps.policy.finishLifecycleCommand(command.id, outcome === undefined ? 'unknown' : 'failed', observed, { code: outcome === undefined ? 'unknown_outcome' : 'invalid_state', message: outcome === undefined ? 'The restart outcome is unknown.' : 'The target could not be restarted.' });
+  // keep staged restarts eligible for exact recovery
+  if (outcome === undefined || outcome === 'unknown') {
+    await deps.policy.finishLifecycleCommand(command.id, 'unknown', observed, { code: 'unknown_outcome', message: 'The restart outcome is unknown.' });
+    // catch completion published while the command still appeared running
+    await deps.reconcileRecoveredLifecycleCommands?.();
+    return;
+  }
+  await deps.policy.finishLifecycleCommand(command.id, 'failed', observed, { code: 'invalid_state', message: 'The target could not be restarted.' });
 }
 
 /** Wake only reconciled pending restarts that have no observed replacing effect. */

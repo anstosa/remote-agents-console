@@ -45,9 +45,12 @@ const providerOrigins = Object.freeze(['https://chatgpt.com:443', 'https://auth.
 const unknownWatches = Object.freeze({ kind: 'unknown' as const });
 const unknownRecovery = Object.freeze({ state: 'unknown' as const });
 
+// only productive application runtimes have qualification to cancel
+type InstalledRuntime = CodexConductorParentProvider & { cancelQualification?(): void };
+
 /** provide stable ports while the app assembles its actual tools, browser and placement services */
 export function deferCodexConductorApplicationRuntime() {
-  let active: CodexConductorParentProvider | undefined;
+  let active: InstalledRuntime | undefined;
   let installed = false;
   let closed = false;
   const role: CodexConductorRoleProvider = {
@@ -94,7 +97,7 @@ export function deferCodexConductorApplicationRuntime() {
   };
   return Object.freeze({ role: Object.freeze(role), watches: Object.freeze(watches),
     // no late or duplicate owner replaces the already captured application runtime
-    install(runtime: CodexConductorParentProvider): boolean {
+    install(runtime: InstalledRuntime): boolean {
       if (closed || installed) {
         // a duplicate request for the active object cannot revoke its ownership
         if (runtime !== active) runtime.close();
@@ -106,6 +109,8 @@ export function deferCodexConductorApplicationRuntime() {
     },
     // only the actual runtime's exact qualification can stop the previous configured Conductor
     async readyForCutover(predecessor?: ConductorCutoverPredecessor): Promise<boolean> { return await active?.readyForCutover(predecessor) ?? false; },
+    // cancel qualification before draining operations that await it
+    cancelQualification(): void { active?.cancelQualification?.(); },
     // withdrawal precedes cleanup so in-flight operations never acquire another owner
     close(): void {
       closed = true;
@@ -198,6 +203,8 @@ export type CodexConductorApplicationRuntimeOptions = Readonly<{
 export type CodexConductorApplicationRuntime = CodexConductorParentProvider & Readonly<{
   /** explicit internal operator invocation; no network or model-facing route calls this */
   observeFoundation(signal: AbortSignal): Promise<CodexConductorTargetFoundation | undefined>;
+  /** abort pending qualification before releasing live controller state */
+  cancelQualification(): void;
 }>;
 
 // workspace discovery changes per-call permissions, not the lifetime of an admitted physical role
@@ -327,8 +334,10 @@ export async function buildCodexConductorApplicationRuntime(options: CodexConduc
     };
     const stopped = new AbortController();
     const metadataKey = createHmac('sha256', master).update('rac-conductor/metadata-pool/v1\0').update(JSON.stringify([instanceId, metadata.path])).digest();
+    // leave controller and metadata keys in place until shutdown drains their owners
+    const cancelQualification = () => { stopped.abort(); };
     // revoke the observing owner before clearing any parent-owned secret
-    const stop = () => { stopped.abort(); metadataKey.fill(0); };
+    const stop = () => { cancelQualification(); metadataKey.fill(0); };
     stopMetadata = stop;
     // do not reuse runtime file or writable-root assumptions after a configuration change
     const installationCurrent = () => !stopped.signal.aborted
@@ -355,7 +364,8 @@ export async function buildCodexConductorApplicationRuntime(options: CodexConduc
         const foundation = await observeCodexConductorInstallationFoundation({ scope, approvedCatalog,
           directory: metadata, poolKey: metadataKey, hostProc: installed.hostProc, environment: hostEnvironment, signal: live, current,
           plan: storage => compile(model, storage, toolMode) });
-        return foundation === undefined ? undefined : { foundation, scope };
+        // a result that arrives after cancellation cannot qualify a new writer
+        return foundation === undefined || !current() ? undefined : { foundation, scope };
       } catch { return undefined; }
     };
     type Selection = Readonly<{ model: ModelSetting; foundation: CodexConductorTargetFoundation }>;
@@ -471,6 +481,7 @@ export async function buildCodexConductorApplicationRuntime(options: CodexConduc
       services, place: id => id === place.id ? place : undefined });
     return Object.freeze({ ...provider,
       observeFoundation,
+      cancelQualification,
       // revoke any unused operator preflight before releasing application-owned keys
       close() {
         stop();

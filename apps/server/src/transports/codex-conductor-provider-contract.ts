@@ -44,10 +44,12 @@ export type CodexConductorProviderScope = Readonly<{ agentId: string; placeId: s
   current(): boolean }>;
 export type CodexConductorProviderStart = Readonly<{ place: Place; model: ModelSetting; nonce: string;
   scope: CodexConductorProviderScope & { intent: CodexConductorStartupIntent }; tools?: ConsoleTools;
+  /** detach the provisional client when startup is canceled */
+  signal?: AbortSignal;
   /** confirm the exact durable attempt before launching anything for its selected sources */
   bindIntent(value: CodexConductorStartupBinding): Promise<boolean>;
-  /** confirm the exact physical holder before its native initialization or writable activation */
-  stageHolder(holder: CodexConductorHolderRef): Promise<boolean> }>;
+  /** persist the exact physical holder and provider resolved model before native initialization */
+  stageHolder(holder: CodexConductorHolderRef, qualifiedModel?: ModelSetting): Promise<boolean> }>;
 export type CodexConductorProviderAttach = Readonly<{ scope: CodexConductorProviderScope & { holder: CodexConductorHolderRef; conversation: string };
   version?: string; model?: ModelSetting; tools?: ConsoleTools; signal: AbortSignal }>;
 export type CodexConductorProviderRecovery = Readonly<{ state: 'same-live'; holder: CodexConductorHolderRef; conversation: string }>

@@ -3,6 +3,10 @@ import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Conductor } from '../src/conductor/service.js';
+import { digest, IntegrationPolicyService } from '../src/integrations/policy/service.js';
+import { AgentNotificationCoordinator } from '../src/notifications.js';
+import * as privateFiles from '../src/settings/files.js';
 import { adhocScratchPlace } from '../src/places/places.js';
 import { codexConductorHolderRef, CodexConductorProviderUnavailable, type CodexConductorHolderRef,
   type CodexConductorProviderStart, type CodexConductorRoleProvider } from '../src/transports/codex-conductor-provider-contract.js';
@@ -44,7 +48,7 @@ function connection(access = true): StructuredConnection {
 }
 
 // model one trusted-provider interface, with all authority paths artifact-free and local
-async function fixture() {
+async function fixture(nativeDefault = false) {
   const root = await mkdtemp('/tmp/rac-protected-provider-test-');
   const controllers: StructuredAgents[] = [];
   // drain deferred cursor checkpoints and record writes before removing their directory
@@ -55,6 +59,7 @@ async function fixture() {
     await rm(root, { recursive: true, force: true });
   });
   const place = adhocScratchPlace(root);
+  const configuredModel = nativeDefault ? { model: model.model } : model;
   const file = join(root, 'owners.json');
   const thread = new Map<string, string>();
   const cursors = new Map<string, number>();
@@ -92,17 +97,20 @@ async function fixture() {
       const ref = holder(input, ++round);
       steps.push(`start:${ref.generation}`);
       expect((await saved()).find(row => row.id === ref.agentId)?.codexConductorIntent).toEqual(input.scope.intent);
-      expect(await input.stageHolder(ref)).toBe(false);
+      expect(await input.stageHolder(ref, model)).toBe(false);
       const binding = { holderId: ref.holderId, generation: ref.generation, allocationId: ref.allocation.id, descriptorSha256: ref.descriptorSha256 };
       expect(await input.bindIntent(binding)).toBe(true);
       expect((await saved()).find(row => row.id === ref.agentId)?.codexConductorIntent?.binding).toEqual(binding);
       expect(await input.bindIntent({ ...binding, generation: 'crossed' })).toBe(false);
+      // qualified model defaults cannot cross the requested model or an explicit effort
+      expect(await input.stageHolder(ref, { ...model, model: 'other-model' })).toBe(false);
+      if (input.model.effort !== undefined) expect(await input.stageHolder(ref, { ...model, effort: 'high' })).toBe(false);
       // an early startup observation must not publish live access before durable adoption
       emit({ type: 'report', report: { loaded: true, nonce: startMode === 'wrong-report' ? 'wrong' : input.nonce, sandbox: { engaged: true }, version: '1.2.3' } });
-      expect(await input.stageHolder({ ...ref, placeId: 'other-place' })).toBe(false);
+      expect(await input.stageHolder({ ...ref, placeId: 'other-place' }, model)).toBe(false);
       // deliberately withhold or return the staged holder to exercise distinct crash boundaries
       if (startMode !== 'missing-stage') {
-        expect(await input.stageHolder(ref)).toBe(true);
+        expect(await input.stageHolder(ref, model)).toBe(true);
         expect((await saved()).find(row => row.id === ref.agentId)?.holder).toEqual(ref);
       }
       if (startMode === 'unknown-return') return undefined;
@@ -171,10 +179,10 @@ async function fixture() {
     // allow real fsyncs under parallel test load without slowing the intentional report timeout
     const reportTimeoutMs = startMode === 'wrong-report' ? 30 : 1000;
     const agents = new StructuredAgents({ ...processes, ...(withProvider ? {} : { codexConductor: undefined }) },
-      { file, reportTimeoutMs, allowedModels: () => [model] });
+      { file, reportTimeoutMs, allowedModels: () => [configuredModel] });
     controllers.push(agents);
     agents.usePlaces(async id => id === place.id ? place : undefined);
-    agents.useConductor({ endpoint: 'http://invalid-fixture/mcp', model, scriptDeadlineMs: 60_000 });
+    agents.useConductor({ endpoint: 'http://invalid-fixture/mcp', model: configuredModel, scriptDeadlineMs: 60_000 });
     return agents;
   }
   return { file, place, provider, processes, steps, connections, thread, saved, console, cursors, cursorReads,
@@ -196,6 +204,18 @@ function noLegacy(processes: StructuredProcesses): void {
   expect(processes.admitNative).not.toHaveBeenCalled();
   expect(processes.conversationEnvironment).not.toHaveBeenCalled();
   expect(processes.holderRunning).not.toHaveBeenCalled();
+}
+
+// share the exact held owner setup without merging distinct recovery scenarios
+async function disconnectedConductor() {
+  const f = await fixture();
+  const agents = f.console();
+  const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+  const connected = (await agents.agent(id))!;
+  f.recoveryMode('unknown');
+  f.signal({ type: 'exited' });
+  await vi.waitFor(async () => expect(await agents.agent(id)).toMatchObject({ structured: { nativeHolderReconnect: true } }));
+  return { f, agents, id, connected };
 }
 
 describe('protected codex conductor provider routing', () => {
@@ -410,10 +430,451 @@ describe('protected codex conductor provider routing', () => {
     expect(f.provider.retire.mock.calls.at(-1)?.slice(0, 2)).toEqual([pending?.holder, terminalPending?.conductorRetirement]);
     expect(f.provider.start.mock.calls[2]?.[0].scope).toMatchObject({ agentId: id, sandboxed: false,
       intent: { selection: { kind: 'resume', threadId: 'thread-1' } }, sandboxTransition: pending?.conductorSandboxTransition });
-    expect((await f.saved())[0]).toMatchObject({ id, sandboxed: false, lifecycle: 'live', conversationId: 'thread-1', processGeneration: 2 });
+    expect((await f.saved())[0]).toMatchObject({ id, sandboxed: false, lifecycle: 'live', conversationId: 'thread-1', processGeneration: (pending?.processGeneration ?? 0) + 1 });
     expect((await f.saved())[0]?.conductorSandboxTransition).toBeUndefined();
     for (const client of f.connections) expect(client.deliver).not.toHaveBeenCalled();
     noLegacy(f.processes);
+  });
+
+  // automatic recovery keeps the authorized transition retry reachable across deploys
+  it.each([false, true])('automatically completes the retained mode handoff (terminal=%s)', async terminal => {
+    const f = await fixture();
+    const first = f.console();
+    const id = (await first.launch(f.place, 'codex', protectedLaunch))!;
+    f.startMode('unknown-return');
+    expect(await first.setConductorSandbox(id, false)).toBe(false);
+    const pending = (await f.saved())[0]!;
+    f.startMode('ready');
+    f.recoveryMode('unknown');
+    // retain an already requested terminal operation as a separate retry boundary
+    if (terminal) {
+      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.allowRetire(false);
+      expect(await first.restart(id)).toBe(false);
+    }
+    const agents = f.console();
+    await agents.reattach();
+    const conductor = new Conductor({ kind: 'codex', projectId: f.place.projectId, sandbox: false } as never,
+      agents, f.place.id, async () => f.place, vi.fn(), async () => '');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      await conductor.start();
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+      expect((await f.saved())[0]?.conductorSandboxTransition).toEqual(pending.conductorSandboxTransition);
+      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.allowRetire(true);
+      const retire = f.provider.retire.getMockImplementation()!;
+      // only positive retirement permits the retained source to start another candidate
+      f.provider.retire.mockImplementation(async (...args) => {
+        const retired = await retire(...args);
+        if (retired) f.recoveryMode('same-live');
+        return retired;
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      await vi.waitFor(async () => expect(await agents.agent(id)).toMatchObject({
+        conversationId: 'thread-1', structured: { lifecycle: 'live' }
+      }));
+      await agents.saved();
+      expect(f.provider.start).toHaveBeenCalledTimes(3);
+      expect((await f.saved())[0]?.conductorSandboxTransition).toBeUndefined();
+      // mode recovery never delivers the interrupted prompt again
+      for (const client of f.connections) expect(client.deliver).not.toHaveBeenCalled();
+      noLegacy(f.processes);
+    } finally {
+      await conductor.stop();
+      vi.useRealTimers();
+    }
+  });
+
+  // withdrawal never needs a second write to preserve the original mode handoff
+  it('retains the mode handoff when withdrawal and storage failure prevent adoption', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.startMode('no-access');
+    expect(await agents.setConductorSandbox(id, false)).toBe(false);
+    await agents.saved();
+    const before = (await f.saved())[0]!;
+    f.startMode('ready');
+    f.recoveryMode('same-live');
+    f.attachActivity(true);
+    f.provider.retire.mockClear();
+    const write = privateFiles.writePrivate;
+    let lost = false;
+    // lose the transport after the held adoption record reaches disk
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      // subsequent storage failures must not erase the retained handoff
+      if (lost) throw new Error('fixture storage unavailable');
+      await write(path, value);
+      const row = path === f.file ? (JSON.parse(value) as StructuredRecord[]).find(candidate => candidate.id === id) : undefined;
+      if (row !== undefined && f.provider.attach.mock.calls.length > 0 && vi.mocked(f.connections.at(-1)!.consoleAccess!).mock.calls.length > 0) {
+        lost = true;
+        f.signal({ type: 'exited' });
+      }
+    });
+    const conductor = new Conductor({ kind: 'codex', projectId: f.place.projectId, sandbox: false } as never,
+      agents, f.place.id, async () => f.place, vi.fn(), async () => '');
+    try {
+      await conductor.start();
+      expect(lost).toBe(true);
+      expect((await f.saved())[0]).toEqual(before);
+      expect((await agents.agent(id))?.structured?.nativeHolderReconnect).toBe(true);
+      expect(f.provider.retire).not.toHaveBeenCalled();
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+      const reloaded = f.console();
+      expect((await reloaded.agent(id))?.structured?.lifecycle).toBe('failed');
+    } finally {
+      await conductor.stop();
+      persist.mockRestore();
+    }
+  });
+
+  // shutdown retains the exact unadopted successor instead of publishing a closed client
+  it.each([false, true])('cancels a mode successor during its final custody write (native default=%s)', async nativeDefault => {
+    const f = await fixture(nativeDefault);
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.startMode('unknown-return');
+    expect(await agents.setConductorSandbox(id, false)).toBe(false);
+    const pending = (await f.saved())[0]!;
+    f.startMode('ready');
+    f.recoveryMode('unknown');
+    f.provider.prepareReconnectRestart.mockResolvedValue(true);
+    const retire = f.provider.retire.getMockImplementation()!;
+    // exact retirement makes one new successor eligible
+    f.provider.retire.mockImplementation(async (...args) => {
+      const retired = await retire(...args);
+      if (retired) f.recoveryMode('same-live');
+      return retired;
+    });
+    let release!: () => void;
+    const barrier = new Promise<void>(resolve => { release = resolve; });
+    let paused = false;
+    const write = privateFiles.writePrivate;
+    const connectionsBefore = f.connections.length;
+    // block the new successor only after its console access was confirmed
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      const row = path === f.file ? (JSON.parse(value) as StructuredRecord[]).find(candidate => candidate.id === id) : undefined;
+      if (!paused && row !== undefined && f.connections.length > connectionsBefore && f.provider.start.mock.calls.length === 3
+          && vi.mocked(f.connections.at(-1)!.consoleAccess!).mock.calls.length > 0) {
+        paused = true;
+        await barrier;
+      }
+      await write(path, value);
+    });
+    const conductor = new Conductor({ kind: 'codex', projectId: f.place.projectId, sandbox: false } as never,
+      agents, f.place.id, async () => f.place, vi.fn(), async () => '');
+    const startup = conductor.start();
+    try {
+      await vi.waitFor(() => expect(paused).toBe(true));
+      const staged = (await f.saved())[0]!;
+      expect(staged.holder).not.toEqual(pending.holder);
+      const stopped = conductor.stop();
+      release();
+      await startup;
+      await stopped;
+      const retained = (await f.saved())[0]!;
+      expect(retained).toMatchObject({ lifecycle: 'failed', holder: staged.holder, codexConductorIntent: staged.codexConductorIntent,
+        conductorSandboxTransition: pending.conductorSandboxTransition, processGeneration: (pending.processGeneration ?? 0) + 1, model });
+      expect(retained.holder?.read).toBe(0);
+      expect(f.connections.at(-1)?.close).toHaveBeenCalledOnce();
+      expect((await agents.agent(id))?.structured?.nativeHolderReconnect).toBe(true);
+      expect(f.provider.start).toHaveBeenCalledTimes(3);
+      persist.mockRestore();
+      const restarted = f.console();
+      await restarted.reattach();
+      expect(await restarted.agent(id)).toMatchObject({ conversationId: 'thread-1', structured: { lifecycle: 'live' } });
+      expect((await f.saved())[0]).toMatchObject({ holder: retained.holder, processGeneration: retained.processGeneration, model });
+      expect(f.provider.attach).toHaveBeenLastCalledWith(expect.objectContaining({ model }), expect.any(Function));
+      expect(await restarted.restartAtGeneration(id, pending.processGeneration ?? 0)).toBe('target_changed');
+      expect(f.provider.start).toHaveBeenCalledTimes(3);
+    } finally {
+      release();
+      await startup;
+      await conductor.stop();
+      persist.mockRestore();
+    }
+  });
+
+  // policy claims remain uncertain at staging and settle only after exact adoption
+  it('reconciles an interrupted restart claim once after same-holder recovery', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const policyFile = join(f.place.home, 'policy.json');
+    let policy = new IntegrationPolicyService(policyFile);
+    const claim = await policy.claimLifecycleCommand('owner', 'restart_agent', 'request-recover', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 });
+    if (claim.command === undefined) throw new Error('fixture claim unavailable');
+    const commandId = claim.command.id;
+    await policy.beginLifecycleCommand(commandId, 1);
+    const start = f.provider.start.getMockImplementation()!;
+    f.startMode('no-access');
+    // inspect the production reconciliation path before the successor initializes
+    f.provider.start.mockImplementationOnce(async (input, emit) => await start({ ...input,
+      stageHolder: async (holder, qualified) => {
+        const staged = await input.stageHolder(holder, qualified);
+        if (staged) {
+          expect(await agents.lifecycleCommandMarker(id)).toMatchObject({ commandId, expectedGeneration: 1, startupAttemptId: input.scope.intent.attemptId });
+          expect((await agents.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+          policy = new IntegrationPolicyService(policyFile);
+          await policy.recoverUnknownOutcomes();
+          await policy.reconcileLifecycleCommands(target => agents.processGeneration(target), target => agents.lifecycleCommandMarker(target));
+          expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
+        }
+        return staged;
+      }
+    }, emit));
+    expect(await agents.restartAtGeneration(id, 1, commandId)).toBe('unknown');
+    expect(await policy.claimLifecycleCommand('owner', 'restart_agent', 'request-recover', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 })).toMatchObject({ kind: 'replay', state: 'unknown_outcome' });
+    expect((await policy.beginLifecycleCommand(commandId, 1))?.state).toBe('unknown');
+    const second = f.console();
+    second.useLifecycleCommandRecovery(async () => await policy.reconcileLifecycleCommands(
+      target => second.processGeneration(target), target => second.lifecycleCommandMarker(target), true));
+    f.startMode('ready');
+    await second.reattach();
+    expect(await second.agent(id)).toMatchObject({ structured: { lifecycle: 'live' } });
+    expect((await f.saved())[0]).toMatchObject({ processGeneration: 2, lifecycleCommand: { commandId, expectedGeneration: 1, effectGeneration: 2 } });
+    const completed = await policy.lifecycleCommand('owner', commandId);
+    expect(completed).toMatchObject({ state: 'succeeded', currentGeneration: 2 });
+    await policy.reconcileLifecycleCommands(target => second.processGeneration(target), target => second.lifecycleCommandMarker(target), true);
+    expect(await policy.lifecycleCommand('owner', commandId)).toEqual(completed);
+    expect(await policy.claimLifecycleCommand('owner', 'restart_agent', 'request-recover', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 })).toMatchObject({ kind: 'replay', state: 'completed' });
+    expect(f.provider.start).toHaveBeenCalledTimes(2);
+    expect(f.connections.at(-1)?.deliver).not.toHaveBeenCalled();
+  });
+
+  // neither initial adoption nor recovery may settle an unsynced completion receipt
+  it('retries exact command completion after initial and recovered receipt writes fail', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const policy = new IntegrationPolicyService(join(f.place.home, 'policy.json'));
+    const claim = await policy.claimLifecycleCommand('owner', 'restart_agent', 'receipt-retry', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 });
+    if (claim.command === undefined) throw new Error('fixture claim unavailable');
+    const commandId = claim.command.id;
+    await policy.beginLifecycleCommand(commandId, 1);
+    const write = privateFiles.writePrivate;
+    // custody and policy writes remain available while exact completion cannot reach disk
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      const rows = path === f.file ? JSON.parse(value) as StructuredRecord[] : [];
+      if (rows.some(row => row.lifecycleCommand?.commandId === commandId && row.lifecycleCommand.effectGeneration !== undefined)) {
+        throw new Error('fixture completion checkpoint unavailable');
+      }
+      await write(path, value);
+    });
+    try {
+      expect(await agents.restartAtGeneration(id, 1, commandId)).toBe('unknown');
+      await policy.finishLifecycleCommand(commandId, 'unknown', 2);
+      const staged = (await f.saved())[0]!;
+      expect(staged.lifecycleCommand).toMatchObject({ commandId, expectedGeneration: 1 });
+      expect(staged.lifecycleCommand?.effectGeneration).toBeUndefined();
+      expect((await agents.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+      const second = f.console();
+      const reconcile = vi.fn(async () => await policy.reconcileLifecycleCommands(
+        target => second.processGeneration(target), target => second.lifecycleCommandMarker(target), true));
+      second.useLifecycleCommandRecovery(reconcile);
+      await second.reattach();
+      expect(await second.agent(id)).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+      expect((await second.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+      expect((await f.saved())[0]?.lifecycleCommand?.effectGeneration).toBeUndefined();
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
+      expect(reconcile).not.toHaveBeenCalled();
+      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockClear();
+      f.provider.retire.mockClear();
+      // a receipt failure must stop the browser reconnect before replacement qualification
+      expect(await second.reconnectHolder(id, (await second.agent(id))!.recoveryProcessKey!)).toBe(false);
+      expect(f.provider.prepareReconnectRestart).not.toHaveBeenCalled();
+      expect(f.provider.retire).not.toHaveBeenCalled();
+      persist.mockRestore();
+      expect(await second.reconnectHolder(id, (await second.agent(id))!.recoveryProcessKey!)).toBe(true);
+      expect(await second.agent(id)).toMatchObject({ structured: { lifecycle: 'live' } });
+      expect((await f.saved())[0]).toMatchObject({ holder: staged.holder, processGeneration: 2,
+        lifecycleCommand: { commandId, expectedGeneration: 1, effectGeneration: 2 } });
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'succeeded' });
+      expect(await policy.claimLifecycleCommand('owner', 'restart_agent', 'receipt-retry', digest('restart'),
+        { targetAgentId: id, operation: 'restart', expectedGeneration: 1 })).toMatchObject({ kind: 'replay', state: 'completed' });
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+    } finally {
+      persist.mockRestore();
+    }
+  });
+
+  // a renamed receipt cannot become policy evidence until a later write confirms its sync
+  it('confirms a reloaded completion receipt after a post-rename sync failure', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const policy = new IntegrationPolicyService(join(f.place.home, 'policy.json'));
+    const claim = await policy.claimLifecycleCommand('owner', 'restart_agent', 'rename-retry', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 });
+    if (claim.command === undefined) throw new Error('fixture claim unavailable');
+    const commandId = claim.command.id;
+    await policy.beginLifecycleCommand(commandId, 1);
+    const write = privateFiles.writePrivate;
+    let renamed = false;
+    // retain the published receipt while refusing its sync and every corrective owner write
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      const rows = path === f.file ? JSON.parse(value) as StructuredRecord[] : [];
+      if (!renamed && rows.some(row => row.lifecycleCommand?.commandId === commandId && row.lifecycleCommand.effectGeneration !== undefined)) {
+        await write(path, value);
+        renamed = true;
+        throw new Error('fixture completion directory sync failed');
+      }
+      if (path === f.file && renamed) throw new Error('fixture owner sync unavailable');
+      await write(path, value);
+    });
+    try {
+      expect(await agents.restartAtGeneration(id, 1, commandId)).toBe('unknown');
+      await policy.finishLifecycleCommand(commandId, 'unknown', 2);
+      expect((await f.saved())[0]?.lifecycleCommand?.effectGeneration).toBe(2);
+      const boot = f.console();
+      await policy.reconcileLifecycleCommands(target => boot.processGeneration(target), target => boot.lifecycleCommandMarker(target));
+      expect(await boot.lifecycleCommandMarker(id)).toMatchObject({ commandId, expectedGeneration: 1 });
+      expect((await boot.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
+      // boot creates the held view while the verified custody write still cannot sync
+      await boot.reattach();
+      f.provider.prepareReconnectRestart.mockResolvedValue(true);
+      f.provider.prepareReconnectRestart.mockClear();
+      f.provider.retire.mockClear();
+      expect(await boot.reconnectHolder(id, (await boot.agent(id))!.recoveryProcessKey!)).toBe(false);
+      expect(f.provider.prepareReconnectRestart).not.toHaveBeenCalled();
+      expect(f.provider.retire).not.toHaveBeenCalled();
+      expect((await boot.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+      expect((await f.saved())[0]?.conductorRetirement).toBeUndefined();
+      persist.mockRestore();
+      boot.useLifecycleCommandRecovery(async () => await policy.reconcileLifecycleCommands(
+        target => boot.processGeneration(target), target => boot.lifecycleCommandMarker(target), true));
+      expect(await boot.reconnectHolder(id, (await boot.agent(id))!.recoveryProcessKey!)).toBe(true);
+      expect(await boot.agent(id)).toMatchObject({ structured: { lifecycle: 'live' } });
+      expect(await boot.lifecycleCommandMarker(id)).toMatchObject({ commandId, effectGeneration: 2 });
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'succeeded' });
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+    } finally {
+      persist.mockRestore();
+    }
+  });
+
+  // completed command evidence survives exact retirement even if policy settlement was interrupted
+  it('confirms an ownerless retired completion without reconnecting or launching', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    const policy = new IntegrationPolicyService(join(f.place.home, 'policy.json'));
+    const claim = await policy.claimLifecycleCommand('owner', 'restart_agent', 'retired-receipt', digest('restart'),
+      { targetAgentId: id, operation: 'restart', expectedGeneration: 1 });
+    if (claim.command === undefined) throw new Error('fixture claim unavailable');
+    const commandId = claim.command.id;
+    await policy.beginLifecycleCommand(commandId, 1);
+    expect(await agents.restartAtGeneration(id, 1, commandId)).toBe('ok');
+    expect(await agents.stop(id, 'fixture exact retirement')).toBe(true);
+    await agents.saved();
+    expect((await f.saved())[0]).toMatchObject({ processGeneration: 2, lifecycle: 'exited', lifecycleCommand: { effectGeneration: 2 } });
+    expect((await f.saved())[0]?.codexConductorIntent).toBeUndefined();
+    const boot = f.console();
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockRejectedValue(new Error('fixture confirmation sync unavailable'));
+    try {
+      await policy.recoverUnknownOutcomes();
+      await policy.reconcileLifecycleCommands(target => boot.processGeneration(target), target => boot.lifecycleCommandMarker(target));
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'unknown' });
+      persist.mockRestore();
+      await policy.reconcileLifecycleCommands(target => boot.processGeneration(target), target => boot.lifecycleCommandMarker(target), true);
+      expect(await policy.lifecycleCommand('owner', commandId)).toMatchObject({ state: 'succeeded' });
+      expect(f.provider.attach).not.toHaveBeenCalled();
+      expect(f.provider.start).toHaveBeenCalledTimes(2);
+    } finally {
+      persist.mockRestore();
+    }
+  });
+
+  // every service-owned codex startup receives the shutdown lifetime
+  it.each(['missing', 'exited', 'sandbox-change'] as const)('cancels a pending automatic startup (%s)', async scenario => {
+    const f = await fixture();
+    const agents = f.console();
+    // provide a retained source for restart and mode-change paths
+    if (scenario !== 'missing') {
+      const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+      // a positively retired source permits ordinary same-thread restart
+      if (scenario === 'exited') {
+        f.recoveryMode('retired');
+        f.signal({ type: 'exited' });
+        await vi.waitFor(async () => expect((await agents.agent(id))?.structured?.lifecycle).toBe('exited'));
+      }
+    }
+    let selectedSignal: AbortSignal | undefined;
+    // the role-session regressions separately exercise an actual stalled native rpc
+    f.provider.start.mockImplementationOnce(async input => {
+      selectedSignal = input.signal;
+      await new Promise<void>(resolve => input.signal?.addEventListener('abort', () => resolve(), { once: true }));
+      return undefined;
+    });
+    const conductor = new Conductor({ kind: 'codex', projectId: f.place.projectId, sandbox: scenario !== 'sandbox-change' } as never,
+      agents, f.place.id, async () => f.place, vi.fn(), async () => '', undefined, undefined, async () => true);
+    const starting = conductor.start();
+    try {
+      await vi.waitFor(() => expect(selectedSignal).toBeInstanceOf(AbortSignal));
+      await conductor.stop();
+      await starting;
+      expect(selectedSignal?.aborted).toBe(true);
+      expect(f.processes.stop).not.toHaveBeenCalled();
+    } finally {
+      await conductor.stop();
+      await starting;
+    }
+  });
+
+  // a discarded startup claim cannot block a later independently created holder
+  it('allows a new command on a later generation without crediting the retired startup', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+    f.startMode('no-access');
+    expect(await agents.restartAtGeneration(id, 1, 'old-command')).toBe('unknown');
+    expect((await agents.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+    f.startMode('ready');
+    f.recoveryMode('retired');
+    const next = f.console();
+    await next.reattach();
+    expect(await next.restart(id)).toBe(true);
+    expect(await next.processGeneration(id)).toBe(3);
+    expect((await next.lifecycleCommandMarker(id))?.effectGeneration).toBeUndefined();
+    f.recoveryMode('same-live');
+    expect(await next.restartAtGeneration(id, 3, 'new-command')).toBe('ok');
+    expect(await next.lifecycleCommandMarker(id)).toMatchObject({ commandId: 'new-command', expectedGeneration: 3, effectGeneration: 4 });
+    expect(f.provider.start).toHaveBeenCalledTimes(4);
+  });
+
+  // the custody checkpoint suffices when every post-adoption write fails
+  it('recovers the staged model and generation after all live checkpoints fail', async () => {
+    const f = await fixture();
+    const agents = f.console();
+    const write = privateFiles.writePrivate;
+    let custodyWritten = false;
+    // retain only the last starting checkpoint while rejecting every later save
+    const persist = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      if (custodyWritten) throw new Error('fixture live checkpoint unavailable');
+      await write(path, value);
+      const [row] = path === f.file ? JSON.parse(value) as StructuredRecord[] : [];
+      if (row?.lifecycle === 'starting' && f.connections.length > 0
+          && vi.mocked(f.connections.at(-1)!.consoleAccess!).mock.calls.length > 0) custodyWritten = true;
+    });
+    let id: string;
+    try {
+      id = (await agents.launch(f.place, 'codex', protectedLaunch))!;
+      expect(custodyWritten).toBe(true);
+      await agents.saved();
+      expect((await f.saved())[0]).toMatchObject({ lifecycle: 'starting', processGeneration: 1, model, holder: expect.any(Object) });
+    } finally { persist.mockRestore(); }
+    const second = f.console();
+    await second.reattach();
+    expect(await second.agent(id)).toMatchObject({ structured: { lifecycle: 'live' } });
+    expect((await f.saved())[0]).toMatchObject({ lifecycle: 'live', processGeneration: 1, model });
+    expect(f.provider.start).toHaveBeenCalledOnce();
   });
 
   // changing mode never falls through to ordinary Codex or changes the actor's history
@@ -660,6 +1121,133 @@ describe('protected codex conductor provider routing', () => {
     expect(f.provider.retire).not.toHaveBeenCalled();
     noLegacy(f.processes);
     await agents.saved();
+  });
+
+  // automatic recovery only attaches and never invokes forced restart qualification
+  it('retries an exact conductor connection without replacing its writer', async () => {
+    const { f, agents, id } = await disconnectedConductor();
+    const retained = (await f.saved())[0]!;
+    expect(await agents.recoverConductorConnection(id)).toBe(false);
+    expect(await agents.agent(id)).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+    expect((await f.saved())[0]).toMatchObject({ reason: retained.reason, turnEventRevision: retained.turnEventRevision });
+    f.recoveryMode('same-live');
+    expect(await agents.recoverConductorConnection(id)).toBe(true);
+    expect(await agents.recoverConductorConnection(id)).toBe(false);
+    expect(await agents.agent(id)).toMatchObject({ conversationId: 'thread-1', structured: { lifecycle: 'live' } });
+    expect(f.provider.start).toHaveBeenCalledOnce();
+    expect(f.provider.prepareReconnectRestart).not.toHaveBeenCalled();
+    expect(f.provider.prepareRetirement).not.toHaveBeenCalled();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+    noLegacy(f.processes);
+  });
+
+  // one recovery reservation excludes simultaneous automatic and operator attempts
+  it('serializes conductor connection recovery before awaiting provider evidence', async () => {
+    const { f, agents, id } = await disconnectedConductor();
+    let release!: () => void;
+    const evidence = new Promise<void>(resolve => { release = resolve; });
+    const recover = f.provider.recover.mock.calls.length;
+    f.provider.recover.mockImplementationOnce(async () => {
+      await evidence;
+      return { state: 'unknown' };
+    });
+    const first = agents.recoverConductorConnection(id);
+    try {
+      await vi.waitFor(() => expect(f.provider.recover).toHaveBeenCalledTimes(recover + 1));
+      expect(await agents.recoverConductorConnection(id)).toBe(false);
+      expect(await agents.reconnectHolder(id, (await agents.agent(id))!.recoveryProcessKey!)).toBe(false);
+      expect(f.provider.recover).toHaveBeenCalledTimes(recover + 1);
+    } finally { release(); }
+    expect(await first).toBe(false);
+    expect(await agents.agent(id)).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+    expect(f.provider.start).toHaveBeenCalledOnce();
+    expect(f.provider.retire).not.toHaveBeenCalled();
+  });
+
+  // candidate replay stays private until the actual durable adoption succeeds
+  it.each(['committed', 'write-failed', 'transport-lost', 'shutdown'] as const)('guards conductor replay at the persistence boundary (%s)', async outcome => {
+    const { f, agents, id, connected } = await disconnectedConductor();
+    await agents.saved();
+    const before = (await f.saved())[0]!;
+    f.recoveryMode('same-live');
+    f.attachActivity(true);
+    const attach = f.provider.attach.getMockImplementation()!;
+    // recover an active native prompt and a retained operator question together
+    f.provider.attach.mockImplementationOnce(async (input, emit) => {
+      const candidate = await attach(input, emit);
+      emit({ type: 'question', question: { id: 'retained-question', text: 'Fixture choice', field: { kind: 'text', multiline: false } } });
+      return candidate;
+    });
+    const deliver = vi.fn();
+    const coordinator = new AgentNotificationCoordinator(deliver);
+    const context = { projectName: 'Fixture', worktreeName: 'Fixture', multipleWorktrees: false };
+    coordinator.observe(connected, false, context);
+    let release!: () => void;
+    const publication = new Promise<void>(resolve => { release = resolve; });
+    let paused = false;
+    const write = privateFiles.writePrivate;
+    // pause the real store rather than a lifecycle method
+    const save = vi.spyOn(privateFiles, 'writePrivate').mockImplementation(async (path, value) => {
+      const row = path === f.file ? (JSON.parse(value) as StructuredRecord[]).find(candidate => candidate.id === id) : undefined;
+      // intercept only the final candidate publication and allow rollback writes through
+      if (!paused && row !== undefined && f.provider.attach.mock.calls.length > 0
+          && vi.mocked(f.connections.at(-1)!.consoleAccess!).mock.calls.length > 0) {
+        paused = true;
+        await publication;
+        await write(path, value);
+        // a renamed file still requires a successful sync and current transport
+        if (outcome === 'write-failed') throw new Error('fixture sync failed');
+        // exercise loss after the file landed but before the write returned
+        if (outcome === 'transport-lost') f.signal({ type: 'exited' });
+        return;
+      }
+      await write(path, value);
+    });
+    const conductor = new Conductor({ kind: 'codex', projectId: f.place.projectId, sandbox: true } as never,
+      agents, f.place.id, async () => f.place, vi.fn(), async () => '');
+    const reconnect = conductor.start();
+    let shutdown: Promise<void> | undefined;
+    try {
+      await vi.waitFor(() => expect(paused).toBe(true));
+      const provisional = (await agents.agent(id))!;
+      coordinator.observe(provisional, false, context);
+      expect(provisional).toMatchObject({ structured: { lifecycle: 'failed', nativeHolderReconnect: true } });
+      expect(provisional.structured?.questions).toBeUndefined();
+      expect(deliver).not.toHaveBeenCalled();
+      expect((await f.saved())[0]).toEqual(before);
+      // shutdown must wait for the exact cancelled write before provider teardown
+      if (outcome === 'shutdown') {
+        let drained = false;
+        shutdown = conductor.stop().then(() => { drained = true; });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        expect(drained).toBe(false);
+      }
+      release();
+      await reconnect;
+      await shutdown;
+      const observed = (await agents.agent(id))!;
+      coordinator.observe(observed, false, context);
+      const committed = outcome === 'committed';
+      expect(observed.structured?.nativeHolderReconnect).toBe(committed ? undefined : true);
+      expect(observed.structured?.lifecycle).toBe(committed ? 'live' : 'failed');
+      expect(deliver).toHaveBeenCalledTimes(committed ? 1 : 0);
+      // failed adoption retains the complete original record and fences late callbacks
+      if (!committed) {
+        expect(observed.structured?.questions).toBeUndefined();
+        expect((await f.saved())[0]).toEqual(before);
+        f.signal({ type: 'question', question: { id: 'late-question', text: 'Late fixture question', field: { kind: 'text', multiline: false } } });
+        expect((await agents.agent(id))?.question).toBeUndefined();
+        expect(f.connections.at(-1)?.close).toHaveBeenCalledOnce();
+      }
+      expect(f.provider.start).toHaveBeenCalledOnce();
+      expect(f.provider.retire).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await reconnect;
+      await conductor.stop();
+      save.mockRestore();
+      coordinator.stop();
+    }
   });
 
   // only exact retirement makes a disconnected holder's context unavailable

@@ -158,12 +158,15 @@ async function fixture(drift?: 'matrix' | 'source' | 'head' | 'outcome-matrix', 
   const writes: Record<string, unknown>[] = [];
   const spentWrites: Array<{ id: string | number; status: string }> = [];
   const events: StructuredEvent[] = [];
+  let stalledStartup: 'initialize' | 'thread/start' | undefined;
 
   // drive authoritative native frames only through the real holder parser and stdio observation route
   const native = (message: unknown): void => { expect(socket.observeNative(JSON.stringify(message))).toBe(true); };
 
   // emulate only the fixed role RPCs consumed by this production coordinator
   function respond(frame: Record<string, unknown>): void {
+    // the exact startup request may remain pending on an otherwise connected holder
+    if (stalledStartup !== undefined && frame.method === stalledStartup) return;
     const id = frame.id;
     switch (frame.method) {
       case 'initialize': native({ id, result: { codexHome: '/role/home' } }); break;
@@ -297,11 +300,11 @@ async function fixture(drift?: 'matrix' | 'source' | 'head' | 'outcome-matrix', 
   // connect RAC with the independent actual holder process and reciprocal peer file descriptor
   async function connect(kind: 'start' | 'attach' = 'start', publish = true,
     continuity: Pick<CodexConductorRoleSessionOptions, 'installContinuity' | 'revalidateContinuity' | 'continuityCurrent' | 'promptProvenance'> = {},
-    application?: Readonly<{ current(): boolean; emit(event: StructuredEvent): void;
+    application?: Readonly<{ current(): boolean; emit(event: StructuredEvent): void; signal?: AbortSignal;
       authority?(): Pick<CodexConductorSessionAuthority, 'scope' | 'authorityGeneration'> }>) {
     const options: CodexConductorRoleSessionOptions = { admittedHolder: holder, admission,
       channel: { path: socket.path, holderId: scope.holderId, generation: scope.generation, key, after: cutIndex,
-        metadataMs: 1800,
+        metadataMs: 1800, signal: application?.signal,
         async attestPeer(peer) {
           const retained = snapshotCodexConductorSocket(peer.socket);
           const target = await captureCodexConductorPeer({ clientSocketInode: retained.clientSocketInode, expectedHolderBirth: rac,
@@ -423,6 +426,8 @@ async function fixture(drift?: 'matrix' | 'source' | 'head' | 'outcome-matrix', 
   return { connect, head, native, tool, toolCompleted, toolCancelled, readTool, reads, question, authorize, terminal, response, writes, spentWrites, events, intents, run, fallback, reference, promptAuthority, checkpoints,
     acknowledgements, observeHead: racHead.inspect,
     answerDirectory: answerDirectory.path, headDirectory: headDirectory.path, promptDirectory: promptDirectory.path, signedPrompt,
+    // leave the native process waiting without fabricating a terminal event
+    stallStartup(method: NonNullable<typeof stalledStartup>) { stalledStartup = method; },
     // inject a disconnect at exact observer boundaries without generating any native effect
     failReadback() { rejectReadback = true; },
     losePromotion(phase: 'before' | 'after') { promotionLoss = phase; },
@@ -434,6 +439,29 @@ async function fixture(drift?: 'matrix' | 'source' | 'head' | 'outcome-matrix', 
 }
 
 describe('protected role session coordination', () => {
+  // cancellation detaches the actual socket even when native never answers startup
+  it.each(['initialize', 'thread/start'] as const)('cancels a pending startup %s without retiring the staged holder', async method => {
+    const f = await fixture();
+    const attempt = new AbortController();
+    cleanup.push(() => attempt.abort());
+    f.stallStartup(method);
+    const starting = f.connect('start', true, {}, { signal: attempt.signal, current: () => true, emit: () => undefined });
+    const stopped = expect(starting).rejects.toThrow();
+    await vi.waitFor(() => expect(f.writes).toContainEqual(expect.objectContaining({ method })));
+    const admitted = f.head();
+    expect(admitted).toMatchObject({ phase: 'boot-selection', controller: 'active', selected: null, activeAnchor: null });
+    attempt.abort();
+    await stopped;
+    // custody and the unselected conversation remain available for recovery
+    await vi.waitFor(() => expect(f.head()).toMatchObject({ phase: 'boot-selection', controller: 'detached',
+      holder: admitted.holder, lease: admitted.lease, selected: null, activeAnchor: null, grants: [] }));
+    const endpoint = await lstat(f.reference.endpoint.path, { bigint: true });
+    expect(String(endpoint.ino)).toBe(f.reference.endpoint.inode);
+    expect(f.events.map(event => event.type)).toEqual(['exited']);
+    expect(f.checkpoints).toEqual([]);
+    expect(await f.intents.inspect()).toMatchObject({ epoch: null, revision: 0, records: [] });
+  });
+
   // structured startup accepts a real confirmed native role, never an ordinary worker report
   it.each(['confirmed', 'refused'] as const)('publishes the structured role only after host confirmation is %s', async outcome => {
     const root = await mkdtemp('/tmp/rac-role-app-');

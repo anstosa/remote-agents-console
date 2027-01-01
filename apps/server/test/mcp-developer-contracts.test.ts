@@ -1,9 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { Agent } from '../src/domain/models.js';
+import type { IntegrationPrincipal } from '../src/integrations/auth/index.js';
+import { IntegrationControlService } from '../src/integrations/control/index.js';
+import { createAgentOperations } from '../src/integrations/mcp/agent-operations.js';
 import { agentToolNames, createAgentTools, type AgentToolPorts } from '../src/integrations/mcp/agent-tools.js';
+import { IntegrationGateway } from '../src/integrations/mcp/gateway.js';
 import { createWorkspaceTools, type WorkspaceToolsDependencies } from '../src/integrations/mcp/workspace-tools.js';
 import { createWorkerTools, type DeveloperWorkerDependencies } from '../src/integrations/mcp/worker-tools.js';
 import { validateToolSchema } from '../src/integrations/mcp/legacy-output.js';
 import { integrationTools } from '../src/integrations/mcp/catalog.js';
+import { digest, IntegrationPolicyService, type LifecycleCommandMarker } from '../src/integrations/policy/service.js';
 
 // construct descriptors without running domain operations or external services
 const ports = Object.fromEntries(agentToolNames.map(name => [name, async () => ({ ok: true, version: 'v2', value: {} })])) as AgentToolPorts;
@@ -39,6 +48,86 @@ describe('complete internal MCP descriptor inventory', () => {
     expect(new Set(projections).size).toBe(projections.length);
     expect(tools.every(tool => !tool.audiences.some(audience => (audience as string) === 'oauth'))).toBe(true);
   });
+});
+
+// exercise dispatch and replay against the real policy store
+it.each(['before', 'after'] as const)('settles a staged MCP restart recovered %s it becomes uncertain', async recovery => {
+  const root = await mkdtemp(join(tmpdir(), 'rac-mcp-staged-restart-'));
+  try {
+    const policy = new IntegrationPolicyService(join(root, 'policy.json'));
+    const principal: IntegrationPrincipal = { authentication: 'conductor', subjectId: 'owner', audience: 'rac', stableOwnerKey: 'owner' };
+    const agent: Agent = { id: 'conductor', kind: 'codex', home: root, title: '', attention: 'finished', transport: 'structured',
+      panel: 'transcript', structured: { role: 'conductor', lifecycle: 'live', revision: 1, switchable: true } };
+    let generation = 4;
+    let marker: LifecycleCommandMarker | undefined;
+    let stateAtRecovery: string | undefined;
+    // read the successor generation reported by the transport
+    const processGeneration = async () => generation;
+    // reconcile only commands already blocked from dispatch
+    const reconcile = async () => await policy.reconcileLifecycleCommands(processGeneration, () => marker, true);
+    // stage an exact successor without a verified adoption result
+    const restartAtGeneration = vi.fn(async (_agentId: string, expectedGeneration: number, commandId?: string) => {
+      // require the dispatcher to supply its durable claim
+      if (commandId === undefined) throw new Error('missing lifecycle command');
+      generation = expectedGeneration + 1;
+      marker = { commandId, expectedGeneration, startupAttemptId: 'fixture-attempt' };
+      // an early recovery still sees the running command
+      if (recovery === 'before') {
+        marker = { ...marker, effectGeneration: generation };
+        await reconcile();
+        stateAtRecovery = (await policy.lifecycleCommand('owner', commandId))?.state;
+      }
+      return 'unknown' as const;
+    });
+    const operations = createAgentOperations({
+      structuredAgents: { restartAtGeneration } as never,
+      comparison: {} as never,
+      // expose the target that owns the fixture restart
+      resolveAgent: async () => ({ agent }),
+      processGeneration,
+      // no unrelated capabilities enter the dispatch
+      capabilities: () => ({ attachments: false, steer: false, compact: false, resume: false, restart: true }),
+      // the restart uses no transcript timestamps
+      createdAt: () => undefined,
+      policy,
+      reconcileRecoveredLifecycleCommands: reconcile
+    });
+    const gateway = new IntegrationGateway({
+      config: { enabled: true, realtime: { enabled: false, name: 'Davo', context: '' }, multiInstance: { enabled: false } },
+      instanceId: 'https://agents.example.com',
+      orchestration: {} as never,
+      control: new IntegrationControlService(),
+      // the fixture isolates lifecycle persistence from the audit writer
+      audit: { record: async () => undefined },
+      policy,
+      // dispatch through the published MCP tool contracts
+      developerTools: () => createAgentTools(operations)
+    });
+    const request = { agent_id: agent.id, request_id: 'request-staged-restart' };
+    // start and replay the same MCP request
+    const restart = async () => (await gateway.call(principal, 'restart_agent', request)).structuredContent;
+    const started = await restart();
+    expect(started).toMatchObject({ ok: true, data: { state: 'pending' } });
+    const { command_id: commandId } = started.data as { command_id: string };
+    // inspect the owner-scoped status through its real projection
+    const status = async () => (await gateway.call(principal, 'get_lifecycle_command', { command_id: commandId })).structuredContent;
+    // verify the persisted replay state separately from the MCP status
+    const claim = async () => await policy.claim('owner', 'restart_agent', request.request_id, digest(JSON.stringify(request)));
+    // later recovery holds uncertainty and blocks a second dispatch
+    if (recovery === 'after') {
+      await vi.waitFor(async () => expect(await status()).toMatchObject({ ok: true, data: { state: 'unknown', current_generation: 5, error: { code: 'unknown_outcome' } } }));
+      expect(await restart()).toMatchObject({ ok: true, data: { command_id: commandId, state: 'unknown' } });
+      expect(await claim()).toMatchObject({ kind: 'replay', state: 'unknown_outcome' });
+      marker = { commandId, expectedGeneration: 4, startupAttemptId: 'fixture-attempt', effectGeneration: 5 };
+      await reconcile();
+    }
+    await vi.waitFor(async () => expect(await status()).toMatchObject({ ok: true, data: { state: 'succeeded', current_generation: 5 } }));
+    // early completion required reconciliation after the uncertain transition
+    if (recovery === 'before') expect(stateAtRecovery).toBe('running');
+    expect(await restart()).toMatchObject({ ok: true, data: { command_id: commandId, state: 'succeeded' } });
+    expect(await claim()).toMatchObject({ kind: 'replay', state: 'completed' });
+    expect(restartAtGeneration).toHaveBeenCalledExactlyOnceWith(agent.id, 4, commandId);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 // compile each published schema using the same standard engine as contract validation
