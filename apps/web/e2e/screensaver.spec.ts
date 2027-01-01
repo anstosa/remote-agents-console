@@ -1,12 +1,13 @@
 import { expect, test, type Locator, type Page, type Route } from '@playwright/test';
+import type { NotificationCursor } from '../../server/src/notification-events.js';
 import type { SettingsStatus } from '../src/settings/contracts.js';
 import type { ProjectStack } from '../src/stack-controls.js';
 import { dashboardSocketReady, emitDashboard, installDashboardSocket } from './dashboard-socket-fixture.js';
 import { installPaneMock, paneInputText, pushBytes, seedPaneSize } from './pane-stream-mock.js';
 
 type Preview = { kind: 'output' | 'response'; text: string; available: boolean; identity?: string; truncated?: boolean; colors?: unknown };
-type AgentFixture = { id: string; previewIdentity: string; displayLabel: string; home: string; placeId?: string; worktreeId?: string; attention?: 'working' | 'finished' | 'question'; unread?: boolean; conversationId?: string; structured?: { lifecycle: 'live'; revision: number }; panel: 'terminal' | 'transcript'; queuedPromptCount: number; title: string };
-type ScreensaverHarness = { dashboard: Record<string, unknown>; previews: Map<string, Preview>; previewReads: Map<string, number>; beforePreview?: (id: string) => Promise<number | void>; beforeSettingsStatus?: () => Promise<void>; sessionActive?: boolean; settingsStatus: SettingsStatus; settingsStatusReads: number; settingsStatusFailures: number; settingsStatusUnavailable: boolean; uiVersion?: string; uiVersionChecks: number; restartRequests: number; mutations: string[] };
+type AgentFixture = { id: string; previewIdentity: string; displayLabel: string; home: string; placeId?: string; worktreeId?: string; attention?: 'working' | 'finished' | 'question'; unread?: boolean; conversationId?: string; completionId?: string; notificationCursor?: NotificationCursor; structured?: { lifecycle: 'live'; revision: number }; panel: 'terminal' | 'transcript'; queuedPromptCount: number; title: string };
+type ScreensaverHarness = { dashboard: Record<string, unknown>; previews: Map<string, Preview>; previewReads: Map<string, number>; beforePreview?: (id: string) => Promise<number | void>; beforeSettingsStatus?: () => Promise<void>; sessionActive?: boolean; settingsStatus: SettingsStatus; settingsStatusReads: number; settingsStatusFailures: number; settingsStatusUnavailable: boolean; uiVersion?: string; uiVersionChecks: number; restartRequests: number; mutations: string[]; dismissals: unknown[] };
 type Gate = { promise: Promise<void>; release: () => void };
 
 // expose one manually released async boundary
@@ -15,6 +16,12 @@ const gate = (): Gate => {
   const promise = new Promise<void>(resolve => { release = resolve; });
   return { promise, release };
 };
+
+// issue distinct notification frontiers for the selected fixture agent
+const primaryCursor = (ordinal: number): NotificationCursor => ({
+  installationId: 'screensaver-fixture', scopeId: 'cora-primary', ordinal,
+  eventHash: String(ordinal).padStart(43, 'h'), proof: String(ordinal).padStart(43, 'a')
+});
 
 // build one agent without coupling scenarios to unrelated dashboard fields
 const agent = (id: string, displayLabel: string, target: { placeId?: string; worktreeId?: string }, attention: AgentFixture['attention'] = 'working'): AgentFixture => ({
@@ -121,8 +128,20 @@ const routeScreensaverApi = async (page: Page, harness: ScreensaverHarness): Pro
       // match the production restart route's direct operation acknowledgement
       return json(route, operation, 202);
     }
-    // record any unexpected mutation for read-only assertions
+    // record workspace mutations for the read-only assertions
     if (request.method() !== 'GET' && /^\/api\/(agents|worktrees|places)\//u.test(path)) harness.mutations.push(`${request.method()} ${path}`);
+    // simulate a committed receipt for deliberate prompt focus
+    if (request.method() === 'POST' && path === '/api/agents/cora-primary/notifications/dismiss') {
+      const payload = request.postDataJSON() as { cursor?: NotificationCursor; completionId?: string };
+      harness.dismissals.push(payload);
+      const agents = harness.dashboard.agents as AgentFixture[];
+      const selected = agents.find(candidate => candidate.id === 'cora-primary');
+      const cursor = selected?.notificationCursor;
+      // only the issued question or completion for this fixture can be acknowledged
+      if (cursor === undefined || selected?.completionId !== payload.completionId || payload.cursor?.scopeId !== cursor.scopeId || payload.cursor.ordinal !== cursor.ordinal || payload.cursor.proof !== cursor.proof) return json(route, { error: 'stale notification focus' }, 409);
+      harness.dashboard = { ...harness.dashboard, agents: agents.map(candidate => candidate.id === selected.id ? { ...candidate, unread: false } : candidate) };
+      return json(route, { frontier: { installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: cursor.ordinal } });
+    }
     return json(route, { error: 'not mocked' }, 404);
   });
 };
@@ -143,7 +162,8 @@ const openScreensaverDashboard = async (page: Page, options: { dashboard?: Recor
     settingsStatusUnavailable: false,
     uiVersionChecks: 0,
     restartRequests: 0,
-    mutations: []
+    mutations: [],
+    dismissals: []
   };
   // expose application errors as explicit test failures
   page.on('pageerror', error => { throw error; });
@@ -962,12 +982,13 @@ test('a server restart suppresses screensaver and restores focus and manual entr
   expect(harness.previewReads.get('cora-primary') ?? 0).toBe(readsAtRestart);
 
   const beforeRestoration = harness.mutations.length;
-  const completed = structuredClone(harness.dashboard) as { generation: number; agents: (AgentFixture & { completionId?: string })[] };
+  const completed = structuredClone(harness.dashboard) as { generation: number; agents: AgentFixture[] };
   completed.generation += 1;
   const selected = completed.agents.find(agent => agent.id === 'cora-primary')!;
   selected.attention = 'finished';
   selected.unread = true;
   selected.completionId = 'completed-under-restart';
+  selected.notificationCursor = primaryCursor(1);
   harness.dashboard = completed;
   await expect.poll(() => dashboardSocketReady(page)).toBe(true);
   await emitDashboard(page, completed);
@@ -988,10 +1009,18 @@ test('a server restart suppresses screensaver and restores focus and manual entr
   await expect(prompt).toBeFocused();
   await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', /Prompt done — Unread/u);
   expect(harness.mutations).toHaveLength(beforeRestoration);
-  // deliberate focus after restoration still acknowledges the completion
+  // even an explicit programmatic focus change carries no operator intent
   await page.getByRole('tab', { selected: true }).focus();
   await prompt.focus();
+  expect(harness.mutations).toHaveLength(beforeRestoration);
+  // trusted focus after restoration acknowledges the issued completion
+  await prompt.blur();
+  await prompt.click();
   await expect.poll(() => harness.mutations.slice(beforeRestoration)).toContain('POST /api/agents/cora-primary/notifications/dismiss');
+  await expect.poll(() => harness.dismissals).toEqual([
+    { protocolVersion: 2, cursor: selected.notificationCursor, completionId: selected.completionId, includeFrontier: true }
+  ]);
+  await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', /Prompt done$/u);
   await enterScreensaver(page);
 });
 
@@ -1026,28 +1055,41 @@ test('tmux recovery takes over active screensaver and restarts the idle interval
 
 // completions arriving under the passive cover remain unread through focus restoration
 test('entry and dismissal never acknowledge a completion that arrives underneath screensaver', async ({ page }) => {
-  const harness = await openScreensaverDashboard(page);
+  const dashboard = dashboardFixture();
+  const primary = (dashboard.agents as AgentFixture[]).find(candidate => candidate.id === 'cora-primary')!;
+  const beforeCover = { completionId: 'completion-before-screensaver', notificationCursor: primaryCursor(1) };
+  // start with an issued unread turn so the uncovered positive has a real frontier
+  Object.assign(primary, beforeCover, { attention: 'finished', unread: true });
+  const harness = await openScreensaverDashboard(page, { dashboard });
   const prompt = page.getByRole('textbox', { name: 'Prompt' });
-  const focusDismissal = page.waitForRequest(request => new URL(request.url()).pathname === '/api/agents/cora-primary/notifications/dismiss');
   await prompt.focus();
-  await focusDismissal;
+  expect(harness.mutations).toEqual([]);
+  await prompt.blur();
+  await prompt.click();
   await expect.poll(() => harness.mutations.filter(entry => entry.includes('/notifications/dismiss')).length).toBe(1);
+  const firstReceipt = { protocolVersion: 2, cursor: beforeCover.notificationCursor, completionId: beforeCover.completionId, includeFrontier: true };
+  expect(harness.dismissals).toEqual([firstReceipt]);
+  await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', /Prompt done$/u);
   const mutationsBeforeEntry = [...harness.mutations];
   await enterScreensaver(page);
 
   const completed = structuredClone(harness.dashboard) as { generation: number; agents: AgentFixture[] };
-  const completedAgent = completed.agents.find(candidate => candidate.id === 'cora-primary') as AgentFixture & { completionId?: string } | undefined;
+  const completedAgent = completed.agents.find(candidate => candidate.id === 'cora-primary');
   // require the selected agent before publishing its completed turn
   if (completedAgent === undefined || completedAgent.structured === undefined) throw new Error('selected agent fixture is missing');
   // a focused document under the passive cover must not dismiss a new question either
   await expect.poll(() => dashboardSocketReady(page)).toBe(true);
-  await emitDashboard(page, { ...completed, generation: completed.generation + 1, agents: completed.agents.map(agent => agent.id === 'cora-primary' ? { ...agent, attention: 'question' } : agent) });
+  const questioned = { ...completed, generation: completed.generation + 1, agents: completed.agents.map(agent => agent.id === 'cora-primary'
+    ? { ...agent, attention: 'question', completionId: undefined, notificationCursor: primaryCursor(2) } : agent) };
+  harness.dashboard = questioned;
+  await emitDashboard(page, questioned);
   await expect(page.getByRole('article', { name: 'Cora primary' })).toContainText('Needs answer');
   expect(harness.mutations).toEqual(mutationsBeforeEntry);
   completed.generation += 2;
   completedAgent.attention = 'finished';
   completedAgent.unread = true;
   completedAgent.completionId = 'completion-under-screensaver';
+  completedAgent.notificationCursor = primaryCursor(3);
   completedAgent.structured.revision += 1;
   harness.dashboard = completed;
   harness.previews.set('cora-primary', { kind: 'response', text: 'Completed under cover.', available: true });
@@ -1061,6 +1103,13 @@ test('entry and dismissal never acknowledge a completion that arrives underneath
   await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', /Prompt done — Unread/u);
   await expect(prompt).toBeFocused();
   expect(harness.mutations).toEqual(mutationsBeforeEntry);
+  // only a fresh operator focus acknowledges the turn issued under the cover
+  await prompt.blur();
+  await prompt.click();
+  await expect.poll(() => harness.dismissals).toEqual([firstReceipt,
+    { protocolVersion: 2, cursor: completedAgent.notificationCursor, completionId: completedAgent.completionId, includeFrontier: true }
+  ]);
+  await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', /Prompt done$/u);
 });
 
 // phone evidence guards responsive overflow without weakening desktop assertions
