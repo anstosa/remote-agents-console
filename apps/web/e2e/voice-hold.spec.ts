@@ -581,19 +581,42 @@ for (const motion of ['os', 'app'] as const) {
   });
 }
 
-test('a dashboard question stops dictation before replacing the composer', async ({ page }) => {
+// preserve the draft when a question stops dictation
+test('a dashboard question stops dictation and leaves a read-only prompt', async ({ page }) => {
+  const inputMutations: string[] = [];
+  // observe any attempt to submit a prompt or answer during the transition
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    // include queued and steered input as well as ordinary submissions
+    if (request.method() === 'POST' && /^\/api\/agents\/agent-1\/(?:prompt|steer|queued-prompts|question)$/u.test(path)) inputMutations.push(path);
+  });
   const requests = await mountVoicePage(page);
   const prompt = page.getByRole('textbox', { name: 'Prompt' });
+  await prompt.fill('typed');
   await swipePrompt(page, prompt, 0, -64);
   await expect(prompt).toHaveClass(/voice-listening/u);
+  await page.evaluate(() => (window as unknown as VoiceWindow).__voiceTest.emit('dictated'));
+  await expect(prompt).toHaveValue('typed dictated');
 
   await requests.showQuestion();
-  await expect(page.getByRole('region', { name: 'Agent question' })).toContainText('Choose the next step.');
-  await expect(page.locator('textarea[data-prompt-id="agent-1"]')).toHaveCount(0);
+  const question = page.getByRole('region', { name: 'Agent question' });
+  await expect(question).toContainText('Choose the next step.');
+  const readOnlyPrompt = question.getByRole('textbox', { name: 'Prompt', exact: true });
+  await expect(readOnlyPrompt).toBeVisible();
+  await expect(readOnlyPrompt).toHaveAttribute('readonly', '');
+  await expect(readOnlyPrompt).toHaveAccessibleDescription('Answer the question before sending a new prompt.');
   await expect(page.locator('.prompt-recording-indicator')).toHaveCount(0);
   await expect.poll(() => voiceState(page)).toEqual({ speech: { starts: 1, aborts: 1 }, audio: ['/dictation-start.wav', '/dictation-stop.wav'] });
-  await page.waitForTimeout(100);
-  expect((await voiceState(page)).speech.starts).toBe(1);
+
+  // neither a late transcript nor direct input can edit or submit the preserved draft
+  await page.evaluate(() => (window as unknown as VoiceWindow).__voiceTest.emitLate('late result'));
+  await readOnlyPrompt.press('a');
+  await readOnlyPrompt.press('Enter');
+  await swipePrompt(page, readOnlyPrompt, 0, -64);
+  await expect(readOnlyPrompt).toHaveValue('typed dictated');
+  await expect(question.getByRole('button', { name: 'Continue', exact: true })).toBeVisible();
+  expect(inputMutations).toEqual([]);
+  expect(await voiceState(page)).toEqual({ speech: { starts: 1, aborts: 1 }, audio: ['/dictation-start.wav', '/dictation-stop.wav'] });
 });
 
 test('focusing mobile agent output stops dictation while the prompt stays mounted but hidden', async ({ page }) => {

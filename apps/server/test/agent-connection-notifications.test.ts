@@ -4,7 +4,7 @@ import { AgentConnectionNotifications, type AgentConnectionNotification } from '
 import { ConsoleEvents } from '../src/events.js';
 import { AgentNotificationCoordinator, pushNotifications } from '../src/notifications.js';
 
-let deliver: ReturnType<typeof vi.fn<(message: AgentConnectionNotification) => Promise<void>>>;
+let deliver: ReturnType<typeof vi.fn<(message: AgentConnectionNotification, agent?: Agent) => Promise<void>>>;
 let monitor: AgentConnectionNotifications;
 
 const context = { projectName: 'Remote Agents', worktreeName: 'Shared', multipleWorktrees: false };
@@ -44,13 +44,16 @@ describe('agent connection notifications', () => {
     expect(deliver).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1);
     expect(deliver).not.toHaveBeenCalled();
-    monitor.observe([disconnected()]);
+    // the producer carries the exact observed agent lifetime into delivery
+    const issued = disconnected();
+    monitor.observe([issued]);
     await vi.advanceTimersByTimeAsync(0);
     expect(deliver).toHaveBeenCalledExactlyOnceWith({
       kind: 'disconnected', title: 'Agent disconnected in Remote Agents',
       body: 'Shared: connection has not recovered for 2 minutes',
       tag: 'agent-disconnected-socket:%1', url: '/#agent=socket%3A%251'
-    });
+    }, issued.agent);
+    expect(deliver.mock.calls[0]?.[1]).toBe(issued.agent);
     await vi.advanceTimersByTimeAsync(240_000);
     monitor.observe([disconnected()]);
     await vi.advanceTimersByTimeAsync(0);

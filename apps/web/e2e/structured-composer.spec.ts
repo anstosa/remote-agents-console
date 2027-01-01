@@ -84,7 +84,10 @@ test('cancelling puts the steers the Agent dropped back in the composer', async 
 });
 
 test('several open questions page one at a time: a choice, a text answer from its prefill with a countdown, and Dismiss', async ({ page }) => {
-  const expiresAt = Date.now() + 90_000;
+  // keep browser startup latency out of the countdown assertion
+  const now = Date.now();
+  await page.clock.setFixedTime(now);
+  const expiresAt = now + 90_000;
   const posts = await mockPi(page, { attention: 'question', structured: { questions: [
     { id: 'q1', text: 'Which branch?', field: { kind: 'choice', choices: ['main', 'dev'] } },
     { id: 'q2', text: 'Commit message?', field: { kind: 'text', multiline: true, prefill: 'Fix the badge' }, expiresAt },
@@ -99,7 +102,7 @@ test('several open questions page one at a time: a choice, a text answer from it
 
   await expect(box).toContainText('Commit message?');
   await expect(box).toContainText('2 of 3');
-  await expect(box.getByRole('timer')).toHaveText(/ · (89|90)s left/u);
+  await expect(box.getByRole('timer')).toHaveText('· 90s left');
   const answer = box.getByRole('textbox', { name: 'Answer' });
   await expect(answer).toHaveValue('Fix the badge');
   await answer.fill('Fix the empty badge');

@@ -12,7 +12,7 @@ type BrowserSetup = {
   online?: boolean;
   registration?: 'available' | 'missing' | 'never-ready' | 'reject';
   stall?: 'public-key' | 'subscriptions' | 'auth-refresh';
-  workerProof?: 'current' | 'legacy' | 'wrong-request';
+  workerProof?: 'current' | 'updates-only' | 'legacy' | 'wrong-request';
 };
 
 type PushStats = {
@@ -83,7 +83,7 @@ async function installPushBrowser(page: Page, setup: BrowserSetup = {}) {
       postMessage: (message: { operation?: string; requestId?: string }, ports: MessagePort[]) => {
         // unrelated worker operations do not prove update support
         if (message.operation !== 'capabilities') return;
-        ports[0]?.postMessage({ protocolVersion: 1, requestId: proof === 'wrong-request' ? 'unrelated-request' : message.requestId, outcome: proof === 'legacy' ? 'invalid' : 'capable', systemUpdateProtocol: 1 });
+        ports[0]?.postMessage({ protocolVersion: 1, requestId: proof === 'wrong-request' ? 'unrelated-request' : message.requestId, outcome: proof === 'legacy' ? 'invalid' : 'capable', systemUpdateProtocol: 1, agentNotificationProtocol: proof === 'updates-only' ? undefined : 2 });
       }
     });
     const registration = {
@@ -151,13 +151,14 @@ async function serveLifecycle(page: Page, options: {
   subscriptionResponses?: Array<{ status: number; error?: string }>;
   publicKeyResponses?: Array<{ status: number; publicKey?: string }>;
   active?: boolean;
-  notificationChannel?: 'browser' | 'apprise';
+  notificationChannel?: 'browser' | 'join' | 'disabled';
   deviceName?: string | null;
   agents?: unknown[];
   onSubscriptionRequest?: (count: number) => Promise<void>;
 } = {}) {
   const subscriptionBodies: unknown[] = [];
   const systemUpdateProtocols: (string | undefined)[] = [];
+  const agentNotificationProtocols: (string | undefined)[] = [];
   let sessionRequests = 0;
   let publicKeyRequests = 0;
   let subscriptionRequests = 0;
@@ -181,6 +182,7 @@ async function serveLifecycle(page: Page, options: {
       subscriptionRequests += 1;
       subscriptionBodies.push(request.postDataJSON());
       systemUpdateProtocols.push(request.headers()['x-rac-system-update-protocol']);
+      agentNotificationProtocols.push(request.headers()['x-rac-agent-notification-protocol']);
       // allow one controlled exact-generation race
       if (options.onSubscriptionRequest !== undefined) await options.onSubscriptionRequest(subscriptionRequests);
       const response = options.subscriptionResponses?.[Math.min(subscriptionRequests - 1, options.subscriptionResponses.length - 1)] ?? { status: 204 };
@@ -199,6 +201,7 @@ async function serveLifecycle(page: Page, options: {
   return {
     subscriptionBodies,
     systemUpdateProtocols,
+    agentNotificationProtocols,
     // change control state without taking over another session
     setActive: (next: boolean) => { active = next; },
     // expose exact request counters
@@ -243,15 +246,16 @@ test('checks and reuses a matching subscription without cooldown churn', async (
   await expect(page.getByText('Alerts need attention')).toHaveCount(0);
 });
 
-// only a current correlated worker reply can authorize ordered update delivery
-for (const workerProof of ['current', 'legacy', 'wrong-request'] as const) {
+// correlate active worker claims for both independent protocols
+for (const workerProof of ['current', 'updates-only', 'legacy', 'wrong-request'] as const) {
   // every proof variant reuses the already registered browser credentials
   test(`posts worker capability proof only for a modern correlated worker (${workerProof})`, async ({ page }) => {
     await installPushBrowser(page, { existingKey: currentKey, workerProof });
     const server = await serveLifecycle(page);
     await page.goto('/');
     await expect.poll(() => server.counters().subscriptionRequests).toBe(1);
-    expect(server.systemUpdateProtocols).toEqual([workerProof === 'current' ? '1' : undefined]);
+    expect(server.systemUpdateProtocols).toEqual([workerProof === 'current' || workerProof === 'updates-only' ? '1' : undefined]);
+    expect(server.agentNotificationProtocols).toEqual([workerProof === 'current' ? '2' : undefined]);
     expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
     expect(server.subscriptionBodies).toHaveLength(1);
   });
@@ -265,9 +269,11 @@ test('refreshes worker capability after a new controller replaces a healthy old 
   await page.getByRole('button', { name: 'Enable alerts' }).click();
   await expect(page.getByText('Alerts enabled', { exact: true })).toBeVisible();
   expect(server.systemUpdateProtocols).toEqual([undefined]);
+  expect(server.agentNotificationProtocols).toEqual([undefined]);
   await trigger(page, 'activate');
   await expect.poll(() => server.counters().subscriptionRequests).toBe(2);
   expect(server.systemUpdateProtocols).toEqual([undefined, '1']);
+  expect(server.agentNotificationProtocols).toEqual([undefined, '2']);
   expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
 });
 
@@ -286,6 +292,7 @@ test('keeps a forced worker capability refresh behind an in-flight enrollment', 
   release();
   await expect.poll(() => server.counters().subscriptionRequests).toBe(2);
   expect(server.systemUpdateProtocols).toEqual([undefined, '1']);
+  expect(server.agentNotificationProtocols).toEqual([undefined, '2']);
   expect(await pushStats(page)).toMatchObject({ subscribe: 0, unsubscribe: 0 });
 });
 
@@ -653,9 +660,10 @@ test('confirms browser enrollment inline without sending an OS notice', async ({
 
 // leave existing subscriptions alone on the dashboard and recovery screen
 for (const active of [true, false]) {
-  test(`hides browser enrollment and repair when Apprise is active (controller: ${active})`, async ({ page }) => {
+  // both active and inactive views respect the selected Join channel
+  test(`hides browser enrollment and repair when Join is active (controller: ${active})`, async ({ page }) => {
     await installPushBrowser(page, { existingKey: oldKey });
-    const server = await serveLifecycle(page, { active, notificationChannel: 'apprise' });
+    const server = await serveLifecycle(page, { active, notificationChannel: 'join' });
     await page.goto('/');
     // wait for the actual active or recovery surface
     await expect(active ? page.getByRole('button', { name: 'Global settings' }) : page.getByRole('button', { name: 'Take control' })).toBeVisible();

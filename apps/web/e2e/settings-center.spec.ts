@@ -553,7 +553,7 @@ async function setupSettings(
   wrapper: "none" | "missing" | "protected" = "none",
   installationKind: "compose" | "systemd" = "compose",
   useAuthoritativeProjectsSchema = false,
-  withSavedApprise = false,
+  savedNotification: boolean | "retired" = false,
   initialNotificationAvailability = true
 ) {
   await mockAccountSocket(page);
@@ -566,7 +566,7 @@ async function setupSettings(
   );
   const state = {
     authUnavailable: false,
-    notificationChannel: "browser" as "browser" | "apprise",
+    notificationChannel: (savedNotification === "retired" ? "disabled" : "browser") as "browser" | "join" | "disabled",
     notificationAvailable: initialNotificationAvailability,
     validationValid: true,
     migrationRequiredSourceIds: [] as string[],
@@ -602,9 +602,14 @@ async function setupSettings(
       content:
         '{"identity":{"name":"Framework"},"tmux":{"pollIntervalMs":500}}\n',
       value: {
-        ...(withSavedApprise ? { notifications: {
-          channel: "browser",
-          apprise: { url: "https://apprise.example.test", configKey: { __racProtected: true, present: true } },
+        ...(savedNotification ? { notifications: {
+          ...(savedNotification === "retired" ? {
+            channel: "apprise",
+            apprise: { url: "https://retired.example.test", configKey: { __racProtected: true, present: true } }
+          } : {
+            channel: "browser",
+            join: { apiKey: { __racProtected: true, present: true }, deviceIds: ["device-fixture"], group: "RAC alerts" }
+          })
         } } : {}),
         identity: { name: "Framework" },
         adapter: { command: "/usr/bin/codex", args: ["--fixture-flag"] },
@@ -1210,6 +1215,9 @@ async function setupSettings(
     // advertise the empty snapshot contract alongside the modern notification channel
     if (path === "/api/notifications/updates")
       return route.fulfill({ json: { schemaVersion: 1, epoch: "00000000-0000-4000-8000-000000000001", slots: [] } });
+    // expose empty notification history for unrelated settings cases
+    if (path === "/api/notifications/health")
+      return route.fulfill({ json: { available: true, counts: { scopes: 0, legacy: 0, join: 0, bytes: 128, forgotten: 0 }, entries: [] } });
     if (path === "/api/push/public-key") return route.fulfill({ json: {} });
     // acknowledge notification reconciliation without a live push backend
     if (path === "/api/push/receipts") return route.fulfill({ status: 204 });
@@ -13372,37 +13380,154 @@ test("respects environment source locks on the Voice page", async ({
 });
 
 // keep the saved channel and the restart-applied channel independently visible
-test("stages one server-wide notification channel with protected Apprise settings", async ({ page }) => {
+test("stages one server-wide notification channel with protected Join settings", async ({ page }) => {
   test.setTimeout(30_000);
   await page.setViewportSize({ width: 1440, height: 900 });
   const { settings, state } = await setupSettings(page, false, false, false, [], "none", "compose", false, true);
   await selectSettingsSection(settings, "notifications", "Notifications");
   const region = settings.getByRole("region", { name: "Notifications settings content" });
   await expect(region.getByText("Active channel: Browser push. One channel serves every device.")).toBeVisible();
-  await expect(region.getByLabel("Saved configuration key masked")).toHaveText("••••••••");
+  await expect(region.getByLabel("Join API key masked")).toHaveText("••••••••");
   const delivery = region.getByRole("switch", { name: "Delivery channel" });
   await delivery.click();
-  await expect(delivery).toHaveAttribute("data-value", "apprise");
-  await expect(region.getByLabel("Apprise API URL")).toHaveValue("https://apprise.example.test");
+  await expect(delivery).toHaveAttribute("data-value", "join");
+  await expect(region.getByLabel("Notification group")).toHaveValue("RAC alerts");
   await settings.getByRole("button", { name: "Save changes", exact: true }).click();
-  await expect.poll(() => state.saves).toMatchObject([{ body: { changes: [{ sourceId: "app", patches: [{ op: "set", path: ["notifications", "channel"], value: "apprise" }] }] } }]);
-  await expect(region.getByText("Saved channel: Apprise. Restart RAC to apply.")).toBeVisible();
+  await expect.poll(() => state.saves).toMatchObject([{ body: { changes: [{ sourceId: "app", patches: [{ op: "set", path: ["notifications", "channel"], value: "join" }] }] } }]);
+  await expect(region.getByText("Saved channel: Join. Restart RAC to apply.")).toBeVisible();
   await expect(region.getByText("Active channel: Browser push. One channel serves every device.")).toBeVisible();
   expect(state.reveals).toEqual([]);
   expect(state.restarts).toBe(0);
 
   // read the effective channel from the next authenticated boot
-  state.notificationChannel = "apprise";
+  state.notificationChannel = "join";
   state.notificationAvailable = false;
   state.status = { ...state.status, pending: false, targets: [] };
   await page.evaluate(() => { history.replaceState(null, '', '/#settings'); });
   await page.reload();
   await expect(settings).toBeVisible();
   await selectSettingsSection(settings, "notifications", "Notifications");
-  await expect(region.getByText("Active channel: Apprise. One channel serves every device.")).toBeVisible();
-  await expect(region.getByRole("status").filter({ hasText: "Apprise unavailable" })).toBeVisible();
+  await expect(region.getByText("Active channel: Join. One channel serves every device.")).toBeVisible();
+  await expect(region.getByRole("status").filter({ hasText: "Join unavailable" })).toBeVisible();
   await expect(region.getByRole("button", { name: "Send test notification", exact: true })).toBeDisabled();
-  await expect(region.getByLabel("Saved configuration key masked")).toHaveText("••••••••");
+  await expect(region.getByLabel("Join API key masked")).toHaveText("••••••••");
+});
+
+// exercise the first explicit device and credential in a retired installation
+test("replaces the retired channel with a new Join connection", async ({ page }) => {
+  const { settings, state } = await setupSettings(page, false, false, false, [], "none", "compose", false, "retired", false);
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const region = settings.getByRole("region", { name: "Notifications settings content" });
+  await expect(region.getByText("Active channel: Disabled. One channel serves every device.")).toBeVisible();
+  await expect(region.getByRole("status").filter({ hasText: "Apprise delivery has been retired" })).toBeVisible();
+  await expect(region.getByRole("button", { name: "Send test notification", exact: true })).toBeDisabled();
+  await region.getByRole("combobox", { name: "Delivery channel" }).click();
+  await page.getByRole("option", { name: "Join", exact: true }).click();
+  await region.getByRole("button", { name: "Replace without revealing", exact: true }).click();
+  await region.getByLabel("New Join API key", { exact: true }).fill("new-fixture-key");
+  await region.getByRole("button", { name: "+ Add Device ID", exact: true }).click();
+  await region.getByLabel("Device ID", { exact: true }).fill("device-new");
+  await settings.getByRole("button", { name: "Save changes", exact: true }).click();
+  await expect.poll(() => state.saves).toMatchObject([{ body: { changes: [{ sourceId: "app", patches: expect.arrayContaining([
+    { op: "set", path: ["notifications", "channel"], value: "join" },
+    { op: "remove", path: ["notifications", "apprise"] },
+    { op: "set", path: ["notifications", "join", "apiKey"], value: "new-fixture-key" }
+  ]) }] } }]);
+  await expect(region.getByText("Saved channel: Join. Restart RAC to apply.")).toBeVisible();
+});
+
+// a destructive recovery action must bind to one explicit record
+test("forgets only the selected notification record after confirmation", async ({ page }) => {
+  test.setTimeout(45_000);
+  const { settings } = await setupSettings(page, false);
+  const record = { kind: "join", id: "join:rac-fixture", state: "accepted", retired: false, eventKind: "question", issuedAt: 1_800_000_000_000, reference: "Qfirst" };
+  const other = { ...record, id: "join:rac-sibling", issuedAt: record.issuedAt + 1_000, reference: "Qsecond" };
+  const sibling = { kind: "scope", id: "scope:fixture-sibling", state: "retired acknowledgement history", retired: true, reference: "Retired" };
+  const history = { available: true, counts: { scopes: 1, legacy: 0, join: 2, bytes: 1024, forgotten: 0 }, entries: [record, other, sibling], nextCursor: 100 };
+  const recoveries: unknown[] = [];
+  const offsets: string[] = [];
+  const staleRead = Promise.withResolvers<void>();
+  const releaseStaleRead = Promise.withResolvers<void>();
+  let delayRead = false;
+  let authExpired = false;
+  // distinguish expiry from a transient failure of the settings connection
+  await page.route("**/api/auth/session", route => authExpired ? route.fulfill({ status: 401, json: {} }) : route.fallback());
+  // exercise only synthetic history and never touch real devices
+  await page.route("**/api/notifications/health*", async route => {
+    const offset = new URL(route.request().url()).searchParams.get("cursor") ?? "0";
+    offsets.push(offset);
+    // hold one read until the original Settings session has ended
+    if (delayRead) {
+      staleRead.resolve();
+      await releaseStaleRead.promise;
+      return route.fulfill({ json: { ...history, entries: [{ ...record, reference: "Stale" }] } }).catch(() => {});
+    }
+    return route.fulfill({ json: offset === "100" ? { ...history, entries: [sibling], nextCursor: undefined } : history });
+  });
+  await page.route("**/api/notifications/recovery", route => {
+    const decision = route.request().postDataJSON() as { action: string };
+    recoveries.push(decision);
+    // retain every sibling after each exact record mutation
+    if (decision.action === "forget") {
+      history.entries = [other, sibling];
+      history.counts = { ...history.counts, join: 1, forgotten: 1 };
+    } else record.state = "dismissal retry required";
+    return route.fulfill({ json: history });
+  });
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  const section = settings.getByRole("region", { name: "Notification history", exact: true });
+  const selected = section.getByRole("group", { name: /Join notification · Agent question · .* · Reference Qfirst/u });
+  const unselected = section.getByRole("group", { name: /Join notification · Agent question · .* · Reference Qsecond/u });
+  const retired = section.getByRole("group", { name: "Browser acknowledgement history · Reference Retired", exact: true });
+  await expect(selected).toBeVisible();
+  await expect(unselected).toBeVisible();
+  await section.getByRole("button", { name: "Next records" }).click();
+  await expect(retired).toBeVisible();
+  await expect(selected).toHaveCount(0);
+  await section.getByRole("button", { name: "Previous records" }).click();
+  await expect(selected).toBeVisible();
+  expect(offsets.slice(0, 3)).toEqual(["0", "100", "0"]);
+  await selected.getByRole("button", { name: "Request dismissal" }).click();
+  await expect(unselected).toBeVisible();
+  await expect(selected.getByRole("button", { name: "Retry dismissal" })).toBeEnabled();
+  await selected.getByRole("button", { name: "Retry dismissal" }).click();
+  await expect.poll(() => recoveries).toEqual([{ action: "retire", ids: [record.id] }, { action: "retry", ids: [record.id] }]);
+  await selected.getByRole("button", { name: "Forget record", exact: true }).click();
+  await expect(selected.getByRole("alert")).toContainText("This alert may remain on your Join devices");
+  await expect(selected.getByRole("alert")).toContainText("Reference Qfirst");
+  expect(recoveries).toHaveLength(2);
+  await selected.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(selected.getByRole("alert")).toHaveCount(0);
+  await selected.getByRole("button", { name: "Forget record", exact: true }).click();
+  await selected.getByRole("button", { name: "Forget this record", exact: true }).click();
+  await expect(section.getByRole("status").filter({ hasText: "Record forgotten." })).toBeVisible();
+  expect(recoveries).toEqual([{ action: "retire", ids: [record.id] }, { action: "retry", ids: [record.id] }, { action: "forget", ids: [record.id], confirmation: "forget-selected-notifications" }]);
+  await expect(selected).toHaveCount(0);
+  await expect(unselected).toBeVisible();
+  await expect(retired).toBeVisible();
+
+  delayRead = true;
+  await section.getByRole("button", { name: "Refresh notification history" }).click();
+  await staleRead.promise;
+  try {
+    authExpired = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("button", { name: "Log in", exact: true }).first()).toBeVisible();
+  } finally {
+    delayRead = false;
+    releaseStaleRead.resolve();
+  }
+  await expect(section).toHaveCount(0);
+  authExpired = false;
+  await page.reload();
+  const opener = page.getByRole("button", { name: "Global settings" }).first();
+  await expect(settings.or(opener).first()).toBeVisible();
+  // the saved Settings view may have already reopened after authentication
+  if (!await settings.isVisible()) await opener.click({ timeout: 5_000 });
+  await expect(settings.getByRole("searchbox", { name: "Search settings", exact: true })).toBeVisible();
+  await selectSettingsSection(settings, "notifications", "Notifications");
+  await expect(unselected).toBeVisible();
+  await expect(section.getByText("Reference Stale")).toHaveCount(0);
 });
 
 // browser signing recovery refreshes settings without replacing the document

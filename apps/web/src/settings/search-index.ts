@@ -271,13 +271,13 @@ function addApplicationFields(index: FieldIndex, source: SettingsSource | undefi
   if (notifications !== undefined) {
     const value = childValue(source.value, 'notifications');
     const channel = notifications.properties?.channel;
-    // keep the channel selector discoverable while the apprise connection is absent
+    // keep the channel selector discoverable while the join connection is absent
     if (channel !== undefined) visitSchema(index, 'notifications', channel, childValue(value, 'channel'), ['notifications', 'channel'], []);
-    const apprise = notifications.properties?.apprise;
-    const appriseValue = childValue(value, 'apprise');
+    const join = notifications.properties?.join;
+    const joinValue = childValue(value, 'join');
     // mirror the conditions under which the page exposes connection fields
-    if (apprise !== undefined && (appriseValue !== undefined || childValue(value, 'channel') === 'apprise')) {
-      visitSchema(index, 'notifications', apprise, appriseValue, ['notifications', 'apprise'], [], { forceAbsentChildren: true });
+    if (join !== undefined && (joinValue !== undefined || childValue(value, 'channel') === 'join')) {
+      visitSchema(index, 'notifications', join, joinValue, ['notifications', 'join'], [], { forceAbsentChildren: true });
     }
   }
 

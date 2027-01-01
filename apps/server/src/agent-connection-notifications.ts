@@ -9,7 +9,7 @@ export class AgentConnectionNotifications {
   private readonly outages = new Map<string, Outage>();
 
   // keep delivery independent of attention and completion notifications
-  constructor(private readonly deliver: (message: AgentConnectionNotification) => Promise<void>) {}
+  constructor(private readonly deliver: (message: AgentConnectionNotification, agent?: Agent) => Promise<void>) {}
 
   // reconcile explicit connection markers from one complete connection inventory
   observe(agents: AgentConnectionObservation[], observedAt = performance.now()): void {
@@ -37,7 +37,7 @@ export class AgentConnectionNotifications {
           body: `${context.worktreeName}: connection has not recovered for 2 minutes`,
           tag: `agent-disconnected-${agent.id}`,
           url: `/#agent=${encodeURIComponent(agent.id)}`
-        });
+        }, agent);
       }).catch(() => undefined);
     }
     // recovery and explicit removal both retire the old deadline and dedupe state

@@ -73,6 +73,7 @@ import { folderNoteKey, accountHome, configuredPlaces, placeForRoot, placeHostRo
 import { safeEnv } from './tmux/command.js';
 import { PushService, type PushSubscriptionResult } from './push-service.js';
 import { NotificationDelivery, type DavoDeliveryResult } from './notification-delivery.js';
+import { NotificationLifecycle, NotificationLifecycleError, notificationCursor, notificationInventory } from './notification-lifecycle.js';
 import { UpdateNotificationObserver } from './update-notifications.js';
 import type { PushDiagnostics } from './push-diagnostics.js';
 import { processActions, WorktreeCommandService } from './worktree-commands/service.js';
@@ -235,7 +236,7 @@ export type CodexConductorQualificationPorts = Readonly<{
   watches: Watches;
 }>;
 type CodexConductorQualificationHook = (ports: CodexConductorQualificationPorts) => void;
-export type Dependencies = { analytics?: AnalyticsJournal | false; analyticsSource?: AnalyticsSourceObserver; codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; notificationDelivery?: NotificationDelivery; updateNotificationsFile?: string; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
+export type Dependencies = { analytics?: AnalyticsJournal | false; analyticsSource?: AnalyticsSourceObserver; codexConductorQualification?: CodexConductorQualificationHook; codexConductorRoleProvider?: CodexConductorRoleProvider; codexConductorWatchProvider?: CodexCommandWatchProvider; codexConductorBrowser?: CodexConductorBrowserIssuer; maintenance?: MaintenanceGate; replySuggestions?: ReplySuggestionService; googleCalendar?: GoogleCalendarService; calendarLifecycle?: PromptCalendarLifecycle; buttonActions?: ButtonActionService; settings?: SettingsService; conductorModels?: ConductorModelSource; auth?: AuthService; control?: ControlService; devices?: DeviceService; discovery?: DiscoveryService; tmux?: TmuxAdapter; tickets?: TicketStore; launch?: LaunchService; launchOptions?: LaunchOptionsService; launchPollDelay?: () => Promise<void>; conversationNamePollDelay?: () => Promise<void>; push?: PushService; notificationDelivery?: NotificationDelivery; notificationLifecycle?: NotificationLifecycle; updateNotificationsFile?: string; pushDiagnostics?: PushDiagnostics; notifications?: AgentNotificationCoordinator; prSwitch?: PullRequestSwitchService; newTask?: NewTaskService; promptHistory?: PromptHistoryService; queuedPrompts?: QueuedPromptService; prompts?: PromptService; screensaverContent?: ScreensaverContentService; notes?: WorktreeNoteService; consoleNamed?: ConsoleNamedConversationService; commandCatalog?: CommandCatalogService; cleanup?: CleanupService; dashboardUpdates?: DashboardUpdates<DashboardPayload>; reviewTours?: ReviewTourService; pullRequestReviews?: PullRequestReviewService; reviewStore?: ReviewTourStore; changeAskStore?: ChangeAskStore; reviewRunner?: ReviewRunner; workspaceFiles?: WorkspaceFileService; hostFiles?: HostFilesService; comparison?: ComparisonService; serverAdmin?: ServerAdminService; resourceMonitor?: Pick<ResourceMonitorService, 'disks' | 'metrics' | 'stream'>; recoveryResources?: Pick<RecoveryResourceSampler, 'sample'>; recoveryAgents?: Pick<RecoveryAgentService, 'list' | 'stop'>; accounts?: CodexAccountService; claudeAccount?: () => Promise<AccountSummary>; accountSpend?: ApiKeySpendService; instanceStatusPoller?: Pick<RemoteInstanceStatusPoller, 'statuses' | 'artwork'>; worktreeStore?: WorktreeLaunchStore; openedFolders?: OpenedFolderStore; worktreeManagement?: WorktreeManagementService; worktreeCommands?: WorktreeCommandService; agentUpdates?: AgentUpdateServiceLike; piUpdatePrompts?: PiUpdatePromptCoordinatorLike; temporaryPreviews?: Pick<TemporaryPreviewService, 'resolve'>; scheduleBootAt?: Date; paneStream?: PaneStreamProvider; structuredAgents?: StructuredAgents; nativeCodexRuntime?: NativeCodexComposition; enableStockOmx?: boolean; github?: GithubService; githubRequest?: GithubRequest; watchCommands?: CommandWindows; watchBatchMs?: number; paneViewportGraceMs?: number; dashboardTimingFile?: string };
 // buildApp decorates the returned instance with the Schedule scheduler, so index.ts can start it and
 // the HTTP-seam tests can drive its `tick(now)` over the same fakes the Run routes use, and with the
 // structured Agents, which index.ts reattaches to their holders (never a test: a holder serves one
@@ -341,6 +342,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const selected = resolveReviewLaunchModel(request.kind, config.adapters[request.kind], request);
     return selected === undefined ? request : { ...request, model: selected.model, ...(selected.effort === undefined ? {} : { effort: selected.effort }) };
   });
+  // share durable issuance and acknowledgement authority across producers and adapters
+  const notificationLifecycle = deps.notificationLifecycle ?? new NotificationLifecycle(process.env.NODE_ENV === 'test' ? null : undefined);
+  notificationDelivery.useLifecycle?.(notificationLifecycle);
+  notifications.useLifecycle?.(notificationLifecycle);
+  push.useNotificationLifecycle?.(notificationLifecycle);
+  notificationLifecycle.useJoinDismissal(target => notificationDelivery.dismissJoin(target));
   // start optional local capture without delaying core readiness
   const analyticsEnabled = deps.analytics !== false && (deps.analytics !== undefined || process.env.RAC_ANALYTICS_ENABLED !== '0' && process.env.NODE_ENV !== 'test');
   const analyticsJournal = deps.analytics || new AnalyticsJournal(process.env.RAC_ANALYTICS_DIR ?? '.data/analytics');
@@ -437,10 +444,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // keep picker discovery separate from launch side effects
   const launchOptions = deps.launchOptions ?? new LaunchOptionsService(config.adapters);
   const temporaryPreviews = deps.temporaryPreviews ?? new TemporaryPreviewService();
-  // retire retained old-route retries before exposing the selected channel
+  // retire retained old-route retries before admitting davo claims
   await notificationDelivery.initialize(async channel => {
-    // browser mode preserves existing dormant integration behavior
-    if (channel === 'apprise') await new DavoStore({ file: process.env.RAC_DAVO_STATE_FILE }).reconcileNotificationChannel(channel);
+    // every cutover preserves unsent eligibility without replaying uncertain claims
+    await new DavoStore({ file: process.env.RAC_DAVO_STATE_FILE }).reconcileNotificationChannel(channel);
   });
   // what happens in the console, published once for every subscriber; push notifications are the first (ADR 0019)
   const events = new ConsoleEvents();
@@ -731,7 +738,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // fence legacy local alert producers when external delivery is active
   function requireServerNotifications(request: FastifyRequest): void {
     // browser-mode compatibility remains available during ordinary page upgrades
-    if (notificationDelivery.channel === 'apprise' && request.headers['x-rac-notification-source'] !== 'server-v1') throw Object.assign(new Error('notification_client_upgrade_required'), { statusCode: 426, code: 'notification_client_upgrade_required' });
+    if (notificationDelivery.channel !== 'browser' && request.headers['x-rac-notification-source'] !== 'server-v1') throw Object.assign(new Error('notification_client_upgrade_required'), { statusCode: 426, code: 'notification_client_upgrade_required' });
   }
   function session(request: FastifyRequest, mutation = false): Session { browser(request, mutation); const s = auth.get(auth.unsign(request.cookies[cookieName])); if (!s) throw unauthorized(); if (mutation && !auth.csrf(s, request.headers['x-csrf-token'] as string | undefined)) throw forbidden(); return s; }
   // protected routes renew existing control but never acquire it implicitly
@@ -741,6 +748,19 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     if (!control.connect(s.id)) throw inactiveClient();
     return s;
   }
+  // admit notification work only from a session that has not begun logout
+  function notificationSession(request: FastifyRequest, mutation = false, controller = false): Session {
+    const admitted = session(request, mutation);
+    // stateless cookies can remain valid while logout releases control
+    if (retiredDashboardSessions.has(admitted.id)) throw unauthorized();
+    // private notification mutations require the existing control lease
+    if (controller && !control.connect(admitted.id)) throw inactiveClient();
+    return admitted;
+  }
+  // recheck both fences after asynchronous work
+  const notificationControlCurrent = (admitted: Session, reservation: string | undefined): boolean =>
+    !retiredDashboardSessions.has(admitted.id) && reservation !== undefined && auth.get(admitted)?.id === admitted.id
+    && control.reservationGeneration(admitted.id) === reservation;
   // optional integration boundary for authenticated console route effects
   // production activation still requires all independent producers and restart proofs
   const maintenance = deps.maintenance;
@@ -844,7 +864,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   // fastify runs close hooks in reverse order, so fence admission first
   app.addHook('preClose', async () => { notificationDelivery.close(); });
   // cancel owned provider requests before awaiting background observation
-  app.addHook('onClose', async () => { stopPushNotifications(); notificationDelivery.close(); await updateNotifications.close(); });
+  app.addHook('onClose', async () => { stopPushNotifications(); notificationLifecycle.close(); notificationDelivery.close(); await updateNotifications.close(); });
   // stop timers before releasing application state
   app.addHook('onClose', async () => { if (typeof settings.stopTunnelMonitor === 'function') settings.stopTunnelMonitor(); });
   // keep outbound google authorization separate from inbound integration principals
@@ -904,6 +924,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       csrfToken: s.csrf,
       notificationChannel: notificationDelivery.channel,
       notificationAvailable: notificationDelivery.available,
+      notificationUpgradeRequired: notificationDelivery.upgradeRequired,
       active,
       deviceName: await devices.get(s.id),
       controllingDeviceName: owner === undefined ? undefined : await devices.get(owner),
@@ -949,6 +970,16 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   };
   // one snapshot's Agents as the console events publish them
   const observedAgents = (discovered: { agents: Agent[] } & Parameters<typeof notificationContextForAgent>[1], queuedCounts: ReadonlyMap<string, number>) => ({ type: 'agents' as const, agents: discovered.agents.map(agent => ({ agent, queued: (queuedCounts.get(agent.id) ?? 0) > 0, context: notificationContextForAgent(agent, discovered), quiet: prompts.quiet?.(agent) ?? false, davoOwned: prompts.davoOwned?.(agent.id) ?? false })) });
+  // publish current lifetime evidence before any producer can use this snapshot
+  const observeNotificationOwners = (discovered: Awaited<ReturnType<DiscoveryService['dashboard']>>): boolean => {
+    const physical = discovery.notificationPhysicalPaneCensus?.(discovered);
+    // a superseded inventory cannot revive a prior owner
+    if (physical === undefined && discovery.notificationPhysicalPaneCensus !== undefined) return false;
+    try {
+      notificationLifecycle.observe([...discovered.agents, ...(discovered.tmuxLastKnownAgents ?? [])], physical);
+    } catch { /* lifecycle storage faults fence delivery without stopping agent work */ }
+    return true;
+  };
   // include stale tmux rows solely for connection alerts without replaying their attention state
   const observeAgentConnections = (discovered: { agents: Agent[]; tmuxLastKnownAgents?: Agent[] } & Parameters<typeof notificationContextForAgent>[1], observedAt: number): void => {
     // backoff snapshots must retain the actual failed probe time rather than age into an alert
@@ -994,8 +1025,9 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const dashboard = async ({ steps, counts, startedAt, fresh }: DashboardBuild): Promise<DashboardPayload> => {
     const previewPublication = screensaverPreviewPublicationVersion += 1;
     const discovered = await timed(steps, 'discovery', () => discovery.dashboard(false, true, steps, fresh === true));
-    observeAgentConnections(discovered, startedAt);
-    // an incomplete pane inventory cannot retire prompts, dispatches or notifications
+    // order disconnect delivery after applying the latest lifetime evidence
+    if (observeNotificationOwners(discovered)) observeAgentConnections(discovered, startedAt);
+    // an incomplete pane inventory cannot retire prompts or dispatches
     if (discovered.tmuxOutage !== undefined) {
       const { tmuxLastKnownAgents, ...current } = discovered;
       return {
@@ -1018,7 +1050,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     await timed(steps, 'retireDeparted', () => prompts.retireDeparted(discovered.agents.map(agent => agent.id)).catch(() => undefined));
     await timed(steps, 'dispatchSweep', () => dispatches.sweep(discovered.agents).catch(() => undefined));
     // suppress completions while more work waits
-    timed(steps, 'emitAgents', () => events.emit(observedAgents(discovered, queuedCounts)));
+    timed(steps, 'emitAgents', () => {
+      // awaited work may have superseded this observation
+      if (observeNotificationOwners(discovered)) events.emit(observedAgents(discovered, queuedCounts));
+    });
     const worktrees = discovery.worktreesNow();
     const controls = new Map(await timed(steps, 'stackState', () => Promise.all(worktrees.map(async worktree => [worktree.id, { actions: stackCommands.actions(worktree), ...await stackCommands.state(worktree, paneSnapshots) }] as const))));
     const controlFor = (worktreeId: string | undefined) => worktreeId === undefined ? undefined : controls.get(worktreeId);
@@ -1043,11 +1078,12 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     const cleanupVersion = cleanup.version;
     // tolerate focused dependency doubles that predate notification metadata
     const notificationMetadata = (agent: Agent) => {
-      const source = notifications as Partial<Pick<AgentNotificationCoordinator, 'notificationEvent' | 'notificationState' | 'notificationSuppressed'>>;
+      const source = notifications as Partial<Pick<AgentNotificationCoordinator, 'notificationEvent' | 'notificationState' | 'notificationSuppressed' | 'notificationCursor'>>;
       const notificationEvent = source.notificationEvent?.(agent);
       const notificationState = source.notificationState?.(agent);
-      const notificationSuppressed = notificationDelivery.channel === 'apprise' || (source.notificationSuppressed?.(agent) ?? false);
-      return { notificationSuppressed, ...(notificationEvent === undefined ? {} : { notificationEvent }), ...(notificationState === undefined ? {} : { notificationState }) };
+      const notificationCursor = source.notificationCursor?.(agent);
+      const notificationSuppressed = notificationDelivery.channel !== 'browser' || (source.notificationSuppressed?.(agent) ?? false);
+      return { notificationSuppressed, ...(notificationEvent === undefined ? {} : { notificationEvent }), ...(notificationState === undefined ? {} : { notificationState }), ...(notificationCursor === undefined ? {} : { notificationCursor }) };
     };
     return { ...discovered, agents: publishScreensaverAgents(discovered.agents, previewPublication).map(agent => ({ ...agent, ...(agent.stale || agent.structured?.resyncing || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('agent', agent.id) }), unread: notifications.isUnread(agent), completionId: notifications.completionId(agent), ...notificationMetadata(agent), queuedPromptCount: queuedCounts.get(agent.id) ?? 0, ...(pendingRestartHandovers === undefined ? {} : { handoverPending: pendingRestartHandovers.has(agent.id) }), ...(watched.get(agent.id) === undefined ? {} : { watches: watched.get(agent.id) }), ...(controlFor(agent.worktreeId) === undefined ? {} : { stack: controlFor(agent.worktreeId) }), ...(agentLaunch(agent) === undefined ? {} : { launch: agentLaunch(agent) }) })), places: discovered.places.map(place => ({ ...place, ...(launchResolutions.get(placeLaunchScope(place)) === undefined ? {} : { launch: launchResolutions.get(placeLaunchScope(place)) }) })), projects: discovered.projects.map(project => ({ ...project, ...(project.mode === 'directory' && launchResolutions.get(project.id) !== undefined ? { launch: launchResolutions.get(project.id) } : {}), worktrees: project.worktrees.map(worktree => ({ ...worktree, ...(!project.available || !worktree.available || !analyticsJournal.available ? {} : { analyticsScopeId: analyticsJournal.project('worktree', worktree.id) }), ...(controlFor(worktree.id) === undefined ? {} : { stack: controlFor(worktree.id) }), ...(launchFor(worktree.id) === undefined ? {} : { launch: launchFor(worktree.id) }) })) })), ...(analyticsEnabled ? { analytics: true as const } : {}), cleanupPending: cleanupTargets.length, cleanupTargets, ...(cleanupVersion === undefined ? {} : { cleanupVersion }), buttons: buttonCatalog.value, notesRevision, githubRevision: github.revision, githubBadge: github.badge, scratchLaunch: launchResolutions.get(scratchLaunchKey), reviewTour: reviewTourCapability, codeReview: codeReviewCapability, reviews, screensaver: config.screensaver ?? { enabled: false, idleMinutes: 0 }, ...(config.editor === undefined ? {} : { editor: true as const }), ...(config.keys === undefined ? {} : { keys: browserKeysConfig(config.keys) }) };
   };
@@ -1055,10 +1091,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   const localInstanceAttention = async () => {
     const discovered = await discovery.dashboard();
     // preserve federated activity without emitting stale completion observations
-    if (discovered.tmuxOutage !== undefined) return instanceAttention({ agents: [...discovered.agents, ...(discovered.tmuxLastKnownAgents ?? [])].map(agent => ({ ...agent, unread: notifications.isUnread(agent) })) });
+    if (discovered.tmuxOutage !== undefined) {
+      observeNotificationOwners(discovered);
+      return instanceAttention({ agents: [...discovered.agents, ...(discovered.tmuxLastKnownAgents ?? [])].map(agent => ({ ...agent, unread: notifications.isUnread(agent) })) });
+    }
     const queuedCounts = await queuedPromptCounts(discovered.agents);
     // update completion and question state for every agent
-    events.emit(observedAgents(discovered, queuedCounts));
+    if (observeNotificationOwners(discovered)) events.emit(observedAgents(discovered, queuedCounts));
     return instanceAttention({ agents: discovered.agents.map(agent => ({ ...agent, unread: notifications.isUnread(agent) })) });
   };
   // readiness and withdrawals participate in the same fingerprint as their delivery
@@ -1379,7 +1418,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             // recovered network ambiguity must not trigger another delivery
             if (event.state === 'dispatching') { await davoStore.transact(draft => { const exact = draft.notificationOutbox.find(row => row.id === event.id && row.state === 'dispatching'); if (exact !== undefined) exact.state = 'ambiguous'; }); continue; }
             // only ready retained done or genuine-choice events can notify
-            if (davoClosed || event.state !== 'ready' || (davoNotificationRetryAt.get(event.id) ?? 0) > Date.now() || !notificationDelivery.available) continue;
+            if (davoClosed || event.state !== 'ready' || (davoNotificationRetryAt.get(event.id) ?? 0) > Date.now() || !notificationDelivery.davoAvailable) continue;
             // an attempted event never acquires a different transport
             if (event.attempts > 0 && (event.deliveryChannel ?? 'browser') !== notificationDelivery.channel) continue;
             const request = state.requests.find(row => row.id === event.requestId);
@@ -1387,11 +1426,14 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
             if (!davoNotificationMatchesRequest(event, request) || request === undefined || Date.now() >= Date.parse(request.principal.expiresAt)) continue;
             // claim only the still-current request notification inside the mutation frontier
             const claimed = await davoStore.transact(draft => {
+              const channel = notificationDelivery.channel;
+              // retired configuration cannot bind an active transport claim
+              if (channel === 'disabled' || !notificationDelivery.davoAvailable) return false;
               const exact = draft.notificationOutbox.find(row => row.id === event.id && row.state === 'ready');
               const owner = draft.requests.find(row => row.id === exact?.requestId);
               // a consumed or replaced choice cannot acquire a delivery claim
               if (exact === undefined || !davoNotificationMatchesRequest(exact, owner) || owner === undefined || Date.now() >= Date.parse(owner.principal.expiresAt) || exact.deliveryChannel !== undefined && exact.deliveryChannel !== notificationDelivery.channel) return false;
-              exact.deliveryChannel = notificationDelivery.channel;
+              exact.deliveryChannel = channel;
               exact.state = 'dispatching';
               exact.attempts += 1;
               return true;
@@ -1410,14 +1452,14 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
                 const exact = current.notificationOutbox.find(row => row.id === deliveryEvent.id && row.eventId === deliveryEvent.eventId);
                 const owner = current.requests.find(row => row.id === exact?.requestId);
                 return current.retention.generation === deliveryState.retention.generation
-                  && exact?.state === 'dispatching' && exact.attempts === deliveryEvent.attempts && exact.deliveryChannel === 'apprise'
+                  && exact?.state === 'dispatching' && exact.attempts === deliveryEvent.attempts && exact.deliveryChannel === 'join'
                   && owner?.principal.principalOwnerHash === deliveryRequest.principal.principalOwnerHash
                   && davoNotificationMatchesRequest(exact, owner) && Date.now() < Date.parse(owner.principal.expiresAt);
               }, start));
             } catch {
               delivery = notificationDelivery.channel === 'browser'
                 ? { channel: 'browser', counts: { definitelyNotSent: 0, acceptedAtLeastOnce: 0, ambiguous: 1 } }
-                : { channel: 'apprise', outcome: 'ambiguous', attempted: true };
+                : { channel: 'join', outcome: 'ambiguous', attempted: true };
             }
             const settled = await davoStore.settleNotificationAttempt(deliveryEvent, delivery);
             davoRuntime.metrics.count('outbox_ambiguous', settled.counts.ambiguous);
@@ -3262,11 +3304,13 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   });
   // expose the persisted public identity only to an authenticated browser
   app.get('/api/push/public-key', async (request, reply) => {
-    session(request);
-    // apprise does not depend on browser signing storage
-    if (notificationDelivery.channel === 'apprise') return { notificationChannel: 'apprise', notificationAvailable: notificationDelivery.available };
+    const admitted = notificationSession(request);
+    // external and retired routes do not load browser signing storage
+    if (notificationDelivery.channel !== 'browser') return { notificationChannel: notificationDelivery.channel, notificationAvailable: notificationDelivery.available, notificationUpgradeRequired: notificationDelivery.upgradeRequired };
     try {
       await push.initialize();
+      // a signed cookie may be retired during signing initialization
+      if (retiredDashboardSessions.has(admitted.id)) return reply.code(401).send({ error: 'unauthorized' });
       return { publicKey: push.publicKey, notificationChannel: 'browser' };
     } catch {
       return reply.code(503).send({ error: 'push_unavailable' });
@@ -3274,7 +3318,8 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   });
   // exercise only the active channel under controlling-browser authority
   app.post('/api/notifications/test', { bodyLimit: 512, config: { rateLimit: { max: 3, timeWindow: '1 minute' } } }, async (request, reply) => {
-    controlled(request, true);
+    const admitted = notificationSession(request, true, true);
+    const reservation = control.reservationGeneration(admitted.id);
     const input = request.body;
     // no client-supplied destinations, content or unsaved credentials are accepted
     if (input !== undefined && (input === null || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 0)) return reply.code(400).send({ error: 'invalid_notification_test' });
@@ -3282,7 +3327,10 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
     // local activation failures must not be reported as a successful test
     if (!notificationDelivery.available) return reply.code(503).send({ error: 'notification_channel_unavailable', channel });
     try {
-      const { outcome } = await notificationDelivery.notify({ kind: 'test', title: 'Remote Agent Console test notification', body: 'This is a test notification sent through your active notification channel.', tag: 'rac-notification-test', url: '/#settings' });
+      const { outcome } = await notificationDelivery.notify({
+        kind: 'test', title: 'Remote Agent Console test notification', body: 'This is a test notification sent through your active notification channel.',
+        tag: 'rac-notification-test', url: '/#settings'
+      }, undefined, () => notificationControlCurrent(admitted, reservation));
       return reply.code(outcome === 'accepted' ? 200 : outcome === 'not-sent' ? 409 : 502).send({ channel, outcome });
     } catch {
       // never echo provider bodies, endpoints or credential-bearing errors
@@ -3291,23 +3339,27 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   });
   // expose current update identities without display content or credentials
   app.get('/api/notifications/updates', async (request, reply) => {
-    session(request);
+    notificationSession(request);
     const snapshot = updateNotifications.snapshot();
     return snapshot ?? reply.code(503).send({ error: 'notification_updates_unavailable' });
   });
   // upsert one exact browser credential generation with bounded provider advice
   app.post('/api/push/subscriptions', async (request, reply) => {
-    session(request, true);
+    const admitted = notificationSession(request, true);
     // dormant browser subscriptions never activate a second channel
     if (notificationDelivery.channel !== 'browser') return reply.code(409).send({ error: 'browser_notifications_disabled', notificationChannel: notificationDelivery.channel });
     const checked = (push as PushService & { subscribeChecked?: (subscription: never) => Promise<PushSubscriptionResult> }).subscribeChecked;
     const result = checked === undefined
       ? await push.subscribe(body(request) as never).then(accepted => accepted ? { accepted: true as const } : { accepted: false as const, error: 'invalid_push_subscription' as const })
       : await checked.call(push, body(request) as never);
+    // a session retired during enrollment cannot confirm worker capabilities
+    if (retiredDashboardSessions.has(admitted.id)) return reply.code(401).send({ error: 'unauthorized' });
     // preserve the existing empty success response
     if (result.accepted) {
       // bind worker capability only to the subscription generation just accepted
       if (request.headers['x-rac-system-update-protocol'] === '1') await push.confirmSystemUpdateProtocol?.(body(request) as never);
+      // bind extended owned metadata to the exact active worker and subscription generation
+      if (request.headers['x-rac-agent-notification-protocol'] === '2') await push.confirmAgentNotificationProtocol?.(body(request) as never);
       updateNotifications.recheck();
       return reply.code(204).send();
     }
@@ -3317,7 +3369,7 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
   });
   // ingest bounded content-free browser stages without requiring the control lease
   app.post('/api/push/receipts', { bodyLimit: 65_536 }, async (request, reply) => {
-    session(request, true);
+    notificationSession(request, true);
     const payload = body(request);
     // reject unknown root fields and malformed batches
     if (Object.keys(payload).some(key => key !== 'records') || !Array.isArray(payload.records) || payload.records.length > 100) return reply.code(400).send({ error: 'invalid push receipts' });
@@ -3332,19 +3384,95 @@ export async function buildApp(config: ValidatedConfig, deps: Dependencies = {})
       return reply.code(503).send({ error: 'push_diagnostics_unavailable' });
     }
   });
-  // dismiss the viewed agent regardless of its current directory or workspace
-  app.post('/api/agents/:id/notifications/dismiss', async (request, reply) => {
-    controlled(request, true);
-    const completionId = body(request).completionId;
-    // reject malformed identities; omitted identities leave completions unchanged
-    if (completionId !== undefined && typeof completionId !== 'string') return reply.code(400).send({ error: 'invalid completion id' });
+  // reconcile only the signed-in recipient's bounded content-free worker inventory
+  app.post('/api/notifications/reconcile', { bodyLimit: 65_536 }, async (request, reply) => {
+    notificationSession(request, true);
+    const input = body(request);
+    const entries = notificationInventory(input.entries);
+    // no arbitrary server entity enumeration or presentation content is accepted
+    if (Object.keys(input).some(key => key !== 'entries') || entries === undefined) return reply.code(400).send({ error: 'invalid_notification_inventory' });
+    try {
+      return {
+        entries: notificationLifecycle.reconcile(entries),
+        frontiers: notificationLifecycle.committedFrontiers(entries),
+        trackedLegacy: notificationLifecycle.trackedLegacy(entries)
+      };
+    }
+    catch { return reply.code(503).send({ error: 'notification_lifecycle_unavailable' }); }
+  });
+  // expose private delivery health through the existing controlling settings boundary
+  app.get('/api/notifications/health', async (request, reply) => {
+    const admitted = notificationSession(request, false, true);
+    const reservation = control.reservationGeneration(admitted.id);
+    const query = request.query as { cursor?: unknown };
+    const offset = query.cursor === undefined ? 0 : typeof query.cursor === 'string' && /^\d{1,5}$/u.test(query.cursor) ? Number(query.cursor) : -1;
+    // bounded pages keep every actionable record reachable without broad entity reads
+    if (offset < 0 || offset > 12_288 || Object.keys(query).some(key => key !== 'cursor')) return reply.code(400).send({ error: 'invalid_notification_health_cursor' });
+    const census = await discovery.dashboard(true, true, undefined, true).catch(() => undefined);
+    // retirement metadata cannot be published after session loss or control takeover
+    if (!notificationControlCurrent(admitted, reservation)) return reply.code(423).send({ error: 'another client is active' });
+    // retained exact provider rows remain visible when discovery cannot certify retirement
+    if (census !== undefined) observeNotificationOwners(census);
+    return notificationLifecycle.health(offset);
+  });
+  // recover frozen exact records without broad group or agent deletion
+  app.post('/api/notifications/recovery', { bodyLimit: 16_384 }, async (request, reply) => {
+    const admitted = notificationSession(request, true, true);
+    const reservation = control.reservationGeneration(admitted.id);
+    const input = body(request);
+    // bounded explicit selections are required for every recovery action
+    if (typeof input.action !== 'string' || !['retry', 'retire', 'forget'].includes(input.action) || !Array.isArray(input.ids) || input.ids.length < 1 || input.ids.length > 100 || input.ids.some(id => typeof id !== 'string' || id.length > 256) || Object.keys(input).some(key => !['action', 'ids', 'confirmation'].includes(key)) || input.confirmation !== undefined && typeof input.confirmation !== 'string') return reply.code(400).send({ error: 'invalid_notification_recovery' });
+    const ids = input.ids as string[];
+    // exact join recovery uses its retained provider row without probing tmux
+    const needsCensus = ids.some(id => id.startsWith('scope:') || id.startsWith('legacy:'));
+    const census = needsCensus ? await discovery.dashboard(true, true, undefined, true).catch(() => undefined) : undefined;
+    // recheck logout even when durable control release has stalled
+    if (!notificationControlCurrent(admitted, reservation)) return reply.code(423).send({ error: 'another client is active' });
+    try {
+      let degradedEndedSockets: ReadonlySet<string> | undefined;
+      // unknown or superseded census cannot authorize forgetting a lifetime
+      if (needsCensus) {
+        const physical = census === undefined ? undefined : discovery.notificationPhysicalPaneCensus?.(census);
+        // require current evidence even when a previous census retired a scope
+        if (census === undefined || physical === undefined) return reply.code(409).send({ error: 'notification_retirement_unavailable' });
+        // during an outage only currently proven ended sockets can release their history
+        if (census.tmuxOutage !== undefined || (census.tmuxLastKnownAgents?.length ?? 0) > 0) {
+          degradedEndedSockets = physical.endedSockets;
+          // a mixed selection must still have retirement evidence for every row
+          if (!degradedEndedSockets?.size) return reply.code(409).send({ error: 'notification_retirement_unavailable' });
+        }
+        notificationLifecycle.observe([...census.agents, ...(census.tmuxLastKnownAgents ?? [])], physical);
+      }
+      notificationLifecycle.recover(input.action as 'retry' | 'retire' | 'forget', ids, input.confirmation as string | undefined, degradedEndedSockets);
+      return notificationLifecycle.health();
+    } catch (error) {
+      const code = error instanceof NotificationLifecycleError ? error.code : 'unavailable';
+      return reply.code(code === 'invalid' ? 400 : code === 'conflict' ? 409 : 503).send({ error: `notification_lifecycle_${code}` });
+    }
+  });
+  // accept only actual prompt-focus receipts bound to a committed server frontier
+  app.post('/api/agents/:id/notifications/dismiss', { bodyLimit: 2048 }, async (request, reply) => {
+    const admitted = notificationSession(request, true, true);
+    const reservation = control.reservationGeneration(admitted.id);
+    const input = body(request);
+    const cursor = notificationCursor(input.cursor);
+    // old selection and page-refocus clients cannot acknowledge the new lifecycle
+    if (input.protocolVersion !== 2 || cursor === undefined || input.completionId !== undefined && typeof input.completionId !== 'string' || input.includeFrontier !== undefined && input.includeFrontier !== true || Object.keys(input).some(key => !['protocolVersion', 'cursor', 'completionId', 'includeFrontier'].includes(key))) return reply.code(400).send({ error: 'invalid_notification_focus' });
     const id = (request.params as { id: string }).id;
-    // structured agents have no discoverable terminal pane
-    const agent = await structuredAgents.agent(id) ?? (await discovery.target(id))?.agent;
-    // reject agents that are no longer present
-    if (!agent) return reply.code(404).send({ error: 'target unavailable' });
-    notifications.view(agent, completionId);
-    return reply.code(204).send();
+    const agent = await structuredAgents.agent(id) ?? (await discovery.target(id, true))?.agent;
+    // revalidate the controller after target resolution before granting acknowledgement
+    if (!notificationControlCurrent(admitted, reservation)) return reply.code(423).send({ error: 'another client is active' });
+    if (agent === undefined) return reply.code(404).send({ error: 'target unavailable' });
+    try {
+      if (!notificationLifecycle.acknowledge(agent, cursor)) return reply.code(409).send({ error: 'stale_notification_focus' });
+      const current = notifications.notificationEvent?.(agent);
+      // completion bookkeeping cannot erase a newer event absent from the focused snapshot
+      if (current?.cursor !== undefined && current.cursor.scopeId === cursor.scopeId && current.cursor.ordinal <= cursor.ordinal) notifications.view(agent, input.completionId as string | undefined);
+      void dashboardUpdates.refresh().catch(() => undefined);
+      // expose committed acknowledgement separately from exact closure candidates
+      if (input.includeFrontier === true) return { frontier: notificationLifecycle.committedFrontier(cursor) };
+      return reply.code(204).send();
+    } catch { return reply.code(503).send({ error: 'notification_lifecycle_unavailable' }); }
   });
   // a Worktree's pull requests and local branches, whether or not an Agent runs there
   app.get('/api/worktrees/:id/switch-prs', async (request, reply) => { controlled(request); const availability = await prSwitch.available((request.params as { id: string }).id); return availability === undefined ? reply.code(404).send({ error: 'pull request switching unavailable' }) : availability; });
@@ -4629,7 +4757,7 @@ Tokens used: ${goal.tokensUsed}`;
     | { status: 'launched'; agentId: string; ownership?: LaunchOwnership }
     | { status: 'skipped'; detail: string; agentId?: string }
     | FreshLaunchRecovery
-    | { status: 'failed'; detail: string; reason: RunFailureReason; agentId?: string; recoveryAgentId?: never };
+    | { status: 'failed'; detail: string; reason: RunFailureReason; agentId?: string; recoveryAgentId?: never; notificationOwner?: string };
   // A reset settles within ~2 s (Claude) / ~1.5 s (Codex); poll a little past that so the
   // Adapter's own budget, not this cap, ends the wait. The injectable poll delay paces it in tests.
   const resetSettleAttempts = 20;
@@ -4659,6 +4787,7 @@ Tokens used: ${goal.tokensUsed}`;
   // fresh thread. Attention working/question and a non-empty composer are skipped, not forced.
   const runReuse = async (prior: { agent: TmuxAgent; socket: SocketRef }, capability: NonNullable<Adapter['newConversation']>, text: string, attachments: PromptAttachment[]): Promise<RunOutcome> => {
     const agentId = prior.agent.id;
+    const notificationOwner = notificationLifecycle.ownerIdentity(prior.agent);
     const attention = agentAttentionState(prior.agent);
     if (attention === 'working') return { status: 'skipped', detail: 'previous run still working', agentId };
     if (attention === 'question') return { status: 'skipped', detail: 'previous run is asking a question', agentId };
@@ -4670,7 +4799,7 @@ Tokens used: ${goal.tokensUsed}`;
     const before = runSnapshot(prior.agent);
     const resetAt = Date.now();
     // paste the reset command through the normal submission path
-    if (!await prompts.submitReset(agentId, capability.command)) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
+    if (!await prompts.submitReset(agentId, capability.command)) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId, notificationOwner };
     const observed: PaneSnapshot[] = [];
     const start = Date.now();
     let settling: ResetSettling = 'pending';
@@ -4684,9 +4813,9 @@ Tokens used: ${goal.tokensUsed}`;
       if (settling !== 'pending') break;
     }
     // a lost or never-settled reset leaves the pane alone (it is the Schedule's own)
-    if (settling !== 'settled') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
+    if (settling !== 'settled') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId, notificationOwner };
     // submit the note through the prompt service exactly as a typed prompt, carrying the reset instant
-    if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId };
+    if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId, notificationOwner };
     return { status: 'launched', agentId };
   };
   // reuse only the remembered exact structured Agent after a verified native conversation reset
@@ -4699,12 +4828,13 @@ Tokens used: ${goal.tokensUsed}`;
     if (attention === 'question') return { status: 'skipped', detail: 'previous run is asking a question', agentId };
     const beforeConversation = prior.conversationId;
     const beforeProcess = prior.recoveryProcessKey;
+    const priorNotificationOwner = notificationLifecycle.ownerIdentity(prior);
     const resetAt = Date.now();
     let receipt: StructuredConversationResetReceipt | undefined;
     // capture the reset owner's exact receipt before releasing its idle selection lock
     const reset = await prompts.withExternalActivity(agentId, async () => await structuredAgents.newConversation(agentId, undefined, settled => { receipt = settled; }), result => result === 'ok', false, { refused: 'busy' });
     // a refused or raced reset leaves the Note undelivered
-    if (reset !== 'ok') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
+    if (reset !== 'ok') return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId, notificationOwner: priorNotificationOwner };
     const current = await structuredAgents.agent(agentId);
     const changedConversation = current?.conversationId !== undefined && current.conversationId !== beforeConversation;
     const sameProcess = beforeProcess !== undefined && current?.recoveryProcessKey === beforeProcess;
@@ -4718,8 +4848,10 @@ Tokens used: ${goal.tokensUsed}`;
       && receipt.before.conversationId === beforeConversation && receipt.before.processKey === beforeProcess
       && receipt.after.conversationId === current.conversationId && receipt.after.processKey === current.recoveryProcessKey;
     // only exact protected replacements may relax the ordinary same-process fence
-    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess && !replacedOwner && !replacedConductor) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId };
-    if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId };
+    if (current?.structured?.lifecycle !== 'live' || !changedConversation || !sameProcess && !replacedOwner && !replacedConductor) return { status: 'failed', detail: 'reset did not settle', reason: 'reset-lost', agentId, notificationOwner: priorNotificationOwner };
+    const notificationOwner = notificationLifecycle.ownerIdentity(current);
+    // keep the exact verified reset destination on a failed delivery
+    if (!await prompts.submit(agentId, text, attachments, resetAt)) return { status: 'failed', detail: 'the note could not be delivered', reason: 'delivery-failed', agentId, notificationOwner };
     return { status: 'launched', agentId };
   };
   // launch a fresh agent for the target through the managed-run primitive, then submit the note; a
@@ -4730,18 +4862,29 @@ Tokens used: ${goal.tokensUsed}`;
   const freshFailureDetail: Record<FreshLaunchFailure, string> = { 'launch-refused': 'launch refused', 'no-agent': notReadyDetail, 'not-ready-blocked': notReadyDetail, 'not-ready-timeout': notReadyDetail, 'delivery-failed': 'the note could not be delivered' };
   // keep stock recovery distinct from a pane that accepted input
   const runFresh = async (plan: RunPlan, text: string, attachments: PromptAttachment[], name?: string): Promise<RunOutcome> => {
+    let notificationOwner: string | undefined;
     const outcome = await launchFresh({
       launch: plan.launch,
       waitForReadiness,
       close: closeFreshLaunch,
       // an unattended (managed) Run names its fresh conversation before delivering, so the pane the
       // reconciler later closes is still findable by name in the Named list
-      ...(name === undefined ? {} : { prepare: async (agent: Agent, ownership?: LaunchOwnership) => await nameAgentConversation(agent.id, name, ownership) !== 'stuck' }),
-      deliver: (agent, ownership) => submitConfirmed(agent.id, text, attachments, ownership)
+      ...(name === undefined ? {} : {
+        // carry the ready owner if the composer prevents prompt delivery
+        prepare: async (agent: Agent, ownership?: LaunchOwnership) => {
+          notificationOwner = notificationLifecycle.ownerIdentity(agent);
+          return await nameAgentConversation(agent.id, name, ownership) !== 'stuck';
+        }
+      }),
+      // keep the launch's verified authority while submitting the note
+      deliver: (agent, ownership) => {
+        notificationOwner = notificationLifecycle.ownerIdentity(agent);
+        return submitConfirmed(agent.id, text, attachments, ownership);
+      }
     });
     // preserve the tagged outcome before applying ordinary launch failure copy
     if (outcome.status === 'launched' || outcome.recoveryAgentId !== undefined) return outcome;
-    return { status: 'failed', reason: outcome.reason, detail: outcome.detail ?? freshFailureDetail[outcome.reason], ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId }) };
+    return { status: 'failed', reason: outcome.reason, detail: outcome.detail ?? freshFailureDetail[outcome.reason], ...(outcome.agentId === undefined ? {} : { agentId: outcome.agentId, notificationOwner }) };
   };
   const runOnce = async (input: { text: string; attachments: PromptAttachment[]; kind: AgentKind | undefined; model?: ModelSetting; target: ScheduleTarget; previousAgentId?: string; unattended?: boolean; conversationName?: string }): Promise<RunOutcome> => {
     // preconditions — a failure records `skipped` with the reason and pastes nothing
@@ -4849,9 +4992,22 @@ Tokens used: ${goal.tokensUsed}`;
   // terminal statuses that warrant an unattended notification (a skip, an outright failure, a run that
   // timed out, or one that ended asking a question); a launched/running/completed Run stays quiet
   const scheduleAttentionStatuses = new Set<ScheduleRunStatus>(['skipped', 'failed', 'needs-input', 'timed-out']);
-  const notifyScheduleRun = (schedule: Schedule, noteId: string, noteTitle: string | undefined, lastRun: ScheduleLastRun): void => {
+  // recheck the exact owner after persistence before assigning focus authority
+  const notifyScheduleRun = async (schedule: Schedule, noteId: string, noteTitle: string | undefined, lastRun: ScheduleLastRun, owner?: string): Promise<void> => {
+    // launched, running and completed runs stay quiet
     if (!scheduleAttentionStatuses.has(lastRun.status)) return;
     const target = resolveScheduleTarget(schedule.target);
+    let notificationAgent: Agent | undefined;
+    // independent outcomes preserve their click route even without a current owner
+    if (owner !== undefined && lastRun.agentId !== undefined) {
+      const current = await discovery.dashboard(true, true, undefined, true).catch(() => undefined);
+      // validate the same fresh observation immediately before publishing
+      if (current !== undefined && observeNotificationOwners(current)) {
+        notificationAgent = current.agents.find(agent => agent.id === lastRun.agentId && agent.stale !== true
+          && (agent.transport !== 'structured' || agent.structured?.lifecycle === 'live')
+          && notificationLifecycle.currentOwner(agent) === owner);
+      }
+    }
     events.emit({
       type: 'schedule-run',
       status: lastRun.status as 'skipped' | 'failed' | 'needs-input' | 'timed-out',
@@ -4860,6 +5016,7 @@ Tokens used: ${goal.tokensUsed}`;
       ...(noteTitle === undefined ? {} : { noteTitle }),
       ...(lastRun.detail === undefined ? {} : { detail: lastRun.detail }),
       ...(lastRun.agentId === undefined ? {} : { agentId: lastRun.agentId }),
+      ...(notificationAgent === undefined ? {} : { notificationAgent }),
       ...(target.worktreeId === undefined ? {} : { worktreeId: target.worktreeId })
     });
   };
@@ -4888,6 +5045,7 @@ Tokens used: ${goal.tokensUsed}`;
       if (schedule.lastRun?.status === 'running' || schedule.lastRun?.status === 'needs-input') return 'in-flight';
       let lastRun: ScheduleLastRun;
       let launchOwner: LaunchOwnership | undefined;
+      let notificationOwner: string | undefined;
       try {
         // a Schedule's model is checked against the Allowed models at Run time, as they can change
         const chosen = requestedModel(schedule, schedule.kind);
@@ -4908,6 +5066,8 @@ Tokens used: ${goal.tokensUsed}`;
         if (outcome.status === 'failed' && outcome.recoveryAgentId !== undefined) {
           lastRun = { at, status: 'failed', detail: outcome.detail, recoveryAgentId: outcome.recoveryAgentId };
         } else {
+          // retain the verified owner of a failed prompt without persisting private identity
+          if (outcome.status === 'failed') notificationOwner = outcome.notificationOwner;
           // retain ownership only for a managed launch that will need later reconciliation
           if (unattended && outcome.status === 'launched') launchOwner = outcome.ownership;
           lastRun = unattended && outcome.status === 'launched'
@@ -4926,7 +5086,7 @@ Tokens used: ${goal.tokensUsed}`;
       if (launchOwner !== undefined && lastRun.agentId !== undefined) scheduledLaunches.set(flightKey, { at: lastRun.at, agentId: lastRun.agentId, ownership: launchOwner });
       publishSharedNoteRevision(updated);
       // a launched/running/completed Run stays quiet; the reconciler notifies the terminal outcome
-      notifyScheduleRun(schedule, noteId, note.title, lastRun);
+      await notifyScheduleRun(schedule, noteId, note.title, lastRun, notificationOwner);
       return { note: updated };
     } finally {
       scheduleRunsInFlight.delete(flightKey);
@@ -5024,6 +5184,10 @@ Tokens used: ${goal.tokensUsed}`;
       }
       const record = terminal ?? progressed;
       if (record === undefined) return;
+      // capture the exact owner of an unresolved live question before persistence
+      const notificationOwner = record.status === 'needs-input' && target !== undefined
+        ? notificationLifecycle.ownerIdentity(target.agent)
+        : undefined;
       const updated = await notes.recordLastRun(canonicalSaveKey, noteId, record);
       // a settled run no longer owns a pane
       if (terminal !== undefined) scheduledLaunches.delete(flightKey);
@@ -5031,7 +5195,7 @@ Tokens used: ${goal.tokensUsed}`;
       if (updated === undefined) return;
       publishSharedNoteRevision(updated);
       // ordinary progress stays quiet; a new blocking question is independently actionable
-      if (terminal !== undefined || progressed?.status === 'needs-input') notifyScheduleRun(schedule, noteId, note.title, record);
+      if (terminal !== undefined || progressed?.status === 'needs-input') await notifyScheduleRun(schedule, noteId, note.title, record, notificationOwner);
     } finally {
       scheduleRunsInFlight.delete(flightKey);
     }

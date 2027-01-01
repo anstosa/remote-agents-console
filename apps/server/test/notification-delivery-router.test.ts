@@ -24,6 +24,9 @@ vi.mock('web-push', async importOriginal => {
 
 const origin = new URL('https://rac.example.test');
 const message = { kind: 'schedule', title: 'Scheduled run failed', body: 'Job <b>fixture</b>', url: '/#agent=fixture-agent', tag: 'schedule-fixture' } satisfies PushMessage;
+const endpoint = 'https://joinjoaomgcd.appspot.com/_ah/api/messaging/v1/sendPush';
+const joinConnection = { apiKey: 'fixture-key', deviceIds: ['device-one', 'device-two'], group: 'RAC' };
+const accepted = '{"success":true}';
 const testMessage = { ...message, kind: 'test' } satisfies PushMessage;
 const servers: Server[] = [];
 const directories: string[] = [];
@@ -44,10 +47,16 @@ async function receiver(respond: (reply: ServerResponse) => void) {
   servers.push(server);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, posts };
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  // route only the expected fixed join endpoint to the synthetic receiver
+  const fetcher: typeof fetch = (input, options) => {
+    expect(String(input)).toBe(endpoint);
+    return fetch(new URL('/_ah/api/messaging/v1/sendPush', url), options);
+  };
+  return { url, posts, fetcher };
 }
 
-// isolate browser calls so a configured apprise fixture detects any fallback
+// isolate browser calls so a configured join fixture detects any fallback
 function browserSpy() { return { notify: vi.fn(), notifyWithOutcome: vi.fn(), notifyDavo: vi.fn() }; }
 
 // use a real subscription and vapid store with the fixture provider
@@ -94,11 +103,11 @@ afterEach(async () => {
 // prove exclusive dispatch at the transport boundary
 describe('notification channel routing', () => {
   // completed reviews notify through the server even when no page is mounted
-  it('routes review-ready events through Apprise without browser delivery', async () => {
+  it('routes review-ready events through Join without browser delivery', async () => {
     // acknowledge only the synthetic review event
-    const http = await receiver(reply => { reply.writeHead(200).end(); });
+    const http = await receiver(reply => { reply.writeHead(200).end(accepted); });
     const browser = browserSpy();
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'review-fixture' } }, origin, browser);
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'review-fixture' } }, origin, browser, http.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     const events = new ConsoleEvents();
     const coordinator = new AgentNotificationCoordinator(() => {}, 0);
@@ -109,71 +118,124 @@ describe('notification channel routing', () => {
       events.emit({ type: 'review-ready', worktreeId: 'review worktree', projectName: 'Fixture', worktreeName: 'Review' });
       await expect(delivered).resolves.toEqual({ outcome: 'accepted', attempted: true });
       expect(http.posts).toHaveLength(1);
-      expect(http.posts[0]?.payload).toMatchObject({ body: expect.any(String), template: { target_url: 'https://rac.example.test/#worktree=review%20worktree' } });
-      expect(http.posts[0]?.payload).not.toMatchObject({ body: expect.stringContaining(origin.href) });
+      expect(http.posts[0]?.payload).toMatchObject({ text: expect.any(String), url: 'https://rac.example.test/#worktree=review%20worktree' });
+      expect(http.posts[0]?.payload).not.toMatchObject({ text: expect.stringContaining(origin.href) });
       expect(browser.notify).not.toHaveBeenCalled();
       expect(browser.notifyWithOutcome).not.toHaveBeenCalled();
     } finally { stop(); coordinator.stop(); router.close(); }
   });
 
-  // keep the mount prefix and the exact agent route in the rendered payload
-  it.each(['', '/'])('posts once to the saved Apprise key with mount suffix %j', async suffix => {
-    // acknowledge the synthetic event after collecting the request
-    const http = await receiver(reply => { reply.writeHead(200).end('fixture accepted'); });
+  // keep credentials, recipients and presentation in the fixed join request
+  it('posts once to the Join API for each event with a separate RAC group', async () => {
+    const http = await receiver(reply => { reply.writeHead(200).end(accepted); });
     const browser = browserSpy();
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: `${http.url}/mount/api${suffix}`, configKey: 'Team_42-RAC', tag: 'team,ops', username: 'fixture-user', password: 'fixture-pass' } }, origin, browser);
+    const router = new NotificationDelivery({ channel: 'join', join: joinConnection }, origin, browser, http.fetcher);
     const reconcile = vi.fn().mockResolvedValue(undefined);
-    await expect(router.notify(message)).resolves.toEqual({ outcome: 'not-sent', attempted: false });
+    expect(router.davoAvailable).toBe(false);
     expect(http.posts).toEqual([]);
     await router.initialize(reconcile);
     await expect(router.notify(message)).resolves.toEqual({ outcome: 'accepted', attempted: true });
+    await expect(router.notify(message)).resolves.toEqual({ outcome: 'accepted', attempted: true });
 
-    expect(reconcile).toHaveBeenCalledExactlyOnceWith('apprise');
-    expect(http.posts).toEqual([{
-      method: 'POST', path: '/mount/api/notify/Team_42-RAC', contentType: 'application/json',
-      authorization: `Basic ${Buffer.from('fixture-user:fixture-pass').toString('base64')}`,
-      payload: { title: message.title, body: message.body, format: 'text', tag: 'team,ops', template: { icon_url: 'https://rac.example.test/notification-badge.png', large_icon_url: 'https://rac.example.test/favicon.png', target_url: 'https://rac.example.test/#agent=fixture-agent' } }
-    }]);
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith('join');
+    expect(http.posts[0]).toEqual({
+      method: 'POST', path: '/_ah/api/messaging/v1/sendPush', contentType: 'application/json',
+      authorization: undefined,
+      payload: { apikey: 'fixture-key', deviceIds: 'device-one,device-two', group: 'RAC', notificationId: expect.stringMatching(/^rac-/u), title: message.title, text: message.body, smallicon: 'https://rac.example.test/notification-badge.png', icon: 'https://rac.example.test/favicon.png', url: 'https://rac.example.test/#agent=fixture-agent' }
+    });
+    expect(http.posts[1]?.payload).not.toMatchObject({ notificationId: (http.posts[0]?.payload as { notificationId: string }).notificationId });
     expect(browser.notify).not.toHaveBeenCalled();
     expect(browser.notifyWithOutcome).not.toHaveBeenCalled();
+  });
+
+  // keep exact original provider identity across destination edits
+  it('dismisses an original Join notification from a browser-selected route using the same ID and 1 ms expiry', async () => {
+    const http = await receiver(reply => { reply.writeHead(200).end(accepted); });
+    const browser = browserSpy();
+    const sender = new NotificationDelivery({ channel: 'join', join: joinConnection }, origin, browser, http.fetcher);
+    await sender.initialize(async () => {});
+    sender.useLifecycle({
+      // record the same immutable event id the lifecycle reserved
+      deliverJoin: (_message, _route, send) => send('rac-reserved-fixture'),
+      beforeBrowser: async () => true
+    });
+    await expect(sender.notify(message)).resolves.toMatchObject({ outcome: 'accepted' });
+    const target = { ...sender.joinRoute()!, notificationId: 'rac-reserved-fixture' };
+    const edited = new NotificationDelivery({ channel: 'browser', join: { ...joinConnection, deviceIds: ['new-target'], group: 'New group' } }, origin, browser, http.fetcher);
+    await expect(edited.dismissJoin(target)).resolves.toEqual({ outcome: 'accepted', attempted: true });
+    expect(http.posts[1]?.payload).toEqual({ apikey: 'fixture-key', deviceIds: 'device-one,device-two', group: 'RAC', notificationId: 'rac-reserved-fixture', title: 'Remote Agent Console', timeout: 1 });
+    const replaced = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'changed-key' } }, origin, browser, http.fetcher);
+    await expect(replaced.dismissJoin(target)).resolves.toEqual({ outcome: 'not-sent', attempted: false });
+    edited.close();
+    await expect(edited.dismissJoin(target)).resolves.toEqual({ outcome: 'not-sent', attempted: false });
+    expect(http.posts).toHaveLength(2);
+  });
+
+  // require an explicit upgrade without contacting either delivery service
+  it('starts with disabled delivery for a retained Apprise configuration', async () => {
+    const fetcher = vi.fn<typeof fetch>();
+    const browser = browserSpy();
+    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: 'https://retired.example.test', configKey: 'retired' } }, origin, browser, fetcher);
+    const reconcile = vi.fn().mockResolvedValue(undefined);
+    await router.initialize(reconcile);
+    expect(reconcile).toHaveBeenCalledExactlyOnceWith('disabled');
+    expect(router).toMatchObject({ channel: 'disabled', upgradeRequired: true, available: false });
+    await expect(router.notify(message)).resolves.toEqual({ outcome: 'not-sent', attempted: false });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(browser.notifyWithOutcome).not.toHaveBeenCalled();
+  });
+
+  // keep unknown or oversized provider bodies out of delivery certainty
+  it.each([
+    ['invalid JSON', 'private provider body', 'ambiguous'],
+    ['oversized JSON', JSON.stringify({ success: true, message: 'x'.repeat(16_385) }), 'ambiguous'],
+    ['reported failure', '{"success":false}', 'ambiguous'],
+    ['malformed acceptance fields', '{"success":true,"userAuthError":"false"}', 'ambiguous'],
+    ['authentication-shaped rejection', '{"success":false,"userAuthError":true}', 'ambiguous']
+  ] as const)('handles Join responses with %s', async (_description, response, outcome) => {
+    const http = await receiver(reply => { reply.writeHead(200).end(response); });
+    const router = new NotificationDelivery({ channel: 'join', join: joinConnection }, origin, browserSpy(), http.fetcher);
+    await router.initialize(async () => {});
+    await expect(router.notify(message)).resolves.toEqual({ outcome, attempted: true });
+    expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).not.toContain(response);
   });
 
   // test notifications keep artwork and click targets on this server
   it.each(['https://untrusted.example.test/favicon.svg', '//untrusted.example.test', '/\\untrusted.example.test'])('keeps a test notification on the server for link %j', async url => {
     // accept the fixture without contacting a real destination
-    const http = await receiver(reply => { reply.writeHead(200).end(); });
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'icons-fixture' } }, origin, browserSpy());
+    const http = await receiver(reply => { reply.writeHead(200).end(accepted); });
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'icons-fixture' } }, origin, browserSpy(), http.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     await expect(router.notify({ ...message, kind: 'test', url })).resolves.toEqual({ outcome: 'accepted', attempted: true });
-    expect(http.posts[0]?.payload).toMatchObject({ body: message.body, template: { icon_url: 'https://rac.example.test/notification-badge.png', large_icon_url: 'https://rac.example.test/favicon.png', target_url: origin.href } });
+    expect(http.posts[0]?.payload).toMatchObject({ text: message.body, smallicon: 'https://rac.example.test/notification-badge.png', icon: 'https://rac.example.test/favicon.png', url: origin.href });
     expect(http.posts[0]?.payload).not.toHaveProperty('tag');
   });
 
   // partial success and explicit rejection both stop at the selected provider
-  it.each([[424, 'ambiguous'], [429, 'ambiguous'], [503, 'ambiguous'], [401, 'not-sent'], [404, 'not-sent']] as const)('does not retry or fall back after Apprise responds %d', async (status, outcome) => {
+  it.each([424, 429, 503, 401, 404])('does not retry or fall back after Join responds %d', async status => {
     // use body text that must stay out of diagnostics
     const http = await receiver(reply => { reply.writeHead(status).end('provider-private-fixture'); });
     const browser = browserSpy();
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'Private_FixtureKey' } }, origin, browser);
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'Private_FixtureKey' } }, origin, browser, http.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
-    await expect(router.notify(message)).resolves.toEqual({ outcome, attempted: true });
+    await expect(router.notify(message)).resolves.toEqual({ outcome: 'ambiguous', attempted: true });
 
     expect(http.posts).toHaveLength(1);
     expect(http.posts[0]?.authorization).toBeUndefined();
     expect(http.posts[0]?.payload).not.toHaveProperty('tag');
     expect(browser.notify).not.toHaveBeenCalled();
     expect(browser.notifyWithOutcome).not.toHaveBeenCalled();
-    expect(console.warn).toHaveBeenCalledExactlyOnceWith('[notifications] apprise delivery', { kind: 'schedule', outcome, status });
+    expect(console.warn).toHaveBeenCalledExactlyOnceWith('[notifications] join delivery', { kind: 'schedule', outcome: 'ambiguous', status });
   });
 
   // a redirect never forwards content or credentials to another recipient
   it('refuses redirects without issuing a second HTTP request', async () => {
     // record all requests that could reach the redirect destination
-    const destination = await receiver(reply => { reply.writeHead(200).end(); });
+    const destination = await receiver(reply => { reply.writeHead(200).end(accepted); });
     // respond with a post-preserving redirect to the second fixture
     const source = await receiver(reply => { reply.writeHead(307, { location: `${destination.url}/new-location` }).end(); });
     const browser = browserSpy();
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: source.url, configKey: 'redirect', username: 'fixture-user', password: 'fixture-pass' } }, origin, browser);
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'redirect' } }, origin, browser, source.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     await expect(router.notify(message)).resolves.toEqual({ outcome: 'ambiguous', attempted: true });
     expect(source.posts).toHaveLength(1);
@@ -185,7 +247,7 @@ describe('notification channel routing', () => {
   it('bounds requests and drops pending work when the router closes', async () => {
     // hold both admitted requests open until shutdown
     const http = await receiver(() => undefined);
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'pending-fixture' } }, origin, browserSpy());
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'pending-fixture' } }, origin, browserSpy(), http.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     // fill the two active slots and the bounded waiting queue
     const started = [router.notify(message), router.notify(message)];
@@ -206,7 +268,7 @@ describe('notification channel routing', () => {
     const replies: ServerResponse[] = [];
     // hold both dispatch slots until update coalescing settles
     const http = await receiver(reply => { replies.push(reply); });
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'coalescing-fixture' } }, origin, browserSpy());
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'coalescing-fixture' } }, origin, browserSpy(), http.fetcher);
     await router.initialize(vi.fn().mockResolvedValue(undefined));
     const blockers = [router.notify(message), router.notify(message)];
     const older = router.notify(update(1));
@@ -215,26 +277,26 @@ describe('notification channel routing', () => {
     await expect(router.notify(update(1))).resolves.toEqual({ outcome: 'not-sent', attempted: false });
 
     await vi.waitFor(() => expect(replies).toHaveLength(2), { timeout: 3000 });
-    replies[0]!.writeHead(200).end();
+    replies[0]!.writeHead(200).end(accepted);
     await vi.waitFor(() => expect(replies).toHaveLength(3), { timeout: 3000 });
-    expect(http.posts[2]?.payload).toMatchObject({ body: 'Update 2', template: { target_url: 'https://rac.example.test/#server-update' } });
-    replies[1]!.writeHead(200).end();
-    replies[2]!.writeHead(200).end();
+    expect(http.posts[2]?.payload).toMatchObject({ text: 'Update 2', url: 'https://rac.example.test/#server-update' });
+    replies[1]!.writeHead(200).end(accepted);
+    replies[2]!.writeHead(200).end(accepted);
     await Promise.all(blockers);
     await expect(newer).resolves.toEqual({ outcome: 'accepted', attempted: true });
     expect(http.posts).toHaveLength(3);
   });
 
-  // fence a durable update that loses authority while it waits for an apprise slot
+  // fence a durable update that loses authority while it waits for an join slot
   it('drops a queued update after verified installer completion retires its target', async () => {
     const replies: ServerResponse[] = [];
     // expose an unexpected third request immediately instead of waiting for its timeout
     const http = await receiver(reply => {
       replies.push(reply);
       // only the two blockers stay open until the test releases them
-      if (replies.length > 2) reply.writeHead(200).end();
+      if (replies.length > 2) reply.writeHead(200).end(accepted);
     });
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: http.url, configKey: 'installer-fixture' } }, origin, browserSpy());
+    const router = new NotificationDelivery({ channel: 'join', join: { ...joinConnection, apiKey: 'installer-fixture' } }, origin, browserSpy(), http.fetcher);
     await router.initialize(async () => {});
     const blockers = [router.notify(message), router.notify(message)];
     const directory = await mkdtemp(join(tmpdir(), 'rac-notification-install-'));
@@ -242,7 +304,7 @@ describe('notification channel routing', () => {
     // record the handoff so the test proves the update already entered the queue
     const deliver = vi.fn((event: SystemUpdateNotification, guard: GuardedNotificationStart) => router.notify(event, guard));
     const observer = new UpdateNotificationObserver({
-      file: join(directory, 'update-notifications.json'), channel: 'apprise', autoUpdate: false,
+      file: join(directory, 'update-notifications.json'), channel: 'join', autoUpdate: false,
       statuses: async () => [{ kind: 'codex', currentVersion: '1.0.0', latestVersion: '2.0.0', updateAvailable: true }],
       updatePreview: async () => undefined,
       deliver
@@ -256,12 +318,12 @@ describe('notification channel routing', () => {
       await observer.observeInstalled({ kind: 'codex', currentVersion: '2.0.0', updateAvailable: false });
       expect(observer.snapshot()?.slots).toEqual([{ slot: 'agent:codex', revision: 2 }]);
 
-      replies[0]!.writeHead(200).end();
+      replies[0]!.writeHead(200).end(accepted);
       await expect(deliver.mock.results[0]!.value).resolves.toEqual({ outcome: 'not-sent', attempted: false });
       await observation;
       expect(http.posts).toHaveLength(2);
       expect(observer.snapshot()?.slots).toEqual([{ slot: 'agent:codex', revision: 2 }]);
-      replies[1]!.writeHead(200).end();
+      replies[1]!.writeHead(200).end(accepted);
       await expect(Promise.all(blockers)).resolves.toEqual([{ outcome: 'accepted', attempted: true }, { outcome: 'accepted', attempted: true }]);
     } finally {
       router.close();
@@ -270,10 +332,10 @@ describe('notification channel routing', () => {
   });
 
   // browser eligibility survives no enrollment and settles after an accepted attempt
-  it('routes browser sends through the subscription store and leaves Apprise dormant', async () => {
+  it('routes browser sends through the subscription store and leaves Join dormant', async () => {
     const browser = await browserFixture();
     const fetcher = vi.fn<typeof fetch>();
-    const router = new NotificationDelivery({ channel: 'browser', apprise: { url: 'https://unused.example.test', configKey: 'unused' } }, origin, browser, fetcher);
+    const router = new NotificationDelivery({ channel: 'browser', join: joinConnection }, origin, browser, fetcher);
     await router.initializeBrowser();
     await expect(router.notify(message)).resolves.toEqual({ outcome: 'not-sent' });
     expect(sendNotification).not.toHaveBeenCalled();
@@ -294,17 +356,17 @@ describe('notification channel routing', () => {
   });
 
   // exercise the same signing bootstrap that the production entry point uses
-  it.each([false, true])('leaves browser signing state untouched during Apprise boot (damaged=%j)', async damaged => {
+  it.each([false, true])('leaves browser signing state untouched during Join boot (damaged=%j)', async damaged => {
     const browser = await browserFixture();
     const file = join(directories.at(-1)!, 'push-vapid.json');
-    // existing unusable keys cannot block the active apprise route
+    // existing unusable keys cannot block the active join route
     if (damaged) await writeFile(file, 'damaged fixture keys');
-    const router = new NotificationDelivery({ channel: 'apprise', apprise: { url: 'https://apprise.example.test', configKey: 'fixture' } }, origin, browser);
+    const router = new NotificationDelivery({ channel: 'join', join: joinConnection }, origin, browser);
     await router.initializeBrowser();
     await router.initialize(async () => {});
     expect(router.available).toBe(true);
     expect(browser.enabled).toBe(false);
-    // compare the exact stored state before and after apprise bootstrap
+    // compare the exact stored state before and after join bootstrap
     if (damaged) await expect(readFile(file, 'utf8')).resolves.toBe('damaged fixture keys');
     else await expect(readFile(file, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
   });
@@ -442,7 +504,7 @@ describe('notification channel routing', () => {
     let accept = false;
     // hold the first process's sends until the shutdown signal arrives
     const http = await receiver(reply => {
-      if (accept) reply.writeHead(200).end('fixture accepted');
+      if (accept) reply.writeHead(200).end(accepted);
     });
     const directory = await mkdtemp(join(tmpdir(), 'rac-notification-shutdown-'));
     directories.push(directory);
@@ -453,10 +515,10 @@ describe('notification channel routing', () => {
       import { NotificationDelivery } from ${JSON.stringify(new URL('../src/notification-delivery.ts', import.meta.url).href)};
       import { UpdateNotificationObserver } from ${JSON.stringify(new URL('../src/update-notifications.ts', import.meta.url).href)};
       const [mode, url, file] = process.argv.slice(1);
-      const router = new NotificationDelivery({ channel: 'apprise', apprise: { url, configKey: 'shutdown' } }, new URL('https://rac.example.test'), {});
+      const router = new NotificationDelivery({ channel: 'join', join: { apiKey: 'shutdown', deviceIds: ['fixture-device'], group: 'RAC' } }, new URL('https://rac.example.test'), {}, (_input, options) => fetch(url, options));
       await router.initialize(async () => {});
       const observer = new UpdateNotificationObserver({
-        file, channel: 'apprise', autoUpdate: false,
+        file, channel: 'join', autoUpdate: false,
         statuses: async () => ['codex', 'claude', 'omx'].map(kind => ({ kind, currentVersion: '1.0.0', latestVersion: '2.0.0', updateAvailable: true })),
         updatePreview: async () => undefined,
         deliver: (message, guard) => router.notify(message, guard)

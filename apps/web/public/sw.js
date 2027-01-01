@@ -11,12 +11,20 @@ const DIAGNOSTIC_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const DIAGNOSTIC_LIFETIME_MS = 250;
 const SAFE_IDENTIFIER = /^[A-Za-z0-9._~:@/-]+$/;
 const SAFE_EVENT_ID = /^[A-Za-z0-9._:-]+$/;
-const CONTROL_CHARACTER = /[\u0000-\u001f\u007f]/;
+const CONTROL_CHARACTER = /\p{Cc}/u;
 const UNSAFE_PRESENTATION_CHARACTER = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+const UNSAFE_AGENT_PRESENTATION_CHARACTERS = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\ud800-\udfff]/gu;
 const STRICT_TAG_PREFIX = 'rac-v1-';
 const COMPAT_TAG_PREFIX = 'rac-v1-compat-';
-const VALID_KINDS = new Set(['question', 'finished']);
-const VALID_OPERATIONS = new Set(['display', 'close', 'reconcile', 'inventory', 'sound-fallback', 'reconcile-updates', 'capabilities']);
+const VALID_KINDS = new Set(['question', 'finished', 'disconnected', 'schedule']);
+const VALID_OPERATIONS = new Set(['display', 'close', 'reconcile', 'acknowledge', 'inventory', 'sound-fallback', 'reconcile-updates', 'capabilities']);
+const AGENT_RECEIPT_CACHE = 'rac-agent-notification-receipts';
+const AGENT_RECEIPT_STATE_PATH = '/__rac/agent-notification-receipts';
+const AGENT_RECEIPT_LIFETIME_MS = 2 * 60 * 60 * 1000;
+const AGENT_RECEIPT_LIMIT = 4096;
+const CURSOR_TOKEN = /^[A-Za-z0-9_-]{1,128}$/u;
+const CURSOR_PROOF = /^[A-Za-z0-9_-]{43}$/u;
+const SESSION_CONFIRM_TIMEOUT_MS = 1000;
 const UPDATE_SLOTS = new Set(['rac', 'agent:codex', 'agent:omx', 'agent:claude', 'agent:pi', 'agent:opencode']);
 const UPDATE_TAG_PREFIX = 'rac-update-v1-';
 const UPDATE_CACHE = 'rac-update-notifications';
@@ -286,8 +294,20 @@ async function reconcileSystemUpdates(snapshot) {
   return { outcome: 'closed' };
 }
 
-// normalize strict v1 event metadata
-function strictEvent(value, requirePresentation) {
+// normalize a server-issued agent cursor without accepting extra fields
+function agentCursor(value) {
+  // validate the same content-free tuple the signed-in page obtained
+  if (!isRecord(value) || Object.keys(value).length !== 5
+    || typeof value.installationId !== 'string' || !CURSOR_TOKEN.test(value.installationId)
+    || typeof value.scopeId !== 'string' || !CURSOR_TOKEN.test(value.scopeId)
+    || !isPositiveSafeInteger(value.ordinal)
+    || typeof value.eventHash !== 'string' || !CURSOR_PROOF.test(value.eventHash)
+    || typeof value.proof !== 'string' || !CURSOR_PROOF.test(value.proof)) return undefined;
+  return { installationId: value.installationId, scopeId: value.scopeId, ordinal: value.ordinal, eventHash: value.eventHash, proof: value.proof };
+}
+
+// normalize exact event metadata independently of presentation
+function strictEvent(value) {
   // reject non-record payloads
   if (!isRecord(value)) return undefined;
   // require the frozen v1 identity contract
@@ -299,13 +319,13 @@ function strictEvent(value, requirePresentation) {
     || !VALID_KINDS.has(value.kind)
     || !isPositiveSafeInteger(value.generatedAt)
     || !isBoundedText(value.tag, 256)
-    || !isBoundedText(value.displayTag, 256)
-    || !value.displayTag.startsWith(STRICT_TAG_PREFIX)
+    || !isAgentDisplayTag(value.displayTag)
     || !isBoundedText(value.agentId, 256)
     || safeRoute(value.url) !== value.url
     || (value.worktreeId !== undefined && !isBoundedText(value.worktreeId, 512, true))) return undefined;
-  // require bounded presentation fields for display operations
-  if (requirePresentation && (!isPresentationText(value.title, 256) || !isPresentationText(value.body, 2048, true))) return undefined;
+  const cursor = agentCursor(value.cursor);
+  // require proven ownership for the two newly supported kinds
+  if (cursor === undefined && (Object.hasOwn(value, 'cursor') || value.kind === 'disconnected' || value.kind === 'schedule')) return undefined;
   return {
     schemaVersion: PROTOCOL_VERSION,
     eventId: value.eventId,
@@ -318,8 +338,29 @@ function strictEvent(value, requirePresentation) {
     displayTag: value.displayTag,
     agentId: value.agentId,
     url: value.url,
-    ...(value.worktreeId === undefined ? {} : { worktreeId: value.worktreeId }),
-    ...(requirePresentation ? { title: value.title, body: value.body } : {})
+    ...(cursor === undefined ? {} : { cursor }),
+    ...(value.worktreeId === undefined ? {} : { worktreeId: value.worktreeId })
+  };
+}
+
+// bound visible copy by utf8 bytes without splitting a unicode character
+function agentPresentationText(value, bytes, fallback) {
+  // keep missing copy separate from valid empty bodies
+  if (typeof value !== 'string') return fallback;
+  const prefix = value.slice(0, bytes + 1).replace(UNSAFE_AGENT_PRESENTATION_CHARACTERS, ' ');
+  const { read } = new TextEncoder().encodeInto(prefix, new Uint8Array(bytes));
+  return prefix.slice(0, read);
+}
+
+// prepare native copy only after verifying the exact event identity
+function strictDisplayEvent(value) {
+  const event = strictEvent(value);
+  // safe presentation alone never creates an inventory identity
+  if (event === undefined) return undefined;
+  return {
+    ...event,
+    title: agentPresentationText(value.title, 256, 'Remote Agent Console').trim() || 'Remote Agent Console',
+    body: agentPresentationText(value.body, 2048, 'An agent is ready.')
   };
 }
 
@@ -327,16 +368,19 @@ function strictEvent(value, requirePresentation) {
 function exactReference(value) {
   // reject non-record or incomplete identity
   if (!isRecord(value)
-    || !isBoundedText(value.displayTag, 256)
-    || !value.displayTag.startsWith(STRICT_TAG_PREFIX)
+    || !isAgentDisplayTag(value.displayTag)
     || typeof value.eventId !== 'string' || value.eventId.length > 128 || !SAFE_EVENT_ID.test(value.eventId)
     || !isBoundedText(value.eventEpoch, 64) || value.eventEpoch.length < 16
     || !isPositiveSafeInteger(value.eventSequence)) return undefined;
+  const cursor = agentCursor(value.cursor);
+  // reject malformed extended identities
+  if (Object.hasOwn(value, 'cursor') && cursor === undefined) return undefined;
   return {
     displayTag: value.displayTag,
     eventId: value.eventId,
     eventEpoch: value.eventEpoch,
-    eventSequence: value.eventSequence
+    eventSequence: value.eventSequence,
+    ...(cursor === undefined ? {} : { cursor })
   };
 }
 
@@ -345,7 +389,25 @@ function exactMatch(left, right) {
   return left.displayTag === right.displayTag
     && left.eventId === right.eventId
     && left.eventEpoch === right.eventEpoch
-    && left.eventSequence === right.eventSequence;
+    && left.eventSequence === right.eventSequence
+    && (right.cursor === undefined ? left.cursor === undefined : left.cursor?.proof === right.cursor.proof
+      && left.cursor.installationId === right.cursor.installationId && left.cursor.scopeId === right.cursor.scopeId
+      && left.cursor.ordinal === right.cursor.ordinal && left.cursor.eventHash === right.cursor.eventHash);
+}
+
+// restrict exact display authority to nonempty owned tags
+function isAgentDisplayTag(value) {
+  return isBoundedText(value, 256) && value.length > STRICT_TAG_PREFIX.length && value.startsWith(STRICT_TAG_PREFIX);
+}
+
+// validate a committed watermark independently from any displayed issuance
+function agentFrontier(value) {
+  // enforce the bounded installation and lifetime namespace
+  if (!isRecord(value) || Object.keys(value).length !== 3
+    || typeof value.installationId !== 'string' || !CURSOR_TOKEN.test(value.installationId)
+    || typeof value.scopeId !== 'string' || !CURSOR_TOKEN.test(value.scopeId)
+    || !isPositiveSafeInteger(value.acknowledgedThrough)) return undefined;
+  return { installationId: value.installationId, scopeId: value.scopeId, acknowledgedThrough: value.acknowledgedThrough };
 }
 
 // classify freshness without ordering opaque epochs or ids
@@ -394,7 +456,7 @@ async function compatibilityTag(value) {
 
 // normalize displayed strict data after worker restarts
 function displayedEvent(notification) {
-  const parsed = strictEvent(notification?.data, false);
+  const parsed = strictEvent(notification?.data);
   // require the stored actual tag to equal the tray resource
   if (parsed === undefined || parsed.displayTag !== notification.tag) return undefined;
   return { ...parsed, nativeFallbackAttempted: notification.data.nativeFallbackAttempted === true };
@@ -415,6 +477,7 @@ function strictNotificationData(event, actualDisplayTag, nativeFallbackAttempted
     displayTag: actualDisplayTag,
     agentId: event.agentId,
     url: notificationRoute(event),
+    ...(event.cursor === undefined ? {} : { cursor: event.cursor }),
     ...(event.worktreeId === undefined ? {} : { worktreeId: event.worktreeId }),
     nativeFallbackAttempted
   };
@@ -596,8 +659,78 @@ async function currentNotifications() {
   return await self.registration.getNotifications();
 }
 
+// index cached proof by installation and agent lifetime
+function agentReceiptKey(cursor) { return `${cursor.installationId}:${cursor.scopeId}`; }
+
+// read bounded local acknowledgement proof without waking the server
+async function storedAgentReceipts() {
+  const response = await caches.match(AGENT_RECEIPT_STATE_PATH, { cacheName: AGENT_RECEIPT_CACHE });
+  const value = response === undefined ? [] : await response.json();
+  const entries = new Map();
+  // ignore damaged or oversized cache data
+  if (!Array.isArray(value) || value.length > AGENT_RECEIPT_LIMIT) return entries;
+  const now = Date.now();
+  // accept only still-relevant proof cached by a signed-in visit
+  for (const entry of value) {
+    const cursor = agentCursor(entry?.cursor);
+    // continue honoring exact receipts persisted by the previous worker
+    const frontier = agentFrontier(entry?.frontier) ?? (cursor === undefined ? undefined : {
+      installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: cursor.ordinal
+    });
+    // discard proofs beyond the original push delivery window
+    if (frontier !== undefined && isPositiveSafeInteger(entry.expiresAt) && entry.expiresAt > now && entry.expiresAt <= now + AGENT_RECEIPT_LIFETIME_MS) {
+      entries.set(agentReceiptKey(frontier), { frontier, expiresAt: entry.expiresAt });
+    }
+  }
+  return entries;
+}
+
+// test a delayed alert against locally persisted proof for its exact scope
+async function agentEventAcknowledged(cursor) {
+  // older event envelopes lack durable lifetime authority
+  if (cursor === undefined) return false;
+  try {
+    const entries = await storedAgentReceipts();
+    return (entries.get(agentReceiptKey(cursor))?.frontier.acknowledgedThrough ?? 0) >= cursor.ordinal;
+  } catch {
+    return false;
+  }
+}
+
+// retain server-proved acknowledgement before closing the local display
+async function rememberAgentReceipts(frontiers, current) {
+  // exact closure alone does not grant persistent watermark authority
+  if (frontiers.length === 0) return true;
+  try {
+    const entries = await storedAgentReceipts();
+    const expiresAt = Date.now() + AGENT_RECEIPT_LIFETIME_MS;
+    // merge monotonically per scope across signed-in page visits
+    for (const frontier of frontiers) {
+      const key = agentReceiptKey(frontier);
+      const existing = entries.get(key);
+      // neither lower nor repeated frontiers extend the original push window
+      if (existing !== undefined && existing.frontier.acknowledgedThrough >= frontier.acknowledgedThrough) continue;
+      entries.delete(key);
+      entries.set(key, { frontier, expiresAt });
+    }
+    // evict only the oldest local cache proofs beyond the bounded budget
+    while (entries.size > AGENT_RECEIPT_LIMIT) entries.delete(entries.keys().next().value);
+    // enumeration and cache reads may outlive the requesting session
+    if (!await current()) return false;
+    const cache = await caches.open(AGENT_RECEIPT_CACHE);
+    // check again after acquiring the cache before initiating a write
+    if (!await current()) return false;
+    await cache.put(AGENT_RECEIPT_STATE_PATH, new Response(JSON.stringify([...entries.values()])));
+  } catch {
+    // current exact closure still works if local persistence is unavailable
+  }
+  return true;
+}
+
 // show one validated event under strict or compatibility identity
 async function displayStrictEvent(event, source) {
+  // suppress a matching delayed push without making a network request
+  if (await agentEventAcknowledged(event.cursor)) return { outcome: 'stale', audibleClaim: false, displayTag: event.displayTag, event };
   let notifications;
   let enumerationAvailable = true;
   try {
@@ -710,14 +843,15 @@ async function handlePush(event) {
     await displaySystemUpdate(payload);
     return;
   }
-  const parsed = strictEvent(payload, true);
+  const parsed = strictDisplayEvent(payload);
   // retain legacy and malformed visibility
   if (parsed === undefined) {
     await displayLoosePush(payload);
     return;
   }
   const result = await displayStrictEvent(parsed, 'push');
-  await postDisplayedEvent(result);
+  // a fenced push did not create a display worth reconciling
+  if (result.outcome === 'displayed') await postDisplayedEvent(result);
 }
 
 // measure serialized request bytes
@@ -737,7 +871,7 @@ function workerRequest(value) {
     || !isIdentifier(value.requestId, 128)
     || !VALID_OPERATIONS.has(value.operation)
     || (value.soundRequested !== undefined && typeof value.soundRequested !== 'boolean')) return undefined;
-  const byteLimit = value.operation === 'reconcile' ? MAX_RECONCILE_BYTES : MAX_RPC_BYTES;
+  const byteLimit = value.operation === 'reconcile' || value.operation === 'acknowledge' ? MAX_RECONCILE_BYTES : MAX_RPC_BYTES;
   // reject oversized serialized requests
   if (requestBytes(value) > byteLimit) return undefined;
   // accept a content-free capability query
@@ -749,7 +883,7 @@ function workerRequest(value) {
   }
   // validate a display event
   if (value.operation === 'display') {
-    const event = strictEvent(value.event, true);
+    const event = strictDisplayEvent(value.event);
     // reject invalid display metadata
     if (event === undefined) return undefined;
     return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, event, soundRequested: value.soundRequested === true };
@@ -757,22 +891,37 @@ function workerRequest(value) {
   // validate an exact close or sound request
   if (value.operation === 'close' || value.operation === 'sound-fallback') {
     const event = exactReference(value.event);
-    // reject incomplete closable identity
-    if (event === undefined) return undefined;
-    return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, event, soundRequested: value.soundRequested === true };
+    // exact close requires the same confirmation as batched reconciliation
+    if (event === undefined || value.operation === 'close' && value.sessionGuard !== true) return undefined;
+    return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, event,
+      soundRequested: value.soundRequested === true, sessionGuard: value.operation === 'close'
+    };
   }
   // validate an optional actual-tag inventory cursor
   if (value.operation === 'inventory') {
     // reject unbounded or foreign cursors
-    if (value.cursor !== undefined && (!isBoundedText(value.cursor, 256) || !value.cursor.startsWith(STRICT_TAG_PREFIX))) return undefined;
+    if (value.cursor !== undefined && !isAgentDisplayTag(value.cursor)) return undefined;
     return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, ...(value.cursor === undefined ? {} : { cursor: value.cursor }) };
   }
-  // reject oversized or malformed reconciliation batches
-  if (!Array.isArray(value.entries) || value.entries.length > MAX_RECONCILE_ENTRIES || !isIdentifier(value.snapshotToken, 128)) return undefined;
+  // reject unguarded or malformed reconciliation before it enters the queue
+  if (value.sessionGuard !== true || !Array.isArray(value.entries) || value.entries.length > MAX_RECONCILE_ENTRIES || !isIdentifier(value.snapshotToken, 128)) return undefined;
   const entries = value.entries.map(exactReference);
   // reject any invalid candidate
   if (entries.some(entry => entry === undefined)) return undefined;
-  return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, entries, snapshotToken: value.snapshotToken };
+  // require the new committed frontier and session protocol together
+  if (value.operation === 'acknowledge') {
+    // reject unsigned, oversized, or malformed frontier envelopes
+    if (!Array.isArray(value.frontiers) || value.frontiers.length > MAX_RECONCILE_ENTRIES) return undefined;
+    const frontiers = value.frontiers.map(agentFrontier);
+    // bind each candidate to the complete server-proved inventory tuple
+    if (frontiers.some(frontier => frontier === undefined) || value.entries.some(entry => !isBoundedText(entry.entityId, 256)
+      || !VALID_KINDS.has(entry.kind) || entry.cursor === undefined && entry.kind !== 'question' && entry.kind !== 'finished')) return undefined;
+    return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation,
+      entries: entries.map((entry, index) => ({ ...entry, entityId: value.entries[index].entityId, kind: value.entries[index].kind })),
+      frontiers, snapshotToken: value.snapshotToken, sessionGuard: true
+    };
+  }
+  return { protocolVersion: PROTOCOL_VERSION, requestId: value.requestId, operation: value.operation, entries, snapshotToken: value.snapshotToken, sessionGuard: true };
 }
 
 // verify that a message source belongs to this origin
@@ -782,6 +931,44 @@ function validMessageSource(source) {
   } catch {
     return false;
   }
+}
+
+// require a live reply from the originating page directly before mutation
+function workerSession(port, requestId) {
+  let cancelled = false;
+  let challenge = 0;
+  let finish;
+  // accept only responses correlated on this request's private port
+  port.onmessage = event => {
+    const value = event.data;
+    // ignore responses from an unrelated message exchange
+    if (value?.requestId !== requestId) return;
+    // cancellation is observable while the request waits in the worker queue
+    if (value.type === 'cancel') {
+      cancelled = true;
+      finish?.(false);
+    } else if (!cancelled && value.type === 'session-current' && value.challenge === challenge) finish?.(true);
+  };
+  return {
+    // send a new challenge after any read that can outlive the page
+    current: () => {
+      // a cancelled request cannot regain authority in this queue position
+      if (cancelled) return Promise.resolve(false);
+      return new Promise(resolve => {
+        challenge += 1;
+        const timer = setTimeout(() => finish?.(false), SESSION_CONFIRM_TIMEOUT_MS);
+        finish = allowed => {
+          clearTimeout(timer);
+          finish = undefined;
+          resolve(allowed);
+        };
+        try { port.postMessage({ type: 'confirm-session', requestId, challenge }); }
+        catch { finish(false); }
+      });
+    },
+    // release this operation's private receiver after its last mutation
+    release: () => { port.onmessage = null; }
+  };
 }
 
 // return bounded acknowledgement identity
@@ -797,7 +984,7 @@ function eventResult(outcome, event, audibleClaim = false, displayTag = event.di
 }
 
 // close one exact displayed notification
-async function closeExact(event) {
+async function closeExact(event, current) {
   const notifications = await currentNotifications();
   const candidate = notifications.find(notification => notification.tag === event.displayTag);
   // report an absent tray resource
@@ -805,13 +992,22 @@ async function closeExact(event) {
   const displayed = exactReference(candidate.data);
   // retain a mismatched or malformed occupant
   if (displayed === undefined || !exactMatch(displayed, event) || candidate.tag !== displayed.displayTag) return eventResult('retained', event);
+  // confirmation follows the awaited tray lookup
+  if (!await current?.()) return eventResult('unavailable', event);
   candidate.close();
   return eventResult('closed', event);
 }
 
 // reconcile only exact obsolete candidates
-async function reconcileExact(request) {
-  const notifications = await currentNotifications();
+async function reconcileExact(request, current) {
+  const notifications = request.entries.length === 0 ? [] : await currentNotifications();
+  const unavailable = { outcome: 'unavailable', audibleClaim: false, snapshotToken: request.snapshotToken };
+  // never mutate when the originating page lacks a confirmation channel
+  if (current === undefined) return unavailable;
+  // persist only explicitly committed frontiers from the authenticated page
+  if (request.frontiers !== undefined && !await rememberAgentReceipts(request.frontiers, current)) return unavailable;
+  // an awaited queue position, tray lookup, or receipt write can outlive the session
+  if (!await current()) return unavailable;
   let closed = 0;
   let retained = 0;
   // inspect each page-proved obsolete identity
@@ -819,9 +1015,10 @@ async function reconcileExact(request) {
     const candidate = notifications.find(notification => notification.tag === event.displayTag);
     // skip absent notifications
     if (candidate === undefined) continue;
-    const displayed = exactReference(candidate.data);
+    const displayed = request.operation === 'acknowledge' ? displayedEvent(candidate) : exactReference(candidate.data);
     // retain mismatched occupants
-    if (displayed === undefined || !exactMatch(displayed, event) || candidate.tag !== displayed.displayTag) {
+    if (displayed === undefined || !exactMatch(displayed, event) || candidate.tag !== displayed.displayTag
+      || request.operation === 'acknowledge' && (displayed.entityId !== event.entityId || displayed.kind !== event.kind)) {
       retained += 1;
       continue;
     }
@@ -842,7 +1039,8 @@ function inventoryEntry(notification) {
     eventId: event.eventId,
     eventEpoch: event.eventEpoch,
     eventSequence: event.eventSequence,
-    kind: event.kind
+    kind: event.kind,
+    ...(event.cursor === undefined ? {} : { cursor: event.cursor })
   };
 }
 
@@ -886,7 +1084,7 @@ async function soundFallback(event) {
   const candidate = notifications.find(notification => notification.tag === event.displayTag);
   // report an absent tray resource
   if (candidate === undefined) return eventResult('not-found', event);
-  const displayed = strictEvent(candidate.data, false);
+  const displayed = strictEvent(candidate.data);
   // refuse to mutate a newer or malformed occupant
   if (displayed === undefined || !exactMatch(displayed, event) || candidate.tag !== displayed.displayTag) return eventResult('stale', event);
   // fence a compatibility alert behind strict same-epoch progress
@@ -936,9 +1134,9 @@ async function soundFallback(event) {
 }
 
 // execute one validated page operation
-async function handleWorkerRequest(request) {
+async function handleWorkerRequest(request, current) {
   // verify support before the page enrolls this subscription for update pushes
-  if (request.operation === 'capabilities') return { outcome: 'capable', systemUpdateProtocol: PROTOCOL_VERSION };
+  if (request.operation === 'capabilities') return { outcome: 'capable', systemUpdateProtocol: PROTOCOL_VERSION, agentNotificationProtocol: 2, agentReconciliationProtocol: 2 };
   // update snapshots can retire notifications without creating a display
   if (request.operation === 'reconcile-updates') return await reconcileSystemUpdates(request.snapshot);
   // display through the same serialized arbiter
@@ -947,9 +1145,9 @@ async function handleWorkerRequest(request) {
     return eventResult(result.outcome, request.event, result.audibleClaim && request.soundRequested, result.displayTag);
   }
   // close only exact identity
-  if (request.operation === 'close') return await closeExact(request.event);
-  // reconcile only page-proved obsolete identity
-  if (request.operation === 'reconcile') return await reconcileExact(request);
+  if (request.operation === 'close') return await closeExact(request.event, current);
+  // keep server-proved dismissal separate from ordinary local relevance
+  if (request.operation === 'reconcile' || request.operation === 'acknowledge') return await reconcileExact(request, current);
   // list worker-owned identities without mutation
   if (request.operation === 'inventory') return await listInventory(request);
   return await soundFallback(request.event);
@@ -963,6 +1161,8 @@ function acknowledgement(requestId, result) {
     outcome: result.outcome,
     audibleClaim: result.audibleClaim === true,
     ...(result.systemUpdateProtocol === undefined ? {} : { systemUpdateProtocol: result.systemUpdateProtocol }),
+    ...(result.agentNotificationProtocol === undefined ? {} : { agentNotificationProtocol: result.agentNotificationProtocol }),
+    ...(result.agentReconciliationProtocol === undefined ? {} : { agentReconciliationProtocol: result.agentReconciliationProtocol }),
     ...(result.eventId === undefined ? {} : { eventId: result.eventId }),
     ...(result.eventEpoch === undefined ? {} : { eventEpoch: result.eventEpoch }),
     ...(result.eventSequence === undefined ? {} : { eventSequence: result.eventSequence }),
@@ -1005,17 +1205,20 @@ self.addEventListener('message', event => {
   const requestId = isIdentifier(event.data?.requestId, 128) ? event.data.requestId : 'invalid';
   const request = validMessageSource(event.source) ? workerRequest(event.data) : undefined;
   // reject invalid requests before queue entry
-  if (request === undefined) {
+  if (request === undefined || request.sessionGuard && typeof port?.postMessage !== 'function') {
     const response = Promise.resolve().then(() => reply(port, acknowledgement(requestId, { outcome: 'invalid', audibleClaim: false })));
     event.waitUntil?.(response);
     return;
   }
-  const operation = enqueueOperation(async () => await handleWorkerRequest(request));
+  const session = request.sessionGuard ? workerSession(port, request.requestId) : undefined;
+  const current = session?.current;
+  // a capability read has no tray or cache ownership
+  const operation = request.operation === 'capabilities' ? handleWorkerRequest(request, current) : enqueueOperation(async () => await handleWorkerRequest(request, current));
   const response = operation.then(
     result => acknowledgement(request.requestId, result),
     () => acknowledgement(request.requestId, { outcome: 'unavailable', audibleClaim: false, ...(request.event ?? {}), ...(request.snapshotToken === undefined ? {} : { snapshotToken: request.snapshotToken }) })
   );
-  const lifetime = response.then(message => reply(port, message)).then(async () => await diagnosticLifetime());
+  const lifetime = response.then(message => reply(port, message)).finally(() => session?.release()).then(async () => await diagnosticLifetime());
   event.waitUntil?.(lifetime);
 });
 

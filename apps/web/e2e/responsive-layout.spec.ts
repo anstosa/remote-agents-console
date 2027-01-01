@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import { instanceIconSvg } from '../../server/src/instance-icon.js';
+import type { NotificationCursor } from '../../server/src/notification-events.js';
 import { installPaneMock, pushBytes, seedPaneSize } from './pane-stream-mock.js';
 import { expectBreathingProgressBorder, expectProgressBorder, expectReducedMotionProgress } from './progress-border-assertions.js';
 
@@ -421,14 +422,28 @@ test('the phone workspace flyout breathes while its status indicator orbits in p
   })).toEqual({ dotMotion: 'none', labelMotion: 'none' });
 });
 
+// verify the phone chooser and unread colors through prompt focus
 test('a phone shows only the current Workspace, as a dropdown over a sheet of every Workspace', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  let dashboard = workspacesDashboard;
+  const completionId = 'owen-workspace-turn';
+  const cursor = { installationId: 'workspace-fixture', scopeId: 'owen-agent', ordinal: 2, eventHash: 'h'.repeat(43), proof: 'a'.repeat(43) } satisfies NotificationCursor;
+  const dismissals: unknown[] = [];
+  let dashboard = { ...workspacesDashboard, agents: workspacesDashboard.agents.map(agent => agent.id === 'agent-2' ? { ...agent, completionId, notificationCursor: cursor } : agent) };
   await page.route('**/api/**', async route => {
-    const url = new URL(route.request().url());
+    const request = route.request();
+    const url = new URL(request.url());
     if (url.pathname === '/api/auth/session') return route.fulfill({ json: { csrfToken: 'csrf-token', active: true, deviceName: 'Test device' } });
     if (url.pathname === '/api/dashboard') return route.fulfill({ json: dashboard });
     if (url.pathname === '/api/push/public-key') return route.fulfill({ json: {} });
+    // record the focus receipt only for Owen's issued turn
+    if (url.pathname === '/api/agents/agent-2/notifications/dismiss' && request.method() === 'POST') {
+      const payload = request.postDataJSON() as { cursor?: NotificationCursor; completionId?: string };
+      dismissals.push(payload);
+      // preserve the unread border when focus does not identify this turn
+      if (payload.completionId !== completionId || payload.cursor?.scopeId !== cursor.scopeId || payload.cursor.ordinal !== cursor.ordinal || payload.cursor.proof !== cursor.proof) return route.fulfill({ status: 409 });
+      dashboard = { ...dashboard, agents: dashboard.agents.map(agent => agent.id === 'agent-2' ? { ...agent, unread: false } : agent) };
+      return route.fulfill({ json: { frontier: { installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: cursor.ordinal } } });
+    }
     return route.fulfill({ status: 404, json: { error: 'not mocked' } });
   });
   // open the workspace whose dropdown summarizes waiting neighbors
@@ -527,16 +542,23 @@ test('a phone shows only the current Workspace, as a dropdown over a sheet of ev
   await expect(dropdown).toHaveCSS('border-color', statusPaint[1].dot);
   await expect(badge).toHaveText('1');
   await expect(badge).not.toHaveClass(/\bquestion\b/u);
-  // picking Owen reads its output, so only Cora's question waits elsewhere
+  // picking Owen retains its unread border while Cora's question waits elsewhere
   await dropdown.click();
   await entries.filter({ hasText: 'Owen' }).click();
+  await expect(sheet).toHaveCount(0);
   await expect(dropdown).toContainText('🥔 Owen');
-  // opening unread output marks it read and returns the border to idle
+  await expect(dropdown).toHaveAccessibleName('🥔 Owen — Prompt done — Unread');
+  await expect(dropdown).toHaveCSS('border-color', statusPaint[2].dot);
+  expect(dismissals).toEqual([]);
+  // deliberately focusing the prompt acknowledges Owen's rendered turn
+  await page.getByRole('tabpanel').getByRole('textbox', { name: 'Prompt', exact: true }).click();
+  await expect.poll(() => dismissals).toEqual([{ protocolVersion: 2, cursor, completionId, includeFrontier: true }]);
+  await expect(dropdown).toHaveAccessibleName('🥔 Owen — Prompt done');
   await expect(dropdown).toHaveCSS('border-color', statusPaint[0].dot);
   await expect(badge).toHaveText('1');
   await expect(badge).toHaveClass(/\bquestion\b/u);
   // once Cora's question is answered elsewhere, the next dashboard clears the badge
-  dashboard = { ...workspacesDashboard, generation: 2, agents: workspacesDashboard.agents.map(agent => agent.id === 'agent-1' ? { ...agent, attention: 'finished' } : agent.unread ? { ...agent, unread: false } : agent) };
+  dashboard = { ...dashboard, generation: 2, agents: dashboard.agents.map(agent => agent.id === 'agent-1' ? { ...agent, attention: 'finished' } : agent) };
   await expect(badge).toHaveCount(0, { timeout: 10_000 });
 
   // New Workspace… opens the + menu

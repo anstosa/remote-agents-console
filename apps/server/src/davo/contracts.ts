@@ -456,7 +456,7 @@ export const davoNotificationOutboxSchema = z.object({
   state: z.enum(['ready', 'dispatching', 'attempted', 'ambiguous', 'expired']),
   eventId: identifier,
   attempts: nonnegativeInteger,
-  deliveryChannel: z.enum(['browser', 'apprise']).optional(),
+  deliveryChannel: z.enum(['browser', 'join', 'apprise']).optional(),
   certaintyCounts: certaintyCountsSchema.optional(),
   createdAt: timestamp
 }).strict();

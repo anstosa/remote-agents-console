@@ -21,7 +21,7 @@ import { davoMcpActivityText, type DavoMcpActivityPhase } from './tool-activity.
 
 export type DavoStoreErrorCode = 'davo_store_unavailable' | 'davo_capacity' | 'davo_store_invalid' | 'davo_idempotency_conflict';
 type NotificationCounts = NonNullable<DavoNotificationOutboxV1['certaintyCounts']>;
-type NotificationSettlement = { channel: 'browser'; counts: NotificationCounts } | { channel: 'apprise'; outcome: 'not-sent' | 'accepted' | 'ambiguous' | 'expired'; attempted: boolean };
+type NotificationSettlement = { channel: 'browser'; counts: NotificationCounts } | { channel: 'join'; outcome: 'not-sent' | 'accepted' | 'ambiguous' | 'expired'; attempted: boolean };
 
 export class DavoStoreError extends Error {
   readonly code: DavoStoreErrorCode;
@@ -522,7 +522,7 @@ export class DavoStore {
   }
 
   // retire old route retries before activating a different provider
-  async reconcileNotificationChannel(channel: 'browser' | 'apprise'): Promise<void> {
+  async reconcileNotificationChannel(channel: 'browser' | 'join' | 'disabled'): Promise<void> {
     await this.serialize(async () => {
       // an unused integration does not create retained state
       if (this.state === undefined) {
@@ -540,7 +540,7 @@ export class DavoStore {
         // recovered claims may already have reached a provider
         if (event.state === 'dispatching') { event.state = 'ambiguous'; changed = true; }
         // only exact wholly-unsent evidence may acquire a different channel
-        if (original !== channel && event.state === 'ready') {
+        if (channel !== 'disabled' && original !== channel && event.state === 'ready') {
           const counts = event.certaintyCounts;
           const unsent = counts !== undefined && counts.definitelyNotSent > 0 && counts.acceptedAtLeastOnce === 0 && counts.ambiguous === 0;
           // preserve eligibility without transferring any uncertain delivery
@@ -561,10 +561,11 @@ export class DavoStore {
 
   // settle one exact claim without reviving consumed or uncertain work
   async settleNotificationAttempt(claim: Pick<DavoNotificationOutboxV1, 'id' | 'eventId' | 'attempts'>, delivery: NotificationSettlement): Promise<{ retry: boolean; counts: NotificationCounts }> {
+    const unstarted = delivery.channel === 'join' && delivery.outcome === 'not-sent' && !delivery.attempted;
     const counts = delivery.channel === 'browser' ? delivery.counts : {
-      definitelyNotSent: delivery.outcome === 'not-sent' ? 1 : 0,
+      definitelyNotSent: unstarted ? 1 : 0,
       acceptedAtLeastOnce: delivery.outcome === 'accepted' ? 1 : 0,
-      ambiguous: delivery.outcome === 'ambiguous' ? 1 : 0
+      ambiguous: delivery.outcome === 'ambiguous' || delivery.outcome === 'not-sent' && !unstarted ? 1 : 0
     };
     return await this.transact(state => {
       const exact = state.notificationOutbox.find(row => row.id === claim.id && row.eventId === claim.eventId && row.attempts === claim.attempts && row.state === 'dispatching');
@@ -572,8 +573,7 @@ export class DavoStore {
       if (exact === undefined) return { retry: false, counts };
       const owner = state.requests.find(request => request.id === exact.requestId);
       const live = owner !== undefined && davoNotificationMatchesRequest(exact, owner) && this.now().getTime() < Date.parse(owner.principal.expiresAt);
-      const unstarted = delivery.channel === 'apprise' && delivery.outcome === 'not-sent' && !delivery.attempted;
-      const expired = !live || delivery.channel === 'apprise' && delivery.outcome === 'expired';
+      const expired = !live || delivery.channel !== 'browser' && delivery.outcome === 'expired';
       const retry = !expired && (delivery.channel === 'browser' ? counts.definitelyNotSent > 0 : unstarted);
       // a proven local no-send never consumes a transport attempt
       if (retry && unstarted) {

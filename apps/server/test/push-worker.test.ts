@@ -157,7 +157,11 @@ function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; wind
     setTimeout,
     clearTimeout,
     btoa: (value: string) => Buffer.from(value, 'binary').toString('base64'),
-    caches: { match: cachedPreference, open: async () => updateCache },
+    caches: {
+      // emulate named cache matching while retaining the mute fixture
+      match: (path: string, options?: { cacheName?: string }) => options?.cacheName === 'rac-agent-notification-receipts' ? updateCache.match(path) : cachedPreference(path),
+      open: async () => updateCache
+    },
     fetch: currentUpdateSnapshot,
     Response,
     AbortSignal,
@@ -180,7 +184,16 @@ function worker(options: { journal?: ReturnType<typeof diagnosticDatabase>; wind
   // send one same-origin page RPC and capture its acknowledgement
   const message = async (data: Record<string, unknown>, sourceUrl = `${origin}/`) => {
     const replies: unknown[] = [];
-    await dispatch('message', { data, source: { url: sourceUrl }, ports: [{ postMessage: (reply: unknown) => replies.push(reply) }] });
+    const port = {
+      onmessage: undefined as ((event: { data: unknown }) => void) | undefined,
+      // respond to the same private-port handshake as a current page
+      postMessage: (reply: Record<string, unknown>) => {
+        // keep only terminal replies separate from mutation confirmation
+        if (reply.type === 'confirm-session') queueMicrotask(() => port.onmessage?.({ data: { ...reply, type: 'session-current' } }));
+        else replies.push(reply);
+      }
+    };
+    await dispatch('message', { data, source: { url: sourceUrl }, ports: [port] });
     return replies[0] as Record<string, unknown>;
   };
   // deliver one JSON push
@@ -254,6 +267,38 @@ describe('push service worker', () => {
     expect(JSON.stringify(harness.clientMessages)).not.toContain(event.url);
   });
 
+  // store trusted local proof without fetching cancellation state from a closed worker
+  it('retains acknowledged agent cursors across worker restart and fences only their old delivery', async () => {
+    const updateState = new Map<string, string>();
+    const harness = worker({ updateState, windows: false });
+    const cursor = { installationId: 'install-a', scopeId: 'scope-a', ordinal: 2, eventHash: 'h'.repeat(43), proof: 'a'.repeat(43) };
+    const first = strictEvent({ kind: 'disconnected', eventSequence: 2, cursor });
+    const sibling = strictEvent({ kind: 'schedule', agentId: 'agent-b', entityId: 'agent:agent-b', tag: 'agent-status-agent-b', displayTag: 'rac-v1-agent-status-agent-b', cursor: { ...cursor, scopeId: 'scope-b', proof: 'b'.repeat(43) } });
+    await harness.push(first);
+    await harness.push(sibling);
+    const inventory = await harness.message({ operation: 'inventory', protocolVersion: 1, requestId: 'receipt-inventory' });
+    expect(inventory.entries).toEqual([
+      expect.objectContaining({ eventId: first.eventId, kind: 'disconnected', cursor }),
+      expect.objectContaining({ displayTag: sibling.displayTag, kind: 'schedule', cursor: sibling.cursor })
+    ]);
+    const [entry] = inventory.entries as Record<string, unknown>[];
+    const closed = await harness.message({ operation: 'acknowledge', protocolVersion: 1, requestId: 'receipt-close', snapshotToken: 'receipt-snapshot',
+      entries: [entry], frontiers: [{ installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: 5 }], sessionGuard: true
+    });
+    expect(closed.outcome).toBe('closed');
+    expect(harness.notifications.map(notice => notice.tag)).toEqual([sibling.displayTag]);
+    const afterRestart = worker({ updateState, windows: false });
+    await afterRestart.push(first);
+    expect(afterRestart.showNotification).not.toHaveBeenCalled();
+    await afterRestart.push(strictEvent({ eventId: 'event-late', eventSequence: 3, cursor: { ...cursor, ordinal: 3 } }));
+    expect(afterRestart.showNotification).not.toHaveBeenCalled();
+    const newer = strictEvent({ eventId: 'event-new', eventSequence: 6, cursor: { ...cursor, ordinal: 6, proof: 'c'.repeat(43) } });
+    await afterRestart.push(newer);
+    await afterRestart.push(sibling);
+    expect(afterRestart.notifications.map(notice => notice.tag)).toEqual([newer.displayTag, sibling.displayTag]);
+    expect(afterRestart.currentUpdateSnapshot).not.toHaveBeenCalled();
+  });
+
   // preserve normal multiline structured question presentation
   it('keeps tabs and newlines in strict question bodies', async () => {
     const harness = worker({ windows: false });
@@ -261,6 +306,51 @@ describe('push service worker', () => {
     await harness.push(event);
     expect(harness.showNotification).toHaveBeenCalledWith(event.title, expect.objectContaining({ body: event.body, tag: event.displayTag }));
     expect(harness.notifications[0]?.data).toEqual(expect.objectContaining({ eventId: event.eventId }));
+  });
+
+  // retain exact ownership when long unicode copy needs a minimal native retry
+  it('reconciles a long question without closing its newer or sibling alerts', async () => {
+    const harness = worker({ windows: false });
+    const cursor = { installationId: 'install-a', scopeId: 'scope-a', ordinal: 1, eventHash: 'h'.repeat(43), proof: 'a'.repeat(43) };
+    const question = strictEvent({ cursor, title: `Question\u001b ${'🌿'.repeat(300)}`, body: `First\u0000 line\n\t${'🌿'.repeat(2200)}` });
+    const newer = strictEvent({ eventId: 'newer', eventSequence: 2, cursor: { ...cursor, ordinal: 2, proof: 'b'.repeat(43) } });
+    const sibling = strictEvent({ eventId: 'sibling', agentId: 'agent-b', entityId: 'agent:agent-b', tag: 'agent-status-agent-b', displayTag: 'rac-v1-agent-status-agent-b', cursor: { ...cursor, scopeId: 'scope-b', proof: 'c'.repeat(43) } });
+    await harness.push(newer);
+    await harness.push(sibling);
+    harness.showBehaviors.push(async () => { throw new Error('optional presentation failed'); });
+    await harness.push(question);
+    const displayed = harness.notifications.find(notice => notice.data?.eventId === question.eventId)!;
+    expect(displayed.tag).toBe(compatibilityTag(question));
+    expect(displayed.data?.cursor).toEqual(cursor);
+    expect(displayed.title).toMatch(/^Question[ ]+🌿/u);
+    expect(displayed.body).toMatch(/^First  line\n\t🌿/u);
+    expect(Buffer.byteLength(displayed.title)).toBeLessThanOrEqual(256);
+    expect(Buffer.byteLength(displayed.body!)).toBeLessThanOrEqual(2048);
+    expect(displayed.body).not.toContain('\ufffd');
+
+    const inventory = await harness.message({ operation: 'inventory', protocolVersion: 1, requestId: 'long-question-inventory' });
+    const inspected = (inventory.entries as Array<{ eventId: string }>).find(entry => entry.eventId === question.eventId);
+    expect(inspected).toEqual(expect.objectContaining({ displayTag: displayed.tag, eventSequence: question.eventSequence, cursor }));
+    const acknowledgement = await harness.message({ operation: 'acknowledge', protocolVersion: 1, requestId: 'long-question-close', snapshotToken: 'question-snapshot',
+      entries: [inspected], frontiers: [{ installationId: cursor.installationId, scopeId: cursor.scopeId, acknowledgedThrough: 1 }], sessionGuard: true
+    });
+    expect(acknowledgement.outcome).toBe('closed');
+    expect(harness.notifications.map(notice => notice.data?.eventId)).toEqual([newer.eventId, sibling.eventId]);
+    expect(harness.currentUpdateSnapshot).not.toHaveBeenCalled();
+  });
+
+  // sanitized copy cannot turn a corrupt cursor into a reconcilable event
+  it.each([
+    { installationId: 'install-a', scopeId: 'scope-a', ordinal: 1, eventHash: 'h'.repeat(43), proof: 'invalid' },
+    undefined
+  ])('keeps a malformed present cursor out of exact inventory even with usable copy (%j)', async cursor => {
+    const harness = worker({ windows: false });
+    const event = strictEvent({ body: 'Readable question', cursor });
+    await harness.push(event);
+    expect(harness.notifications[0]?.body).toBe(event.body);
+    expect(harness.notifications[0]?.data).not.toHaveProperty('cursor');
+    const inventory = await harness.message({ operation: 'inventory', protocolVersion: 1, requestId: 'malformed-cursor-inventory' });
+    expect(inventory.entries).toEqual([]);
   });
 
   // preserve a strict current event across duplicates and delayed pushes
@@ -358,15 +448,12 @@ describe('push service worker', () => {
     const displayB = harness.start('message', {
       data: { protocolVersion: 1, requestId: 'display-b', operation: 'display', event: eventB, soundRequested: true }, source: { url: `${origin}/` }, ports: [{ postMessage: vi.fn() }]
     });
-    const closeReplies: unknown[] = [];
-    const closeA = harness.start('message', {
-      data: { protocolVersion: 1, requestId: 'close-a', operation: 'close', event: eventA }, source: { url: `${origin}/` }, ports: [{ postMessage: (reply: unknown) => closeReplies.push(reply) }]
-    });
+    const closeA = harness.message({ protocolVersion: 1, requestId: 'close-a', operation: 'close', sessionGuard: true, event: eventA });
     await vi.waitFor(() => expect(harness.showNotification).toHaveBeenCalledTimes(2));
     expect(harness.getNotifications).toHaveBeenCalledTimes(2);
     barrier.resolve();
-    await Promise.all([...displayB.promises, ...closeA.promises]);
-    expect(closeReplies[0]).toEqual(expect.objectContaining({ outcome: 'retained', eventId: 'event-a' }));
+    await Promise.all(displayB.promises);
+    await expect(closeA).resolves.toEqual(expect.objectContaining({ outcome: 'retained', eventId: 'event-a' }));
     expect(harness.notifications.find(notification => notification.tag === eventA.displayTag)?.data).toEqual(expect.objectContaining({ eventId: 'event-b' }));
   });
 
@@ -375,7 +462,7 @@ describe('push service worker', () => {
     const harness = worker();
     const barrier = deferred<StoredNotification[]>();
     harness.getBehaviors.push(async () => await barrier.promise);
-    const close = harness.message({ protocolVersion: 1, requestId: 'close-a', operation: 'close', event: strictEvent() });
+    const close = harness.message({ protocolVersion: 1, requestId: 'close-a', operation: 'close', sessionGuard: true, event: strictEvent() });
     const display = harness.message({ protocolVersion: 1, requestId: 'display-b', operation: 'display', event: strictEvent({ eventId: 'event-b', eventSequence: 2 }), soundRequested: true });
     await vi.waitFor(() => expect(harness.getNotifications).toHaveBeenCalledOnce());
     expect(harness.showNotification).not.toHaveBeenCalled();
@@ -396,7 +483,7 @@ describe('push service worker', () => {
     const sound = await harness.message({ protocolVersion: 1, requestId: 'minimal-sound-a', operation: 'sound-fallback', event });
     expect(sound).toEqual(expect.objectContaining({ outcome: 'displayed' }));
     expect(harness.notifications[0]?.silent).toBe(false);
-    const close = await harness.message({ protocolVersion: 1, requestId: 'minimal-close-a', operation: 'close', event });
+    const close = await harness.message({ protocolVersion: 1, requestId: 'minimal-close-a', operation: 'close', sessionGuard: true, event });
     expect(close).toEqual(expect.objectContaining({ outcome: 'closed' }));
     expect(harness.notifications).toHaveLength(0);
   });
@@ -425,11 +512,27 @@ describe('push service worker', () => {
     const eventA = strictEvent();
     await harness.push(strictEvent({ eventId: 'event-b', eventSequence: 2 }));
     const retained = await harness.message({
-      protocolVersion: 1, requestId: 'reconcile-a', operation: 'reconcile', snapshotToken: 'snapshot-1',
+      protocolVersion: 1, requestId: 'reconcile-a', operation: 'reconcile', snapshotToken: 'snapshot-1', sessionGuard: true,
       entries: [{ displayTag: eventA.displayTag, eventId: eventA.eventId, eventEpoch: eventA.eventEpoch, eventSequence: eventA.eventSequence }]
     });
     expect(retained).toEqual({ protocolVersion: 1, requestId: 'reconcile-a', outcome: 'retained', audibleClaim: false, snapshotToken: 'snapshot-1' });
     expect(harness.notifications).toHaveLength(1);
+  });
+
+  // older pages cannot bypass confirmation through either exact close operation
+  it('rejects unguarded exact reconciliation and permits a confirmed retry', async () => {
+    const harness = worker();
+    const event = strictEvent();
+    await harness.push(event);
+    const exact = { displayTag: event.displayTag, eventId: event.eventId, eventEpoch: event.eventEpoch, eventSequence: event.eventSequence };
+    const reconcile = { protocolVersion: 1, requestId: 'old-reconcile', operation: 'reconcile', snapshotToken: 'old-snapshot', entries: [exact] };
+    const before = harness.getNotifications.mock.calls.length;
+    expect(await harness.message(reconcile)).toMatchObject({ outcome: 'invalid' });
+    expect(await harness.message({ protocolVersion: 1, requestId: 'old-close', operation: 'close', event: exact })).toMatchObject({ outcome: 'invalid' });
+    expect(harness.getNotifications).toHaveBeenCalledTimes(before);
+    expect(harness.notifications).toHaveLength(1);
+    expect(await harness.message({ ...reconcile, requestId: 'current-reconcile', sessionGuard: true })).toMatchObject({ outcome: 'closed' });
+    expect(harness.notifications).toEqual([]);
   });
 
   // page strict inventory with bounded actual-tag cursors
@@ -553,7 +656,7 @@ describe('push service worker', () => {
     const foreign = await harness.message({ protocolVersion: 1, requestId: 'foreign', operation: 'display', event: strictEvent(), soundRequested: true }, 'https://evil.example/');
     const oversized = await harness.message({ protocolVersion: 1, requestId: 'oversized', operation: 'display', event: strictEvent({ body: 'x'.repeat(9_000) }), soundRequested: true });
     const entries = Array.from({ length: 101 }, (_value, index) => ({ displayTag: `rac-v1-agent-${index}`, eventId: `event-${index}`, eventEpoch: '11111111-1111-4111-8111-111111111111', eventSequence: index + 1 }));
-    const overCount = await harness.message({ protocolVersion: 1, requestId: 'over-count', operation: 'reconcile', snapshotToken: 'snapshot-1', entries });
+    const overCount = await harness.message({ protocolVersion: 1, requestId: 'over-count', operation: 'reconcile', snapshotToken: 'snapshot-1', entries, sessionGuard: true });
     const invalidCursor = await harness.message({ protocolVersion: 1, requestId: 'bad-cursor', operation: 'inventory', cursor: 'legacy-alert' });
     expect(foreign).toEqual({ protocolVersion: 1, requestId: 'foreign', outcome: 'invalid', audibleClaim: false });
     expect(oversized).toEqual({ protocolVersion: 1, requestId: 'oversized', outcome: 'invalid', audibleClaim: false });
@@ -767,7 +870,7 @@ describe('system update notification worker', () => {
   it('acknowledges the same-origin capability query with its exact request id', async () => {
     const harness = worker();
     const request = { protocolVersion: 1, operation: 'capabilities', requestId: 'update-protocol' };
-    expect(await harness.message(request)).toEqual({ protocolVersion: 1, requestId: 'update-protocol', outcome: 'capable', audibleClaim: false, systemUpdateProtocol: 1 });
+    expect(await harness.message(request)).toEqual({ protocolVersion: 1, requestId: 'update-protocol', outcome: 'capable', audibleClaim: false, systemUpdateProtocol: 1, agentNotificationProtocol: 2, agentReconciliationProtocol: 2 });
     expect((await harness.message(request, 'https://foreign.example.com/'))?.outcome).not.toBe('capable');
     expect(harness.showNotification).not.toHaveBeenCalled();
   });

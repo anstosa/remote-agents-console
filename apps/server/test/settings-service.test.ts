@@ -872,29 +872,33 @@ describe('settings snapshot and disclosure', () => {
   });
 
   // save a channel switch without losing protected dormant connection fields
-  it('masks Apprise credentials and stages the installation channel for restart', async () => {
+  it('masks legacy and Join credentials while staging a channel replacement for restart', async () => {
     const apprise = { url: 'https://apprise.example.test/api/', configKey: 'AppriseKey_456', username: 'fixture-auth-identity', password: 'fixture-auth-password' };
-    const current = await fixture({ app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'browser', apprise } } });
+    const join = { apiKey: 'JoinKey_456', deviceIds: ['device-fixture'], group: 'RAC' };
+    const current = await fixture({ app: { publicOrigin: 'https://agents.example.com', notifications: { channel: 'apprise', apprise, join } } });
     await establishEffective(current);
     const before = source(await current.service.snapshot(true, 'controller-session'), 'app');
     const protectedValue = { __racProtected: true, present: true };
-    expect(before.value).toMatchObject({ notifications: { channel: 'browser', apprise: { url: apprise.url, configKey: protectedValue, username: protectedValue, password: protectedValue } } });
-    expect(before.schema?.properties?.notifications?.properties?.channel).toMatchObject({ options: ['browser', 'apprise'], default: 'browser', apply: 'rac-restart' });
-    expect(JSON.stringify(before)).not.toMatch(/AppriseKey_456|fixture-auth-(?:identity|password)/u);
+    expect(before.value).toMatchObject({ notifications: { channel: 'apprise', apprise: { url: apprise.url, configKey: protectedValue, username: protectedValue, password: protectedValue }, join: { ...join, apiKey: protectedValue } } });
+    const fields = before.schema?.properties?.notifications?.properties;
+    expect(fields?.channel).toMatchObject({ options: ['browser', 'join'], default: 'browser', apply: 'rac-restart' });
+    expect(fields?.apprise).toBeUndefined();
+    expect(fields?.join?.properties?.apiKey?.protected).toBe(true);
+    expect(JSON.stringify(before)).not.toMatch(/AppriseKey_456|JoinKey_456|fixture-auth-(?:identity|password)/u);
 
     const invalid = await current.service.validate({ changes: [{
-      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'apprise', 'url'], value: 'https://user:invalid-secret-sentinel@apprise.example.test/' }]
+      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'join', 'apiKey'], value: 'invalid-secret-sentinel spaces' }]
     }] });
-    expect(invalid).toEqual({ valid: false, issues: [expect.objectContaining({ path: ['notifications', 'apprise', 'url'], message: expect.stringContaining('without credentials') })] });
+    expect(invalid).toEqual({ valid: false, issues: [expect.objectContaining({ path: ['notifications', 'join', 'apiKey'] })] });
     expect(JSON.stringify(invalid)).not.toContain('invalid-secret-sentinel');
 
     const saved = await current.service.save({ changes: [{
-      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'channel'], value: 'apprise' }]
+      sourceId: 'app', revisionId: before.revisionId, patches: [{ op: 'set', path: ['notifications', 'channel'], value: 'join' }, { op: 'remove', path: ['notifications', 'apprise'] }]
     }] }, 'controller-session');
     expect(saved.status).toMatchObject({ pending: true, targets: expect.arrayContaining(['rac']) });
-    expect(source(saved, 'app').value).toMatchObject({ notifications: { channel: 'apprise' } });
-    expect(current.config.notifications?.channel).toBe('browser');
-    expect(JSON.parse(await readFile(current.appPath, 'utf8')).notifications).toEqual({ channel: 'apprise', apprise });
+    expect(source(saved, 'app').value).toMatchObject({ notifications: { channel: 'join', join: { apiKey: protectedValue } } });
+    expect(current.config.notifications?.channel).toBe('apprise');
+    expect(JSON.parse(await readFile(current.appPath, 'utf8')).notifications).toEqual({ channel: 'join', join });
     expect(current.transport.records.some(record => record.request.kind === 'restart')).toBe(false);
   });
 

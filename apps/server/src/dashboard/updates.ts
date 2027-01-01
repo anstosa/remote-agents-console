@@ -11,7 +11,7 @@ import type { KeysConfig } from '../config/keys.js';
 import type { ScreensaverConfig } from '../config/schema.js';
 import type { ButtonCatalog } from '../button-actions/catalog.js';
 import type { WatchSummary } from '../watches/service.js';
-import type { NotificationEvent, NotificationState } from '../notification-events.js';
+import type { NotificationCursor, NotificationEvent, NotificationState } from '../notification-events.js';
 
 // one Worktree on the wire, augmented with the per-Worktree state the loader adds:
 // its stack controls and its resolved Launch profile
@@ -21,7 +21,7 @@ export type DashboardPayload = Omit<Dashboard, 'agents' | 'projects' | 'places'>
   // `scratchLaunch` is the configured Scratch resolution and the fallback for unplaced agents.
   // completionId stays stable from pending detection through unread publication
   // `watches`: the Watches the Agent set (ADR 0019)
-  agents: Array<Agent & { analyticsScopeId?: string; unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; queuedPromptCount: number; handoverPending?: boolean; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
+  agents: Array<Agent & { analyticsScopeId?: string; unread: boolean; completionId?: string; notificationEvent?: NotificationEvent; notificationState?: NotificationState; notificationCursor?: NotificationCursor; queuedPromptCount: number; handoverPending?: boolean; stack?: StackState; launch?: LaunchResolution; watches?: WatchSummary[] }>;
   // a non-git `directory` Project carries its own resolved Launch profile so the web renders
   // a Project-level Launch button (it has no Worktrees to launch through); omitted otherwise
   projects: Array<Omit<DashboardProject, 'worktrees'> & { worktrees: PayloadWorktree[]; launch?: LaunchResolution }>;

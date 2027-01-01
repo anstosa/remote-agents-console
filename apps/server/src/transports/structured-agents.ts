@@ -10,7 +10,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { gte, valid } from 'semver';
 import { structuredAdapterFor } from '../adapters/registry.js';
 import { codexFamily, type AdapterConfigs, type AgentKind, type AllowedModel, type PromptCommand, type SandboxSettings, type StructuredAdapter } from '../adapters/types.js';
-import type { Agent, AgentLifecycle } from '../domain/models.js';
+import { notificationOwner, type Agent, type AgentLifecycle } from '../domain/models.js';
 import type { ShapedQuestion } from '../adapters/types.js';
 import { placeHostRoot, scratchProjectId, type Place } from '../places/places.js';
 import { inheritedHomeEnvironment } from '../places/launch-home.js';
@@ -5353,6 +5353,23 @@ export class StructuredAgents {
     return tokenHash(JSON.stringify(selector));
   }
 
+  // project immutable holder birth without connection, cursor or conversation state
+  private notificationOwnership(record: StructuredRecord, live: Live | undefined): NonNullable<Agent[typeof notificationOwner]> | undefined {
+    const protectedHolder = codexConductorHolderRef(record.holder);
+    const holder = legacyHolder(record.holder);
+    const identity = protectedHolder !== undefined
+      ? [protectedHolder.holderId, protectedHolder.generation, protectedHolder.native.pid, protectedHolder.native.startTime, protectedHolder.native.bootId]
+      : holder?.agentId === record.id && holder.pid !== undefined && holder.startTime !== undefined
+        ? [holder.socket, holder.pane, holder.tmuxSocket, holder.host, holder.pid, holder.startTime]
+        : undefined;
+    // older holder protocols can still bind a local selection without proving physical birth
+    if (identity === undefined) return holder?.agentId !== record.id ? undefined
+      : { key: tokenHash(JSON.stringify([holder.socket, holder.pane, holder.tmuxSocket, holder.pid, record.processGeneration ?? 0])), local: true };
+    const ended = record.lifecycle === 'exited' && live?.witnessedExitOwner?.original !== undefined
+      && live.witnessedExitOwner.original === this.originalDeliveryOwner(record);
+    return { key: tokenHash(JSON.stringify(identity)), ...(ended ? { ended: true as const } : {}) };
+  }
+
   // project the same process identity for dashboard tokens and transport reads
   private projectAgent(record: StructuredRecord): Agent {
     const live = this.live.get(record.id);
@@ -5367,10 +5384,11 @@ export class StructuredAgents {
     // publish a content-free catalog revision so the browser can discard stale selections
     const nativeActionCatalogRevision = this.nativeRevision(record, live);
     const recoveryProcessKey = this.recoveryProcessKey(record, live);
+    const ownership = this.notificationOwnership(record, live);
     // distinguish reconnect uncertainty from an observed native turn
     const resyncing = live?.resyncing === true && !live.working;
     const pendingClearClose = this.pendingClearCloseHolder(record, live) !== undefined;
-    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(pendingClearClose ? { pendingClearClose: true as const } : {}), ...(resyncing ? { resyncing: true as const } : {}), ...(nativeActionCatalogRevision === undefined ? {} : { nativeActionCatalogRevision }), ...(live?.nativeHolderReconnect === true ? { nativeHolderReconnect: true as const } : {}), ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), ...(live?.nativeCapabilities === undefined ? {} : { nativeCapabilities: live.nativeCapabilities }), ...(live?.pendingModel === undefined ? {} : { pendingModel: live.pendingModel }), ...(live?.serviceTier === undefined ? {} : { serviceTier: live.serviceTier }), ...(live?.pendingServiceTier === undefined ? {} : { pendingServiceTier: live.pendingServiceTier }), ...(live?.pendingReasoningSummary === undefined ? {} : { pendingReasoningSummary: live.pendingReasoningSummary }), ...(live?.observedReasoningSummary === undefined ? {} : { observedReasoningSummary: live.observedReasoningSummary }), ...(live?.collaborationMode === undefined ? {} : { collaborationMode: live.collaborationMode }), ...(live?.pendingCollaborationMode === undefined ? {} : { pendingCollaborationMode: live.pendingCollaborationMode }), ...(live?.goal === undefined ? {} : { goal: live.goal }), switchable: record.role === undefined && (!codexFamily(record.kind) || live?.nativeCapabilities?.modelList === true && live.nativeCapabilities.turnStartModel) && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
+    return { id: record.id, transport: 'structured', panel: agentPanel('structured'), home: record.home, title: '', kind: record.kind, attention, placeId: record.placeId, recoveryProcessKey, ...(ownership === undefined ? {} : { [notificationOwner]: ownership }), ...(record.sandboxed ? { sandboxed: true } : {}), ...(record.conversationId === undefined ? {} : { conversationId: record.conversationId }), ...(questions[0] === undefined ? {} : { question: questions[0] }), ...(typeof record.origin === 'object' && 'conductor' in record.origin ? { spawnedBy: record.origin.conductor } : {}), structured: { lifecycle, ...(pendingClearClose ? { pendingClearClose: true as const } : {}), ...(resyncing ? { resyncing: true as const } : {}), ...(nativeActionCatalogRevision === undefined ? {} : { nativeActionCatalogRevision }), ...(live?.nativeHolderReconnect === true ? { nativeHolderReconnect: true as const } : {}), ...(live?.desiredModel !== undefined || live?.modelGuard !== undefined ? { preparing: true as const } : {}), ...(record.role === undefined ? {} : { role: record.role }), ...(record.reason === undefined ? {} : { reason: record.reason }), revision: live?.revision ?? 0, ...(live?.conversationName === undefined ? {} : { conversationName: live.conversationName }), ...(model === undefined ? {} : { model }), ...(live?.nativeCapabilities === undefined ? {} : { nativeCapabilities: live.nativeCapabilities }), ...(live?.pendingModel === undefined ? {} : { pendingModel: live.pendingModel }), ...(live?.serviceTier === undefined ? {} : { serviceTier: live.serviceTier }), ...(live?.pendingServiceTier === undefined ? {} : { pendingServiceTier: live.pendingServiceTier }), ...(live?.pendingReasoningSummary === undefined ? {} : { pendingReasoningSummary: live.pendingReasoningSummary }), ...(live?.observedReasoningSummary === undefined ? {} : { observedReasoningSummary: live.observedReasoningSummary }), ...(live?.collaborationMode === undefined ? {} : { collaborationMode: live.collaborationMode }), ...(live?.pendingCollaborationMode === undefined ? {} : { pendingCollaborationMode: live.pendingCollaborationMode }), ...(live?.goal === undefined ? {} : { goal: live.goal }), switchable: record.role === undefined && (!codexFamily(record.kind) || live?.nativeCapabilities?.modelList === true && live.nativeCapabilities.turnStartModel) && (this.allowed(record.kind).length > 0 || this.anyListed(record.kind)), ...(questions.length === 0 ? {} : { questions }), ...(live === undefined || live.steers.length === 0 ? {} : { steers: live.steers }), ...(live?.draft === undefined ? {} : { draft: live.draft }), ...(live?.compacting === true ? { compacting: true } : {}), ...(live?.background === undefined ? {} : { background: live.background }) } };
   }
 
   async agent(id: string): Promise<Agent | undefined> {
